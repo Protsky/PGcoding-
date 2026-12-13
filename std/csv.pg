@@ -1,0 +1,214 @@
+// std.csv: reading and writing comma-separated values (RFC 4180). Fields may be quoted
+// with `"`, a quote inside a quoted field is written `""`, and a quoted field may span
+// lines. Records end with `\n` or `\r\n`.
+
+/// The records of `text`, each a list of fields.
+pub fn parse(text: Str) -> Result[[[Str]], Str] {
+    parse_with(text, ",")
+}
+
+/// The records of `text` with `sep` (one byte, such as `";"` or `"\t"`) between fields.
+pub fn parse_with(text: Str, sep: Str) -> Result[[[Str]], Str] {
+    if sep.len() != 1 || sep == "\"" || sep == "\n" || sep == "\r" {
+        return Err("the separator must be one byte other than a quote or a line break")
+    }
+    let s = sep.byte_at(0)
+    var rows: [[Str]] = []
+    var row: [Str] = []
+    var field = StrBuilder.new()
+    var quoted = false
+    // inside quotes; just after the closing quote of a quoted field
+    var in_quotes = false
+    var after_quote = false
+    var line = 1
+    var start = 0
+    var i = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte_at(i)
+        if in_quotes {
+            if c == 34 {
+                if i + 1 < n && text.byte_at(i + 1) == 34 {
+                    field.push(text.slice(start, i + 1))
+                    i += 2
+                    start = i
+                    continue
+                }
+                field.push(text.slice(start, i))
+                in_quotes = false
+                after_quote = true
+            } else if c == 10 {
+                line += 1
+            }
+            i += 1
+            continue
+        }
+        if c == s || c == 10 || c == 13 {
+            if !after_quote {
+                field.push(text.slice(start, i))
+            }
+            row.push(field.to_str())
+            field = StrBuilder.new()
+            quoted = false
+            after_quote = false
+            if c != s {
+                if c == 13 && i + 1 < n && text.byte_at(i + 1) == 10 {
+                    i += 1
+                }
+                rows.push(row)
+                row = []
+                line += 1
+            }
+            i += 1
+            start = i
+            continue
+        }
+        if after_quote {
+            return Err("line {line}: unexpected text after a closing quote")
+        }
+        if c == 34 {
+            if i != start || quoted {
+                return Err("line {line}: a quote inside an unquoted field (quote the whole field and double the quote)")
+            }
+            quoted = true
+            in_quotes = true
+            start = i + 1
+        }
+        i += 1
+    }
+    if in_quotes {
+        return Err("line {line}: unterminated quoted field")
+    }
+    // the last record, unless the text ended with a line break
+    if start < n || after_quote || row.len() > 0 {
+        if !after_quote {
+            field.push(text.slice(start, n))
+        }
+        row.push(field.to_str())
+        rows.push(row)
+    }
+    Ok(rows)
+}
+
+/// `s` as one field: quoted if it contains a comma, a quote or a line break.
+pub fn quote_field(s: Str) -> Str {
+    quote_field_with(s, ",")
+}
+
+fn quote_field_with(s: Str, sep: Str) -> Str {
+    if s.contains(sep) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        "\"" + s.replace("\"", "\"\"") + "\""
+    } else {
+        s
+    }
+}
+
+/// One record, without the line break.
+pub fn format_row(fields: [Str]) -> Str {
+    fields.map(fn(f: Str) -> Str { quote_field(f) }).join(",")
+}
+
+/// All the records, each ended by `\n`.
+pub fn format(rows: [[Str]]) -> Str {
+    var b = StrBuilder.new()
+    for r in rows {
+        b.push_line(format_row(r))
+    }
+    b.to_str()
+}
+
+/// Records with names: the first record is the header.
+pub struct Table {
+    header: [Str],
+    rows: [[Str]],
+}
+
+/// A table whose first record names the columns. Every record must have as many fields
+/// as the header.
+pub fn parse_table(text: Str) -> Result[Table, Str] {
+    let all = parse(text)?
+    if all.len() == 0 {
+        return Err("no header")
+    }
+    let header = all[0]
+    let rows = all.slice(1, all.len())
+    var i = 0
+    for r in rows {
+        if r.len() != header.len() {
+            return Err("record {i + 2} has {r.len()} fields, the header has {header.len()}")
+        }
+        i += 1
+    }
+    Ok(Table { header: header, rows: rows })
+}
+
+impl Table {
+    /// The index of the column called `name`.
+    pub fn column(self, name: Str) -> Option[Int] {
+        var i = 0
+        for h in self.header {
+            if h == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        None
+    }
+
+    /// The field of record `row` (from 0) in column `name`.
+    pub fn get(self, row: Int, name: Str) -> Option[Str] {
+        match self.column(name) {
+            Some(c) => if row >= 0 && row < self.rows.len() { Some(self.rows[row][c]) } else { None },
+            None => None,
+        }
+    }
+
+    /// Every field of column `name`, in order.
+    pub fn values(self, name: Str) -> Result[[Str], Str] {
+        match self.column(name) {
+            Some(c) => Ok(self.rows.map(fn(r: [Str]) -> Str { r[c] })),
+            None => Err("no column `" + name + "`"),
+        }
+    }
+
+    /// The number of records, not counting the header.
+    pub fn len(self) -> Int {
+        self.rows.len()
+    }
+
+    /// The table as CSV text, header first.
+    pub fn to_csv(self) -> Str {
+        format([self.header].concat(self.rows))
+    }
+}
+
+test "parse" {
+    assert(parse("a,b\n1,2\n") == Ok([["a", "b"], ["1", "2"]]))
+    assert(parse("a,b\r\n1,2") == Ok([["a", "b"], ["1", "2"]]))
+    assert(parse("\"x, y\",\"say \"\"hi\"\"\"\n") == Ok([["x, y", "say \"hi\""]]))
+    assert(parse("\"two\nlines\",z") == Ok([["two\nlines", "z"]]))
+    assert(parse("a,,c\n,\n") == Ok([["a", "", "c"], ["", ""]]))
+    assert(parse("") == Ok([]))
+    assert(parse("é,ü\n") == Ok([["é", "ü"]]))
+    assert(parse_with("a;b\tc", ";") == Ok([["a", "b\tc"]]))
+    assert(parse("\"open") == Err("line 1: unterminated quoted field"))
+    assert(parse("a,b\"c").is_err())
+    assert(parse("\"a\"b").is_err())
+}
+
+test "format" {
+    let rows = [["name", "note"], ["Ada", "said \"hi\", left"], ["Bob", "two\nlines"]]
+    let text = format(rows)
+    assert(text == "name,note\nAda,\"said \"\"hi\"\", left\"\nBob,\"two\nlines\"\n")
+    assert(parse(text) == Ok(rows))
+}
+
+test "table" {
+    let t = parse_table("name,age\nAda,36\nBob,41\n").unwrap()
+    assert(t.len() == 2)
+    assert(t.get(1, "age") == Some("41"))
+    assert(t.get(0, "height") == None)
+    assert(t.values("name") == Ok(["Ada", "Bob"]))
+    assert(parse_table("a,b\n1\n").is_err())
+    assert(parse_table(t.to_csv()).unwrap().rows == t.rows)
+}

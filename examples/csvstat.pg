@@ -1,0 +1,58 @@
+// csvstat: summary statistics of the numeric columns of a CSV file.
+//
+//     pg run examples/csvstat.pg -- data.csv --column price --sep ';'
+
+import std.cli
+import std.csv
+
+fn main(io: Io) -> Result[(), Str] {
+    let spec = cli.app("csvstat", "count, minimum, maximum and mean of numeric CSV columns")
+        .option("column", "c", "only this column (repeatable)", None)
+        .option("sep", "s", "field separator", Some(","))
+        .flag("quiet", "q", "print only the numbers")
+        .positional("file", "the CSV file; its first line names the columns")
+    let args = match spec.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            io.exit(2)
+        }
+    }
+    if args.flag("help") {
+        io.print(spec.usage())
+        return Ok(())
+    }
+    let text = io.fs().read_file(args.get("file"))?
+    let rows = csv.parse_with(text, args.value("sep").unwrap())?
+    if rows.len() == 0 {
+        return Err("empty file")
+    }
+    let header = rows[0]
+    let wanted = args.values("column")
+    var i = 0
+    for name in header {
+        if wanted.len() == 0 || wanted.contains(name) {
+            var nums: [Float] = []
+            for r in rows.slice(1, rows.len()) {
+                if i < r.len() {
+                    match r[i].trim().parse_float() {
+                        Some(x) => nums.push(x),
+                        None => {}
+                    }
+                }
+            }
+            if nums.len() > 0 {
+                let lo = nums.fold(nums[0], fn(a: Float, b: Float) -> Float { if b < a { b } else { a } })
+                let hi = nums.fold(nums[0], fn(a: Float, b: Float) -> Float { if b > a { b } else { a } })
+                let mean = nums.fold(0.0, fn(a: Float, b: Float) -> Float { a + b }) / nums.len().to_float()
+                if args.flag("quiet") {
+                    io.println("{nums.len()} {lo} {hi} {mean}")
+                } else {
+                    io.println("{name}: n={nums.len()} min={lo} max={hi} mean={mean}")
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(())
+}

@@ -1563,3 +1563,35 @@ fn bindgen() {
         "1.5 2.5\narea 6.0\nsides 4 version 3\nchecksum 96 sum 6\n[3.0, 6.0] 42\ngeo!\n21 42\n4 0 2 false -1\n"
     );
 }
+
+/// `std.cli` and `std.csv` together: the `csvstat` example on a real file.
+#[test]
+fn cli_and_csv() {
+    let dir = std::env::temp_dir().join(format!("pg-csvstat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("d.csv");
+    std::fs::write(
+        &data,
+        "item;price;qty\n\"pen; blue\";1.5;10\nbook;12;2\nbad;x;1\n",
+    )
+    .unwrap();
+    let out = pg()
+        .args(["run", "examples/csvstat.pg"])
+        .arg(&data)
+        .args(["-s", ";", "--column=price"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+        "price: n=2 min=1.5 max=12.0 mean=6.75\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = pg()
+        .args(["run", "examples/csvstat.pg", "--", "--bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: unknown option `--bogus`"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -705,6 +705,8 @@ functions that do I/O take the capability as a parameter like any other code.
 | `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`; `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
 | `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
 | `std.path` | `join join_all base_name dir_name extension stem with_extension is_absolute normalize components` (pure string operations, `/` separated) |
+| `std.csv` | RFC 4180: `parse(text)`, `parse_with(text, sep)` (quoted fields, `""` escapes, fields spanning lines, `\r\n`), `format(rows)`, `format_row`, `quote_field`; `parse_table(text) -> Table` with a header row: `column get values len to_csv`. Errors name the line |
+| `std.cli` | Command-line parsing: `app(name, about)` then `.flag(long, short, help)`, `.option(long, short, help, default)`, `.positional(name, help)`, `.rest(name, help)`; `parse(io.args()) -> Result[Args, Str]` (`--name=v`, `--name v`, `-n v`, `-nv`, `-abc`, `--`; errors end with the usage); `Args.flag value values int get rest`; `usage()`; `--help`/`-h` built in |
 
 In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`.
 
