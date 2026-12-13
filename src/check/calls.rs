@@ -1110,7 +1110,18 @@ pub fn expr_text(e: &Expr) -> String {
         ExprKind::Field { base, name } => format!("{}.{}", expr_text(base), name),
         ExprKind::TupleField { base, index } => format!("{}.{}", expr_text(base), index),
         ExprKind::Index { base, index } => format!("{}[{}]", expr_text(base), expr_text(index)),
-        ExprKind::Binary(op, l, r) => format!("{} {} {}", expr_text(l), op.symbol(), expr_text(r)),
+        ExprKind::Binary(op, l, r) => {
+            let side = |x: &Expr, right: bool| match &x.kind {
+                ExprKind::Binary(o, _, _)
+                    if prec(*o) < prec(*op) || (right && prec(*o) == prec(*op)) =>
+                {
+                    format!("({})", expr_text(x))
+                }
+                ExprKind::Quant { .. } => format!("({})", expr_text(x)),
+                _ => expr_text(x),
+            };
+            format!("{} {} {}", side(l, false), op.symbol(), side(r, true))
+        }
         ExprKind::Unary(UnOp::Neg, x) => format!("-{}", expr_text(x)),
         ExprKind::Unary(UnOp::Not, x) => format!("!{}", expr_text(x)),
         ExprKind::Array(xs) => format!(
@@ -1122,7 +1133,34 @@ pub fn expr_text(e: &Expr) -> String {
             xs.iter().map(expr_text).collect::<Vec<_>>().join(", ")
         ),
         ExprKind::Try(x) => format!("{}?", expr_text(x)),
+        ExprKind::Quant {
+            all,
+            var,
+            lo,
+            hi,
+            inclusive,
+            body,
+        } => format!(
+            "{} {} in {}{}{}: {}",
+            if *all { "forall" } else { "exists" },
+            var,
+            expr_text(lo),
+            if *inclusive { "..=" } else { ".." },
+            expr_text(hi),
+            expr_text(body)
+        ),
         _ => "...".into(),
+    }
+}
+
+fn prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne => 3,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
     }
 }
 

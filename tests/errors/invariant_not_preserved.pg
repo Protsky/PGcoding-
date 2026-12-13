@@ -1,0 +1,10 @@
+// error: E0362
+fn steps(n: Int) -> Int {
+    var s = 0
+    for i in 0..n invariant s == 2 * i {
+        s = s + 3
+    }
+    s
+}
+
+fn main() {}

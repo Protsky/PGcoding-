@@ -11,7 +11,8 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants start with an uppercase
   letter by convention; struct literals require an uppercase name.
 - Keywords: `fn let var if else while for in match return break continue struct enum
-  impl trait test import as pub requires ensures extern unsafe inout true false _`.
+  impl trait test import as pub requires ensures invariant forall exists extern unsafe inout
+  true false _`.
 - Integer literals: `42`, `1_000_000`, `0xff`. Float literals: `3.14`, `1e9`, `2.5e-3`.
   A float literal always has a `.` or an exponent; integers never silently become floats.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}` and interpolation
@@ -192,8 +193,62 @@ Each obligation ends up in one of three states:
 - **violated**: the condition is false on some path. A call that can never satisfy a
   precondition is error E0360. A return value that can never satisfy the postcondition is
   E0361.
-- **unknown**: the run-time check stays. Nonlinear arithmetic, values read from effects and
-  loops after widening all fall here.
+- **unknown**: the run-time check stays. Values read from effects, floats and strings,
+  and facts the procedure cannot derive fall here.
+
+Nonlinear integer arithmetic is handled by treating each product of variables as an atom
+of its own: `x * (y + 1)` becomes the monomial `x*y` plus `x`, with the same atom wherever
+the same product appears. The prover knows that even powers are non-negative, that
+`x*x >= x` and `x*x >= -x`, that a zero factor makes a product zero, the sign of a product
+from the signs of its factors, `x*y >= y` when `x >= 1` and `y >= 0`, and the bounds of
+`x / k` and `x % k` for a positive constant `k`. Facts that need a case split are applied
+in each case separately.
+
+Loops keep the facts that their bodies do not touch; what they change is forgotten unless
+an **invariant** says otherwise:
+
+```
+fn triangle(n: Int) -> Int
+    requires n >= 0
+    ensures 2 * result == n * (n - 1)
+{
+    var s = 0
+    for i in 0..n invariant 2 * s == i * (i - 1) {
+        s = s + i
+    }
+    s
+}
+```
+
+A `while` loop's `invariant` clauses are checked before every evaluation of the condition.
+A range loop's are checked at the start of every iteration and once more after the loop,
+with the loop variable at its exit value (the end of the range, or the start for an empty
+range), unless the body can leave with `break`. The verifier proves an invariant **on
+entry** and **after an iteration** (assuming it and the condition at the start of an
+arbitrary iteration); after the loop it assumes the invariant and the negated condition.
+An invariant proved both ways loses its run-time check; one that can never hold on entry
+or is broken by every iteration is error E0362.
+
+**Quantifiers** are Boolean expressions over integer ranges:
+`forall i in 0..xs.len(): xs[i] >= 0` and `exists i in lo..=hi: p(i)`. The body extends as
+far as possible, so parenthesize a quantifier inside a larger expression. At run time a
+quantifier is a loop that stops at the first counterexample (or witness). Statically, a
+`forall` that is assumed (a `requires`, an `assert`, an invariant, the `ensures` of a
+callee) is instantiated at every index the function reads with an index provably in the
+range, and a `forall` goal is proved for an arbitrary index in the range:
+
+```
+fn sum_nonneg(xs: [Int]) -> Int
+    requires forall i in 0..xs.len(): xs[i] >= 0
+    ensures result >= 0
+{
+    var s = 0
+    for i in 0..xs.len() invariant s >= 0 {
+        s = s + xs[i]
+    }
+    s
+}
+```
 
 `pg verify FILE` lists every obligation with its state and the run-time checks that were
 removed.

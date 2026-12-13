@@ -522,7 +522,9 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
                 "runtime"
             }
         };
-        let site = if o.is_requires {
+        let site = if let Some(phase) = o.invariant {
+            format!("{} in {}", phase, o.func.trim_start_matches("main."))
+        } else if o.is_requires {
             format!("call to {}", o.func.trim_start_matches("main."))
         } else {
             format!("return from {}", o.func.trim_start_matches("main."))
@@ -550,6 +552,14 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
         .map(|f| f.trim_start_matches("main.").to_string())
         .collect();
     dropped.sort();
+    let n_inv = prog.invariants_static.len();
+    if n_inv > 0 {
+        dropped.push(format!(
+            "{} loop invariant{}",
+            n_inv,
+            if n_inv == 1 { "" } else { "s" }
+        ));
+    }
     out.push_str(&format!(
         "\n{} proved, {} left to run-time checks.\n",
         proved, unknown

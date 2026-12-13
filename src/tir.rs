@@ -190,6 +190,9 @@ pub enum TStmt {
         lo: TExpr,
         hi: TExpr,
         inclusive: bool,
+        /// `invariant` clauses (asserts whose text starts with `invariant `): checked at
+        /// the start of every iteration and, with `var` set to the exit value, after the loop
+        inv: Vec<TExpr>,
         body: TBlock,
     },
     ForArray {
@@ -332,6 +335,15 @@ pub enum Builtin {
 
 #[derive(Clone, Debug)]
 pub enum TExprKind {
+    /// `forall var in lo..hi: body` (`all`) or `exists ...`
+    Quant {
+        all: bool,
+        var: LocalId,
+        lo: Box<TExpr>,
+        hi: Box<TExpr>,
+        inclusive: bool,
+        body: Box<TExpr>,
+    },
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -438,6 +450,8 @@ pub struct Program {
     /// functions whose `requires` / `ensures` were proved statically (no run-time check)
     pub requires_static: HashSet<String>,
     pub ensures_static: HashSet<String>,
+    /// loop invariants (by the position of their clause) proved statically
+    pub invariants_static: HashSet<(u32, u32, u32)>,
     /// every contract obligation and its static outcome (for `pg verify`)
     pub contracts: Vec<crate::verify::Obligation>,
 }

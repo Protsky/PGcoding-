@@ -1,0 +1,89 @@
+// Nonlinear facts, loop invariants and quantifiers: proved statically where possible,
+// checked at run time otherwise.
+
+fn square(x: Int) -> Int
+    ensures result >= 0
+{
+    x * x
+}
+
+fn area(w: Int, h: Int) -> Int
+    requires w >= 0
+    requires h >= 0
+    ensures result >= 0
+{
+    w * h
+}
+
+fn half(n: Int) -> Int
+    requires n >= 0
+    ensures result >= 0 && 2 * result <= n
+{
+    n / 2
+}
+
+fn triangle(n: Int) -> Int
+    requires n >= 0
+    ensures 2 * result == n * (n - 1)
+{
+    var s = 0
+    for i in 0..n invariant 2 * s == i * (i - 1) {
+        s = s + i
+    }
+    s
+}
+
+fn sum_nonneg(xs: [Int]) -> Int
+    requires forall i in 0..xs.len(): xs[i] >= 0
+    ensures result >= 0
+{
+    var s = 0
+    for i in 0..xs.len() invariant s >= 0 {
+        s = s + xs[i]
+    }
+    s
+}
+
+fn count_down(n: Int) -> Int
+    requires n >= 0
+    ensures result == 0
+{
+    var k = n
+    while k > 0 invariant k >= 0 {
+        k = k - 1
+    }
+    k
+}
+
+fn all_small(xs: [Int], m: Int) -> Bool {
+    forall i in 0..xs.len(): xs[i] < m
+}
+
+fn main(io: Io) {
+    io.println("{square(-7)} {area(3, 4)} {half(9)} {triangle(10)}")
+    io.println("{sum_nonneg([1, 2, 3])} {count_down(5)}")
+    io.println("{all_small([1, 2, 3], 4)} {all_small([1, 5], 4)} {exists i in 1..=3: i * i == 4}")
+}
+
+fn first_negative(xs: [Int]) -> Int
+    ensures result == -1 || (result >= 0 && result < xs.len())
+{
+    var i = 0
+    while i < xs.len() invariant i >= 0 {
+        if xs[i] < 0 {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+test "invariants are checked at run time when not proved" {
+    var log = []
+    for i in 0..4 invariant log.len() == i {
+        log.push(i * i)
+    }
+    assert(log == [0, 1, 4, 9])
+    assert(first_negative([3, -1, 2]) == 1)
+    assert(first_negative([3]) == -1)
+}

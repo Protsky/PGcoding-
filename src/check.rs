@@ -260,7 +260,21 @@ pub fn check_program(
         if o.status != crate::verify::Status::Violated {
             continue;
         }
-        let (code, msg, help) = if o.is_requires {
+        let (code, msg, help) = if let Some(phase) = o.invariant {
+            (
+                "E0362",
+                format!(
+                    "loop invariant does not hold {}: `{}`",
+                    phase,
+                    o.text.trim_start_matches("invariant ")
+                ),
+                if phase == "on entry" {
+                    "the values before the loop can never satisfy it"
+                } else {
+                    "an iteration that starts with it holding always ends with it broken"
+                },
+            )
+        } else if o.is_requires {
             (
                 "E0360",
                 format!(
@@ -288,6 +302,7 @@ pub fn check_program(
     }
     prog.requires_static = rep.requires_proved.clone();
     prog.ensures_static = rep.ensures_proved.clone();
+    prog.invariants_static = rep.invariants_proved.clone();
     prog.contracts = rep.obligations;
     Ok(prog)
 }
@@ -1752,9 +1767,14 @@ impl Checker {
                     self.zonk_expr(c)?;
                     self.zonk_block(body)?
                 }
-                TStmt::ForRange { lo, hi, body, .. } => {
+                TStmt::ForRange {
+                    lo, hi, inv, body, ..
+                } => {
                     self.zonk_expr(lo)?;
                     self.zonk_expr(hi)?;
+                    for i in inv {
+                        self.zonk_expr(i)?;
+                    }
                     self.zonk_block(body)?
                 }
                 TStmt::ForArray { arr, body, .. } => {
@@ -1852,6 +1872,11 @@ impl Checker {
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
                 self.zonk_expr(a)?;
                 self.zonk_expr(b)?;
+            }
+            TExprKind::Quant { lo, hi, body, .. } => {
+                self.zonk_expr(lo)?;
+                self.zonk_expr(hi)?;
+                self.zonk_expr(body)?;
             }
             TExprKind::If(c, t, el) => {
                 self.zonk_expr(c)?;
@@ -2013,9 +2038,30 @@ impl Checker {
                 let te = self.check_expr(e, None)?;
                 Ok(TStmt::Expr(te))
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                invariants,
+                body,
+                ..
+            } => {
                 let c = self.check_expr(cond, Some(&Ty::Bool))?;
                 self.expect_ty(&Ty::Bool, &c.ty, cond.span, "`while` condition")?;
+                // invariants are checked before every evaluation of the condition
+                let inv = self.check_invariants(invariants)?;
+                let c = if inv.is_empty() {
+                    c
+                } else {
+                    let span = c.span;
+                    TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::Block(TBlock {
+                            stmts: inv.into_iter().map(TStmt::Expr).collect(),
+                            tail: Some(Box::new(c)),
+                            ty: Ty::Bool,
+                        }),
+                    }
+                };
                 self.ctx().loops.push(false);
                 let b = self.check_block(body, None);
                 let has_break = self.ctx().loops.pop().unwrap();
@@ -2039,6 +2085,7 @@ impl Checker {
             Stmt::For {
                 var,
                 iter,
+                invariants,
                 body,
                 span,
             } => {
@@ -2050,10 +2097,12 @@ impl Checker {
                     self.expect_ty(&Ty::Int, &h.ty, hi.span, "range end")?;
                     self.push_scope();
                     let v = self.new_local(var, Ty::Int, false);
+                    let inv = self.check_invariants(invariants);
                     self.ctx().loops.push(false);
                     let b = self.check_block(body, None);
                     self.ctx().loops.pop();
                     self.pop_scope();
+                    let inv = inv?;
                     let mut b = b?;
                     b.ty = Ty::Unit;
                     return Ok(TStmt::ForRange {
@@ -2061,8 +2110,17 @@ impl Checker {
                         lo: l,
                         hi: h,
                         inclusive: *inclusive,
+                        inv,
                         body: b,
                     });
+                }
+                if let Some(i) = invariants.first() {
+                    return Err(err(
+                        i.span,
+                        "E0317",
+                        "loop invariants need a `while` loop or a range loop",
+                    )
+                    .help("iterate over indices: `for i in 0..xs.len() invariant ... { let x = xs[i] ... }`"));
                 }
                 let a = self.check_expr(iter, None)?;
                 let elem = match self.resolve(&a.ty) {
@@ -2538,11 +2596,58 @@ impl Checker {
                     )),
                 }
             }
+            ExprKind::Quant {
+                all,
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
+                let l = self.check_expr(lo, Some(&Ty::Int))?;
+                self.expect_ty(&Ty::Int, &l.ty, lo.span, "quantifier range start")?;
+                let h = self.check_expr(hi, Some(&Ty::Int))?;
+                self.expect_ty(&Ty::Int, &h.ty, hi.span, "quantifier range end")?;
+                self.push_scope();
+                self.decl_span = span;
+                let v = self.new_local(var, Ty::Int, false);
+                // the body is not inside the enclosing loops: no `break` / `continue` out of it
+                let loops = std::mem::take(&mut self.ctx().loops);
+                let b = self.check_expr(body, Some(&Ty::Bool));
+                self.ctx().loops = loops;
+                self.pop_scope();
+                let b = b?;
+                self.expect_ty(&Ty::Bool, &b.ty, body.span, "quantifier body")?;
+                Ok(self.mk(
+                    TExprKind::Quant {
+                        all: *all,
+                        var: v,
+                        lo: Box::new(l),
+                        hi: Box::new(h),
+                        inclusive: *inclusive,
+                        body: Box::new(b),
+                    },
+                    Ty::Bool,
+                    span,
+                ))
+            }
             ExprKind::Range { .. } => {
                 Err(err(span, "E0316", "ranges are only allowed in `for` loops")
                     .help("use `range(a, b)` to build an array"))
             }
         }
+    }
+
+    /// Type-check `invariant` clauses into asserts whose text starts with `invariant `.
+    fn check_invariants(&mut self, invs: &[Expr]) -> Result<Vec<TExpr>> {
+        let mut out = Vec::new();
+        for i in invs {
+            let e = self.check_expr(i, Some(&Ty::Bool))?;
+            self.expect_ty(&Ty::Bool, &e.ty, i.span, "loop invariant")?;
+            let text = format!("invariant {}", calls::expr_text(i));
+            out.push(self.mk(TExprKind::Assert(Box::new(e), text), Ty::Unit, i.span));
+        }
+        Ok(out)
     }
 
     fn join(&mut self, a: &Ty, b: &Ty, span: Span, what: &str) -> Result<Ty> {

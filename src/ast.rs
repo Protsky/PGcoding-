@@ -174,12 +174,17 @@ pub enum Stmt {
     Expr(Expr),
     While {
         cond: Expr,
+        /// `invariant` clauses, checked before every evaluation of the condition
+        invariants: Vec<Expr>,
         body: Block,
         span: Span,
     },
     For {
         var: String,
         iter: Expr,
+        /// `invariant` clauses (range loops), checked at the start of every iteration
+        /// and once more after the loop
+        invariants: Vec<Expr>,
         body: Block,
         span: Span,
     },
@@ -348,5 +353,14 @@ pub enum ExprKind {
         lo: Box<Expr>,
         hi: Box<Expr>,
         inclusive: bool,
+    },
+    /// `forall i in lo..hi: body` / `exists i in lo..hi: body`
+    Quant {
+        all: bool,
+        var: String,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        inclusive: bool,
+        body: Box<Expr>,
     },
 }

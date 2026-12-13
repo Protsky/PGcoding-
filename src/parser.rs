@@ -602,6 +602,7 @@ impl Parser {
             self.allow_struct = false;
             let iter = self.expr()?;
             self.allow_struct = saved;
+            let invariants = self.invariants()?;
             let mut body = self.block()?;
             let tmp = format!("$t{}", self.tmp_counter);
             self.tmp_counter += 1;
@@ -611,6 +612,7 @@ impl Parser {
             return Ok(vec![Stmt::For {
                 var: tmp,
                 iter,
+                invariants,
                 body,
                 span,
             }]);
@@ -648,8 +650,14 @@ impl Parser {
             Tok::While => {
                 self.bump();
                 let cond = self.expr_no_struct()?;
+                let invariants = self.invariants()?;
                 let body = self.block()?;
-                Ok(Stmt::While { cond, body, span })
+                Ok(Stmt::While {
+                    cond,
+                    invariants,
+                    body,
+                    span,
+                })
             }
             Tok::For => {
                 self.bump();
@@ -679,10 +687,12 @@ impl Parser {
                     lo
                 };
                 self.allow_struct = saved;
+                let invariants = self.invariants()?;
                 let body = self.block()?;
                 Ok(Stmt::For {
                     var,
                     iter,
+                    invariants,
                     body,
                     span,
                 })
@@ -731,6 +741,24 @@ impl Parser {
     }
 
     // ---------------------------------------------------------------- expressions
+
+    /// `invariant e` clauses of a loop, possibly on following lines.
+    fn invariants(&mut self) -> Result<Vec<Expr>> {
+        let mut out = Vec::new();
+        loop {
+            if self.at(&Tok::Semi) && matches!(self.peek_at(1), Tok::Invariant) {
+                self.bump();
+            }
+            if !self.eat(&Tok::Invariant) {
+                break;
+            }
+            out.push(self.expr_no_struct()?);
+        }
+        if !out.is_empty() {
+            self.skip_semis();
+        }
+        Ok(out)
+    }
 
     pub fn expr(&mut self) -> Result<Expr> {
         self.binary(0)
@@ -887,7 +915,14 @@ impl Parser {
                         }
                         continue;
                     }
-                    let (name, nspan) = self.ident("field or method name")?;
+                    // contextual keywords are fine as names after `.` (`fs.exists(p)`)
+                    let (name, nspan) = match self.peek() {
+                        Tok::Exists | Tok::Forall | Tok::Invariant => {
+                            let t = self.bump();
+                            (crate::lexer::tok_text(&t.tok).to_string(), t.span)
+                        }
+                        _ => self.ident("field or method name")?,
+                    };
                     if self.allow_struct && is_upper(&name) && self.at(&Tok::LBrace) {
                         if let ExprKind::Ident(m) = &e.kind {
                             let full = format!("{}.{}", m, name);
@@ -1071,6 +1106,29 @@ impl Parser {
                 ExprKind::Match {
                     scrut: Box::new(scrut),
                     arms,
+                }
+            }
+            Tok::Forall | Tok::Exists => {
+                let all = self.bump().tok == Tok::Forall;
+                let (var, _) = self.ident("bound variable")?;
+                self.expect(&Tok::In, "`in`")?;
+                let lo = self.binary(0)?;
+                if !(self.at(&Tok::DotDot) || self.at(&Tok::DotDotEq)) {
+                    return Err(self
+                        .unexpected("`..` or `..=`")
+                        .help("quantifiers range over integers: `forall i in 0..n: xs[i] >= 0`"));
+                }
+                let inclusive = self.bump().tok == Tok::DotDotEq;
+                let hi = self.binary(0)?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let body = self.expr()?;
+                ExprKind::Quant {
+                    all,
+                    var,
+                    lo: Box::new(lo),
+                    hi: Box::new(hi),
+                    inclusive,
+                    body: Box::new(body),
                 }
             }
             Tok::Fn => {

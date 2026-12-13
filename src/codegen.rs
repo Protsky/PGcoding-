@@ -82,6 +82,9 @@ pub struct Gen<'a> {
     owned_params: HashMap<String, Vec<bool>>,
     cur_moves: HashSet<crate::lastuse::Key>,
     move_cands: HashSet<String>,
+    /// > 0 while generating code that may run more than once for one evaluation
+    /// (quantifier bodies, loop invariants): no last-use moves there
+    no_moves: u32,
     /// per enclosing match arm: the scrutinee temp whose cell a tail constructor may reuse
     reuse: Vec<Option<(String, String, HashSet<(u32, u32, u32)>)>>,
 }
@@ -212,6 +215,7 @@ impl<'a> Gen<'a> {
             owned_params: HashMap::new(),
             cur_moves: HashSet::new(),
             move_cands: HashSet::new(),
+            no_moves: 0,
             reuse: vec![],
         }
         .with_moves()
@@ -1343,6 +1347,34 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A run-time check of a loop invariant, unless it was proved statically.
+    fn gen_invariant(&mut self, e: &TExpr) {
+        let TExprKind::Assert(c, text) = &e.kind else {
+            return;
+        };
+        if self
+            .p
+            .invariants_static
+            .contains(&(e.span.file, e.span.line, e.span.col))
+        {
+            return;
+        }
+        self.no_moves += 1;
+        let v = self.gen_expr(c);
+        self.no_moves -= 1;
+        let msg = format!(
+            "loop invariant violated: {}",
+            text.strip_prefix("invariant ").unwrap_or(text)
+        );
+        let loc = self.loc(e.span);
+        self.emit(format!(
+            "if (!({})) pg_panic(\"{}\", {});",
+            v.code,
+            c_escape(&msg),
+            loc
+        ));
+    }
+
     fn gen_contract(&mut self, e: &TExpr, kind: &str) {
         let (cond, text) = match &e.kind {
             TExprKind::Assert(c, t) => ((**c).clone(), t.clone()),
@@ -1468,6 +1500,7 @@ impl<'a> Gen<'a> {
                 lo,
                 hi,
                 inclusive,
+                inv,
                 body,
             } => {
                 let l = self.gen_expr(lo);
@@ -1485,11 +1518,30 @@ impl<'a> Gen<'a> {
                     self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
                 }
                 self.indent += 1;
+                for i in inv {
+                    self.gen_invariant(i);
+                }
                 self.loop_marks.push((self.scopes.len(), self.live.len()));
                 self.gen_block_scoped(body, None);
                 self.loop_marks.pop();
                 self.indent -= 1;
                 self.emit("}");
+                if !inv.is_empty() && !crate::verify::has_jump(body, false) {
+                    // once more after the loop (unless it can be left with `break`),
+                    // with the variable at its exit value
+                    let end = if *inclusive {
+                        format!("({ht} == INT64_MAX ? {ht} : {ht} + 1)")
+                    } else {
+                        ht.clone()
+                    };
+                    self.emit(format!("{{ int64_t {v} = {lt} < {end} ? {end} : {lt};"));
+                    self.indent += 1;
+                    for i in inv {
+                        self.gen_invariant(i);
+                    }
+                    self.indent -= 1;
+                    self.emit("}");
+                }
             }
             TStmt::ForArray { var, arr, body } => {
                 let at = self.sub(&arr.ty);
@@ -1673,7 +1725,7 @@ impl<'a> Gen<'a> {
             TExprKind::Local(id) => {
                 if let Some(LKind::Owned(c)) = &self.locals[*id] {
                     let c = c.clone();
-                    if self.cur_moves.contains(&crate::lastuse::key(e, *id)) {
+                    if self.no_moves == 0 && self.cur_moves.contains(&crate::lastuse::key(e, *id)) {
                         self.move_cands.insert(c);
                     } else {
                         self.move_cands.remove(&c);
@@ -2027,6 +2079,47 @@ impl<'a> Gen<'a> {
                 }
             }
             TExprKind::Try(inner) => self.gen_try(inner, &ty),
+            TExprKind::Assert(_, text) if text.starts_with("invariant ") => {
+                self.gen_invariant(e);
+                b("0".into())
+            }
+            TExprKind::Quant {
+                all,
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
+                let l = self.gen_expr(lo);
+                let lt = self.materialize(l.code, &Ty::Int);
+                let h = self.gen_expr(hi);
+                let ht = self.materialize(h.code, &Ty::Int);
+                let res = self.fresh();
+                self.emit(format!("bool {} = {};", res, all));
+                let v = format!("l{}", var);
+                self.locals[*var] = Some(LKind::Borrowed(v.clone()));
+                if *inclusive {
+                    let done = self.fresh();
+                    self.emit(format!(
+                        "for (int64_t {v} = {lt}, {done} = ({lt} > {ht}); !{done}; {done} = ({v} == {ht}), {v} += !{done}) {{"
+                    ));
+                } else {
+                    self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
+                }
+                self.indent += 1;
+                self.no_moves += 1;
+                let bv = self.gen_expr(body);
+                self.no_moves -= 1;
+                if *all {
+                    self.emit(format!("if (!({})) {{ {} = false; break; }}", bv.code, res));
+                } else {
+                    self.emit(format!("if ({}) {{ {} = true; break; }}", bv.code, res));
+                }
+                self.indent -= 1;
+                self.emit("}");
+                b(res)
+            }
             TExprKind::Assert(c, text) => {
                 let loc = self.loc(e.span);
                 if let TExprKind::Binary(BinOp::Eq, l, r) = &c.kind {
@@ -3512,7 +3605,7 @@ fn may_effect(e: &TExpr) -> bool {
         | TExprKind::Unary(_, b)
         | TExprKind::ToDyn(b) => may_effect(b),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => may_effect(a) || may_effect(b),
-        TExprKind::Try(_) => true,
+        TExprKind::Try(_) | TExprKind::Quant { .. } => true,
         TExprKind::Assert(c, _) => may_effect(c),
         TExprKind::If(c, t, el) => {
             may_effect(c) || block_effect(t) || el.as_ref().is_some_and(block_effect)

@@ -1,0 +1,12 @@
+// error: E0308
+fn f(xs: [Int]) -> Int {
+    var n = 0
+    while true {
+        if forall i in 0..xs.len(): { break; true } {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn main() {}

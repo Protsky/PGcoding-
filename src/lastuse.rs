@@ -114,6 +114,13 @@ impl<'a> Live<'a> {
                 }
                 self.expr(a, live);
             }
+            TExprKind::Quant { lo, hi, body, .. } => {
+                let mut l2 = live.clone();
+                self.expr(body, &mut l2);
+                live.extend(l2);
+                self.expr(hi, live);
+                self.expr(lo, live);
+            }
             TExprKind::If(c, t, el) => {
                 let mut lt = live.clone();
                 self.block(t, &mut lt);
@@ -218,9 +225,25 @@ impl<'a> Live<'a> {
                 *live = self.looped(live, None, Some(c), body);
             }
             TStmt::ForRange {
-                var, lo, hi, body, ..
+                var,
+                lo,
+                hi,
+                inv,
+                body,
+                ..
             } => {
-                *live = self.looped(live, Some(*var), None, body);
+                // invariants are read at the head of every iteration and after the loop,
+                // like a `while` condition
+                let cond = (!inv.is_empty()).then(|| TExpr {
+                    ty: Ty::Unit,
+                    span: inv[0].span,
+                    kind: TExprKind::Block(TBlock {
+                        stmts: inv.iter().cloned().map(TStmt::Expr).collect(),
+                        tail: None,
+                        ty: Ty::Unit,
+                    }),
+                });
+                *live = self.looped(live, Some(*var), cond.as_ref(), body);
                 self.expr(hi, live);
                 self.expr(lo, live);
             }
@@ -323,6 +346,11 @@ impl Units {
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
                 plain(self, a, out);
                 plain(self, b, out);
+            }
+            TExprKind::Quant { lo, hi, body, .. } => {
+                plain(self, lo, out);
+                plain(self, hi, out);
+                plain(self, body, out);
             }
             TExprKind::If(c, t, el) => {
                 plain(self, c, out);

@@ -316,11 +316,51 @@ fn norm(l: Lin) -> Norm {
     })
 }
 
-/// Is `facts` (a conjunction) unsatisfiable? `None` if unknown.
-fn unsat_all(facts: &[F]) -> Option<bool> {
+/// Is `facts` (a conjunction) unsatisfiable? `None` if unknown. Each lemma
+/// `(premise, conclusion)` is added to every disjunct of the normal form that implies its
+/// premise (so case splits such as `n <= 0 || ...` still meet lemmas like `n == 0 => n*n == 0`).
+fn unsat_all(facts: &[F], lemmas: &[(F, F)]) -> Option<bool> {
     let d = dnf(&F::And(facts.to_vec()))?;
+    let use_lemmas = !lemmas.is_empty() && d.len() <= 32;
     for conj in d {
-        if !unsat(&conj)? {
+        if unsat(&conj)? {
+            continue;
+        }
+        if !use_lemmas {
+            return Some(false);
+        }
+        let mut c = conj;
+        let mut applied = vec![false; lemmas.len()];
+        for _round in 0..2 {
+            let mut changed = false;
+            for (i, (prem, concl)) in lemmas.iter().enumerate() {
+                if applied[i] {
+                    continue;
+                }
+                let Some(alts) = prem.not().and_then(|np| dnf(&np)) else {
+                    continue;
+                };
+                let implied = alts.iter().all(|alt| {
+                    let mut cc = c.clone();
+                    cc.extend(alt.iter().cloned());
+                    unsat(&cc) == Some(true)
+                });
+                if !implied {
+                    continue;
+                }
+                if let Some(dc) = dnf(concl) {
+                    if dc.len() == 1 {
+                        c.extend(dc[0].iter().cloned());
+                        applied[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !unsat(&c)? {
             return Some(false);
         }
     }
@@ -334,7 +374,7 @@ pub enum Status {
     Unknown,
 }
 
-fn prove(facts: &[F], goal: &F) -> Status {
+fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Status {
     // drop facts whose normal form is too large: weaker assumptions are still sound
     let facts: Vec<F> = facts.iter().filter(|f| dnf(f).is_some()).cloned().collect();
     let Some(ng) = goal.not() else {
@@ -342,12 +382,12 @@ fn prove(facts: &[F], goal: &F) -> Status {
     };
     let mut a = facts.clone();
     a.push(ng);
-    if unsat_all(&a) == Some(true) {
+    if unsat_all(&a, lemmas) == Some(true) {
         return Status::Proved;
     }
     let mut b = facts.clone();
     b.push(goal.clone());
-    if unsat_all(&b) == Some(true) && unsat_all(&facts) == Some(false) {
+    if unsat_all(&b, lemmas) == Some(true) && unsat_all(&facts, lemmas) == Some(false) {
         return Status::Violated;
     }
     Status::Unknown
@@ -364,12 +404,27 @@ enum Val {
     Unknown,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct State {
     env: HashMap<LocalId, Val>,
     facts: Vec<F>,
+    /// universally quantified facts, instantiated at the index terms seen so far
+    qfacts: Vec<QFact>,
     dead: bool,
 }
+
+/// `forall var in lo..hi: body`, with the environment it was stated in.
+#[derive(Clone)]
+struct QFact {
+    var: LocalId,
+    lo: Lin,
+    /// exclusive end
+    hi: Lin,
+    body: TExpr,
+    env: HashMap<LocalId, Val>,
+}
+
+const MAX_INSTANCES: usize = 32;
 
 /// One proof obligation and its outcome.
 #[derive(Clone, Debug)]
@@ -382,6 +437,8 @@ pub struct Obligation {
     /// the function where the obligation arises (the caller, for preconditions)
     pub site: String,
     pub is_requires: bool,
+    /// for a loop invariant: where it must hold ("on entry", "after an iteration")
+    pub invariant: Option<&'static str>,
     pub status: Status,
 }
 
@@ -392,6 +449,8 @@ pub struct Report {
     pub requires_proved: HashSet<String>,
     /// functions whose postconditions are proved at every return
     pub ensures_proved: HashSet<String>,
+    /// loop invariants (by clause position) proved on entry and preserved
+    pub invariants_proved: HashSet<(u32, u32, u32)>,
 }
 
 struct Verifier<'a> {
@@ -405,6 +464,12 @@ struct Verifier<'a> {
     quiet: bool,
     /// postcondition obligations of the current function: (ensures, result local)
     ensures_failed: bool,
+    /// index terms seen in the current function (instantiation candidates)
+    terms: Vec<Lin>,
+    /// conditional axioms: the conclusion is assumed where the premise is provable
+    lemmas: Vec<(F, F)>,
+    /// monomial atoms: variable -> its factors (sorted)
+    mono: HashMap<usize, Vec<usize>>,
 }
 
 impl<'a> Verifier<'a> {
@@ -459,6 +524,273 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Evaluate without recording obligations.
+    fn eval_quiet(&mut self, e: &TExpr, st: &mut State) -> Val {
+        let saved = std::mem::replace(&mut self.quiet, true);
+        let v = self.eval(e, st);
+        self.quiet = saved;
+        v
+    }
+
+    /// Everything known in `st` (plus `extra`): its facts, the axioms and instances of its
+    /// quantified facts at the index terms seen so far.
+    fn context(&mut self, st: &State, extra: &State) -> Vec<F> {
+        let mut facts: Vec<F> = st.facts.clone();
+        facts.extend(extra.facts.iter().cloned());
+        facts.extend(self.axioms.iter().cloned());
+        let qfacts: Vec<QFact> = st
+            .qfacts
+            .iter()
+            .chain(extra.qfacts.iter())
+            .cloned()
+            .collect();
+        let mut n = 0;
+        for qf in &qfacts {
+            for t in self.terms.clone() {
+                if n >= MAX_INSTANCES {
+                    break;
+                }
+                let (Some(a), Some(b)) = (t.sub(&qf.lo), qf.hi.sub(&t)) else {
+                    continue;
+                };
+                let Some(b) = b.add(&Lin::konst(-1)) else {
+                    continue;
+                };
+                let inside = F::And(vec![F::Ge(a), F::Ge(b)]);
+                if prove(&facts, &inside, &[]) != Status::Proved {
+                    continue;
+                }
+                n += 1;
+                let mut est = State {
+                    env: qf.env.clone(),
+                    ..State::default()
+                };
+                est.env.insert(qf.var, Val::Int(t.clone()));
+                let v = self.eval_quiet(&qf.body, &mut est);
+                if let Some(f) = self.formula(&v) {
+                    facts.push(f);
+                }
+                facts.extend(est.facts);
+            }
+        }
+        facts
+    }
+
+    /// Assume a condition: quantified facts are kept for instantiation.
+    fn assume(&mut self, c: &TExpr, st: &mut State) {
+        match &c.kind {
+            TExprKind::Binary(BinOp::And, a, b) => {
+                self.assume(a, st);
+                self.assume(b, st);
+            }
+            TExprKind::Quant {
+                all,
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
+                let (Val::Int(l), Val::Int(h)) = (self.eval_quiet(lo, st), self.eval_quiet(hi, st))
+                else {
+                    return;
+                };
+                let Some(h) = (if *inclusive {
+                    h.add(&Lin::konst(1))
+                } else {
+                    Some(h)
+                }) else {
+                    return;
+                };
+                if *all {
+                    st.qfacts.push(QFact {
+                        var: *var,
+                        lo: l,
+                        hi: h,
+                        body: (**body).clone(),
+                        env: st.env.clone(),
+                    });
+                } else {
+                    // a witness
+                    let i = self.fresh();
+                    if let (Some(a), Some(b)) = (i.sub(&l), h.sub(&i)) {
+                        st.facts.push(F::Ge(a));
+                        st.facts
+                            .push(F::Ge(b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))));
+                    }
+                    let saved = st.env.insert(*var, Val::Int(i));
+                    self.assume(body, st);
+                    match saved {
+                        Some(v) => st.env.insert(*var, v),
+                        None => st.env.remove(var),
+                    };
+                }
+            }
+            _ => {
+                let v = self.eval_quiet(c, st);
+                if let Some(f) = self.formula(&v) {
+                    st.facts.push(f);
+                }
+            }
+        }
+    }
+
+    /// Try to prove a condition evaluated in `est`, knowing `est` and `base`.
+    fn goal(&mut self, c: &TExpr, est: &mut State, base: &State) -> Status {
+        match &c.kind {
+            TExprKind::Binary(BinOp::And, a, b) => {
+                let sa = self.goal(a, est, base);
+                let sb = self.goal(b, est, base);
+                match (sa, sb) {
+                    (Status::Proved, Status::Proved) => Status::Proved,
+                    (Status::Violated, _) | (_, Status::Violated) => Status::Violated,
+                    _ => Status::Unknown,
+                }
+            }
+            TExprKind::Quant {
+                all: true,
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
+                let (Val::Int(l), Val::Int(h)) =
+                    (self.eval_quiet(lo, est), self.eval_quiet(hi, est))
+                else {
+                    return Status::Unknown;
+                };
+                // an arbitrary index in the range
+                let i = self.fresh();
+                let mut e2 = est.clone();
+                let (Some(a), Some(b)) = (i.sub(&l), h.sub(&i)) else {
+                    return Status::Unknown;
+                };
+                e2.facts.push(F::Ge(a));
+                e2.facts.push(F::Ge(if *inclusive {
+                    b
+                } else {
+                    b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))
+                }));
+                e2.env.insert(*var, Val::Int(i));
+                match self.goal(body, &mut e2, base) {
+                    Status::Proved => Status::Proved,
+                    // the range may be empty in some states
+                    _ => Status::Unknown,
+                }
+            }
+            _ => {
+                let gv = self.eval_quiet(c, est);
+                match self.formula(&gv) {
+                    Some(g) => {
+                        let facts = self.context(est, base);
+                        prove(&facts, &g, &self.lemmas.clone())
+                    }
+                    None => Status::Unknown,
+                }
+            }
+        }
+    }
+
+    /// Record the obligation that the invariant `inv` (an assert) holds in `st`.
+    fn inv_goal(&mut self, inv: &TExpr, st: &State, phase: &'static str, force_unknown: bool) {
+        let TExprKind::Assert(c, text) = &inv.kind else {
+            return;
+        };
+        let mut est = st.clone();
+        let status = if force_unknown {
+            Status::Unknown
+        } else {
+            self.goal(c, &mut est, &State::default())
+        };
+        self.out.push(Obligation {
+            span: inv.span,
+            text: text.clone(),
+            func: self.cur.clone(),
+            site: self.cur.clone(),
+            is_requires: false,
+            invariant: Some(phase),
+            status,
+        });
+    }
+
+    /// The atom for the product of two variables (a monomial over base variables).
+    fn mono_atom(&mut self, v: usize, w: usize) -> Option<Lin> {
+        let mut f = self.mono.get(&v).cloned().unwrap_or(vec![v]);
+        f.extend(self.mono.get(&w).cloned().unwrap_or(vec![w]));
+        f.sort();
+        if f.len() > 4 {
+            return None;
+        }
+        let (m, new) = self.atom(format!("mono{:?}", f));
+        if new {
+            let mv = *m.c.keys().next()?;
+            self.mono.insert(mv, f.clone());
+            let x = |i: usize| Lin::var(f[i]);
+            let neg = |l: Lin| l.scale(-1).unwrap_or(Lin::konst(0));
+            // even powers are non-negative
+            let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for v in &f {
+                *counts.entry(*v).or_insert(0) += 1;
+            }
+            // a zero factor makes the product zero
+            for v in counts.keys() {
+                self.lemmas.push((F::Eq(Lin::var(*v)), F::Eq(m.clone())));
+            }
+            if counts.values().all(|c| c % 2 == 0) {
+                self.axioms.push(F::Ge(m.clone()));
+            }
+            if f.len() == 2 && f[0] == f[1] {
+                // u*u >= u and u*u >= -u over the integers
+                if let (Some(a), Some(b)) = (m.sub(&x(0)), m.add(&x(0))) {
+                    self.axioms.push(F::Ge(a));
+                    self.axioms.push(F::Ge(b));
+                }
+            } else if f.len() == 2 {
+                let (u, w) = (x(0), x(1));
+                let ge0 = |l: &Lin| F::Ge(l.clone());
+                let le0 = |l: &Lin| F::Ge(neg(l.clone()));
+                let ge1 = |l: &Lin| F::Ge(l.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0)));
+                let pos = F::Ge(m.clone());
+                let negm = F::Ge(neg(m.clone()));
+                self.lemmas
+                    .push((F::And(vec![ge0(&u), ge0(&w)]), pos.clone()));
+                self.lemmas.push((F::And(vec![le0(&u), le0(&w)]), pos));
+                self.lemmas
+                    .push((F::And(vec![ge0(&u), le0(&w)]), negm.clone()));
+                self.lemmas.push((F::And(vec![le0(&u), ge0(&w)]), negm));
+                if let (Some(a), Some(b)) = (m.sub(&w), m.sub(&u)) {
+                    self.lemmas.push((F::And(vec![ge1(&u), ge0(&w)]), F::Ge(a)));
+                    self.lemmas.push((F::And(vec![ge1(&w), ge0(&u)]), F::Ge(b)));
+                }
+            } else {
+                let prem = F::And(counts.keys().map(|v| F::Ge(Lin::var(*v))).collect());
+                self.lemmas.push((prem, F::Ge(m.clone())));
+            }
+        }
+        Some(m)
+    }
+
+    /// `x * y` as a polynomial: products of variables become monomial atoms.
+    fn mul_poly(&mut self, x: &Lin, y: &Lin) -> Option<Lin> {
+        if x.c.len() * y.c.len() > 16 {
+            return None;
+        }
+        let mut r = Lin::konst(x.k.checked_mul(y.k)?);
+        let mut xv = x.clone();
+        xv.k = 0;
+        let mut yv = y.clone();
+        yv.k = 0;
+        r = r.add(&xv.scale(y.k)?)?.add(&yv.scale(x.k)?)?;
+        for (v, a) in &x.c {
+            for (w, b) in &y.c {
+                let m = self.mono_atom(*v, *w)?;
+                r = r.add(&m.scale(a.checked_mul(*b)?)?)?;
+            }
+        }
+        Some(r)
+    }
+
     fn eval(&mut self, e: &TExpr, st: &mut State) -> Val {
         if st.dead {
             return Val::Unknown;
@@ -500,6 +832,11 @@ impl<'a> Verifier<'a> {
             TExprKind::Index(a, i) => {
                 let av = self.eval(a, st);
                 let iv = self.eval(i, st);
+                if let Val::Int(t) = &iv {
+                    if !self.terms.contains(t) && self.terms.len() < 64 {
+                        self.terms.push(t.clone());
+                    }
+                }
                 let k = match (self.val_key(&av), self.val_key(&iv)) {
                     (Some(a), Some(i)) => Some(format!("({})[{}]", a, i)),
                     _ => None,
@@ -507,10 +844,8 @@ impl<'a> Verifier<'a> {
                 self.opaque(k, &e.ty)
             }
             TExprKind::Assert(c, _) => {
-                let v = self.eval(c, st);
-                if let Some(f) = self.formula(&v) {
-                    st.facts.push(f);
-                }
+                self.eval(c, st);
+                self.assume(c, st);
                 Val::Unknown
             }
             TExprKind::Block(b) => self.block(b, st),
@@ -604,6 +939,11 @@ impl<'a> Verifier<'a> {
             TExprKind::ToDyn(x) => {
                 self.eval(x, st);
                 self.fresh_val(&e.ty)
+            }
+            TExprKind::Quant { lo, hi, .. } => {
+                self.eval(lo, st);
+                self.eval(hi, st);
+                Val::Unknown
             }
             _ => self.fresh_val(&e.ty),
         }
@@ -804,6 +1144,11 @@ impl<'a> Verifier<'a> {
                 };
             }
         };
+        if op == BinOp::Mul && x.as_const().is_none() && y.as_const().is_none() {
+            if let Some(p) = self.mul_poly(&x, &y) {
+                return Val::Int(p);
+            }
+        }
         let r = (|| -> Option<Val> {
             Some(match op {
                 BinOp::Add => Val::Int(x.add(&y)?),
@@ -833,26 +1178,53 @@ impl<'a> Verifier<'a> {
             None => {
                 // non-linear: an opaque term keyed by its operands
                 let k = format!("({}){:?}({})", x.key(), op, y.key());
-                let v = self.opaque(Some(k), ty);
-                if op == BinOp::Rem {
-                    // 0 <= x % k < k for a positive constant k and x >= 0 is common; keep it simple:
-                    if let (Val::Int(rv), Some(kk)) = (&v, y.as_const()) {
-                        if kk > 0 {
-                            if let Some(up) = Lin::konst(kk - 1).sub(rv) {
-                                self.axioms.push(F::Or(vec![
-                                    F::Ge(
-                                        x.scale(-1)
-                                            .unwrap_or(Lin::konst(0))
-                                            .add(&Lin::konst(-1))
-                                            .unwrap_or(Lin::konst(0)),
-                                    ),
-                                    F::And(vec![F::Ge(rv.clone()), F::Ge(up)]),
-                                ]));
-                            }
+                if *ty != Ty::Int {
+                    return self.opaque(Some(k), ty);
+                }
+                let (v, new) = self.atom(k);
+                // division and remainder by a positive constant (truncating, as in C)
+                if let (true, Some(kk)) = (new, y.as_const()) {
+                    if kk > 0 && matches!(op, BinOp::Div | BinOp::Rem) {
+                        let xn = x.scale(-1).unwrap_or(Lin::konst(0));
+                        let nonneg = F::Ge(x.clone());
+                        let nonpos = F::Ge(xn);
+                        let bounds = |lo: Lin, hi: Lin| -> Option<F> {
+                            Some(F::And(vec![F::Ge(lo), F::Ge(hi)]))
+                        };
+                        let pairs = if op == BinOp::Div {
+                            // x >= 0: k*q <= x <= k*q + k - 1;  x <= 0: x <= k*q <= x + k - 1
+                            let kq = v.scale(kk).unwrap_or(Lin::konst(0));
+                            (
+                                x.sub(&kq).and_then(|a| {
+                                    kq.add(&Lin::konst(kk - 1))?
+                                        .sub(&x)
+                                        .and_then(|b| bounds(a, b))
+                                }),
+                                kq.sub(&x).and_then(|a| {
+                                    x.add(&Lin::konst(kk - 1))?
+                                        .sub(&kq)
+                                        .and_then(|b| bounds(a, b))
+                                }),
+                            )
+                        } else {
+                            // x >= 0: 0 <= r <= k - 1;  x <= 0: -(k - 1) <= r <= 0
+                            (
+                                Lin::konst(kk - 1)
+                                    .sub(&v)
+                                    .and_then(|b| bounds(v.clone(), b)),
+                                v.add(&Lin::konst(kk - 1))
+                                    .and_then(|a| bounds(a, v.scale(-1)?)),
+                            )
+                        };
+                        if let Some(c) = pairs.0 {
+                            self.lemmas.push((nonneg, c));
+                        }
+                        if let Some(c) = pairs.1 {
+                            self.lemmas.push((nonpos, c));
                         }
                     }
                 }
-                v
+                Val::Int(v)
             }
         }
     }
@@ -946,11 +1318,7 @@ impl<'a> Verifier<'a> {
         // the precondition at this call site
         if let Some(f) = callee {
             if !f.requires.is_empty() && !self.quiet {
-                let mut cst = State {
-                    env: HashMap::new(),
-                    facts: vec![],
-                    dead: false,
-                };
+                let mut cst = State::default();
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -959,24 +1327,14 @@ impl<'a> Verifier<'a> {
                         TExprKind::Assert(c, t) => (c, t.clone()),
                         _ => continue,
                     };
-                    let saved = std::mem::replace(&mut self.quiet, true);
-                    let gv = self.eval(cond, &mut cst);
-                    self.quiet = saved;
-                    let status = match self.formula(&gv) {
-                        Some(goal) => {
-                            let mut facts = st.facts.clone();
-                            facts.extend(cst.facts.iter().cloned());
-                            facts.extend(self.axioms.iter().cloned());
-                            prove(&facts, &goal)
-                        }
-                        None => Status::Unknown,
-                    };
+                    let status = self.goal(cond, &mut cst, st);
                     self.out.push(Obligation {
                         span,
                         text,
                         func: func.to_string(),
                         site: self.cur.clone(),
                         is_requires: true,
+                        invariant: None,
                         status,
                     });
                 }
@@ -1004,11 +1362,7 @@ impl<'a> Verifier<'a> {
         // the callee's postcondition holds for the result
         if let Some(f) = callee {
             if !f.ensures.is_empty() && !has_inout {
-                let mut cst = State {
-                    env: HashMap::new(),
-                    facts: vec![],
-                    dead: false,
-                };
+                let mut cst = State::default();
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -1018,14 +1372,12 @@ impl<'a> Verifier<'a> {
                 let saved = std::mem::replace(&mut self.quiet, true);
                 for e in &f.ensures {
                     if let TExprKind::Assert(c, _) = &e.kind {
-                        let v = self.eval(c, &mut cst);
-                        if let Some(fm) = self.formula(&v) {
-                            st.facts.push(fm);
-                        }
+                        self.assume(c, &mut cst);
                     }
                 }
                 self.quiet = saved;
                 st.facts.extend(cst.facts);
+                st.qfacts.extend(cst.qfacts);
             }
         }
         res
@@ -1072,22 +1424,51 @@ impl<'a> Verifier<'a> {
                 self.eval(e, st);
             }
             TStmt::While(c, body) => {
+                // invariants are asserts at the start of the condition block
+                let (invs, cond): (Vec<TExpr>, &TExpr) = match &c.kind {
+                    TExprKind::Block(b) if b.stmts.iter().any(is_invariant) => (
+                        b.stmts
+                            .iter()
+                            .filter_map(|s| match s {
+                                TStmt::Expr(e) => Some(e.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        b.tail.as_deref().unwrap_or(c),
+                    ),
+                    _ => (vec![], c),
+                };
+                for inv in &invs {
+                    self.inv_goal(inv, st, "on entry", false);
+                }
                 let mut assigned = HashSet::new();
                 assigned_block(body, &mut assigned);
                 assigned_expr(c, &mut assigned);
+                // the state at the head of an arbitrary iteration
                 self.havoc(st, &assigned);
-                let cv = self.eval(c, st);
+                for inv in &invs {
+                    if let TExprKind::Assert(ic, _) = &inv.kind {
+                        self.assume(ic, st);
+                    }
+                }
+                let cv = self.eval(cond, st);
                 let cf = self.formula(&cv);
                 let mut sb = st.clone();
                 if let Some(f) = &cf {
                     sb.facts.push(f.clone());
                 }
                 self.block(body, &mut sb);
-                self.havoc(st, &assigned);
-                if !has_break(body) {
-                    if let Some(f) = cf.and_then(|f| f.not()) {
-                        st.facts.push(f);
+                let cont = has_jump(body, true);
+                if !sb.dead || cont {
+                    for inv in &invs {
+                        self.inv_goal(inv, &sb, "after an iteration", cont);
                     }
+                }
+                if has_jump(body, false) {
+                    // `break` leaves from the middle of an iteration
+                    self.havoc(st, &assigned);
+                } else if let Some(f) = cf.and_then(|f| f.not()) {
+                    st.facts.push(f);
                 }
             }
             TStmt::ForRange {
@@ -1095,28 +1476,92 @@ impl<'a> Verifier<'a> {
                 lo,
                 hi,
                 inclusive,
+                inv,
                 body,
             } => {
                 let lv = self.eval(lo, st);
                 let hv = self.eval(hi, st);
+                let l = match lv {
+                    Val::Int(l) => l,
+                    _ => self.fresh(),
+                };
+                // the exclusive end
+                let end = match hv {
+                    Val::Int(h) if *inclusive => {
+                        h.add(&Lin::konst(1)).unwrap_or_else(|| self.fresh())
+                    }
+                    Val::Int(h) => h,
+                    _ => self.fresh(),
+                };
+                if !inv.is_empty() {
+                    // before the first iteration (or after an empty loop)
+                    let mut e0 = st.clone();
+                    e0.env.insert(*var, Val::Int(l.clone()));
+                    for i in inv {
+                        self.inv_goal(i, &e0, "on entry", false);
+                    }
+                }
                 let mut assigned = HashSet::new();
                 assigned_block(body, &mut assigned);
+                let pre = st.clone();
                 self.havoc(st, &assigned);
                 let mut sb = st.clone();
                 let i = self.fresh();
-                if let (Val::Int(l), Val::Int(h)) = (&lv, &hv) {
-                    if let (Some(a), Some(b)) = (i.sub(l), h.sub(&i)) {
-                        sb.facts.push(F::Ge(a));
-                        sb.facts.push(F::Ge(if *inclusive {
-                            b
-                        } else {
-                            b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))
-                        }));
+                if let (Some(a), Some(b)) = (i.sub(&l), end.sub(&i)) {
+                    sb.facts.push(F::Ge(a));
+                    sb.facts
+                        .push(F::Ge(b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))));
+                }
+                sb.env.insert(*var, Val::Int(i.clone()));
+                for iv in inv {
+                    if let TExprKind::Assert(ic, _) = &iv.kind {
+                        self.assume(ic, &mut sb);
                     }
                 }
-                sb.env.insert(*var, Val::Int(i));
                 self.block(body, &mut sb);
-                self.havoc(st, &assigned);
+                if !inv.is_empty() {
+                    let cont = has_jump(body, true);
+                    if !sb.dead || cont {
+                        let mut e1 = sb.clone();
+                        if let Some(n) = i.add(&Lin::konst(1)) {
+                            e1.env.insert(*var, Val::Int(n));
+                        }
+                        for iv in inv {
+                            self.inv_goal(iv, &e1, "after an iteration", cont);
+                        }
+                    }
+                    if !has_jump(body, false) {
+                        // either the loop did not run, or it ran to the end with the
+                        // invariant holding for `var == end`
+                        let mut t = pre.clone();
+                        let mut el = st.clone();
+                        let ran = end.sub(&l).and_then(|d| d.add(&Lin::konst(-1)));
+                        if let Some(d) = &ran {
+                            el.facts.push(F::Ge(d.clone()));
+                            if let Some(nd) = F::Ge(d.clone()).not() {
+                                t.facts.push(nd);
+                            }
+                        }
+                        el.env.insert(*var, Val::Int(end.clone()));
+                        for iv in inv {
+                            if let TExprKind::Assert(ic, _) = &iv.kind {
+                                self.assume(ic, &mut el);
+                            }
+                        }
+                        el.env.remove(var);
+                        t.env.remove(var);
+                        *st = pre;
+                        let cf = ran.map(|d| {
+                            F::Ge(
+                                d.scale(-1)
+                                    .unwrap_or(Lin::konst(0))
+                                    .add(&Lin::konst(-1))
+                                    .unwrap_or(Lin::konst(0)),
+                            )
+                        });
+                        self.join(st, t, el, Val::Unknown, Val::Unknown, cf, &Ty::Unit);
+                    }
+                }
             }
             TStmt::ForArray { var, arr, body } => {
                 self.eval(arr, st);
@@ -1228,17 +1673,8 @@ impl<'a> Verifier<'a> {
                 TExprKind::Assert(c, t) => (c, t.clone()),
                 _ => continue,
             };
-            let saved = std::mem::replace(&mut self.quiet, true);
-            let gv = self.eval(cond, &mut cst);
-            self.quiet = saved;
-            let status = match self.formula(&gv) {
-                Some(goal) => {
-                    let mut facts = cst.facts.clone();
-                    facts.extend(self.axioms.iter().cloned());
-                    prove(&facts, &goal)
-                }
-                None => Status::Unknown,
-            };
+            let mut est = cst.clone();
+            let status = self.goal(cond, &mut est, &State::default());
             let span = if span == Span::default() {
                 e.span
             } else {
@@ -1250,6 +1686,7 @@ impl<'a> Verifier<'a> {
                 func: self.cur.clone(),
                 site: self.cur.clone(),
                 is_requires: false,
+                invariant: None,
                 status,
             });
         }
@@ -1259,12 +1696,11 @@ impl<'a> Verifier<'a> {
         self.cur = name.to_string();
         self.atoms.clear();
         self.axioms.clear();
+        self.terms.clear();
+        self.lemmas.clear();
+        self.mono.clear();
         self.ensures_failed = false;
-        let mut st = State {
-            env: HashMap::new(),
-            facts: vec![],
-            dead: false,
-        };
+        let mut st = State::default();
         for (id, l) in f.locals.iter().enumerate() {
             if l.is_param || l.is_capture {
                 let v = self.fresh_val(&l.ty);
@@ -1275,11 +1711,8 @@ impl<'a> Verifier<'a> {
         for r in &f.requires {
             if let TExprKind::Assert(c, _) = &r.kind {
                 let saved = std::mem::replace(&mut self.quiet, true);
-                let v = self.eval(c, &mut st);
+                self.assume(c, &mut st);
                 self.quiet = saved;
-                if let Some(fm) = self.formula(&v) {
-                    st.facts.push(fm);
-                }
             }
         }
         let has_inout = f.params.iter().any(|&p| f.locals[p].inout);
@@ -1287,7 +1720,7 @@ impl<'a> Verifier<'a> {
         self.block_tail(&f.body, &mut st, f.span);
         if self.ensures_failed || has_inout {
             for o in &mut self.out[start..] {
-                if !o.is_requires {
+                if !o.is_requires && o.invariant.is_none() {
                     o.status = Status::Unknown;
                 }
             }
@@ -1348,23 +1781,38 @@ fn fix_int_binds(v: &mut Verifier, p: &TPat, st: &mut State) {
     }
 }
 
-fn has_break(b: &TBlock) -> bool {
-    fn s(st: &TStmt) -> bool {
+fn is_invariant(s: &TStmt) -> bool {
+    matches!(s, TStmt::Expr(TExpr { kind: TExprKind::Assert(_, t), .. }) if t.starts_with("invariant "))
+}
+
+/// Whether a loop body can `continue` (`cont`) or `break` out of this loop.
+pub fn has_jump(b: &TBlock, cont: bool) -> bool {
+    fn s(st: &TStmt, cont: bool) -> bool {
         match st {
-            TStmt::Break => true,
-            TStmt::Expr(e) | TStmt::Let(_, e) | TStmt::Assign(_, e) => ex(e),
-            _ => false, // breaks in nested loops belong to them
+            TStmt::Break => !cont,
+            TStmt::Continue => cont,
+            TStmt::Expr(e) | TStmt::Let(_, e) | TStmt::Assign(_, e) | TStmt::Return(Some(e), _) => {
+                ex(e, cont)
+            }
+            _ => false, // jumps in nested loops belong to them
         }
     }
-    fn ex(e: &TExpr) -> bool {
+    fn ex(e: &TExpr, cont: bool) -> bool {
         match &e.kind {
-            TExprKind::If(_, t, el) => has_break(t) || el.as_ref().is_some_and(has_break),
-            TExprKind::Block(b) => has_break(b),
-            TExprKind::Match(_, arms) => arms.iter().any(|a| ex(&a.body)),
+            TExprKind::If(c, t, el) => {
+                ex(c, cont) || has_jump(t, cont) || el.as_ref().is_some_and(|b| has_jump(b, cont))
+            }
+            TExprKind::Block(b) => has_jump(b, cont),
+            TExprKind::Match(s, arms) => {
+                ex(s, cont)
+                    || arms
+                        .iter()
+                        .any(|a| ex(&a.body, cont) || a.guard.as_ref().is_some_and(|g| ex(g, cont)))
+            }
             _ => false,
         }
     }
-    b.stmts.iter().any(s) || b.tail.as_ref().is_some_and(|t| ex(t))
+    b.stmts.iter().any(|x| s(x, cont)) || b.tail.as_ref().is_some_and(|t| ex(t, cont))
 }
 
 fn assigned_block(b: &TBlock, out: &mut HashSet<LocalId>) {
@@ -1428,6 +1876,11 @@ fn assigned_expr(e: &TExpr, out: &mut HashSet<LocalId>) {
             assigned_expr(a, out);
             assigned_expr(b, out);
         }
+        TExprKind::Quant { lo, hi, body, .. } => {
+            assigned_expr(lo, out);
+            assigned_expr(hi, out);
+            assigned_expr(body, out);
+        }
         TExprKind::Unary(_, a)
         | TExprKind::Field(a, _)
         | TExprKind::TupleField(a, _)
@@ -1488,6 +1941,11 @@ pub fn escaping_fns(p: &Program) -> HashSet<String> {
             TExprKind::Binary(_, a, b) | TExprKind::Index(a, b) => {
                 walk_e(a, out);
                 walk_e(b, out);
+            }
+            TExprKind::Quant { lo, hi, body, .. } => {
+                walk_e(lo, out);
+                walk_e(hi, out);
+                walk_e(body, out);
             }
             TExprKind::Unary(_, a)
             | TExprKind::Field(a, _)
@@ -1571,6 +2029,9 @@ pub fn verify(p: &Program) -> Report {
         out: vec![],
         quiet: false,
         ensures_failed: false,
+        terms: vec![],
+        lemmas: vec![],
+        mono: HashMap::new(),
     };
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();
@@ -1585,7 +2046,15 @@ pub fn verify(p: &Program) -> Report {
     let escaping = escaping_fns(p);
     let mut req_ok: HashMap<String, bool> = HashMap::new();
     let mut ens_ok: HashMap<String, bool> = HashMap::new();
+    let mut inv_ok: HashMap<(u32, u32, u32), bool> = HashMap::new();
     for o in &rep.obligations {
+        if o.invariant.is_some() {
+            let e = inv_ok
+                .entry((o.span.file, o.span.line, o.span.col))
+                .or_insert(true);
+            *e &= o.status == Status::Proved;
+            continue;
+        }
         let m = if o.is_requires {
             &mut req_ok
         } else {
@@ -1602,6 +2071,11 @@ pub fn verify(p: &Program) -> Report {
     for (f, ok) in ens_ok {
         if ok {
             rep.ensures_proved.insert(f);
+        }
+    }
+    for (k, ok) in inv_ok {
+        if ok {
+            rep.invariants_proved.insert(k);
         }
     }
     rep

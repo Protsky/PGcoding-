@@ -1,0 +1,10 @@
+// error: E0362
+fn count(n: Int) -> Int {
+    var k = 0
+    while k < n invariant k >= 1 {
+        k = k + 1
+    }
+    k
+}
+
+fn main() {}

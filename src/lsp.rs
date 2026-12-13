@@ -545,9 +545,12 @@ fn walk_block(b: &TBlock, v: &mut dyn FnMut(&TExpr)) {
                 walk_expr(c, v);
                 walk_block(body, v);
             }
-            TStmt::ForRange { lo, hi, body, .. } => {
+            TStmt::ForRange {
+                lo, hi, inv, body, ..
+            } => {
                 walk_expr(lo, v);
                 walk_expr(hi, v);
+                inv.iter().for_each(|i| walk_expr(i, v));
                 walk_block(body, v);
             }
             TStmt::ForArray { arr, body, .. } => {
@@ -594,6 +597,11 @@ fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr)) {
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
             walk_expr(a, v);
             walk_expr(b, v);
+        }
+        TExprKind::Quant { lo, hi, body, .. } => {
+            walk_expr(lo, v);
+            walk_expr(hi, v);
+            walk_expr(body, v);
         }
         TExprKind::If(c, t, f) => {
             walk_expr(c, v);
