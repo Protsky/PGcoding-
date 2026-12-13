@@ -31,3 +31,11 @@ test "option helpers" {
     assert(Some(2).map(fn(v) { v * 3 }) == Some(6))
     assert("12".parse_int().ok_or("bad") == Ok(12))
 }
+
+test "swap" {
+    var xs = ["a", "b", "c"]
+    xs.swap(0, 2)
+    assert(xs == ["c", "b", "a"])
+    swap(&xs, 0, 1)
+    assert(xs == ["b", "c", "a"])
+}

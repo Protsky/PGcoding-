@@ -218,6 +218,14 @@ fn sorted[T: Ord](xs: [T]) -> [T]
 fn reversed[T](xs: [T]) -> [T]
 ```
 
+## fn `swap`
+
+Swap two elements in place.
+
+```pg
+fn swap[T](inout xs: [T], i: Int, j: Int)
+```
+
 ## fn `sort_by_key`
 
 Stable sort by a key.

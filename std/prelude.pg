@@ -233,6 +233,13 @@ pub fn reversed[T](xs: [T]) -> [T] {
     ys
 }
 
+/// Swap two elements in place.
+pub fn swap[T](inout xs: [T], i: Int, j: Int) {
+    let t = xs[i]
+    xs[i] = xs[j]
+    xs[j] = t
+}
+
 /// Stable sort by a key.
 pub fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T] {
     // merge sort on (key, index) pairs keeps it simple and stable
