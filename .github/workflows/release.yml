@@ -8,7 +8,7 @@ on:
     tags: ["v*"]
     # path filters do not apply to tags
     branches: ["**"]
-    paths: [".github/workflows/release.yml", "install.sh", "install.ps1"]
+    paths: [".github/workflows/release.yml", "install.sh", "install.ps1", "editors/vscode/package.json"]
 
 permissions:
   contents: write
@@ -66,6 +66,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Build
         run: |
           set -eux
@@ -75,6 +78,7 @@ jobs:
           cp target/wasm32-wasip1/release/pg.wasm dist/pg.wasm
           ./target/release/pg site site --wasm dist/pg.wasm
           tar -czf dist/pg-site.tar.gz site
+          (cd editors/vscode && npm ci && npx vsce package -o ../../dist/pg-vscode.vsix)
           (cd dist && sha256sum pg.wasm > pg.wasm.sha256 && sha256sum pg-site.tar.gz > pg-site.tar.gz.sha256)
       - uses: actions/upload-artifact@v4
         with:

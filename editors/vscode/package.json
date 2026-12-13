@@ -1,0 +1,120 @@
+{
+  "name": "pg-lang",
+  "displayName": "PG",
+  "description": "PG language support: highlighting, language server (errors, completion, hover, rename, inlay hints), run, test, debug and profile",
+  "version": "0.5.0",
+  "publisher": "protsky",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Protsky/PGcoding-"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Formatters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "pg",
+        "aliases": [
+          "PG",
+          "pg"
+        ],
+        "extensions": [
+          ".pg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pg",
+        "scopeName": "source.pg",
+        "path": "./syntaxes/pg.tmLanguage.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "pg"
+      }
+    ],
+    "commands": [
+      {
+        "command": "pg.run",
+        "title": "PG: Run File"
+      },
+      {
+        "command": "pg.test",
+        "title": "PG: Test File"
+      },
+      {
+        "command": "pg.debug",
+        "title": "PG: Debug File"
+      },
+      {
+        "command": "pg.profile",
+        "title": "PG: Profile File"
+      },
+      {
+        "command": "pg.verify",
+        "title": "PG: Verify Contracts"
+      },
+      {
+        "command": "pg.restartServer",
+        "title": "PG: Restart Language Server"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "pg.run",
+          "when": "resourceLangId == pg",
+          "group": "navigation@1"
+        },
+        {
+          "command": "pg.debug",
+          "when": "resourceLangId == pg",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "PG",
+      "properties": {
+        "pg.path": {
+          "type": "string",
+          "default": "pg",
+          "description": "The pg executable."
+        },
+        "pg.debugger": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "lldb",
+            "cppdbg"
+          ],
+          "default": "auto",
+          "description": "Debug through CodeLLDB (lldb) or the C/C++ extension (cppdbg, gdb or lldb); auto picks the one installed."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "vsce package",
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.2.0",
+    "@vscode/test-electron": "^2.4.1"
+  }
+}

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "PG",
+  "scopeName": "source.pg",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#attributes"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#calls"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.pg",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.pg",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.pg",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.pg",
+          "match": "\\\\(?:[nrt0\\\\\"{}]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+        },
+        {
+          "name": "meta.interpolation.pg",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.begin.pg"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.end.pg"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    "attributes": {
+      "name": "meta.attribute.pg",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*",
+      "captures": {
+        "0": {
+          "name": "entity.other.attribute-name.pg"
+        }
+      }
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.pg",
+          "match": "\\b(if|else|while|for|in|match|return|break|continue)\\b"
+        },
+        {
+          "name": "keyword.other.contract.pg",
+          "match": "\\b(requires|ensures|invariant|forall|exists|where)\\b"
+        },
+        {
+          "name": "storage.type.pg",
+          "match": "\\b(fn|let|var|const|struct|enum|type|trait|impl|test|extern)\\b"
+        },
+        {
+          "name": "storage.modifier.pg",
+          "match": "\\b(pub|inout|unsafe|dyn)\\b"
+        },
+        {
+          "name": "keyword.other.pg",
+          "match": "\\b(import|as)\\b"
+        },
+        {
+          "name": "constant.language.pg",
+          "match": "\\b(true|false|None|Some|Ok|Err|self)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.pg",
+          "match": "\\b0x[0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.pg",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.pg",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.pg",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.pg"
+            },
+            "2": {
+              "name": "entity.name.function.pg"
+            }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|trait|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.pg"
+            },
+            "2": {
+              "name": "entity.name.type.pg"
+            }
+          }
+        }
+      ]
+    },
+    "types": {
+      "name": "entity.name.type.pg",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+    },
+    "calls": {
+      "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.call.pg"
+        }
+      }
+    }
+  }
+}

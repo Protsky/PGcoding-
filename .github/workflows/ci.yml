@@ -93,3 +93,24 @@ jobs:
           cargo test --test e2e -- run_programs compile_errors test_blocks stack_trace property_tests error_index mcp_server
       - name: Examples
         run: ./target/release/pg run examples/hello.pg
+
+  vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build pg
+        run: cargo build --release && echo "$PWD/target/release" >> "$GITHUB_PATH"
+      - name: Extension tests inside VS Code
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          xvfb-run -a npm test
+          npx vsce package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vscode-extension
+          path: editors/vscode/*.vsix

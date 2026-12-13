@@ -1,0 +1,8 @@
+fn twice(x: Int) -> Int {
+    x * 2
+}
+
+fn main(io: Io) {
+    let n: Str = twice(21)
+    io.println(n)
+}
