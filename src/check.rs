@@ -253,11 +253,40 @@ impl Checker {
         Ok(q)
     }
 
+    /// `Type` or `module.Type` written as an expression, when it names no variable.
+    pub(crate) fn type_path(&mut self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Ident(t) if t.starts_with(|c: char| c.is_ascii_uppercase()) && self.lookup_var(t).is_none() => {
+                Some(t.clone())
+            }
+            ExprKind::Field { base, name } if name.starts_with(|c: char| c.is_ascii_uppercase()) => match &base.kind {
+                ExprKind::Ident(a) if self.lookup_var(a).is_none() && self.m().imports.contains_key(a) => {
+                    Some(format!("{}.{}", a, name))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn resolve_fn(&self, name: &str) -> Option<String> {
         self.resolve_name(name, &|q| self.sigs.contains_key(q))
     }
 
     fn resolve_variant(&self, name: &str) -> Option<String> {
+        // type-qualified variant: `Tree.Leaf`, `geo.Shape.Circle`
+        if let Some((head, v)) = name.rsplit_once('.') {
+            let last = head.rsplit('.').next().unwrap_or(head);
+            if last.starts_with(|c: char| c.is_ascii_uppercase()) {
+                let tq = self.resolve_name(head, &|q| self.typedefs.contains_key(q))?;
+                let (pre, _) = tq.rsplit_once('.')?;
+                let vq = qual(pre, v);
+                return match self.variants.get(&vq) {
+                    Some((e, _)) if *e == tq => Some(vq),
+                    _ => None,
+                };
+            }
+        }
         self.resolve_name(name, &|q| self.variants.contains_key(q))
     }
 
@@ -1530,6 +1559,13 @@ impl Checker {
                 if let ExprKind::Ident(alias) = &base.kind {
                     if self.lookup_var(alias).is_none() && self.m().imports.contains_key(alias) {
                         return self.check_ident(&format!("{}.{}", alias, name), span, expected);
+                    }
+                }
+                // type-qualified variant: `Tree.Leaf`, `geo.Tree.Leaf`
+                if let Some(path) = self.type_path(base) {
+                    let full = format!("{}.{}", path, name);
+                    if self.resolve_variant(&full).is_some() {
+                        return self.check_ident(&full, span, expected);
                     }
                 }
                 let b = self.check_expr(base, None)?;

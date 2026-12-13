@@ -1,0 +1,266 @@
+# PG
+
+PG is a small, statically typed, memory-safe programming language that compiles to C.
+It is an attempt to take what the 2026 state of the art says a language *should* have
+and put it in one coherent, deliberately small design:
+
+- **Memory safety without a garbage collector or a borrow checker.** PG uses
+  *mutable value semantics*: every variable owns its value, there are no
+  first-class references, and mutation of a caller's value is explicit (`inout` / `&x`).
+  Arrays are reference-counted and copy-on-write, so values are cheap to pass around.
+- **No null, no exceptions.** `Option[T]` and `Result[T, E]` with `?` propagation;
+  `match` is checked for exhaustiveness and unreachable arms.
+- **Capabilities instead of ambient authority.** A function can only do I/O if it is
+  handed an `Io` value. `main(io: Io)` is the root of all effects, so a function's
+  signature tells you whether it can touch the console, files, clock or randomness.
+  `pg audit` prints a capability report for a program and its modules.
+- **Contracts and tests in the language.** `requires` / `ensures` clauses are checked at
+  run time, and `test "name" { ... }` blocks run with `pg test`.
+- **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
+  contracts panic with `file:line:col` instead of corrupting memory.
+- **Machine-friendly by design.** One obvious way to write things, a canonical formatter
+  (`pg fmt`), stable error codes with fix hints, and JSON diagnostics (`--json`) for
+  editors and AI coding agents.
+- **Fast.** Monomorphized generics and C output put it within a small factor of hand-written C.
+
+The design rationale, with sources, is in [`docs/DESIGN.md`](docs/DESIGN.md); the
+language reference is in [`docs/SPEC.md`](docs/SPEC.md); the underlying research notes
+are in [`research_notes/`](research_notes/).
+
+## Quick start
+
+You need Rust (1.85+, edition 2024) and a C compiler (`cc`, gcc or clang).
+
+```sh
+cargo build --release
+./target/release/pg run examples/hello.pg
+```
+
+```pg
+fn main(io: Io) {
+    io.println("Hello, world!")
+    let xs = [1, 2, 3]
+    let doubled = xs.map(fn(x) { x * 2 })
+    io.println("doubled = {doubled}, sum = {doubled.sum()}")
+}
+```
+
+```
+Hello, world!
+doubled = [2, 4, 6], sum = 12
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `pg run FILE.pg [args]` | compile and run |
+| `pg build FILE.pg [-o out]` | compile to a native executable |
+| `pg check FILE.pg` | type-check only |
+| `pg test FILE.pg` | run the file's `test` blocks |
+| `pg fmt FILE.pg [--check]` | format in place (or check formatting) |
+| `pg doc FILE.pg` | print Markdown API docs from `///` comments |
+| `pg audit FILE.pg` | report which modules use `Io` and `unsafe extern` |
+| `pg emit-c FILE.pg` | print the generated C |
+
+Options: `--release` (optimize with `-O2`), `--no-contracts` (drop `requires`/`ensures`
+checks), `--json` (machine-readable diagnostics), `--cc COMPILER`.
+
+## A short tour
+
+### Values, not references
+
+```pg
+fn main(io: Io) {
+    var a = [1, 2, 3]
+    var b = a          // b is an independent value (copied lazily)
+    b.push(4)
+    io.println("{a} {b}")   // [1, 2, 3] [1, 2, 3, 4]
+}
+```
+
+Mutating a caller's variable is visible at the call site:
+
+```pg
+fn push_twice(inout xs: [Int], v: Int) {
+    xs.push(v)
+    xs.push(v)
+}
+
+fn main(io: Io) {
+    var xs = [1]
+    push_twice(&xs, 7)
+    io.println("{xs}")      // [1, 7, 7]
+}
+```
+
+The *law of exclusivity* rules out aliasing: passing the same variable as `inout`
+twice is a compile error.
+
+```
+error[E0323]: the same variable is passed as `inout` twice
+  --> swap.pg:9:15
+  |
+9 |     swap(&x, &x)
+  |               ^
+  = help: an `inout` argument must be the only access to its variable during the call (law of exclusivity)
+```
+
+### Structs, enums, generics, pattern matching
+
+```pg
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Point {
+    fn add(self, other: Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    fn scale(inout self, k: Int) {
+        self.x *= k
+        self.y *= k
+    }
+}
+
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Empty,
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => 3.14159 * r * r,
+        Rect(w, h) => w * h,
+        Empty => 0.0,
+    }
+}
+
+fn largest[T: Ord](xs: [T]) -> Option[T] {
+    xs.maximum()
+}
+```
+
+Forgetting a case is an error, with the missing pattern spelled out:
+
+```
+error[E0342]: `match` is not exhaustive: `Blue` is not covered
+```
+
+### Errors as values
+
+```pg
+fn safe_div(a: Int, b: Int) -> Result[Int, Str] {
+    if b == 0 {
+        return Err("division by zero")
+    }
+    Ok(a / b)
+}
+
+fn compute(a: Int, b: Int, c: Int) -> Result[Int, Str] {
+    let x = safe_div(a, b)?
+    let y = safe_div(x, c)?
+    Ok(x + y)
+}
+```
+
+`main` may return `Result[(), E]`; an `Err` is printed and the process exits with status 1.
+
+### Contracts and tests
+
+```pg
+fn isqrt(n: Int) -> Int
+    requires n >= 0
+    ensures result * result <= n
+{
+    var r = 0
+    while (r + 1) * (r + 1) <= n {
+        r += 1
+    }
+    r
+}
+
+test "isqrt" {
+    assert(isqrt(17) == 4)
+}
+```
+
+```
+$ pg test isqrt.pg
+test isqrt ... ok
+1 passed, 0 failed
+```
+
+### Closures and the prelude
+
+```pg
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    fn(x) { x + n }
+}
+
+fn main(io: Io) {
+    let words = "the quick brown fox jumps over the lazy dog".split(" ")
+    var counts: Map[Str, Int] = Map.new()
+    for w in words {
+        counts.set(w, counts.get_or(w, 0) + 1)
+    }
+    let long = words.filter(fn(w) { w.len() > 4 })
+    io.println("{counts.get_or("the", 0)} {long} {make_adder(2)(40)}")
+}
+```
+
+### Modules
+
+```pg
+import lib.geom            // loads lib/geom.pg next to this file
+import lib.geom as g
+
+fn main(io: Io) {
+    let v = geom.Vec2 { x: 3.0, y: 4.0 }
+    io.println("{v.len()}")
+}
+```
+
+Only `pub` items are visible outside their module.
+
+## Performance
+
+Release builds on the same machine (lower is better):
+
+| Benchmark | PG | C (`-O2`) | Python 3 |
+|---|---|---|---|
+| `fib(35)`, recursive | 0.04 s | 0.015 s | 0.86 s |
+| sieve of Eratosthenes, 20M | 0.17–0.20 s | 0.15 s | 3.5 s |
+
+The sources are in [`bench/`](bench/). PG pays for checked arithmetic, bounds checks and
+reference counting; there is no garbage collector and no runtime beyond a small C header.
+
+## Implementation
+
+The compiler is about 9k lines of Rust with no dependencies:
+
+| File | Role |
+|---|---|
+| `src/lexer.rs` | tokens, string interpolation, automatic semicolons |
+| `src/parser.rs` | recursive descent + precedence climbing |
+| `src/check.rs`, `src/check/` | name resolution, bidirectional type inference, generics, exhaustiveness (Maranget's usefulness algorithm), `inout` / exclusivity rules |
+| `src/codegen.rs` | monomorphization and C generation with reference counting and copy-on-write |
+| `runtime/pg_runtime.h` | the runtime: strings, arrays, panics, checked arithmetic, I/O |
+| `std/prelude.pg` | the standard prelude, written in PG |
+| `src/fmt.rs` | the formatter |
+| `src/tools.rs` | `pg doc` and `pg audit` |
+
+Tests: `cargo test` runs every program in `tests/run` against its expected output, every
+file in `tests/errors` against its expected error code, the `test` blocks in `tests/test`,
+and checks that all PG sources are formatted. `PG_ASAN=1 cargo test` repeats the run with
+AddressSanitizer and UndefinedBehaviorSanitizer to catch leaks and memory errors in the
+generated code.
+
+## Status
+
+PG 0.1 is a working prototype, not a production language. Missing pieces include
+concurrency, a hash map, traits beyond the built-in `Eq` / `Ord` / `Show` bounds,
+an LSP server and a package manager. See the roadmap in [`docs/DESIGN.md`](docs/DESIGN.md#roadmap).

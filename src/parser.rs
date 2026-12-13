@@ -1129,7 +1129,15 @@ impl Parser {
             }
             Tok::Ident(name) => {
                 self.bump();
-                if is_upper(&name) {
+                let mut name = name;
+                // qualified variant: `Tree.Leaf`, `geo.Shape.Circle`
+                while self.at(&Tok::Dot) {
+                    self.bump();
+                    let (n, _) = self.ident("variant name")?;
+                    name = format!("{}.{}", name, n);
+                }
+                let last = name.rsplit('.').next().unwrap_or(&name).to_string();
+                if is_upper(&last) {
                     let mut args = Vec::new();
                     if self.eat(&Tok::LParen) {
                         while !self.at(&Tok::RParen) {

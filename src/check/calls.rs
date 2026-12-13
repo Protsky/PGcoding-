@@ -385,6 +385,13 @@ impl Checker {
                 return self.call_by_name(&format!("{}.{}", alias, name), args, span, span, expected);
             }
         }
+        // type-qualified variant constructor: `Tree.Node(l, v, r)`
+        if let Some(path) = self.type_path(recv) {
+            let full = format!("{}.{}", path, name);
+            if self.resolve_variant(&full).is_some() {
+                return self.call_by_name(&full, args, span, span, expected);
+            }
+        }
         // static method: `Type.func(args)`
         if let ExprKind::Ident(tname) = &recv.kind {
             if self.lookup_var(tname).is_none() && !self.m().imports.contains_key(tname) {
