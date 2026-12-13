@@ -393,7 +393,14 @@ impl Checker {
                     } else if l.is_capture {
                         d.help("captured variables are read-only copies")
                     } else {
-                        d.help(format!("declare it with `var {}`", l.name))
+                        d.help(format!("declare it with `var {}`", l.name)).fix(
+                            crate::diag::Fix::Keyword {
+                                at: l.span,
+                                from: "let",
+                                to: "var",
+                                name: l.name.clone(),
+                            },
+                        )
                     };
                     return Err(d);
                 }
@@ -531,7 +538,7 @@ impl Checker {
         for (a, (pname, pt, inout)) in args.iter().zip(sig.params.iter().skip(nrecv)) {
             let pt = pt.subst(&sub);
             if *inout && !a.inout {
-                return Err(err(
+                let mut d = err(
                     a.expr.span,
                     "E0324",
                     format!(
@@ -540,7 +547,15 @@ impl Checker {
                         expr_text(&a.expr)
                     ),
                 )
-                .help("mutation is always visible at the call site"));
+                .help("mutation is always visible at the call site");
+                // a plain variable starts at its span; other expressions may not
+                if matches!(a.expr.kind, ExprKind::Ident(_)) {
+                    d = d.fix(crate::diag::Fix::Insert {
+                        at: a.expr.span,
+                        text: "&".into(),
+                    });
+                }
+                return Err(d);
             }
             if !*inout && a.inout {
                 return Err(err(

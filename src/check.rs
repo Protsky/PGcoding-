@@ -2504,7 +2504,13 @@ impl Checker {
                         "E0363",
                         "a `var` cannot have a refinement type",
                     )
-                    .help("bind the checked value with `let`, or annotate the `var` with the underlying type"));
+                    .help("bind the checked value with `let`, or annotate the `var` with the underlying type")
+                    .fix(crate::diag::Fix::Keyword {
+                        at: *span,
+                        from: "var",
+                        to: "let",
+                        name: name.clone(),
+                    }));
                 }
                 let v = self.check_expr(value, declared.as_ref())?;
                 let v = if refine.is_empty() {
@@ -2530,7 +2536,13 @@ impl Checker {
                             "the `{}` capability cannot be stored in a `var`",
                             self.zonk(&t)
                         ),
-                    ));
+                    )
+                    .fix(crate::diag::Fix::Keyword {
+                        at: *span,
+                        from: "var",
+                        to: "let",
+                        name: name.clone(),
+                    }));
                 }
                 if name == "_" {
                     return Ok(TStmt::Expr(v));
@@ -2802,6 +2814,12 @@ impl Checker {
                         d.help("parameters are read-only; declare it `inout` to modify the caller's value")
                     } else {
                         d.help(format!("declare it with `var {}` to make it mutable", name))
+                            .fix(crate::diag::Fix::Keyword {
+                                at: l.span,
+                                from: "let",
+                                to: "var",
+                                name: name.clone(),
+                            })
                     };
                     return Err(d);
                 }

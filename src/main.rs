@@ -89,6 +89,7 @@ usage:
   pg check FILE.pg            type-check only
   pg test FILE.pg             run the `test` blocks
   pg fmt FILE.pg [--check]    format source in place
+  pg fix FILE.pg              apply the compiler's machine-applicable fixes in place
   pg doc FILE.pg [--html DIR] print API docs (Markdown) from `///` comments, or write HTML
   pg site DIR [--wasm PG.WASM]
                               write the language website (guide, reference, std, playground)
@@ -319,6 +320,7 @@ fn main() -> ExitCode {
     let project = project.as_ref();
     match cmd.as_str() {
         "fmt" => return fmt_cmd(&file, &opts),
+        "fix" => return fix_cmd(&file, project),
         "check" | "run" | "build" | "test" | "emit-c" | "verify" => {}
         "doc" | "audit" => {
             let mut sm = diag::SourceMap::default();
@@ -1389,6 +1391,68 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
                 }
                 Err(e) => fail(e),
             }
+        }
+    }
+}
+
+/// `pg fix`: check, apply the first fix of each diagnostic in `file`, and repeat until the
+/// file checks or no fix applies. Each fix is only offered when the source says what the fix
+/// expects (see `diag::fixes`), and a fixed file is checked again before it counts as clean.
+fn fix_cmd(file: &str, project: Option<&pkg::Resolved>) -> ExitCode {
+    let mut applied = 0;
+    for _round in 0..10 {
+        let mut sm = diag::SourceMap::default();
+        let ds = match load_and_check(file, &mut sm, project) {
+            Ok(_) => {
+                println!("{}: {} fix(es) applied, no errors", file, applied);
+                return ExitCode::SUCCESS;
+            }
+            Err(ds) => ds,
+        };
+        let Some(fid) = sm.files.iter().position(|f| f.0 == file) else {
+            break;
+        };
+        let src = sm.files[fid].1.clone();
+        let mut edits = vec![];
+        let mut titles = vec![];
+        for d in ds.iter().filter(|d| d.span.file as usize == fid) {
+            if let Some(f) = sm.fixes(d).into_iter().next() {
+                titles.push(format!(
+                    "{}:{}:{}: {} {}",
+                    file, d.span.line, d.span.col, d.code, f.title
+                ));
+                edits.extend(f.edits);
+            }
+        }
+        let (out, n) = diag::apply_edits(&src, &edits);
+        if n == 0 || out == src {
+            break;
+        }
+        if let Err(e) = std::fs::write(file, &out) {
+            eprintln!("error: cannot write `{}`: {}", file, e);
+            return ExitCode::from(1);
+        }
+        for t in &titles {
+            println!("fixed {}", t);
+        }
+        applied += n;
+    }
+    let mut sm = diag::SourceMap::default();
+    match load_and_check(file, &mut sm, project) {
+        Ok(_) => {
+            println!("{}: {} fix(es) applied, no errors", file, applied);
+            ExitCode::SUCCESS
+        }
+        Err(ds) => {
+            for d in &ds {
+                eprint!("{}", sm.render(d));
+            }
+            eprintln!(
+                "{} fix(es) applied; {} error(s) remain without a mechanical fix",
+                applied,
+                ds.len()
+            );
+            ExitCode::from(1)
         }
     }
 }

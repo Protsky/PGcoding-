@@ -34,7 +34,12 @@ const PATH: (&str, &str, &str, bool) = (
 const TOOLS: &[Tool] = &[
     Tool {
         name: "pg_check",
-        description: "Type-check PG code and verify its contracts. Returns `ok` or the diagnostics as JSON objects with code, message, file, line, col and help. `pg_explain` explains a code.",
+        description: "Type-check PG code and verify its contracts. Returns `ok` or the diagnostics as JSON objects with code, message, file, line, col, help and fixes (each a title and exact text edits: 1-based line/col to end_line/end_col, exclusive, with the replacement text). `pg_explain` explains a code.",
+        args: &[PATH, SOURCE],
+    },
+    Tool {
+        name: "pg_fix",
+        description: "Apply the compiler's machine-applicable fixes (for example `let` to `var`, a missing `&`, a misspelled name) until the code checks or no fix applies. With `path` the file is rewritten in place; with `source` the fixed source is returned. Reports each fix and any errors that remain.",
         args: &[PATH, SOURCE],
     },
     Tool {
@@ -375,6 +380,9 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
                 };
             }
         }
+        "pg_fix" => {
+            cmd.arg("fix").arg(&file);
+        }
         "pg_verify" => {
             cmd.arg("verify").arg(&file);
         }
@@ -407,6 +415,12 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
             code, stdout, stderr
         ),
         "pg_fmt" if code == 0 => "formatted".to_string(),
+        "pg_fix" if args.get("path").str().is_none() => format!(
+            "{}{}--- fixed source ---\n{}",
+            stdout,
+            stderr,
+            std::fs::read_to_string(dir.join("main.pg")).unwrap_or_default()
+        ),
         _ => format!("{}{}", stdout, stderr),
     };
     if timed_out {

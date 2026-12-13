@@ -39,7 +39,8 @@ and put it in one coherent, deliberately small design:
   left out of the executable.
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
   (`pg fmt`), stable error codes with fix hints and explanations (`pg explain`), JSON
-  diagnostics (`--json`), and an MCP server (`pg mcp`) for AI coding agents.
+  diagnostics with exact fix edits (`--json`, `pg fix`), and an MCP server (`pg mcp`)
+  for AI coding agents.
 - **Systems-ready.** Fixed-width integers (`Int8` … `UInt32`) stored in their width, bitwise operators, and `[UInt8]` byte buffers, all overflow-checked.
 - **Fast to run and to build.** Monomorphized generics and C output put it within a small
   factor of hand-written C. Debug builds go through tcc when it is installed, large
@@ -88,6 +89,7 @@ doubled = [2, 4, 6], sum = 12
 | `pg check [FILE.pg]` | type-check only |
 | `pg test [FILE.pg]` | run the file's `test` blocks |
 | `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
+| `pg fix [FILE.pg]` | apply the compiler's machine-applicable fixes until the file checks |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
 | `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
 | `pg verify [FILE.pg]` | show which contracts and invariants are proved at compile time |
@@ -500,9 +502,11 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 ### AI agents
 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
-tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and
-`pg_audit`, which take a file path or inline source (`pg_run` also takes `release`,
-`stdin` and `max_output_bytes`). For example, in Claude Code:
+tools `pg_check`, `pg_fix`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`,
+`pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
+`release`, `stdin` and `max_output_bytes`). Diagnostics carry exact text edits for
+mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
+language server's quick fixes. For example, in Claude Code:
 
 ```sh
 claude mcp add pg -- pg mcp

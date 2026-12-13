@@ -532,6 +532,81 @@ fn language_server() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Machine-applicable fixes: `pg check --json` gives exact edits, `pg fix` applies them until
+/// the file checks, and a fix is not offered when the source does not say what it expects.
+#[test]
+fn fixes() {
+    let dir = std::env::temp_dir().join(format!("pg-fixes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |src: &str| -> String {
+        let f = dir.join("a.pg");
+        std::fs::write(&f, src).unwrap();
+        let o = pg().arg("check").arg("--json").arg(&f).output().unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    // let -> var: the edit is on the declaration, not at the assignment
+    let r = check("fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n");
+    assert!(
+        r.contains(r#""fixes":[{"title":"use `var` instead of `let`","edits":[{"line":2,"col":5,"end_line":2,"end_col":8,"text":"var"}]}]"#),
+        "{}",
+        r
+    );
+    // a misspelled name
+    let r = check("fn main(io: Io) {\n    let total = 1\n    io.println(totl.show())\n}\n");
+    assert!(
+        r.contains(r#"{"title":"change to `total`","edits":[{"line":3,"col":16,"end_line":3,"end_col":20,"text":"total"}]}"#),
+        "{}",
+        r
+    );
+    // a missing `&` for an inout argument
+    let r = check(
+        "fn bump(inout n: Int) {\n    n = n + 1\n}\n\nfn main() {\n    var c = 0\n    bump(c)\n}\n",
+    );
+    assert!(
+        r.contains(r#"{"title":"insert `&`","edits":[{"line":7,"col":10,"end_line":7,"end_col":10,"text":"&"}]}"#),
+        "{}",
+        r
+    );
+    // no `&` is offered for an argument that is not a variable
+    let r = check("fn bump(inout n: Int) {\n    n = n + 1\n}\n\nfn main() {\n    bump(1 + 2)\n}\n");
+    assert!(r.contains("E0324") && r.contains(r#""fixes":[]"#), "{}", r);
+    // pg fix applies the fixes one error at a time until the file checks
+    let f = dir.join("b.pg");
+    std::fs::write(
+        &f,
+        "fn bump(inout n: Int) {\n    n = n + 1\n}\n\nfn main(io: Io) {\n    let x = 1\n    x = 2\n    var count = 0\n    bump(count)\n    io.println((x + cuont).show())\n}\n",
+    )
+    .unwrap();
+    let o = pg().arg("fix").arg(&f).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{}{}",
+        out,
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out.contains("3 fix(es) applied, no errors"), "{}", out);
+    let fixed = std::fs::read_to_string(&f).unwrap();
+    assert!(
+        fixed.contains("var x = 1")
+            && fixed.contains("bump(&count)")
+            && fixed.contains("(x + count)"),
+        "{}",
+        fixed
+    );
+    let o = pg().arg("run").arg(&f).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "3\n");
+    // an error without a fix: the file is left as it is and pg fix fails
+    let g = dir.join("c.pg");
+    let bad = "fn main() {\n    let x: Int = \"a\"\n}\n";
+    std::fs::write(&g, bad).unwrap();
+    let o = pg().arg("fix").arg(&g).output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read_to_string(&g).unwrap(), bad);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]
@@ -1306,6 +1381,8 @@ fn mcp_server() {
         r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    for i in 0..100000 {\n        io.println(\"line {i}\")\n    }\n}\n","release":true,"max_output_bytes":2048}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    io.println(\"got {io.read_line()}\")\n}\n","stdin":"hello\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pg_check","arguments":{"source":"fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pg_fix","arguments":{"source":"fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n"}}}"#,
     ];
     let mut child = pg()
         .arg("mcp")
@@ -1321,7 +1398,7 @@ fn mcp_server() {
         .unwrap();
     let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     let replies: Vec<&str> = out.lines().collect();
-    assert_eq!(replies.len(), 9, "{}", out);
+    assert_eq!(replies.len(), 11, "{}", out);
     assert!(replies[0].contains("\"serverInfo\"") && replies[0].contains("\"tools\""));
     for tool in [
         "pg_check",
@@ -1332,6 +1409,7 @@ fn mcp_server() {
         "pg_explain",
         "pg_doc",
         "pg_audit",
+        "pg_fix",
     ] {
         assert!(
             replies[1].contains(&format!("\"name\":\"{}\"", tool)),
@@ -1369,6 +1447,19 @@ fn mcp_server() {
         replies[8].contains("got Some(\\\"hello\\\")"),
         "{}",
         replies[8]
+    );
+    // diagnostics carry exact edits, and pg_fix applies them
+    assert!(
+        replies[9].contains("use `var` instead of `let`") && replies[9].contains("end_col"),
+        "{}",
+        replies[9]
+    );
+    assert!(
+        replies[10].contains("--- fixed source ---")
+            && replies[10].contains("    var n = 1\\n")
+            && replies[10].contains("\"isError\":false"),
+        "{}",
+        replies[10]
     );
 }
 

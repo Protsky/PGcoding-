@@ -1156,23 +1156,6 @@ fn decl_target(c: &Ctx) -> Option<Target> {
         .map(|(q, _)| Target::Func(q.clone()))
 }
 
-/// The identifier starting at `sp` (a diagnostic's position), as a range.
-fn word_range(text: &str, sp: Span) -> Json {
-    let line: Vec<char> = text
-        .lines()
-        .nth(sp.line.saturating_sub(1) as usize)
-        .unwrap_or("")
-        .chars()
-        .collect();
-    let a = (sp.col as usize).saturating_sub(1).min(line.len());
-    let mut b = a;
-    while b < line.len() && (line[b].is_alphanumeric() || line[b] == '_') {
-        b += 1;
-    }
-    let l = sp.line.saturating_sub(1);
-    range(l, a as u32, l, b.max(a + 1) as u32)
-}
-
 fn name_range(sp: Span, name: &str) -> Json {
     let l = sp.line - 1;
     let c0 = sp.col - 1;
@@ -1343,10 +1326,25 @@ fn code_actions(params: &Json, docs: &HashMap<String, Doc>) -> Json {
         if d.span.file != a.fid || d.span.line < first || d.span.line > last {
             continue;
         }
-        let help = d.help.clone().unwrap_or_default();
-        let line_text = doc.text.lines().nth(d.span.line as usize - 1).unwrap_or("");
-        let at = d.span;
-        let mut fix = |title: String, r: Json, text: String| {
+        // the same fixes as `pg check --json` and `pg fix` (positions there are 1-based)
+        for f in crate::diag::fixes(d, &doc.text) {
+            let edits: Vec<Json> = f
+                .edits
+                .iter()
+                .map(|e| {
+                    obj(vec![
+                        (
+                            "range",
+                            range(e.line - 1, e.col - 1, e.end_line - 1, e.end_col - 1),
+                        ),
+                        ("newText", s(e.text.clone())),
+                    ])
+                })
+                .collect();
+            let mut title = f.title.clone();
+            if let Some(c) = title.get(..1) {
+                title = c.to_uppercase() + &title[1..];
+            }
             out.push(obj(vec![
                 ("title", s(title)),
                 ("kind", s("quickfix")),
@@ -1355,40 +1353,10 @@ fn code_actions(params: &Json, docs: &HashMap<String, Doc>) -> Json {
                     "edit",
                     obj(vec![(
                         "changes",
-                        Json::Obj(
-                            vec![(
-                                uri.clone(),
-                                Json::Arr(vec![obj(vec![("range", r), ("newText", s(text))])]),
-                            )]
-                            .into_iter()
-                            .collect(),
-                        ),
+                        Json::Obj(vec![(uri.clone(), Json::Arr(edits))].into_iter().collect()),
                     )]),
                 ),
             ]));
-        };
-        // "did you mean `x`?": replace the misspelled name
-        if let Some(sugg) = help
-            .strip_prefix("did you mean `")
-            .and_then(|r| r.split('`').next())
-        {
-            fix(
-                format!("Change to `{}`", sugg),
-                word_range(&doc.text, at),
-                sugg.to_string(),
-            );
-        }
-        // a `var` that must be a `let`
-        if d.code == "E0305" || d.code == "E0363" {
-            if let Some(i) = line_text.find("var ") {
-                let l = d.span.line - 1;
-                let col = line_text[..i].chars().count() as u32;
-                fix(
-                    "Use `let` instead of `var`".into(),
-                    range(l, col, l, col + 3),
-                    "let".into(),
-                );
-            }
         }
     }
     Json::Arr(out)

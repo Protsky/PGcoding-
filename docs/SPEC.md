@@ -1047,16 +1047,16 @@ Two more WASI targets:
   programs: compiled to `wasm32-wasi`, with no preopened directories, an empty
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
-  stdin/stdout) with the tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`,
-  `pg_explain`, `pg_doc` and `pg_audit`. `pg_run` takes `release` (an optimized build),
+  stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_run`, `pg_test`, `pg_fmt`,
+  `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`. `pg_fix` applies the fixes of §13
+  (in place with `path`; with `source` it returns the fixed source). `pg_run` takes `release` (an optimized build),
   `stdin` and `max_output_bytes` (default 1 MiB per stream; longer output keeps its start
   and its end, cut at line boundaries, and says how much was left out).
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
   diagnostics, hover (types, signatures, doc comments), go to definition, find
   references, rename (locals and functions, across modules and inside string
   interpolation; items of the standard library are refused), inlay hints with the inferred
-  types of `let`/`var` bindings, code actions (quick fixes for "did you mean" suggestions
-  and `var` bindings that must be `let`), completion (members after `.` and names in
+  types of `let`/`var` bindings, code actions (the fixes of §13), completion (members after `.` and names in
   scope), document symbols and formatting.
 
 ## 13. Diagnostics
@@ -1066,5 +1066,23 @@ Every error has a stable code (`E0xxx`), a primary location and usually a `help:
 `--json` prints one JSON object per diagnostic:
 
 ```json
-{"severity":"error","code":"E0323","message":"...","file":"a.pg","line":9,"col":15,"help":"..."}
+{"severity":"error","code":"E0323","message":"...","file":"a.pg","line":9,"col":15,"help":"...","fixes":[]}
 ```
+
+`fixes` lists machine-applicable fixes, each a `title` and `edits` in the diagnostic's
+file: replace from `line`:`col` up to `end_line`:`end_col` (exclusive; lines and columns
+start at 1 and count characters) by `text`. For example, assigning to a `let` binding:
+
+```json
+"fixes":[{"title":"use `var` instead of `let`","edits":[{"line":2,"col":5,"end_line":2,"end_col":8,"text":"var"}]}]
+```
+
+Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
+that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`
+before a variable passed to an `inout` parameter (E0324). A fix is only offered when the
+source text says what the fix expects (for example exactly one `let name` on the
+declaring line); otherwise `fixes` is empty. `pg fix FILE.pg` applies the first fix of
+each error in the file, checks again, and repeats until the file checks (exit 0) or no
+fix applies (exit 1, with the remaining errors). The language server's quick fixes and
+the MCP tools use the same fixes. A fix makes the code compile; it does not decide that
+the result is what was meant, so review it like any other change.
