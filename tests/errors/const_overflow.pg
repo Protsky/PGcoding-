@@ -1,0 +1,5 @@
+// error: E0370
+const BIG: Int = 9223372036854775807 + 1
+
+fn main(io: Io) {
+}

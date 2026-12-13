@@ -16,7 +16,9 @@ and put it in one coherent, deliberately small design:
   `pg audit` prints a capability report for a program and its modules.
 - **Traits with coherent implementations.** `trait` / `impl Trait for Type`, default
   methods, bounds on generics; `Eq`, `Ord`, `Show` and `Hash` are ordinary traits that are
-  derived automatically and can be overridden.
+  derived automatically and can be overridden. `@derive(Json, Ord)` writes JSON
+  encoding/decoding and orderings for your own types; `const` items are evaluated at
+  compile time.
 - **Structured parallelism and tasks.** `par_map`, `par` and `par_all` run work on all
   cores and return only when every task has finished; value semantics means tasks share no
   mutable state, so there are no data races by construction. `concurrently`, `race` and
@@ -342,6 +344,21 @@ impl Ord for Version {                    // custom ordering: <, sort, maximum u
 
 Implementations are coherent: at most one `impl` of a trait per type, and only in the
 module of the trait or of the type.
+
+The compiler can also write impls for you, and evaluate constants:
+
+```pg
+import std.json
+
+const MAX_USERS: Int = 16 * 1024
+
+@derive(Json, Ord)
+struct Release { major: Int, minor: Int, notes: Option[Str] }
+
+let text = r.to_json().stringify()                    // {"major":1,"minor":2,"notes":null}
+let back = Release.from_json(json.parse(text)?)?      // errors say where: "Release.minor: expected an integer, ..."
+let latest = sorted(releases).last()
+```
 
 ### Hash maps
 

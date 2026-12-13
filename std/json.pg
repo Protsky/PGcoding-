@@ -517,6 +517,123 @@ fn utf8(cp: Int) -> Str {
     }
 }
 
+// ------------------------------------------------------------------ @derive(Json) support
+// The code that `@derive(Json)` generates calls these.
+
+/// `xs` as an array, each element encoded with `f`.
+pub fn encode_array[T](xs: [T], f: fn(T) -> Json) -> Json {
+    var out: [Json] = []
+    for x in xs {
+        out.push(f(x))
+    }
+    Array(out)
+}
+
+/// `Null` for `None`, else the encoded value.
+pub fn encode_option[T](x: Option[T], f: fn(T) -> Json) -> Json {
+    match x {
+        Some(v) => f(v),
+        None => Null,
+    }
+}
+
+/// The value of a required object field.
+pub fn field(j: Json, name: Str) -> Result[Json, Str] {
+    match j {
+        Object(_) => match j.get(name) {
+            Some(v) => Ok(v),
+            None => Err("missing field `{name}`"),
+        },
+        _ => Err("expected an object, found {kind(j)}"),
+    }
+}
+
+/// The value of an optional object field; `Null` if it is missing.
+pub fn field_or_null(j: Json, name: Str) -> Result[Json, Str] {
+    match j {
+        Object(_) => Ok(j.get(name).unwrap_or(Null)),
+        _ => Err("expected an object, found {kind(j)}"),
+    }
+}
+
+/// Prefixes an error with where it happened.
+pub fn within[T](r: Result[T, Str], place: Str) -> Result[T, Str] {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if e.starts_with("[") => Err(place + e),
+        Err(e) => Err("{place}: {e}"),
+    }
+}
+
+pub fn decode_int(j: Json) -> Result[Int, Str] {
+    match j.as_int() {
+        Some(n) => Ok(n),
+        None => Err("expected an integer, found {kind(j)}"),
+    }
+}
+
+pub fn decode_float(j: Json) -> Result[Float, Str] {
+    match j {
+        Number(n) => Ok(n),
+        _ => Err("expected a number, found {kind(j)}"),
+    }
+}
+
+pub fn decode_bool(j: Json) -> Result[Bool, Str] {
+    match j {
+        Boolean(b) => Ok(b),
+        _ => Err("expected a boolean, found {kind(j)}"),
+    }
+}
+
+pub fn decode_str(j: Json) -> Result[Str, Str] {
+    match j {
+        Text(s) => Ok(s),
+        _ => Err("expected a string, found {kind(j)}"),
+    }
+}
+
+pub fn decode_array[T](j: Json, f: fn(Json) -> Result[T, Str]) -> Result[[T], Str] {
+    match j {
+        Array(xs) => {
+            var out: [T] = []
+            for i in 0..xs.len() {
+                out.push(within(f(xs[i]), "[{i}]")?)
+            }
+            Ok(out)
+        }
+        _ => Err("expected an array, found {kind(j)}"),
+    }
+}
+
+pub fn decode_option[T](j: Json, f: fn(Json) -> Result[T, Str]) -> Result[Option[T], Str] {
+    match j {
+        Null => Ok(None),
+        _ => Ok(Some(f(j)?)),
+    }
+}
+
+/// The elements of a variant's payload array, which must have `n` of them.
+pub fn payload(j: Json, n: Int) -> Result[[Json], Str] {
+    match j {
+        Array(xs) if xs.len() == n => Ok(xs),
+        Array(xs) => Err("expected an array of {n} value(s), found {xs.len()}"),
+        _ => Err("expected an array of {n} value(s), found {kind(j)}"),
+    }
+}
+
+/// `"null"`, `"a boolean"`, ... for error messages.
+pub fn kind(j: Json) -> Str {
+    match j {
+        Null => "null",
+        Boolean(_) => "a boolean",
+        Number(_) => "a number",
+        Text(_) => "a string",
+        Array(_) => "an array",
+        Object(_) => "an object",
+    }
+}
+
 test "parse and print" {
     let v = parse("\{\"a\": [1, 2.5, -3e2], \"b\": \{\"c\": null, \"d\": true}, \"e\": \"x\\ny\\u00e9\\ud83d\\ude00\"}").unwrap()
     assert(v.get("a").unwrap().at(1) == Some(Number(2.5)))

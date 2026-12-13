@@ -1,0 +1,22 @@
+import std.time
+
+/// Seconds in a day, computed at compile time.
+const DAY: Int = 24 * 60 * 60
+const WEEK: Int = 7 * DAY
+pub const NAME: Str = "pg"
+const GREETING: Str = "hello from {NAME}"
+const PRIMES: [Int] = [2, 3, 5, 7, 11]
+const PAIR: (Int, Bool) = (PRIMES.len(), WEEK > 600000)
+const LIMIT: UInt8 = 200
+const BIG: Bool = if WEEK > 100 { true } else { false }
+
+fn main(io: Io) {
+    io.println("{DAY} {WEEK} {GREETING}")
+    io.println("{PRIMES} {PRIMES[4]} {PAIR}")
+    io.println("{LIMIT} {BIG} {time.MS_PER_WEEK / time.MS_PER_DAY}")
+    var total = 0
+    for p in PRIMES {
+        total += p
+    }
+    io.println("{total}")
+}

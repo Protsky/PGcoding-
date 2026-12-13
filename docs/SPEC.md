@@ -8,10 +8,11 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - Source files are UTF-8 with the extension `.pg`.
 - Comments: `// line comment`. `/// doc comment` attaches to the next item and is
   used by `pg doc`.
+- `@` starts an annotation (`@derive(...)`, §5).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants start with an uppercase
   letter by convention; struct literals require an uppercase name.
 - Keywords: `fn let var if else while for in match return break continue struct enum
-  impl trait test import as pub requires ensures invariant forall exists extern unsafe inout
+  impl trait type where const test import as pub requires ensures invariant forall exists extern unsafe inout
   true false _`.
 - Integer literals: `42`, `1_000_000`, `0xff`. Float literals: `3.14`, `1e9`, `2.5e-3`.
   A float literal always has a `.` or an exponent; integers never silently become floats.
@@ -113,7 +114,7 @@ most types satisfy them without an `impl`:
 | `Hash` | `hash(self) -> Int` | `HashMap` keys | every `Eq` type, unless it has a custom `Eq`/`Ord` impl and no `Hash` impl |
 
 An explicit `impl` replaces the derived behaviour; structs and enums become `Ord` only
-through an `impl Ord`. `cmp` returns a negative number, zero or a positive number.
+through an `impl Ord` or `@derive(Ord)` (§5). `cmp` returns a negative number, zero or a positive number.
 
 ### Type aliases and refinement types
 
@@ -142,6 +143,25 @@ needs no further check. Predicates should use only `self`, literals, operators a
 methods; values read back from fields or array elements are not assumed to satisfy their
 refinement. Aliases take no type parameters, and an alias cannot refer to itself (E0207).
 `pg test` generates property tests for functions whose signatures use refinement types.
+
+### Constants
+
+```pg
+const DAY: Int = 24 * 60 * 60
+pub const WEEK: Int = 7 * DAY
+const GREETING: Str = "hello from {NAME}"
+const PRIMES: [Int] = [2, 3, 5, 7, 11]
+const LIMIT: UInt8 = 200
+```
+
+A `const` item is evaluated by the compiler and its value is inlined wherever it is used,
+so a constant costs nothing at run time and can be used anywhere a literal can. The type
+is required. The initializer may use literals, other constants (in any order, also from
+imported modules as `time.MS_PER_DAY`), arithmetic, comparison and logical operators,
+string interpolation, arrays, tuples, indexing, `.len()` and `if`/`else`. Overflow,
+division by zero, an out-of-range index, a call to a function, or a constant that depends
+on itself are E0370; a value outside its numeric type (`const X: UInt8 = 300`) is E0300.
+Constants are private to their module unless declared `pub`.
 
 ## 3. Bindings and mutation
 
@@ -368,6 +388,35 @@ let things: [dyn Show] = [1, "two", [3]]
 - A trait can be used as `dyn` only if no method mentions `Self` outside the receiver
   and none takes `inout self` (E0220). `Show` and `Hash` qualify; `Eq` and `Ord` do not.
 - Trait objects are immutable, reference-counted boxes; copying one is O(1).
+
+### Derived impls
+
+`@derive(...)` before a struct or enum asks the compiler to write impls for it:
+
+```pg
+import std.json
+
+@derive(Json, Ord)
+struct Version { major: Int, minor: Int, label: Str }
+
+@derive(Json)
+enum Shape { Dot, Circle(Float), Rect(Int, Int) }
+
+let text = v.to_json().stringify()           // {"major":1,"minor":2,"label":"beta"}
+let back = Version.from_json(json.parse(text)?)?
+let newest = sorted(versions).last()
+```
+
+- `Json` adds `to_json(self) -> json.Json` and `from_json(j: json.Json) ->
+  Result[Self, Str]`. Structs become objects with one member per field; `Option` fields are
+  written as `null` and may be missing when decoding. Unit variants become strings
+  (`"Dot"`), variants with a payload single-member objects (`{"Rect": [2, 3]}`). Fields can
+  be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and other
+  types with `@derive(Json)`. Decoding errors say where they happened:
+  `User.tags[1]: expected a string, found a number`. The module must `import std.json`.
+- `Ord` adds `impl Ord`: structs compare field by field in declaration order, enums by
+  variant order and then by payload. Every field must itself be `Ord`.
+- Derives are only available on types without type parameters. Anything else is E0372.
 
 ## 6. Expressions and statements
 

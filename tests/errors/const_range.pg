@@ -1,0 +1,5 @@
+// error: E0300
+const SMALL: UInt8 = 300
+
+fn main(io: Io) {
+}

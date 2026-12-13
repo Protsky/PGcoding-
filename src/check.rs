@@ -107,6 +107,7 @@ pub struct Checker {
     aliases: HashMap<String, AliasInfo>,
     /// struct fields declared with a refinement type: (struct, field) -> aliases
     field_refine: HashMap<(String, String), Vec<String>>,
+    consts: HashMap<String, consts::ConstInfo>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,7 @@ struct TraitInfo {
 }
 
 pub(crate) mod calls;
+mod consts;
 mod patterns;
 
 fn qual(prefix: &str, name: &str) -> String {
@@ -166,6 +168,7 @@ pub fn check_program(
         pat_binds: Vec::new(),
         aliases: HashMap::new(),
         field_refine: HashMap::new(),
+        consts: HashMap::new(),
     };
     let mut pending = Vec::new();
     let mut tests = Vec::new();
@@ -1048,6 +1051,8 @@ impl Checker {
                 ));
             }
         }
+        // 6. constants, evaluated now so that bodies see their values
+        self.collect_consts(mods)?;
         Ok(())
     }
 
@@ -3092,6 +3097,9 @@ impl Checker {
                 }
                 return Ok(self.mk(TExprKind::Local(id), l.ty, span));
             }
+        }
+        if let Some(q) = self.resolve_const(name) {
+            return self.check_const_use(&q, name, span);
         }
         if let Some(vq) = self.resolve_variant(name) {
             let (eq, idx) = self.variants[&vq].clone();

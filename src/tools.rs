@@ -106,6 +106,16 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 }
                 out.push_str("}\n```\n\n");
             }
+            Item::Const(k) if k.public => {
+                out.push_str(&format!("## const `{}`\n\n", k.name));
+                doc_block(&mut out, &k.doc);
+                out.push_str(&format!(
+                    "```pg\nconst {}: {} = {}\n```\n\n",
+                    k.name,
+                    type_text(&k.ty),
+                    crate::check::calls::expr_text(&k.value)
+                ));
+            }
             Item::Alias(a) if a.public => {
                 out.push_str(&format!("## type `{}`\n\n", a.name));
                 doc_block(&mut out, &a.doc);

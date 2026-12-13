@@ -4,6 +4,7 @@ mod ast;
 mod build;
 mod check;
 mod codegen;
+mod derive;
 mod diag;
 mod ed25519;
 mod fmt;
@@ -957,6 +958,28 @@ fn load_modules(
         package: "std".into(),
         allow: vec![],
     });
+    // `@derive(...)`: generated items join their module
+    for m in mods.iter_mut() {
+        let has = m.ast.items.iter().any(|i| match i {
+            ast::Item::Struct(s) => !s.derives.is_empty(),
+            ast::Item::Enum(e) => !e.derives.is_empty(),
+            _ => false,
+        });
+        if !has {
+            continue;
+        }
+        let json = m
+            .imports
+            .iter()
+            .find(|(_, p)| p.as_str() == "std_json")
+            .map(|(a, _)| a.clone());
+        let text = derive::expand(&m.ast, json.as_deref()).map_err(|d| vec![d])?;
+        if !text.is_empty() {
+            let fid = sm.add(&format!("<derived in {}>", m.prefix), text.clone());
+            let extra = parser::parse_module(&text, fid).map_err(|d| vec![d])?;
+            m.ast.items.extend(extra.items);
+        }
+    }
     Ok(mods)
 }
 

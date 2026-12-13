@@ -18,6 +18,7 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Alias(AliasDecl),
+    Const(ConstDecl),
     Impl(ImplDecl),
     Trait(TraitDecl),
     Test(TestDecl),
@@ -62,6 +63,8 @@ pub struct StructDecl {
     pub fields: Vec<(String, TypeExpr, Span)>,
     pub span: Span,
     pub doc: String,
+    /// `@derive(Json, Ord)`
+    pub derives: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +82,7 @@ pub struct EnumDecl {
     pub variants: Vec<Variant>,
     pub span: Span,
     pub doc: String,
+    pub derives: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +113,17 @@ pub struct AliasDecl {
     pub public: bool,
     pub ty: TypeExpr,
     pub pred: Option<Expr>,
+    pub span: Span,
+    pub doc: String,
+}
+
+/// `const NAME: T = expr`, evaluated at compile time.
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: String,
+    pub public: bool,
+    pub ty: TypeExpr,
+    pub value: Expr,
     pub span: Span,
     pub doc: String,
 }

@@ -1,0 +1,56 @@
+import std.json
+
+/// A shape, written to JSON and ordered by variant, then payload.
+@derive(Json, Ord)
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Int),
+}
+
+/// A version, ordered field by field.
+@derive(Json, Ord)
+struct Version {
+    major: Int,
+    minor: Int,
+    label: Str,
+}
+
+@derive(Json)
+struct User {
+    name: Str,
+    age: Int,
+    tags: [Str],
+    nick: Option[Str],
+    shapes: [Shape],
+    version: Version,
+    extra: json.Json,
+}
+
+fn decode(text: Str) -> Result[User, Str] {
+    User.from_json(json.parse(text)?)
+}
+
+fn main(io: Io) {
+    let u = User {
+        name: "ada",
+        age: 36,
+        tags: ["math"],
+        nick: None,
+        shapes: [Dot, Circle(1.5), Rect(2, 3)],
+        version: Version { major: 1, minor: 2, label: "beta" },
+        extra: json.int(7),
+    }
+    let text = u.to_json().stringify()
+    io.println(text)
+    io.println("{decode(text).unwrap() == u}")
+    io.println("{decode("\{\"name\": \"x\", \"age\": \"old\"}")}")
+    io.println("{decode("\{\"name\": \"x\", \"age\": 1, \"tags\": [\"a\", 2]}")}")
+    io.println("{decode("\{\"name\": \"x\", \"age\": 1}")}")
+    io.println("{Shape.from_json(json.parse("\{\"Rect\": [1]}").unwrap())}")
+    io.println("{Shape.from_json(json.parse("\"Square\"").unwrap())}")
+    io.println("{sorted([Rect(1, 2), Dot, Circle(2.0), Rect(1, 1), Circle(1.0)])}")
+    let a = Version { major: 1, minor: 10, label: "" }
+    let b = Version { major: 1, minor: 9, label: "rc" }
+    io.println("{a > b} {a.cmp(b)} {sorted([a, b]).map(fn(v: Version) -> Int { v.minor })}")
+}

@@ -1,0 +1,6 @@
+// error: E0370
+const A: Int = B + 1
+const B: Int = A * 2
+
+fn main(io: Io) {
+}

@@ -36,6 +36,7 @@ pub enum Tok {
     Enum,
     Type,
     Where,
+    Const,
     Impl,
     Trait,
     Test,
@@ -68,6 +69,7 @@ pub enum Tok {
     Arrow,
     FatArrow,
     Question,
+    At,
     Amp,
     Pipe,
     Plus,
@@ -212,6 +214,7 @@ fn keyword(s: &str) -> Option<Tok> {
         "continue" => Tok::Continue,
         "struct" => Tok::Struct,
         "type" => Tok::Type,
+        "const" => Tok::Const,
         "where" => Tok::Where,
         "enum" => Tok::Enum,
         "impl" => Tok::Impl,
@@ -443,6 +446,7 @@ impl<'a> Lexer<'a> {
                     b':' => Tok::Colon,
                     b';' => Tok::Semi,
                     b'?' => Tok::Question,
+                    b'@' => Tok::At,
                     b'.' => {
                         if self.peek() == b'.' {
                             self.bump();

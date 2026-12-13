@@ -215,7 +215,7 @@ fn space_between(prev: &T, cur: &T, prev2: Option<&T>) -> bool {
     if c == "," || c == ";" || c == "?" || c == "." || p == "." || c == ")" || c == "]" {
         return false;
     }
-    if p == "(" || p == "[" {
+    if p == "(" || p == "[" || p == "@" {
         return false;
     }
     if c == ":" {

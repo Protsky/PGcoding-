@@ -111,12 +111,64 @@ impl Parser {
 
     fn item(&mut self) -> Result<Vec<Item>> {
         let doc = self.toks[self.pos].doc.clone();
+        // `@derive(Name, ...)` before a struct or enum
+        let mut derives = Vec::new();
+        while self.at(&Tok::At) {
+            let at = self.bump().span;
+            let (kw, _) = self.ident("`derive`")?;
+            if kw != "derive" {
+                return Err(
+                    crate::diag::err(at, "E0100", format!("unknown annotation `@{}`", kw))
+                        .help("the only annotation is `@derive(...)`"),
+                );
+            }
+            self.expect(&Tok::LParen, "`(`")?;
+            while !self.at(&Tok::RParen) {
+                derives.push(self.ident("a derivable trait")?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen, "`)`")?;
+            self.skip_semis();
+        }
         let public = self.eat(&Tok::Pub);
+        if !derives.is_empty() {
+            return match self.peek() {
+                Tok::Struct => {
+                    let mut s = self.struct_decl(public, doc)?;
+                    s.derives = derives;
+                    Ok(vec![Item::Struct(s)])
+                }
+                Tok::Enum => {
+                    let mut e = self.enum_decl(public, doc)?;
+                    e.derives = derives;
+                    Ok(vec![Item::Enum(e)])
+                }
+                _ => Err(self.unexpected("`struct` or `enum` after `@derive(...)`")),
+            };
+        }
         match self.peek() {
             Tok::Fn => Ok(vec![Item::Fn(self.fn_decl(public, doc, true)?)]),
             Tok::Struct => Ok(vec![Item::Struct(self.struct_decl(public, doc)?)]),
             Tok::Enum => Ok(vec![Item::Enum(self.enum_decl(public, doc)?)]),
             Tok::Type => Ok(vec![Item::Alias(self.alias_decl(public, doc)?)]),
+            Tok::Const => {
+                let span = self.bump().span;
+                let (name, _) = self.ident("constant name")?;
+                self.expect(&Tok::Colon, "`:` and the constant's type")?;
+                let ty = self.type_expr()?;
+                self.expect(&Tok::Eq, "`=`")?;
+                let value = self.expr()?;
+                Ok(vec![Item::Const(ConstDecl {
+                    name,
+                    public,
+                    ty,
+                    value,
+                    span,
+                    doc,
+                })])
+            }
             Tok::Impl => Ok(vec![Item::Impl(self.impl_decl()?)]),
             Tok::Trait => Ok(vec![Item::Trait(self.trait_decl(public, doc)?)]),
             Tok::Test => {
@@ -395,6 +447,7 @@ impl Parser {
             fields,
             span,
             doc,
+            derives: vec![],
         })
     }
 
@@ -434,6 +487,7 @@ impl Parser {
             variants,
             span,
             doc,
+            derives: vec![],
         })
     }
 

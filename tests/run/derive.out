@@ -1,0 +1,9 @@
+{"name":"ada","age":36,"tags":["math"],"nick":null,"shapes":["Dot",{"Circle":[1.5]},{"Rect":[2,3]}],"version":{"major":1,"minor":2,"label":"beta"},"extra":7}
+true
+Err("User.age: expected an integer, found a string")
+Err("User.tags[1]: expected a string, found a number")
+Err("User: missing field `tags`")
+Err("Shape.Rect: expected an array of 2 value(s), found 1")
+Err("unknown variant `Square` of Shape")
+[Dot, Circle(1.0), Circle(2.0), Rect(1, 1), Rect(1, 2)]
+true 1 [9, 10]
