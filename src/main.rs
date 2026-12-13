@@ -1,6 +1,7 @@
 //! `pg`: the single entry point of the PG toolchain.
 
 mod ast;
+mod bindgen;
 mod build;
 mod check;
 mod codegen;
@@ -93,6 +94,8 @@ usage:
   pg emit-c FILE.pg           print the generated C
   pg explain E0300            explain an error code (`pg explain --list` lists them)
   pg lsp                      run the language server (stdin/stdout)
+  pg bindgen HEADER.h [-o OUT.pg] [-IDIR] [-DNAME]
+                              PG extern declarations, structs and constants for a C header
   pg debug [FILE.pg] [ARGS]   run the program under gdb or lldb, stopped at main, with
                               PG names, PG values and runtime functions stepped over
   pg mcp                      run a Model Context Protocol server for AI agents (stdin/stdout)
@@ -171,6 +174,7 @@ fn main() -> ExitCode {
             return regserver::run(&args[1..]);
         }
         "explain" => return explain_cmd(&args),
+        "bindgen" => return bindgen::run(&args),
         "site" => return site_cmd(&args),
         "playground" => return playground::run(&args),
         _ => {}

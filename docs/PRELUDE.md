@@ -374,6 +374,24 @@ struct Proc {
 }
 ```
 
+## struct `CPtr`
+
+An opaque C pointer, for handles that C libraries hand out (`sqlite3 *`, `FILE *`).
+It crosses `extern` as `void *` (`inout p: CPtr` as `void **`, for C functions that
+return a handle through a parameter). PG code cannot read through it; `CPtr {}` is
+the null pointer. Methods: `is_null()`, `addr() -> Int`.
+
+```pg
+struct CPtr {
+}
+```
+
+## impl `Eq` for `CPtr`
+
+## impl `Hash` for `CPtr`
+
+## impl `Show` for `CPtr`
+
 ## struct `ProcOutput`
 
 What a finished program left behind: its exit code (128 + N if killed by signal N)

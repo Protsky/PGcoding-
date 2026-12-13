@@ -1513,3 +1513,53 @@ fn debugger() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bindgen() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bindgen");
+    let out = pg()
+        .arg("bindgen")
+        .arg(root.join("geo.h"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let generated = String::from_utf8_lossy(&out.stdout).to_string();
+    // the committed geo.pg is what bindgen makes (C `long` is 32 bits on Windows)
+    if !cfg!(windows) {
+        let want = std::fs::read_to_string(root.join("geo.pg")).unwrap();
+        assert_eq!(
+            generated, want,
+            "regenerate with `pg bindgen geo.h -o geo.pg`"
+        );
+    }
+    for skipped in [
+        "geo_twice: it is defined",
+        "geo_printf: variadic",
+        "geo_ratio: result: `float`",
+    ] {
+        assert!(
+            generated.contains(skipped),
+            "missing `{}` in:\n{}",
+            skipped,
+            generated
+        );
+    }
+    let run = pg()
+        .current_dir(&root)
+        .args(["run", "--link", "geo.c", "main.pg"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "1.5 2.5\narea 6.0\nsides 4 version 3\nchecksum 96 sum 6\n[3.0, 6.0] 42\ngeo!\n21 42\n4 0 2 false -1\n"
+    );
+}

@@ -800,6 +800,8 @@ in a program. These types may cross the boundary (anything else is E0209):
 | struct of `Int`/`Float`/`Bool` fields, or of such structs | the same C struct, by value | same |
 | `inout Int`, `inout Float`, `inout Bool` | `int64_t *`, `double *`, `bool *` into the variable | — |
 | `inout [Int]`, `inout [Float]` | `int64_t *` / `double *` and `int64_t` length; C may change elements, not the length | — |
+| `CPtr` (an opaque C pointer; `CPtr {}` is null, `is_null()`, `addr()`) | `void *` | `void *` |
+| `inout CPtr` | `void **`: C hands back a pointer through it | — |
 | `fn(A...) -> R` with `Int`/`Float`/`Bool` parameters and an `Int`/`Float`/`Bool`/`()` result | two arguments: `R (*)(void *ctx, A...)` and `void *ctx`; C calls `f(ctx, ...)` during the call only | — |
 
 A struct crosses with the layout C gives the equivalent declaration, fields in order:
@@ -817,6 +819,19 @@ unsafe extern fn apply_n(f: fn(Int) -> Int, n: Int, x: Int) -> Int = "apply_n"
 An `inout` array is made unique before the call (copy on write), so values that shared
 it keep their old elements. A callback may be any closure; a panic inside it unwinds
 through the C frames without running C cleanup.
+
+`pg bindgen lib.h -o lib.pg` writes these declarations for a C header: the header goes
+through the C preprocessor, and the functions, plain structs, enum values and numeric
+`#define`s that come from it become PG. `int` is `Int32`, `int64_t`, `long` and
+`size_t` are `Int` (PG has no unsigned 64-bit type), `double` is `Float`,
+`const char *` is `Str`, `const T *` followed by a length is `[T]` (the length may be
+32 bits on 64-bit targets; pass `--wasm` when binding for WebAssembly, where it must
+be 64), `T *` alone is `inout T` for `Int`/`Float`/`Bool`, `T **` is `inout CPtr`, other
+pointers are `CPtr`, and a function pointer followed by a `void *` is a callback.
+What cannot be bound (variadic functions, `float`, unions, bit-fields, inline
+functions, globals) is listed at the end with the reason. Functions declared in headers
+that the header includes are bound with `--also other.h`; `-I` and `-D` go to the
+preprocessor.
 
 C code is compiled and linked with `--link`, which takes C sources, objects, archives,
 `-lNAME` and `-LDIR`: `pg run --link native/vec.c main.pg`. A package lists its native

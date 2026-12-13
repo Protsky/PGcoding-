@@ -577,6 +577,8 @@ impl<'a> Gen<'a> {
             Ty::Bool => return "bool".into(),
             Ty::Unit | Ty::Never | Ty::Io => return "pg_unit".into(),
             Ty::Str => return "PgStr*".into(),
+            // an opaque C pointer: `CPtr {}` is NULL
+            Ty::Adt(n, _) if n == "std.CPtr" => return "void*".into(),
             Ty::Array(e) => {
                 let e = (**e).clone();
                 if defer {
@@ -3539,6 +3541,14 @@ impl<'a> Gen<'a> {
                     owned: true,
                 }
             }
+            CPtrIsNull => Val {
+                code: self.materialize(format!("({} == NULL)", v(0)), &Ty::Bool),
+                owned: false,
+            },
+            CPtrAddr => Val {
+                code: self.materialize(format!("((int64_t)(intptr_t){})", v(0)), &Ty::Int),
+                owned: false,
+            },
             FsExists => Val {
                 code: self.materialize(format!("pg_fs_exists({})", v(1)), &Ty::Bool),
                 owned: false,

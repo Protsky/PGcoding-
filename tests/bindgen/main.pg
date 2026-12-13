@@ -1,0 +1,26 @@
+// Uses the declarations `pg bindgen geo.h` generates (geo.pg) with the C in geo.c.
+import geo
+
+fn main(io: Io) {
+    let v = geo.geo_add(geo.GeoVec2 { x: 1.0, y: 2.0 }, geo.GeoVec2 { x: 0.5, y: 0.5 })
+    io.println("{v.x} {v.y}")
+    let r = geo.GeoRect { min: geo.GeoVec2 { x: 0.0, y: 0.0 }, max: geo.GeoVec2 { x: 2.0, y: 3.0 } }
+    io.println("area {geo.geo_area(r)}")
+    io.println("sides {geo.geo_sides(geo.GEO_SQUARE.to_int32())} version {geo.GEO_VERSION}")
+    io.println("checksum {geo.geo_checksum("abc".bytes())} sum {geo.geo_sum([1, 2, 3])}")
+    var xs = [1.0, 2.0]
+    geo.geo_scale(&xs, 3.0)
+    var n = 41
+    geo.geo_bump(&n)
+    io.println("{xs} {n}")
+    io.println(geo.geo_describe("geo", true))
+    let k = 10
+    io.println("{geo.geo_apply(fn(x: Int) -> Int { x + k }, 1)} {geo.geo_ticks()}")
+    // opaque handles
+    let h = geo.geo_open("abcd")
+    var h2 = CPtr {}
+    let rc = geo.geo_open_into(&h2, "xy")
+    io.println("{geo.geo_handle_id(h)} {rc} {geo.geo_handle_id(h2)} {h2.is_null()} {geo.geo_handle_id(CPtr {})}")
+    geo.geo_close(h)
+    geo.geo_close(h2)
+}

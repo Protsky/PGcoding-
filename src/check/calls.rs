@@ -853,6 +853,8 @@ impl Checker {
             ),
             FsAppend => s(false, vec![Ty::Str, Ty::Str], res_ty(Ty::Unit, Ty::Str)),
             FsExists => s(false, vec![Ty::Str], Ty::Bool),
+            CPtrIsNull => s(false, vec![], Ty::Bool),
+            CPtrAddr => s(false, vec![], Ty::Int),
             FsRemove => s(false, vec![Ty::Str], res_ty(Ty::Unit, Ty::Str)),
             FsListDir => s(
                 false,
@@ -969,6 +971,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("Fs", "write_bytes") => FsWriteBytes,
             ("Fs", "append_file") => FsAppend,
             ("Fs", "exists") => FsExists,
+            ("CPtr", "is_null") => CPtrIsNull,
+            ("CPtr", "addr") => CPtrAddr,
             ("Fs", "remove_file") => FsRemove,
             ("Fs", "list_dir") => FsListDir,
             ("Clock", "now_ms") => ClockMs,

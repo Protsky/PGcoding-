@@ -596,6 +596,7 @@ impl Checker {
                     .all(|p| matches!(p, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool))
                     && matches!(**r, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit)
             }
+            Ty::Adt(n, _) if n == "std.CPtr" => true,
             Ty::Adt(n, args) if args.is_empty() => self.c_struct(n),
             _ => false,
         }
@@ -979,6 +980,7 @@ impl Checker {
                             let t = self.resolve_ty(p.ty.as_ref().unwrap(), &[])?;
                             let ok = if p.inout {
                                 matches!(&t, Ty::Int | Ty::Float | Ty::Bool)
+                                    || matches!(&t, Ty::Adt(n, _) if n == "std.CPtr")
                                     || matches!(&t, Ty::Array(e) if matches!(**e, Ty::Int | Ty::Float))
                             } else {
                                 self.ffi_ok(&t, false)
@@ -994,9 +996,9 @@ impl Checker {
                                     ),
                                 )
                                 .help(if p.inout {
-                                    "inout extern parameters may be Int, Float, Bool, [Int] or [Float]"
+                                    "inout extern parameters may be Int, Float, Bool, CPtr, [Int] or [Float]"
                                 } else {
-                                    "extern parameters may be Int, Float, Bool, Str, [Int], [Float], a struct of Int, Float and Bool fields, or a function of those scalars"
+                                    "extern parameters may be Int, Float, Bool, Str, CPtr, [Int], [Float], a struct of Int, Float and Bool fields, or a function of those scalars"
                                 }));
                             }
                             params.push((p.name.clone(), t, p.inout));
@@ -1011,7 +1013,7 @@ impl Checker {
                                 "E0209",
                                 format!("type `{}` cannot cross the C boundary", ret),
                             )
-                            .help("extern functions may return Int, Float, Bool, (), Str or a struct of Int, Float and Bool fields"));
+                            .help("extern functions may return Int, Float, Bool, (), Str, CPtr or a struct of Int, Float and Bool fields"));
                         }
                         self.sigs.insert(
                             q,

@@ -421,6 +421,30 @@ pub struct Fs {}
 /// `-> Result[ProcOutput, Str]`. No shell is involved. Obtained with `io.proc()`.
 pub struct Proc {}
 
+/// An opaque C pointer, for handles that C libraries hand out (`sqlite3 *`, `FILE *`).
+/// It crosses `extern` as `void *` (`inout p: CPtr` as `void **`, for C functions that
+/// return a handle through a parameter). PG code cannot read through it; `CPtr {}` is
+/// the null pointer. Methods: `is_null()`, `addr() -> Int`.
+pub struct CPtr {}
+
+impl Eq for CPtr {
+    fn eq(self, other: Self) -> Bool {
+        self.addr() == other.addr()
+    }
+}
+
+impl Hash for CPtr {
+    fn hash(self) -> Int {
+        self.addr()
+    }
+}
+
+impl Show for CPtr {
+    fn show(self) -> Str {
+        if self.is_null() { "CPtr(null)" } else { "CPtr({self.addr()})" }
+    }
+}
+
 /// What a finished program left behind: its exit code (128 + N if killed by signal N)
 /// and everything it wrote.
 pub struct ProcOutput {

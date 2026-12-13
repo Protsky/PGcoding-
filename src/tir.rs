@@ -348,6 +348,8 @@ pub enum Builtin {
     ProcRunInput,
     FsAppend,
     FsExists,
+    CPtrIsNull,
+    CPtrAddr,
     FsRemove,
     FsListDir,
     ClockSleep,
