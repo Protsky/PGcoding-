@@ -1183,6 +1183,51 @@ fn website_and_playground() {
     );
     server.kill().unwrap();
     let _ = server.wait();
+
+    // sandboxed: compiled to wasm32-wasi, with no access to the host's files
+    if std::env::var_os("PG_WASM").is_some() {
+        let port = port + 1;
+        let mut server = pg()
+            .args([
+                "playground",
+                "--timeout",
+                "20",
+                "--port",
+                &port.to_string(),
+                "--site",
+            ])
+            .arg(&dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let request = |body: &str| -> String {
+            use std::io::{Read, Write};
+            for _ in 0..50 {
+                if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    write!(
+                        s,
+                        "POST /api/run HTTP/1.1\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                    let mut r = String::new();
+                    s.read_to_string(&mut r).unwrap();
+                    return r;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("the playground server did not start");
+        };
+        let manifest = root.join("Cargo.toml").display().to_string();
+        let ran = request(&format!(
+            "fn main(io: Io) {{\n    io.println(\"read: {{io.fs().read_file(\"{}\").is_ok()}}\")\n}}\n",
+            manifest
+        ));
+        assert!(ran.contains("\"stdout\":\"read: false\\n\""), "{}", ran);
+        server.kill().unwrap();
+        let _ = server.wait();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
