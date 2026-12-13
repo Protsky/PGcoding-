@@ -980,6 +980,14 @@ Two more WASI targets:
   off. Debug builds use `tcc` when it is installed and the program starts no threads; it
   compiles about twenty times faster than `cc -O0`. `--cc` or `$CC` picks a compiler
   explicitly and `PG_NO_TCC=1` opts out.
+- `pg run --profile` builds optimized, samples the call stack a thousand times per second
+  of CPU time (SIGPROF; not on Windows or WebAssembly) and at exit prints the functions
+  by total and self time and writes folded stacks (`outer;inner;leaf COUNT`, for
+  flamegraph.pl or speedscope) to `pg-profile.folded` or `$PG_PROFILE_OUT`. Time spent
+  in the runtime appears below its caller under the operation's name: `runtime: malloc`,
+  `free`, `string concatenation`, `string append`, `string building`, `float formatting`,
+  `int formatting`, `array growth`, `array copy (copy-on-write)`, `sort`, `join`,
+  `Str.split`, `Str.replace`, `output`, `input`.
 - `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
 - `pg doc` renders `///` comments, signatures, traits and impls as Markdown; with
   `--html DIR` it writes a page per module.

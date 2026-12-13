@@ -1,0 +1,14 @@
+// most of the time goes to the runtime's float formatting, which `--profile` names
+fn format_many(n: Int) -> Int {
+    var total = 0
+    var x = 0.1
+    for i in 0..n {
+        x = x * 1.0000001 + 0.37
+        total += x.to_str().len()
+    }
+    total
+}
+
+fn main(io: Io) {
+    io.println(format_many(400000))
+}

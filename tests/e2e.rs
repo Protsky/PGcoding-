@@ -1493,6 +1493,23 @@ fn profiler() {
         "{}",
         stacks
     );
+    // time in the C runtime is reported under its own name, below its caller
+    let out = pg()
+        .args(["run", "--profile", "tests/trace/hot_runtime.pg"])
+        .env("PG_PROFILE_OUT", &folded)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", err);
+    assert!(err.contains("runtime: float formatting"), "{}", err);
+    let stacks = std::fs::read_to_string(&folded).unwrap();
+    assert!(
+        stacks
+            .lines()
+            .any(|l| l.starts_with("main.main;main.format_many;runtime: float formatting ")),
+        "{}",
+        stacks
+    );
     let _ = std::fs::remove_file(&folded);
 }
 

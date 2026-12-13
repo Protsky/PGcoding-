@@ -105,7 +105,9 @@ doubled = [2, 4, 6], sum = 12
 Inside a package, the file argument can be left out: the manifest's entry file is used,
 and `pg fmt` formats all of `src/`.
 
-Options: `--release` (optimize with `-O2`), `--no-contracts` (drop `requires`/`ensures`
+Options: `--release` (optimize with `-O2`), `--profile` (run optimized and print where
+the CPU time went, by PG function and by runtime operation such as `runtime: malloc` or
+`runtime: float formatting`, plus folded stacks for flame graphs), `--no-contracts` (drop `requires`/`ensures`
 checks), `--json` (machine-readable diagnostics), `--cc COMPILER`, `--link FILE` (C code
 for `extern` functions), `--target wasm32-wasi | wasm32-wasip2 | wasm32-wasi-threads`.
 `PG_THREADS=N` sets the number of worker threads used by parallel code; `PG_NO_CACHE=1`

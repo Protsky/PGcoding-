@@ -191,6 +191,7 @@ static void pg_print_trace(void) {
 #define PG_PROF_DEPTH 32
 #define PG_PROF_MAX (1 << 16)
 typedef struct { const char *fn[PG_PROF_DEPTH]; int n; } PgSample;
+PG_STATE(__thread const char *pg_rt_fn, );
 PG_STATE(PgSample *pg_prof_buf, );
 PG_STATE(int pg_prof_n, );
 static void pg_prof_tick(int sig) {
@@ -200,6 +201,7 @@ static void pg_prof_tick(int sig) {
     if (k < PG_PROF_MAX) {
         PgSample *smp = &pg_prof_buf[k];
         int n = 0;
+        if (pg_rt_fn) smp->fn[n++] = pg_rt_fn;
         for (PgFrame *f = pg_top; f && n < PG_PROF_DEPTH; f = f->prev) smp->fn[n++] = f->fn;
         smp->n = n;
     }
@@ -294,6 +296,14 @@ static void pg_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
     atexit(pg_prof_report);
 }
+/* Runtime code marks itself, so its time shows up under its own name (`runtime: ...`)
+ * below the PG function that called it, instead of as that function's own time. */
+static inline void pg_rt_leave(const char **saved) { pg_rt_fn = *saved; }
+#define PG_RT(name) \
+    const char *pg_rt_saved __attribute__((cleanup(pg_rt_leave))) = pg_rt_fn; \
+    pg_rt_fn = "runtime: " name
+#else
+#define PG_RT(name) ((void)0)
 #endif
 
 PG_STATE(int pg_test_mode, = 0);
@@ -339,6 +349,7 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
 }
 
 static void *pg_alloc(size_t n) {
+    PG_RT("malloc");
     void *p = malloc(n ? n : 1);
     if (!p) pg_panic("out of memory", "runtime");
     return p;
@@ -430,6 +441,7 @@ static struct { int64_t rc; int64_t len; int64_t cap; char d[1]; } pg_empty_str_
 /* a string returned by C code: copied, so C keeps ownership of its buffer */
 static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_new(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
 static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
+    PG_RT("string concatenation");
     PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)(a->len + b->len) + 1);
     s->rc = 1;
     s->len = a->len + b->len;
@@ -443,6 +455,7 @@ static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
  * the only reference, `b` is appended in place, growing the buffer geometrically, so a
  * loop of `s = s + t` is linear instead of quadratic. */
 static PgStr *pg_str_append(PgStr *a, PgStr *b) {
+    PG_RT("string append");
     if (a->rc != 1 || a == b) {
         PgStr *s = pg_str_concat(a, b);
         pg_str_release(a);
@@ -502,6 +515,7 @@ static void pg_buf_init(PgBuf *b) {
     b->data = pg_alloc((size_t)b->cap);
 }
 static void pg_buf_bytes(PgBuf *b, const char *p, int64_t n) {
+    PG_RT("string building");
     if (b->len + n + 1 > b->cap) {
         while (b->len + n + 1 > b->cap) b->cap *= 2;
         b->data = realloc(b->data, (size_t)b->cap);
@@ -519,11 +533,13 @@ static PgStr *pg_buf_finish(PgBuf *b) {
 }
 
 static void pg_show_Int(PgBuf *b, int64_t v) {
+    PG_RT("int formatting");
     char tmp[32];
     snprintf(tmp, sizeof tmp, "%lld", (long long)v);
     pg_buf_cstr(b, tmp);
 }
 static void pg_show_Float(PgBuf *b, double v) {
+    PG_RT("float formatting");
     char tmp[64];
     double a = fabs(v);
     if (isnan(v)) { pg_buf_cstr(b, "NaN"); return; }
@@ -648,6 +664,7 @@ static PgStr *pg_str_from_byte(int64_t b, const char *loc) {
     return pg_str_new(&c, 1);
 }
 static PgStr *pg_str_replace(PgStr *s, PgStr *from, PgStr *to) {
+    PG_RT("Str.replace");
     if (from->len == 0) { pg_str_retain(s); return s; }
     PgBuf b;
     pg_buf_init(&b);
@@ -698,6 +715,7 @@ static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
 static inline void pg_arr_retain(PgArr *a) { PG_INC(a->rc); }
 static void pg_arr_release(PgArr *a) {
     if (a && PG_DEC(a->rc) == 0) {
+        PG_RT("free");
         if (a->desc->release)
             for (int64_t i = 0; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
         free(a->data);
@@ -705,6 +723,7 @@ static void pg_arr_release(PgArr *a) {
     }
 }
 static PgArr *pg_arr_clone(PgArr *a) {
+    PG_RT("array copy (copy-on-write)");
     PgArr *b = pg_arr_new(a->desc, a->len);
     memcpy(b->data, a->data, a->desc->size * (size_t)a->len);
     b->len = a->len;
@@ -752,6 +771,7 @@ static inline void *pg_arr_mut_at(PgArr **slot, int64_t i, const char *loc) {
     return pg_arr_at(*slot, i, loc);
 }
 static void pg_arr_reserve(PgArr *a, int64_t n) {
+    PG_RT("array growth");
     if (n > a->cap) {
         while (a->cap < n) a->cap *= 2;
         a->data = realloc(a->data, a->desc->size * (size_t)a->cap);
@@ -856,6 +876,7 @@ static void pg_arr_reverse(PgArr **slot) {
 }
 /* stable merge sort */
 static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
+    PG_RT("sort");
     pg_arr_unique(slot);
     PgArr *a = *slot;
     size_t sz = a->desc->size;
@@ -902,6 +923,7 @@ static void pg_releasep_Str(void *p) { pg_str_release(*(PgStr **)p); }
 static const PgTypeDesc pg_desc_Str = {sizeof(PgStr *), pg_retainp_Str, pg_releasep_Str};
 
 static PgStr *pg_arr_join(PgArr *a, PgStr *sep) {
+    PG_RT("join");
     PgBuf b;
     pg_buf_init(&b);
     for (int64_t i = 0; i < a->len; i++) {
@@ -911,6 +933,7 @@ static PgStr *pg_arr_join(PgArr *a, PgStr *sep) {
     return pg_buf_finish(&b);
 }
 static PgArr *pg_str_split(PgStr *s, PgStr *sep) {
+    PG_RT("Str.split");
     PgArr *a = pg_arr_new(&pg_desc_Str, 4);
     if (sep->len == 0) {
         for (int64_t i = 0; i < s->len; i++) {
@@ -1020,10 +1043,12 @@ static inline void pg_fn_release(PgFn f) {
 /* ------------------------------------------------------------------ Io capability */
 
 static void pg_io_print(PgStr *s, int nl, FILE *f) {
+    PG_RT("output");
     fwrite(s->data, 1, (size_t)s->len, f);
     if (nl) fputc('\n', f);
 }
 static PgStr *pg_io_read_line(void) {
+    PG_RT("input");
     PgBuf b;
     pg_buf_init(&b);
     int c, any = 0;
