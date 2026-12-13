@@ -468,6 +468,44 @@ fn language_server() {
     ));
     let d = recv();
     assert!(d.contains("\"line\":1"), "{}", d);
+    // references to `inc`: its declaration and the call
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#,
+        uri
+    ));
+    let r = recv();
+    assert_eq!(r.matches("\"uri\"").count(), 2, "{}", r);
+    // rename `total`, also inside string interpolation
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":9}},"newName":"sum"}}}}"#,
+        uri
+    ));
+    let r = recv();
+    assert_eq!(r.matches("\"newText\":\"sum\"").count(), 2, "{}", r);
+    // the inferred type of `total`
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":12,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":9,"character":0}}}}}}}}"#,
+        uri
+    ));
+    let r = recv();
+    assert!(r.contains(": Int"), "{}", r);
+    // a misspelled name gets a quick fix
+    let typo = good_json.replace("{total}", "{totl}");
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}"}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        uri, typo
+    ));
+    assert!(recv().contains("did you mean"));
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":7,"character":0}},"end":{{"line":7,"character":20}}}},"context":{{"diagnostics":[]}}}}}}"#,
+        uri
+    ));
+    let r = recv();
+    assert!(
+        r.contains("Change to `total`") && r.contains("\"newText\":\"total\""),
+        "{}",
+        r
+    );
     send(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#.into());
     recv();
     send(r#"{"jsonrpc":"2.0","method":"exit"}"#.into());

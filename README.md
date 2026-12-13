@@ -430,7 +430,8 @@ mentions `Io` or `unsafe` is rejected (E0600 / E0601) unless the manifest grants
 ### Editor support
 
 `pg lsp` is a Language Server Protocol server: diagnostics as you type, hover with types
-and doc comments, go to definition, completion after `.`, document symbols and formatting.
+and doc comments, go to definition, find references, rename, inlay hints for inferred
+types, quick fixes, completion after `.`, document symbols and formatting.
 Any LSP-capable editor can use it; for example in Neovim:
 
 ```lua

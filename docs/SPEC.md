@@ -813,8 +813,12 @@ Two more WASI targets:
 - `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
 - `pg doc` renders `///` comments, signatures, traits and impls as Markdown.
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
-  diagnostics, hover (types, signatures, doc comments), go to definition, completion
-  (members after `.` and names in scope), document symbols and formatting.
+  diagnostics, hover (types, signatures, doc comments), go to definition, find
+  references, rename (locals and functions, across modules and inside string
+  interpolation; items of the standard library are refused), inlay hints with the inferred
+  types of `let`/`var` bindings, code actions (quick fixes for "did you mean" suggestions
+  and `var` bindings that must be `let`), completion (members after `.` and names in
+  scope), document symbols and formatting.
 
 ## 13. Diagnostics
 

@@ -1,7 +1,9 @@
 //! `pg lsp`: a Language Server Protocol server over stdin/stdout.
 //!
 //! Diagnostics on open/change, hover (types and signatures), go to definition,
-//! completion (after `.`, and names in scope), document symbols, formatting.
+//! find references, rename, inlay hints (inferred `let` types), code actions (quick fixes
+//! from diagnostics), completion (after `.`, and names in scope), document symbols,
+//! formatting.
 //! Every request re-checks the document from its in-memory text; the checker is
 //! fast enough for that, and it keeps the server stateless and simple.
 
@@ -51,6 +53,13 @@ pub fn run() -> std::process::ExitCode {
                         ("definitionProvider", Json::Bool(true)),
                         ("documentFormattingProvider", Json::Bool(true)),
                         ("documentSymbolProvider", Json::Bool(true)),
+                        ("referencesProvider", Json::Bool(true)),
+                        (
+                            "renameProvider",
+                            obj(vec![("prepareProvider", Json::Bool(true))]),
+                        ),
+                        ("inlayHintProvider", Json::Bool(true)),
+                        ("codeActionProvider", Json::Bool(true)),
                         (
                             "completionProvider",
                             obj(vec![("triggerCharacters", Json::Arr(vec![s(".")]))]),
@@ -134,6 +143,34 @@ pub fn run() -> std::process::ExitCode {
             "textDocument/definition" => Some(with_doc(&params, &docs, definition)),
             "textDocument/completion" => Some(with_doc(&params, &docs, completion)),
             "textDocument/documentSymbol" => Some(with_doc(&params, &docs, symbols)),
+            "textDocument/references" => Some(with_doc_and_files(
+                &params,
+                &docs,
+                Json::Null,
+                references_req,
+            )),
+            "textDocument/prepareRename" => Some(with_doc_and_files(
+                &params,
+                &docs,
+                Json::Null,
+                prepare_rename,
+            )),
+            "textDocument/rename" => {
+                match with_doc_and_files(&params, &docs, Err("document is not open".into()), rename)
+                {
+                    Ok(edit) => Some(edit),
+                    Err(msg) => {
+                        send(&obj(vec![
+                            ("jsonrpc", s("2.0")),
+                            ("id", id.clone()),
+                            ("error", obj(vec![("code", n(-32803)), ("message", s(msg))])),
+                        ]));
+                        None
+                    }
+                }
+            }
+            "textDocument/inlayHint" => Some(with_doc(&params, &docs, inlay_hints)),
+            "textDocument/codeAction" => Some(code_actions(&params, &docs)),
             "textDocument/formatting" => {
                 let uri = params.at("textDocument.uri").str().unwrap_or("");
                 Some(match docs.get(uri) {
@@ -961,6 +998,393 @@ fn symbols(c: &Ctx) -> Json {
             }
             Item::Test(t) => out.push(sym(&format!("test \"{}\"", t.name), 12, t.span, vec![])),
             _ => {}
+        }
+    }
+    Json::Arr(out)
+}
+
+// ------------------------------------------------------------------ references and rename
+
+/// Like `with_doc`, for requests that also read other files and the request parameters.
+fn with_doc_and_files<R>(
+    params: &Json,
+    docs: &HashMap<String, Doc>,
+    none: R,
+    f: fn(&Ctx, &Files, &Json) -> R,
+) -> R {
+    let uri = params.at("textDocument.uri").str().unwrap_or("");
+    let Some(doc) = docs.get(uri) else {
+        return none;
+    };
+    let line = params.at("position.line").num().unwrap_or(0.0) as u32 + 1;
+    let col = params.at("position.character").num().unwrap_or(0.0) as u32 + 1;
+    let a = analyze(uri, docs);
+    let ctx = Ctx {
+        text: &doc.text,
+        line,
+        col,
+        a: &a,
+    };
+    let files = Files { docs };
+    f(&ctx, &files, params)
+}
+
+/// Source text of files, preferring open documents.
+struct Files<'a> {
+    docs: &'a HashMap<String, Doc>,
+}
+
+impl Files<'_> {
+    fn text(&self, path: &str) -> String {
+        let uri = path_to_uri(path);
+        if let Some(d) = self.docs.get(&uri) {
+            return d.text.clone();
+        }
+        let canon = std::fs::canonicalize(path).ok();
+        for (u, d) in self.docs {
+            if canon.is_some() && std::fs::canonicalize(uri_to_path(u)).ok() == canon {
+                return d.text.clone();
+            }
+        }
+        crate::read_source(Path::new(path)).unwrap_or_default()
+    }
+}
+
+/// The first whole-word occurrence of `name` on the span's line at or after its column.
+fn name_at(text: &str, sp: Span, name: &str) -> Option<Span> {
+    let line: Vec<char> = text
+        .lines()
+        .nth(sp.line.checked_sub(1)? as usize)?
+        .chars()
+        .collect();
+    let pat: Vec<char> = name.chars().collect();
+    let is_id = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = (sp.col as usize).saturating_sub(1);
+    while i + pat.len() <= line.len() {
+        if line[i..i + pat.len()] == pat[..]
+            && (i == 0 || !is_id(line[i - 1]))
+            && (i + pat.len() == line.len() || !is_id(line[i + pat.len()]))
+        {
+            return Some(Span {
+                col: i as u32 + 1,
+                ..sp
+            });
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Every occurrence (declaration included) of the symbol under the cursor, as
+/// (file id, line, column) of the name, and the name.
+fn occurrences(c: &Ctx, files: &Files) -> Option<(String, Vec<Span>)> {
+    let p = c.a.prog.as_ref()?;
+    let t = target_at(c).or_else(|| decl_target(c))?;
+    let name = target_name(&t).to_string();
+    let mut spans: Vec<Span> = vec![];
+    match &t {
+        Target::Local { decl, .. } => {
+            for (sp, r) in references(p) {
+                if let Target::Local {
+                    name: n, decl: d, ..
+                } = &r
+                {
+                    if n == &name && d == decl {
+                        spans.push(sp);
+                    }
+                }
+            }
+        }
+        Target::Func(f) => {
+            if let Some(tf) = p.fns.get(f) {
+                spans.push(tf.span);
+            }
+            for (sp, r) in references(p) {
+                if matches!(&r, Target::Func(g) if g == f) {
+                    spans.push(sp);
+                }
+            }
+        }
+        Target::Field { .. } | Target::Variant { .. } => {
+            for (sp, r) in references(p) {
+                let same = match (&t, &r) {
+                    (Target::Field { name: a, .. }, Target::Field { name: b, .. }) => a == b,
+                    (Target::Variant { name: a, ty: x }, Target::Variant { name: b, ty: y }) => {
+                        a == b && ty_key(x) == ty_key(y)
+                    }
+                    _ => false,
+                };
+                if same {
+                    spans.push(sp);
+                }
+            }
+        }
+    }
+    // point every span at the name itself, once
+    let mut out: Vec<Span> = vec![];
+    for sp in spans {
+        let path = c.a.files.get(sp.file as usize).cloned().unwrap_or_default();
+        let text = files.text(&path);
+        if let Some(at) = name_at(&text, sp, &name) {
+            if !out.contains(&at) {
+                out.push(at);
+            }
+        }
+    }
+    out.sort_by_key(|s| (s.file, s.line, s.col));
+    Some((name, out))
+}
+
+/// A function whose declaration names the identifier under the cursor.
+fn decl_target(c: &Ctx) -> Option<Target> {
+    let p = c.a.prog.as_ref()?;
+    let (name, col) = c.ident()?;
+    p.fns
+        .iter()
+        .filter(|(q, f)| {
+            f.span.file == c.a.fid
+                && f.span.line == c.line
+                && q.rsplit('.').next() == Some(name.as_str())
+        })
+        .find(|(_, f)| {
+            name_at(c.text, Span { file: 0, ..f.span }, &name).is_some_and(|s| s.col == col)
+        })
+        .map(|(q, _)| Target::Func(q.clone()))
+}
+
+/// The identifier starting at `sp` (a diagnostic's position), as a range.
+fn word_range(text: &str, sp: Span) -> Json {
+    let line: Vec<char> = text
+        .lines()
+        .nth(sp.line.saturating_sub(1) as usize)
+        .unwrap_or("")
+        .chars()
+        .collect();
+    let a = (sp.col as usize).saturating_sub(1).min(line.len());
+    let mut b = a;
+    while b < line.len() && (line[b].is_alphanumeric() || line[b] == '_') {
+        b += 1;
+    }
+    let l = sp.line.saturating_sub(1);
+    range(l, a as u32, l, b.max(a + 1) as u32)
+}
+
+fn name_range(sp: Span, name: &str) -> Json {
+    let l = sp.line - 1;
+    let c0 = sp.col - 1;
+    range(l, c0, l, c0 + name.chars().count() as u32)
+}
+
+fn references_req(c: &Ctx, files: &Files, _params: &Json) -> Json {
+    let Some((name, spans)) = occurrences(c, files) else {
+        return Json::Arr(vec![]);
+    };
+    Json::Arr(
+        spans
+            .iter()
+            .map(|sp| {
+                let path = c.a.files.get(sp.file as usize).cloned().unwrap_or_default();
+                obj(vec![
+                    ("uri", s(path_to_uri(&path))),
+                    ("range", name_range(*sp, &name)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn renamable(c: &Ctx, files: &Files) -> Result<(String, Vec<Span>), String> {
+    let (name, spans) = occurrences(c, files).ok_or("no symbol to rename here")?;
+    if spans.is_empty() {
+        return Err("no symbol to rename here".into());
+    }
+    if spans.iter().any(|sp| {
+        c.a.files
+            .get(sp.file as usize)
+            .is_none_or(|f| f.starts_with('<'))
+    }) {
+        return Err(format!("`{}` belongs to the standard library", name));
+    }
+    Ok((name, spans))
+}
+
+fn prepare_rename(c: &Ctx, files: &Files, _params: &Json) -> Json {
+    match renamable(c, files) {
+        Ok((name, spans)) => {
+            let here = spans
+                .iter()
+                .find(|sp| sp.file == c.a.fid && sp.line == c.line)
+                .copied()
+                .unwrap_or(spans[0]);
+            obj(vec![
+                ("range", name_range(here, &name)),
+                ("placeholder", s(name)),
+            ])
+        }
+        Err(_) => Json::Null,
+    }
+}
+
+fn rename(c: &Ctx, files: &Files, params: &Json) -> Result<Json, String> {
+    let new = params.get("newName").str().unwrap_or("").to_string();
+    let valid = new.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+        && new.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        && crate::lexer::Lexer::new(&new, 0)
+            .tokenize()
+            .is_ok_and(|t| matches!(t.first().map(|x| &x.tok), Some(Tok::Ident(_))));
+    if !valid {
+        return Err(format!("`{}` is not a valid name", new));
+    }
+    let (name, spans) = renamable(c, files)?;
+    let mut changes: Vec<(String, Json)> = vec![];
+    for sp in spans {
+        let path = c.a.files.get(sp.file as usize).cloned().unwrap_or_default();
+        let uri = path_to_uri(&path);
+        let edit = obj(vec![
+            ("range", name_range(sp, &name)),
+            ("newText", s(new.clone())),
+        ]);
+        match changes.iter_mut().find(|(u, _)| *u == uri) {
+            Some((_, Json::Arr(v))) => v.push(edit),
+            _ => changes.push((uri, Json::Arr(vec![edit]))),
+        }
+    }
+    Ok(obj(vec![(
+        "changes",
+        Json::Obj(changes.into_iter().collect()),
+    )]))
+}
+
+// ------------------------------------------------------------------ inlay hints
+
+/// `: Type` after every `let`/`var` name whose type is inferred.
+fn inlay_hints(c: &Ctx) -> Json {
+    let Some(p) = &c.a.prog else {
+        return Json::Arr(vec![]);
+    };
+    let lines: Vec<&str> = c.text.lines().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for f in p.fns.values() {
+        for l in &f.locals {
+            if l.span.file != c.a.fid
+                || l.is_param
+                || l.is_capture
+                || l.name.starts_with('$')
+                || l.name == "result"
+                || l.span.line == 0
+            {
+                continue;
+            }
+            let Some(line) = lines.get(l.span.line as usize - 1) else {
+                continue;
+            };
+            let chars: Vec<char> = line.chars().collect();
+            let start = (l.span.col as usize).saturating_sub(1);
+            let rest: String = chars.get(start..).unwrap_or(&[]).iter().collect();
+            let Some(after_kw) = rest
+                .strip_prefix("let ")
+                .or_else(|| rest.strip_prefix("var "))
+            else {
+                continue;
+            };
+            let trimmed = after_kw.trim_start();
+            if !trimmed.starts_with(l.name.as_str()) {
+                continue;
+            }
+            let after_name = &trimmed[l.name.len()..];
+            if after_name.trim_start().starts_with(':')
+                || after_name.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+            {
+                continue;
+            }
+            let col = start + 4 + (after_kw.len() - trimmed.len()) + l.name.chars().count();
+            if !seen.insert((l.span.line, col)) {
+                continue;
+            }
+            out.push(obj(vec![
+                (
+                    "position",
+                    obj(vec![
+                        ("line", n(l.span.line - 1)),
+                        ("character", n(col as u32)),
+                    ]),
+                ),
+                ("label", s(format!(": {}", show_ty(&l.ty)))),
+                ("kind", n(1)),
+                ("paddingLeft", Json::Bool(false)),
+            ]));
+        }
+    }
+    Json::Arr(out)
+}
+
+// ------------------------------------------------------------------ code actions
+
+/// Quick fixes for the diagnostics in the requested range.
+fn code_actions(params: &Json, docs: &HashMap<String, Doc>) -> Json {
+    let uri = params
+        .at("textDocument.uri")
+        .str()
+        .unwrap_or("")
+        .to_string();
+    let Some(doc) = docs.get(&uri) else {
+        return Json::Arr(vec![]);
+    };
+    let first = params.at("range.start.line").num().unwrap_or(0.0) as u32 + 1;
+    let last = params.at("range.end.line").num().unwrap_or(0.0) as u32 + 1;
+    let a = analyze(&uri, docs);
+    let mut out = vec![];
+    for d in &a.diags {
+        if d.span.file != a.fid || d.span.line < first || d.span.line > last {
+            continue;
+        }
+        let help = d.help.clone().unwrap_or_default();
+        let line_text = doc.text.lines().nth(d.span.line as usize - 1).unwrap_or("");
+        let at = d.span;
+        let mut fix = |title: String, r: Json, text: String| {
+            out.push(obj(vec![
+                ("title", s(title)),
+                ("kind", s("quickfix")),
+                ("isPreferred", Json::Bool(true)),
+                (
+                    "edit",
+                    obj(vec![(
+                        "changes",
+                        Json::Obj(
+                            vec![(
+                                uri.clone(),
+                                Json::Arr(vec![obj(vec![("range", r), ("newText", s(text))])]),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
+                    )]),
+                ),
+            ]));
+        };
+        // "did you mean `x`?": replace the misspelled name
+        if let Some(sugg) = help
+            .strip_prefix("did you mean `")
+            .and_then(|r| r.split('`').next())
+        {
+            fix(
+                format!("Change to `{}`", sugg),
+                word_range(&doc.text, at),
+                sugg.to_string(),
+            );
+        }
+        // a `var` that must be a `let`
+        if d.code == "E0305" || d.code == "E0363" {
+            if let Some(i) = line_text.find("var ") {
+                let l = d.span.line - 1;
+                let col = line_text[..i].chars().count() as u32;
+                fix(
+                    "Use `let` instead of `var`".into(),
+                    range(l, col, l, col + 3),
+                    "let".into(),
+                );
+            }
         }
     }
     Json::Arr(out)
