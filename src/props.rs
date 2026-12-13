@@ -1,0 +1,219 @@
+//! Property tests derived from contracts.
+//!
+//! For every function of the main module that has a `requires` or `ensures` clause, takes
+//! no type parameters, capabilities or `inout` parameters, and whose parameter types can
+//! be generated (`Int Bool Float Str`, arrays, `Option`, pairs of these), `pg test` adds a
+//! test that calls it with 100 pseudo-random inputs. Inputs that violate the function's own
+//! `requires` are discarded; any other panic (a failed `ensures`, an overflow, an index out
+//! of bounds, a nested contract) is a failure, which is then shrunk to a small
+//! counterexample. Runs are deterministic: the seed comes from the function's name.
+
+use crate::ast::{FnDecl, Item, Module, TypeExpr};
+
+const CASES: u32 = 100;
+
+/// PG source text holding one `test` block per eligible function.
+pub fn property_tests(m: &Module, file: &str) -> String {
+    let mut out = String::new();
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            if let Some(t) = property_test(f, file) {
+                out.push_str(&t);
+            }
+        }
+    }
+    out
+}
+
+fn property_test(f: &FnDecl, file: &str) -> Option<String> {
+    if (f.requires.is_empty() && f.ensures.is_empty())
+        || !f.type_params.is_empty()
+        || f.name == "main"
+        || f.params.is_empty()
+    {
+        return None;
+    }
+    let mut gens = Vec::new();
+    let mut shrinks = Vec::new();
+    let mut tys = Vec::new();
+    for p in &f.params {
+        let t = p.ty.as_ref()?;
+        if p.inout {
+            return None;
+        }
+        gens.push(generator(
+            t,
+            &format!("__prop_mix(seed, {})", gens.len()),
+            "z",
+        )?);
+        shrinks.push(shrink(t)?);
+        tys.push(t);
+    }
+    let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+    let n = names.len();
+    let pre: Vec<String> = f
+        .requires
+        .iter()
+        .map(|r| format!("{}:{}:{}", file, r.span.line, r.span.col))
+        .collect();
+    let pre_lit = format!(
+        "[{}]",
+        pre.iter().map(|p| lit(p)).collect::<Vec<_>>().join(", ")
+    );
+    let call = |args: &[String]| format!("{}({})", f.name, args.join(", "));
+    let seed = f
+        .name
+        .bytes()
+        .fold(7u64, |h, b| (h * 31 + b as u64) % 2_147_483_648);
+    let mut s = String::new();
+    s.push_str(&format!(
+        "test {} {{\n    let pre = {pre_lit}\n    var seed = {seed}\n    var ran = 0\n    var tries = 0\n    while ran < {CASES} && tries < {} {{\n        tries += 1\n        seed = __prop_next(seed)\n        let z = 2 + ran * 3\n",
+        lit(&format!("contract of `{}` ({} generated cases)", f.name, CASES)),
+        CASES * 10
+    ));
+    for (i, g) in gens.iter().enumerate() {
+        s.push_str(&format!("        let a{i} = {g}\n"));
+    }
+    let a_args: Vec<String> = (0..n).map(|i| format!("a{i}")).collect();
+    s.push_str(&format!(
+        "        let r = __catch_panic(fn() {{ let _ = {} }})\n        if __prop_rejected(r, pre) {{\n            continue\n        }}\n        ran += 1\n        if r.is_some() {{\n            var msg = r.unwrap()\n",
+        call(&a_args)
+    ));
+    for i in 0..n {
+        s.push_str(&format!("            var b{i} = a{i}\n"));
+    }
+    s.push_str("            var steps = 0\n            var better = true\n            while better && steps < 500 {\n                better = false\n                steps += 1\n");
+    for i in 0..n {
+        let args: Vec<String> = (0..n)
+            .map(|j| if j == i { "c".into() } else { format!("b{j}") })
+            .collect();
+        let snap: String = (0..n)
+            .filter(|&j| j != i)
+            .map(|j| format!("                    let b{j} = b{j}\n"))
+            .collect();
+        s.push_str(&format!(
+            "                if !better {{\n{snap}                    for c in ({})(b{i}) {{\n                        let rc = __catch_panic(fn() {{ let _ = {} }})\n                        if rc.is_some() && !__prop_rejected(rc, pre) {{\n                            b{i} = c\n                            msg = rc.unwrap()\n                            better = true\n                            break\n                        }}\n                    }}\n                }}\n",
+            shrinks[i],
+            call(&args)
+        ));
+    }
+    s.push_str("            }\n");
+    let shown: Vec<String> = (0..n)
+        .map(|i| {
+            if is_str(tys[i]) {
+                format!("{} = \\\"{{b{i}}}\\\"", names[i])
+            } else {
+                format!("{} = {{b{i}}}", names[i])
+            }
+        })
+        .collect();
+    s.push_str(&format!(
+        "            panic(\"contract of `{}` fails for {}({}) after {{ran}} cases: {{msg}}\")\n        }}\n    }}\n}}\n\n",
+        f.name,
+        f.name,
+        shown.join(", ")
+    ));
+    Some(s)
+}
+
+fn is_str(t: &TypeExpr) -> bool {
+    matches!(t, TypeExpr::Name(n, a, _) if n == "Str" && a.is_empty())
+}
+
+/// A PG string literal.
+fn lit(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            '{' => o.push_str("\\{"),
+            '\n' => o.push_str("\\n"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// PG source for a type.
+fn ty_text(t: &TypeExpr) -> Option<String> {
+    Some(match t {
+        TypeExpr::Name(n, a, _) if a.is_empty() => n.clone(),
+        TypeExpr::Name(n, a, _) => {
+            let args: Option<Vec<String>> = a.iter().map(ty_text).collect();
+            format!("{}[{}]", n, args?.join(", "))
+        }
+        TypeExpr::Array(e, _) => format!("[{}]", ty_text(e)?),
+        TypeExpr::Tuple(es, _) => {
+            let args: Option<Vec<String>> = es.iter().map(ty_text).collect();
+            format!("({})", args?.join(", "))
+        }
+        _ => return None,
+    })
+}
+
+/// An expression generating a value of type `t` from seed `s` and size `z`.
+fn generator(t: &TypeExpr, s: &str, z: &str) -> Option<String> {
+    Some(match t {
+        TypeExpr::Name(n, a, _) if a.is_empty() => match n.as_str() {
+            "Int" => format!("__prop_int({s}, {z})"),
+            "Bool" => format!("__prop_bool({s})"),
+            "Float" => format!("__prop_float({s}, {z})"),
+            "Str" => format!("__prop_str({s}, {z})"),
+            _ => return None,
+        },
+        TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 => format!(
+            "__prop_option({s}, {z}, fn(s: Int, z: Int) -> {} {{ {} }})",
+            ty_text(&a[0])?,
+            generator(&a[0], "s", "z")?
+        ),
+        TypeExpr::Array(e, _) => format!(
+            "__prop_array({s}, {z}, fn(s: Int, z: Int) -> {} {{ {} }})",
+            ty_text(e)?,
+            generator(e, "s", "z")?
+        ),
+        TypeExpr::Tuple(es, _) if es.len() == 2 => format!(
+            "({}, {})",
+            generator(&es[0], &format!("__prop_mix({s}, 1)"), z)?,
+            generator(&es[1], &format!("__prop_mix({s}, 2)"), z)?
+        ),
+        _ => return None,
+    })
+}
+
+/// A function value that lists simpler candidates for a value of type `t`.
+fn shrink(t: &TypeExpr) -> Option<String> {
+    Some(match t {
+        TypeExpr::Name(n, a, _) if a.is_empty() => match n.as_str() {
+            "Int" => "__prop_shrink_int".into(),
+            "Bool" => "__prop_shrink_bool".into(),
+            "Float" => "__prop_shrink_float".into(),
+            "Str" => "__prop_shrink_str".into(),
+            _ => return None,
+        },
+        TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 => {
+            let tt = ty_text(t)?;
+            format!(
+                "fn(o: {tt}) -> [{tt}] {{ __prop_shrink_option(o, {}) }}",
+                shrink(&a[0])?
+            )
+        }
+        TypeExpr::Array(e, _) => {
+            let tt = ty_text(t)?;
+            format!(
+                "fn(xs: {tt}) -> [{tt}] {{ __prop_shrink_array(xs, {}) }}",
+                shrink(e)?
+            )
+        }
+        TypeExpr::Tuple(es, _) if es.len() == 2 => {
+            let tt = ty_text(t)?;
+            format!(
+                "fn(p: {tt}) -> [{tt}] {{ __prop_shrink_pair(p, {}, {}) }}",
+                shrink(&es[0])?,
+                shrink(&es[1])?
+            )
+        }
+        _ => return None,
+    })
+}

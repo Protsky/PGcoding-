@@ -151,7 +151,7 @@ fn test_blocks() {
 fn sources_are_formatted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut all = Vec::new();
-    for d in ["tests/run", "tests/test", "examples", "std"] {
+    for d in ["tests/run", "tests/test", "tests/props", "examples", "std"] {
         all.extend(files(d));
     }
     all.push(root.join("tests/run/lib/geom.pg"));
@@ -546,7 +546,13 @@ fn wasm_suite(target: &str, required_env: &str) {
     }
     // test blocks: one process per test, same report as natively
     for f in files("tests/test") {
-        let native = pg().arg("test").arg(&f).output().unwrap();
+        // property tests derived from contracts run natively only
+        let native = pg()
+            .arg("test")
+            .arg(&f)
+            .env("PG_NO_PROPERTIES", "1")
+            .output()
+            .unwrap();
         let out = pg()
             .args(["test", "--target", target])
             .arg(&f)
@@ -865,4 +871,34 @@ fn stack_trace() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("stack trace"));
+}
+
+#[test]
+fn property_tests() {
+    let out = pg()
+        .args(["test", "tests/props/buggy.pg"])
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", all);
+    let want = [
+        "contract of `abs_val` fails for abs_val(x = -1)",
+        "postcondition violated: ensures result >= 0 (at tests/props/buggy.pg:5:20)",
+        "test contract of `half` (100 generated cases) ... ok",
+        "contract of `third` fails for third(xs = [0, 0, 0])",
+        "1 passed, 2 failed",
+    ];
+    for w in want {
+        assert!(all.contains(w), "missing `{}` in:\n{}", w, all);
+    }
+    let off = pg()
+        .args(["test", "tests/props/buggy.pg"])
+        .env("PG_NO_PROPERTIES", "1")
+        .output()
+        .unwrap();
+    assert!(off.status.success());
 }

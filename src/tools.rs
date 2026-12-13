@@ -129,7 +129,7 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 }
                 out.push_str("}\n```\n\n");
             }
-            Item::Fn(f) if f.public => {
+            Item::Fn(f) if f.public && !f.name.starts_with("__") => {
                 out.push_str(&format!("## fn `{}`\n\n", f.name));
                 doc_block(&mut out, &f.doc);
                 out.push_str(&format!("```pg\n{}\n```\n\n", sig_text(f)));

@@ -123,6 +123,18 @@ impl Checker {
                     span,
                 ));
             }
+            "__catch_panic" => {
+                let f = Ty::Fn(vec![], Box::new(Ty::Unit));
+                let a = self.plain_args(args, &[f], span, name)?;
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::CatchPanic,
+                        args: a,
+                    },
+                    opt_ty(Ty::Str),
+                    span,
+                ));
+            }
             "chr" => {
                 let a = self.plain_args(args, &[Ty::Int], span, "chr")?;
                 return Ok(self.mk(
@@ -824,6 +836,11 @@ impl Checker {
             CapEnv => s(false, vec![], std_ty("Env")),
             CapConsole => s(false, vec![], std_ty("Console")),
             CapProc => s(false, vec![], std_ty("Proc")),
+            CatchPanic => s(
+                false,
+                vec![Ty::Fn(vec![], Box::new(Ty::Unit))],
+                opt_ty(Ty::Str),
+            ),
             ProcRun => s(
                 false,
                 vec![Ty::Str, Ty::Array(Box::new(Ty::Str))],

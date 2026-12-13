@@ -224,8 +224,13 @@ test "isqrt" {
 ```
 $ pg test isqrt.pg
 test isqrt ... ok
-1 passed, 0 failed
+test contract of `isqrt` (100 generated cases) ... ok
+2 passed, 0 failed
 ```
+
+Every function with a contract also gets a *property test* for free: `pg test` calls it
+with generated inputs that satisfy its `requires`, checks its `ensures`, and shrinks any
+failure to a minimal counterexample (`abs_val(x = -1)`).
 
 `pg verify` shows what the compiler proved: proved checks are removed from the
 executable, refuted ones are compile errors, and the rest stay as run-time checks. Loops

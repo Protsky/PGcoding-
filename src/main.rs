@@ -13,6 +13,7 @@ mod lexer;
 mod lsp;
 mod parser;
 mod pkg;
+mod props;
 mod registry;
 mod tir;
 mod tools;
@@ -296,6 +297,10 @@ fn main() -> ExitCode {
             eprintln!("unknown command `{}`\n\n{}", cmd, USAGE);
             return ExitCode::from(2);
         }
+    }
+    // WASI has no unwinding, so derived tests could not discard inputs there
+    if cmd == "test" && opts.target.is_none() && std::env::var("PG_NO_PROPERTIES").is_err() {
+        PROPERTY_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let mut sm = diag::SourceMap::default();
     let prog = match load_and_check(&file, &mut sm, project) {
@@ -777,6 +782,9 @@ fn load_and_check(
     check::check_program(mods, names)
 }
 
+/// Set by `pg test`: derive property tests from the main module's contracts.
+static PROPERTY_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load_modules(
     file: &str,
     sm: &mut diag::SourceMap,
@@ -792,7 +800,15 @@ fn load_modules(
         )]
     })?;
     let mid = sm.add(file, src.clone());
-    let main_ast = parser::parse_module(&src, mid).map_err(|d| vec![d])?;
+    let mut main_ast = parser::parse_module(&src, mid).map_err(|d| vec![d])?;
+    if PROPERTY_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let text = props::property_tests(&main_ast, file);
+        if !text.is_empty() {
+            let pid = sm.add("<property tests>", text.clone());
+            let extra = parser::parse_module(&text, pid).map_err(|d| vec![d])?;
+            main_ast.items.extend(extra.items);
+        }
+    }
     // outside a project: one implicit package rooted at the main file's directory
     let mut packages: Vec<pkg::Package> = match project {
         Some(p) => p.packages.clone(),

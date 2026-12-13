@@ -1209,3 +1209,173 @@ pub fn with_timeout[T](io: Io, ms: Int, task: fn(Io) -> T) -> Option[T] {
 pub fn par_all[T](tasks: [fn() -> T]) -> [T] {
     __par_map(tasks, fn(t) { t() })
 }
+
+// ------------------------------------------------------------------ property tests
+// Generators and shrinkers for the tests `pg test` derives from contracts (see src/props.rs).
+
+pub fn __prop_next(s: Int) -> Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+pub fn __prop_mix(s: Int, k: Int) -> Int {
+    __prop_next((s + k * 7919 + 1) % 2147483648)
+}
+
+pub fn __prop_int(s: Int, z: Int) -> Int {
+    let r = __prop_next(s)
+    if r % 8 == 0 {
+        [0, 1, -1, z, -z, 2, -2][__prop_next(r) % 7]
+    } else {
+        __prop_next(r) % (2 * z + 1) - z
+    }
+}
+
+pub fn __prop_bool(s: Int) -> Bool {
+    __prop_next(s) / 7 % 2 == 0
+}
+
+pub fn __prop_float(s: Int, z: Int) -> Float {
+    __prop_int(s, z * 100).to_float() / 100.0
+}
+
+pub fn __prop_str(s: Int, z: Int) -> Str {
+    let alphabet = ["a", "b", "c", "x", " ", "0", "9", "Z", "-", "_", ".", "é", "\n"]
+    let n = __prop_next(s) % (min(z, 24) + 1)
+    var out = ""
+    for i in 0..n {
+        out = out + alphabet[__prop_mix(s, i + 1) % alphabet.len()]
+    }
+    out
+}
+
+pub fn __prop_array[T](s: Int, z: Int, g: fn(Int, Int) -> T) -> [T] {
+    let n = __prop_next(s) % (min(z, 24) + 1)
+    var out: [T] = []
+    for i in 0..n {
+        out.push(g(__prop_mix(s, i + 1), z))
+    }
+    out
+}
+
+pub fn __prop_option[T](s: Int, z: Int, g: fn(Int, Int) -> T) -> Option[T] {
+    if __prop_next(s) % 4 == 0 { None } else { Some(g(__prop_mix(s, 1), z)) }
+}
+
+pub fn __prop_rejected(r: Option[Str], pre: [Str]) -> Bool {
+    match r {
+        Some(msg) => {
+            if !msg.starts_with("precondition violated: ") {
+                return false
+            }
+            for p in pre {
+                if msg.ends_with("(at {p})") {
+                    return true
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+pub fn __prop_shrink_int(x: Int) -> [Int] {
+    if x == 0 {
+        return []
+    }
+    var out = [0]
+    if x < 0 && x > -4611686018427387903 {
+        out.push(-x)
+    }
+    if x / 2 != 0 {
+        out.push(x / 2)
+    }
+    let step = if x > 0 { x - 1 } else { x + 1 }
+    if step != 0 && step != x / 2 {
+        out.push(step)
+    }
+    out
+}
+
+pub fn __prop_shrink_bool(b: Bool) -> [Bool] {
+    if b { [false] } else { [] }
+}
+
+pub fn __prop_shrink_float(x: Float) -> [Float] {
+    if x == 0.0 {
+        return []
+    }
+    var out = [0.0]
+    let t = x.round()
+    if t != x {
+        out.push(t)
+    }
+    out
+}
+
+pub fn __prop_shrink_str(s: Str) -> [Str] {
+    let cs = s.chars()
+    if cs.len() == 0 {
+        return []
+    }
+    var out = [""]
+    if cs.len() > 1 {
+        out.push(cs.slice(0, cs.len() / 2).join(""))
+        out.push(cs.slice(cs.len() / 2, cs.len()).join(""))
+    }
+    for i in 0..min(cs.len(), 16) {
+        out.push(cs.slice(0, i).join("") + cs.slice(i + 1, cs.len()).join(""))
+    }
+    for i in 0..min(cs.len(), 16) {
+        if cs[i] != "a" {
+            out.push(cs.slice(0, i).join("") + "a" + cs.slice(i + 1, cs.len()).join(""))
+        }
+    }
+    out
+}
+
+pub fn __prop_shrink_array[T](xs: [T], elem: fn(T) -> [T]) -> [[T]] {
+    if xs.len() == 0 {
+        return []
+    }
+    var out: [[T]] = [[]]
+    if xs.len() > 1 {
+        out.push(xs.slice(0, xs.len() / 2))
+        out.push(xs.slice(xs.len() / 2, xs.len()))
+    }
+    for i in 0..min(xs.len(), 16) {
+        out.push(xs.slice(0, i).concat(xs.slice(i + 1, xs.len())))
+    }
+    for i in 0..min(xs.len(), 16) {
+        for c in elem(xs[i]) {
+            var ys = xs
+            ys[i] = c
+            out.push(ys)
+        }
+    }
+    out
+}
+
+pub fn __prop_shrink_option[T](o: Option[T], elem: fn(T) -> [T]) -> [Option[T]] {
+    match o {
+        Some(x) => {
+            var out: [Option[T]] = [None]
+            for c in elem(x) {
+                out.push(Some(c))
+            }
+            out
+        }
+        None => [],
+    }
+}
+
+pub fn __prop_shrink_pair[A, B](p: (A, B), fa: fn(A) -> [A], fb: fn(B) -> [B]) -> [(A, B)] {
+    let (a, b) = p
+    var out: [(A, B)] = []
+    for c in fa(a) {
+        out.push((c, b))
+    }
+    for c in fb(b) {
+        out.push((a, c))
+    }
+    out
+}

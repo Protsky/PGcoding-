@@ -3474,6 +3474,13 @@ impl<'a> Gen<'a> {
                 code: self.materialize("pg_rand_float()".into(), &Ty::Float),
                 owned: false,
             },
+            CatchPanic => {
+                let sv = self.fresh();
+                self.emit(format!("PgStr *{} = pg_catch({});", sv, v(0)));
+                let some = self.mk_option(ty, Some(sv.clone()));
+                let none = self.mk_option(ty, None);
+                owned_result(self, format!("{} ? {} : {}", sv, some, none))
+            }
             EnvVar => {
                 let sv = self.fresh();
                 self.emit(format!("PgStr *{} = pg_env_var({});", sv, v(1)));

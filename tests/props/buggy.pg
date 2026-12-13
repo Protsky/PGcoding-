@@ -1,0 +1,23 @@
+// `pg test` derives a property test from each contract; these two are wrong.
+
+/// Forgets small negative numbers.
+fn abs_val(x: Int) -> Int
+    ensures result >= 0
+{
+    if x > 5 { x } else if x < -3 { 0 - x } else { x }
+}
+
+/// Wrong for inputs that do not meet the precondition only, so it passes.
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+    ensures result * 2 == n
+{
+    n / 2
+}
+
+/// Overflows the index for arrays of three or more elements.
+fn third(xs: [Int]) -> Int
+    ensures result >= 0 || result < 0
+{
+    if xs.len() >= 3 { xs[xs.len()] } else { 0 }
+}

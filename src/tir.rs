@@ -343,6 +343,7 @@ pub enum Builtin {
     CapEnv,
     CapConsole,
     CapProc,
+    CatchPanic,
     ProcRun,
     ProcRunInput,
     FsAppend,

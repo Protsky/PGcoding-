@@ -1,0 +1,40 @@
+// Functions with contracts get property tests from `pg test` automatically.
+
+fn clamp_to(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn longest(words: [Str]) -> Int
+    ensures result >= 0
+    ensures forall i in 0..words.len(): words[i].len() <= result
+{
+    var best = 0
+    for w in words {
+        best = max(best, w.len())
+    }
+    best
+}
+
+fn first_or(xs: Option[[Int]], d: Int) -> Int
+    ensures xs.is_some() || result == d
+{
+    match xs {
+        Some(v) => if v.len() > 0 { v[0] } else { d },
+        None => d,
+    }
+}
+
+fn swap_pair(p: (Int, Bool)) -> (Bool, Int)
+    ensures result.1 == p.0
+{
+    let (a, b) = p
+    (b, a)
+}
+
+test "examples" {
+    assert(clamp_to(5, 0, 3) == 3)
+    assert(longest(["ab", "abc"]) == 3)
+}

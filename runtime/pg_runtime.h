@@ -162,6 +162,9 @@ static void pg_print_trace(void) {
 
 PG_STATE(int pg_test_mode, = 0);
 PG_STATE(jmp_buf pg_test_jmp, );
+/* inside __catch_panic: panics unwind to it silently, leaving their text here */
+PG_STATE(int pg_quiet, = 0);
+PG_STATE(char pg_caught[1024], );
 PG_STATE(int pg_argc, );
 PG_STATE(char **pg_argv, );
 
@@ -186,6 +189,10 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
             snprintf(pg_cur_job->loc, sizeof pg_cur_job->loc, "%s", loc);
         }
         longjmp(*pg_cur_jmp, 1);
+    }
+    if (pg_quiet) {
+        snprintf(pg_caught, sizeof pg_caught, "%s (at %s)", msg, loc);
+        longjmp(pg_test_jmp, 1);
     }
     pg_panic_flush();
     fprintf(stderr, "panic at %s: %s\n", loc, msg);
@@ -954,6 +961,30 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     }
     free(names);
     return a;
+}
+/* Calls a `fn()` closure; returns the panic message if it panicked, else NULL. Used by the
+ * property tests that `pg test` derives from contracts. On WASI there is no unwinding,
+ * so a panic there ends the test. */
+static PgStr *pg_catch(PgFn f) {
+#ifdef PG_WASI
+    ((pg_unit (*)(PgEnv *))f.fn)(f.env);
+    return NULL;
+#else
+    jmp_buf saved;
+    memcpy(&saved, &pg_test_jmp, sizeof saved);
+    int mode = pg_test_mode;
+    PgFrame *top = pg_top;
+    pg_test_mode = 1;
+    pg_quiet++;
+    PgStr *volatile msg = NULL;
+    if (setjmp(pg_test_jmp) == 0) ((pg_unit (*)(PgEnv *))f.fn)(f.env);
+    else msg = pg_str_new(pg_caught, (int64_t)strlen(pg_caught));
+    pg_quiet--;
+    pg_test_mode = mode;
+    pg_top = top;
+    memcpy(&pg_test_jmp, &saved, sizeof saved);
+    return msg;
+#endif
 }
 /* ------------------------------------------------------------------ coroutines and the event loop
  * Tasks (`concurrently`, `race`, `with_timeout`) run as coroutines on the thread that

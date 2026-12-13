@@ -674,6 +674,25 @@ test "parsing" {
 `pg test FILE.pg` runs each test in isolation; a panic fails that test only. For
 `assert(a == b)` the failure message shows both sides.
 
+### Property tests from contracts
+
+`pg test` also derives a test from every function of the main file that has a
+`requires` or `ensures` clause, no type parameters, no `inout` or capability parameters,
+and parameters of generatable types (`Int`, `Bool`, `Float`, `Str`, arrays and `Option`s
+of these, and pairs). The test calls the function with 100 pseudo-random inputs that grow
+in size; inputs rejected by the function's own `requires` are discarded. Any other panic
+(a violated `ensures`, an overflow, an index out of bounds, a contract of a function it
+calls) fails the test, and the failing input is shrunk to a minimal counterexample:
+
+```
+test contract of `abs_val` (100 generated cases) ... panic at <property tests>:36:13:
+  contract of `abs_val` fails for abs_val(x = -1) after 27 cases:
+  postcondition violated: ensures result >= 0 (at buggy.pg:5:20)
+```
+
+Runs are deterministic (the seed derives from the function name). `PG_NO_PROPERTIES=1`
+turns the derived tests off; WebAssembly targets do not run them.
+
 ## 11. Foreign functions
 
 ```pg
