@@ -834,6 +834,24 @@ fn facts_compare() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The compiler does not depend on the main thread's stack size (1 MiB on Windows): a
+/// debug build used to overflow it while checking derive-heavy code.
+#[cfg(unix)]
+#[test]
+fn small_main_stack() {
+    let exe = env!("CARGO_BIN_EXE_pg");
+    let o = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -s 1024 && '{}' check tests/run/derive.pg && '{}' check std/json.pg",
+            exe, exe
+        ))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]

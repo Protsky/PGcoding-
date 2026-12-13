@@ -154,7 +154,23 @@ struct Opts {
     compare: Option<String>,
 }
 
+/// The checker, verifier and code generator recurse over the program; deeply nested code
+/// needs more than the main thread's stack (1 MiB on Windows), so the compiler runs on a
+/// thread with a large one.
+const COMPILER_STACK: usize = 256 << 20;
+
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("pg".into())
+        .stack_size(COMPILER_STACK)
+        .spawn(real_main)
+    {
+        Ok(h) => h.join().unwrap_or(ExitCode::from(101)),
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprint!("{}", USAGE);

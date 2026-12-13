@@ -9,7 +9,7 @@ pub struct Diag {
     pub msg: String,
     pub help: Option<String>,
     /// a mechanical fix, resolved against the source text by `SourceMap::fixes`
-    pub fix: Option<Fix>,
+    pub fix: Option<Box<Fix>>,
 }
 
 /// What would fix a diagnostic. `SourceMap::fixes` turns it into exact text edits after
@@ -63,7 +63,7 @@ impl Diag {
         self
     }
     pub fn fix(mut self, f: Fix) -> Diag {
-        self.fix = Some(f);
+        self.fix = Some(Box::new(f));
         self
     }
 }
@@ -109,7 +109,7 @@ pub fn fixes(d: &Diag, src: &str) -> Vec<FixEdits> {
             });
         }
     }
-    match &d.fix {
+    match d.fix.as_deref() {
         Some(Fix::Keyword { at, from, to, name }) => {
             // exactly one `from name` (whole words) on the line
             let line = line_of(at.line);
