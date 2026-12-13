@@ -288,6 +288,10 @@ pub enum Builtin {
     Show,
     Panic,
     Todo,
+    // structured parallelism
+    ParMap,
+    ParMapIo,
+    Par2,
 }
 
 #[derive(Clone, Debug)]

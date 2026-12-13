@@ -1,0 +1,12 @@
+fn check(x: Int) -> Int {
+    if x == 7 {
+        panic("bad input {x}")
+    }
+    x * 2
+}
+
+fn main(io: Io) {
+    io.println("start")
+    let r = par_map(range(0, 100), check)
+    io.println("unreachable {r.len()}")
+}

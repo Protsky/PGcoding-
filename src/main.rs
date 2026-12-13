@@ -202,6 +202,7 @@ fn main() -> ExitCode {
         cc.arg("-O0").arg("-g");
     }
     cc.arg("-lm");
+    cc.arg("-pthread");
     let status = match cc.status() {
         Ok(s) => s,
         Err(e) => {

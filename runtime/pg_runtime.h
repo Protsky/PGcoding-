@@ -10,8 +10,38 @@
 #include <setjmp.h>
 #include <time.h>
 #include <errno.h>
+#include <pthread.h>
+#include <unistd.h>
 
 typedef uint8_t pg_unit;
+
+/* Reference counts are atomic only in programs that use parallelism. */
+#ifdef PG_ATOMIC_RC
+#define PG_INC(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
+#define PG_DEC(x) __atomic_sub_fetch(&(x), 1, __ATOMIC_ACQ_REL)
+#define PG_GET(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#else
+#define PG_INC(x) ((x)++)
+#define PG_DEC(x) (--(x))
+#define PG_GET(x) (x)
+#endif
+
+/* A parallel job: `n` iterations of `body`, shared by the participating threads. */
+typedef struct PgParJob {
+    void (*body)(void *ctx, int64_t i);
+    void *ctx;
+    int64_t n;
+    int64_t next;
+    int stop;
+    int panicked;
+    char msg[512];
+    char loc[256];
+} PgParJob;
+
+static int pg_ncpu = 1;
+static int pg_active = 1; /* threads currently running PG code */
+static __thread PgParJob *pg_cur_job;
+static __thread jmp_buf *pg_cur_jmp;
 
 /* ------------------------------------------------------------------ panics */
 
@@ -23,6 +53,15 @@ static char **pg_argv;
 static void pg_panic_flush(void) { fflush(stdout); }
 
 __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc) {
+    if (pg_cur_job) {
+        /* inside a parallel task: record the first panic and unwind to the job */
+        int z = 0;
+        if (__atomic_compare_exchange_n(&pg_cur_job->panicked, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            snprintf(pg_cur_job->msg, sizeof pg_cur_job->msg, "%s", msg);
+            snprintf(pg_cur_job->loc, sizeof pg_cur_job->loc, "%s", loc);
+        }
+        longjmp(*pg_cur_jmp, 1);
+    }
     pg_panic_flush();
     fprintf(stderr, "panic at %s: %s\n", loc, msg);
     if (pg_test_mode) longjmp(pg_test_jmp, 1);
@@ -76,10 +115,10 @@ typedef struct {
 } PgStr;
 
 static inline void pg_str_retain(PgStr *s) {
-    if (s->rc >= 0) s->rc++;
+    if (s->rc >= 0) PG_INC(s->rc);
 }
 static inline void pg_str_release(PgStr *s) {
-    if (s->rc > 0 && --s->rc == 0) free(s);
+    if (s->rc > 0 && PG_DEC(s->rc) == 0) free(s);
 }
 
 static PgStr *pg_str_new(const char *data, int64_t len) {
@@ -309,9 +348,9 @@ static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
     a->data = pg_alloc(d->size * (size_t)a->cap);
     return a;
 }
-static inline void pg_arr_retain(PgArr *a) { a->rc++; }
+static inline void pg_arr_retain(PgArr *a) { PG_INC(a->rc); }
 static void pg_arr_release(PgArr *a) {
-    if (--a->rc == 0) {
+    if (PG_DEC(a->rc) == 0) {
         if (a->desc->release)
             for (int64_t i = 0; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
         free(a->data);
@@ -328,7 +367,7 @@ static PgArr *pg_arr_clone(PgArr *a) {
 }
 /* copy-on-write: make *slot uniquely owned before mutation */
 static inline void pg_arr_unique(PgArr **slot) {
-    if ((*slot)->rc != 1) {
+    if (PG_GET((*slot)->rc) != 1) {
         PgArr *c = pg_arr_clone(*slot);
         pg_arr_release(*slot);
         *slot = c;
@@ -391,7 +430,7 @@ static void pg_arr_remove(PgArr **slot, int64_t i, void *out, const char *loc) {
     a->len--;
 }
 static void pg_arr_clear(PgArr **slot) {
-    if ((*slot)->rc != 1) {
+    if (PG_GET((*slot)->rc) != 1) {
         const PgTypeDesc *d = (*slot)->desc;
         pg_arr_release(*slot);
         *slot = pg_arr_new(d, 4);
@@ -569,10 +608,10 @@ typedef struct {
 } PgFn;
 
 static inline void pg_fn_retain(PgFn f) {
-    if (f.env) f.env->rc++;
+    if (f.env) PG_INC(f.env->rc);
 }
 static inline void pg_fn_release(PgFn f) {
-    if (f.env && --f.env->rc == 0) f.env->drop(f.env);
+    if (f.env && PG_DEC(f.env->rc) == 0) f.env->drop(f.env);
 }
 
 /* ------------------------------------------------------------------ Io capability */
@@ -636,7 +675,7 @@ static int64_t pg_io_clock_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-static uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
+static __thread uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
 static int64_t pg_io_random_int(int64_t lo, int64_t hi, const char *loc) {
     if (lo > hi) pg_panic("random_int: empty range", loc);
     pg_rng_state ^= pg_rng_state << 13;
@@ -649,6 +688,9 @@ static void pg_init(int argc, char **argv) {
     pg_argc = argc;
     pg_argv = argv;
     pg_rng_state ^= (uint64_t)time(NULL) * 0x2545F4914F6CDD1Dull;
+    const char *t = getenv("PG_THREADS");
+    long n = t ? atol(t) : sysconf(_SC_NPROCESSORS_ONLN);
+    pg_ncpu = n < 1 ? 1 : n > 256 ? 256 : (int)n;
 }
 
 static inline int64_t pg_f2i(double x, const char *loc) {
@@ -659,4 +701,61 @@ static inline int64_t pg_f2i(double x, const char *loc) {
 static inline int64_t pg_abs_i(int64_t x, const char *loc) {
     if (x == INT64_MIN) pg_panic("integer overflow in abs", loc);
     return x < 0 ? -x : x;
+}
+
+/* ------------------------------------------------------------------ structured parallelism */
+
+
+static void pg_par_run(PgParJob *j) {
+    PgParJob *outer_job = pg_cur_job;
+    jmp_buf *outer_jmp = pg_cur_jmp;
+    jmp_buf jb;
+    pg_cur_job = j;
+    pg_cur_jmp = &jb;
+    if (setjmp(jb) == 0) {
+        for (;;) {
+            if (__atomic_load_n(&j->stop, __ATOMIC_RELAXED)) break;
+            int64_t i = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+            if (i >= j->n) break;
+            j->body(j->ctx, i);
+        }
+    } else {
+        __atomic_store_n(&j->stop, 1, __ATOMIC_RELAXED);
+    }
+    pg_cur_job = outer_job;
+    pg_cur_jmp = outer_jmp;
+}
+
+static void *pg_par_thread(void *arg) {
+    pg_rng_state ^= (uint64_t)(uintptr_t)&arg * 0x2545F4914F6CDD1Dull + (uint64_t)time(NULL);
+    pg_par_run((PgParJob *)arg);
+    __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
+    return NULL;
+}
+
+/* Run body(ctx, 0..n) on up to pg_ncpu threads and wait for all of them:
+ * no task outlives the call. A panic in any task is re-raised here. */
+static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
+    if (n <= 0) return;
+    PgParJob j;
+    memset(&j, 0, sizeof j);
+    j.body = body;
+    j.ctx = ctx;
+    j.n = n;
+    enum { MAXT = 256 };
+    pthread_t th[MAXT];
+    int want = (int)(n - 1 < pg_ncpu - 1 ? n - 1 : pg_ncpu - 1), got = 0;
+    while (got < want && got < MAXT) {
+        int a = __atomic_load_n(&pg_active, __ATOMIC_RELAXED);
+        if (a >= pg_ncpu) break;
+        if (!__atomic_compare_exchange_n(&pg_active, &a, a + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (pthread_create(&th[got], NULL, pg_par_thread, &j) != 0) {
+            __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
+            break;
+        }
+        got++;
+    }
+    pg_par_run(&j);
+    for (int k = 0; k < got; k++) pthread_join(th[k], NULL);
+    if (j.panicked) pg_panic(j.msg, j.loc);
 }

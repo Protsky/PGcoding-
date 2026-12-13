@@ -525,3 +525,38 @@ fn entries(self) -> [(K, V)]
 
 ## impl `Show` for `HashMap[K: Show, V: Show]`
 
+## fn `par_map`
+
+Apply `f` to every element in parallel and collect the results in order.
+Tasks run on up to one thread per core and all finish before `par_map`
+returns (structured concurrency). Closures capture values, not variables,
+so tasks cannot race; a panic in any task is re-raised here.
+
+```pg
+fn par_map[T, U](xs: [T], f: fn(T) -> U) -> [U]
+```
+
+## fn `par_map_io`
+
+Like `par_map`, for tasks that need the `Io` capability.
+
+```pg
+fn par_map_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U]
+```
+
+## fn `par`
+
+Run two computations in parallel and return both results.
+
+```pg
+fn par[A, B](f: fn() -> A, g: fn() -> B) -> (A, B)
+```
+
+## fn `par_all`
+
+Run every task in parallel and return their results in order.
+
+```pg
+fn par_all[T](tasks: [fn() -> T]) -> [T]
+```
+

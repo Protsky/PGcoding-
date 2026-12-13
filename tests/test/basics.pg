@@ -39,3 +39,10 @@ test "swap" {
     swap(&xs, 0, 1)
     assert(xs == ["b", "c", "a"])
 }
+
+test "parallel map and par" {
+    assert(par_map([1, 2, 3], fn(x) { x * x }) == [1, 4, 9])
+    let (a, b) = par(fn() { "left" }, fn() { 40 + 2 })
+    assert(a == "left" && b == 42)
+    assert(par_all([fn() { 1 }, fn() { 2 }]) == [1, 2])
+}

@@ -44,11 +44,14 @@ fn run_programs() {
                 .arg("-o")
                 .arg(&exe)
                 .arg("-lm")
+                .arg("-pthread")
                 .status()
                 .unwrap();
             assert!(st.success());
             let mut cmd = Command::new(&exe);
-            cmd.env("ASAN_OPTIONS", "detect_leaks=1");
+            // a panic stops the program on purpose; what it leaves allocated is not a leak
+            let leaks = if expected.contains("#panic") { "0" } else { "1" };
+            cmd.env("ASAN_OPTIONS", format!("detect_leaks={}", leaks));
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
@@ -126,5 +129,33 @@ fn sources_are_formatted() {
     for f in all {
         let out = pg().arg("fmt").arg("--check").arg(&f).output().unwrap();
         assert!(out.status.success(), "{} is not formatted (run `pg fmt`)", f.display());
+    }
+}
+
+/// With `PG_ASAN=1`, also run the parallel programs under ThreadSanitizer.
+#[test]
+fn parallel_programs_are_race_free() {
+    if std::env::var("PG_ASAN").is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pg-tsan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in files("tests/run").into_iter().filter(|f| f.to_string_lossy().contains("parallel")) {
+        let c = dir.join("prog.c");
+        let exe = dir.join("prog");
+        let generated = pg().arg("emit-c").arg(&f).output().unwrap();
+        std::fs::write(&c, generated.stdout).unwrap();
+        let st = Command::new("cc")
+            .args(["-std=gnu11", "-w", "-g", "-O1", "-fsanitize=thread"])
+            .arg(&c)
+            .arg("-o")
+            .arg(&exe)
+            .args(["-lm", "-pthread"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let out = Command::new(&exe).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && !stderr.contains("ThreadSanitizer"), "{}:\n{}", f.display(), stderr);
     }
 }

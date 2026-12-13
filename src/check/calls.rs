@@ -95,6 +95,29 @@ impl Checker {
                 let a = self.plain_args(args, &[Ty::Int], span, "chr")?;
                 return Ok(self.mk(TExprKind::Builtin { op: Builtin::StrFromByte, args: a }, Ty::Str, span));
             }
+            "__par_map" | "__par_map_io" => {
+                let io = name == "__par_map_io";
+                let t = self.fresh();
+                let u = self.fresh();
+                let mut ps = vec![t.clone()];
+                if io {
+                    ps.insert(0, Ty::Io);
+                }
+                let mut tys = vec![Ty::Array(Box::new(t)), Ty::Fn(ps, Box::new(u.clone()))];
+                if io {
+                    tys.insert(0, Ty::Io);
+                }
+                let a = self.plain_args(args, &tys, span, "par_map")?;
+                let op = if io { Builtin::ParMapIo } else { Builtin::ParMap };
+                return Ok(self.mk(TExprKind::Builtin { op, args: a }, Ty::Array(Box::new(u)), span));
+            }
+            "__par2" => {
+                let a1 = self.fresh();
+                let b1 = self.fresh();
+                let tys = [Ty::Fn(vec![], Box::new(a1.clone())), Ty::Fn(vec![], Box::new(b1.clone()))];
+                let a = self.plain_args(args, &tys, span, "par")?;
+                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Par2, args: a }, Ty::Tuple(vec![a1, b1]), span));
+            }
             "assert" => {
                 if args.len() != 1 || args[0].inout {
                     return Err(err(span, "E0331", "`assert` takes one Bool argument"));
@@ -603,7 +626,7 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo => unreachable!(),
+            Panic | Todo | ParMap | ParMapIo | Par2 => unreachable!(),
         }
     }
 }

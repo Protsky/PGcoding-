@@ -634,3 +634,26 @@ impl Show for HashMap[K: Show, V: Show] {
         "\{" + parts.join(", ") + "\}"
     }
 }
+
+/// Apply `f` to every element in parallel and collect the results in order.
+/// Tasks run on up to one thread per core and all finish before `par_map`
+/// returns (structured concurrency). Closures capture values, not variables,
+/// so tasks cannot race; a panic in any task is re-raised here.
+pub fn par_map[T, U](xs: [T], f: fn(T) -> U) -> [U] {
+    __par_map(xs, f)
+}
+
+/// Like `par_map`, for tasks that need the `Io` capability.
+pub fn par_map_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U] {
+    __par_map_io(io, xs, f)
+}
+
+/// Run two computations in parallel and return both results.
+pub fn par[A, B](f: fn() -> A, g: fn() -> B) -> (A, B) {
+    __par2(f, g)
+}
+
+/// Run every task in parallel and return their results in order.
+pub fn par_all[T](tasks: [fn() -> T]) -> [T] {
+    __par_map(tasks, fn(t) { t() })
+}

@@ -1,0 +1,56 @@
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn count_primes(lo: Int, hi: Int) -> Int {
+    var c = 0
+    for n in lo..hi {
+        var p = n >= 2
+        var d = 2
+        while d * d <= n {
+            if n % d == 0 {
+                p = false
+                break
+            }
+            d += 1
+        }
+        if p { c += 1 }
+    }
+    c
+}
+
+fn psort(xs: [Int]) -> [Int] {
+    if xs.len() < 1000 {
+        return xs.sorted()
+    }
+    let pivot = xs[xs.len() / 2]
+    let lo = xs.filter(fn(x) { x < pivot })
+    let mid = xs.filter(fn(x) { x == pivot })
+    let hi = xs.filter(fn(x) { x > pivot })
+    let (a, b) = par(fn() { psort(lo) }, fn() { psort(hi) })
+    a + mid + b
+}
+
+fn main(io: Io) {
+    let fibs = par_map([30, 31, 32, 25], fib)
+    io.println("{fibs}")
+    let chunks = range(0, 8).map(fn(i) { (i * 250000, (i + 1) * 250000) })
+    let counts = chunks.par_map(fn(c) { count_primes(c.0, c.1) })
+    io.println("{counts.sum()} primes below 2M")
+    let names = ["a", "b", "c"]
+    let words = par_all([fn() { names.join("-") }, fn() { "x".repeat(3) }])
+    io.println("{words}")
+    var xs = []
+    var seed = 42
+    for i in 0..200000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        xs.push(seed % 1000000)
+    }
+    let s = psort(xs)
+    io.println("{s.len()} sorted: {s == xs.sorted()}")
+    let lens = par_map_io(io, ["one", "three"], fn(io2, w) {
+        io2.eprintln("task {w}")
+        w.len()
+    })
+    io.println("{lens}")
+}
