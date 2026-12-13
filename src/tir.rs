@@ -1,0 +1,368 @@
+//! Typed intermediate representation produced by the checker and consumed by codegen.
+
+use crate::ast::{BinOp, Span, UnOp};
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Unit,
+    Never,
+    Io,
+    Array(Box<Ty>),
+    Tuple(Vec<Ty>),
+    Adt(String, Vec<Ty>),
+    Fn(Vec<Ty>, Box<Ty>),
+    Param(String),
+    Var(u32),
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ty::Int => write!(f, "Int"),
+            Ty::Float => write!(f, "Float"),
+            Ty::Bool => write!(f, "Bool"),
+            Ty::Str => write!(f, "Str"),
+            Ty::Unit => write!(f, "()"),
+            Ty::Never => write!(f, "Never"),
+            Ty::Io => write!(f, "Io"),
+            Ty::Array(t) => write!(f, "[{}]", t),
+            Ty::Tuple(ts) => {
+                write!(f, "(")?;
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", t)?;
+                }
+                write!(f, ")")
+            }
+            Ty::Adt(n, args) => {
+                write!(f, "{}", n)?;
+                if !args.is_empty() {
+                    write!(f, "[")?;
+                    for (i, t) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{}", t)?;
+                    }
+                    write!(f, "]")?;
+                }
+                Ok(())
+            }
+            Ty::Fn(ps, r) => {
+                write!(f, "fn(")?;
+                for (i, t) in ps.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", t)?;
+                }
+                write!(f, ") -> {}", r)
+            }
+            Ty::Param(n) => write!(f, "{}", n),
+            Ty::Var(_) => write!(f, "_"),
+        }
+    }
+}
+
+impl Ty {
+    pub fn subst(&self, s: &HashMap<String, Ty>) -> Ty {
+        if s.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Ty::Param(n) => s.get(n).cloned().unwrap_or_else(|| self.clone()),
+            Ty::Array(t) => Ty::Array(Box::new(t.subst(s))),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| t.subst(s)).collect()),
+            Ty::Adt(n, a) => Ty::Adt(n.clone(), a.iter().map(|t| t.subst(s)).collect()),
+            Ty::Fn(p, r) => Ty::Fn(p.iter().map(|t| t.subst(s)).collect(), Box::new(r.subst(s))),
+            _ => self.clone(),
+        }
+    }
+
+    pub fn has_params(&self) -> bool {
+        match self {
+            Ty::Param(_) => true,
+            Ty::Array(t) => t.has_params(),
+            Ty::Tuple(ts) => ts.iter().any(|t| t.has_params()),
+            Ty::Adt(_, a) => a.iter().any(|t| t.has_params()),
+            Ty::Fn(p, r) => p.iter().any(|t| t.has_params()) || r.has_params(),
+            _ => false,
+        }
+    }
+}
+
+pub type LocalId = usize;
+
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub inout: bool,
+    pub is_param: bool,
+    pub is_capture: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TFn {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub params: Vec<LocalId>,
+    pub ret: Ty,
+    pub locals: Vec<Local>,
+    pub body: TBlock,
+    pub requires: Vec<TExpr>,
+    pub ensures: Vec<TExpr>,
+    pub result_local: Option<LocalId>,
+    /// For lifted lambdas: the locals that hold captured values (in env order).
+    pub captures: Vec<LocalId>,
+    pub is_lambda: bool,
+    pub test_name: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TBlock {
+    pub stmts: Vec<TStmt>,
+    pub tail: Option<Box<TExpr>>,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub enum PlaceElem {
+    Field(usize),
+    TupleField(usize),
+    Index(TExpr),
+}
+
+#[derive(Clone, Debug)]
+pub struct TPlace {
+    pub root: LocalId,
+    pub path: Vec<PlaceElem>,
+    /// Type of the place itself (after the path).
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TStmt {
+    Let(LocalId, TExpr),
+    Assign(TPlace, TExpr),
+    Expr(TExpr),
+    While(TExpr, TBlock),
+    ForRange {
+        var: LocalId,
+        lo: TExpr,
+        hi: TExpr,
+        inclusive: bool,
+        body: TBlock,
+    },
+    ForArray {
+        var: LocalId,
+        arr: TExpr,
+        body: TBlock,
+    },
+    Return(Option<TExpr>, Span),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug)]
+pub struct TArg {
+    pub expr: TExpr,
+    pub inout: Option<TPlace>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TPat {
+    Wild,
+    Bind(LocalId),
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Variant(usize, Vec<TPat>),
+    Tuple(Vec<TPat>),
+}
+
+#[derive(Clone, Debug)]
+pub struct TArm {
+    pub pat: TPat,
+    pub guard: Option<TExpr>,
+    pub body: TExpr,
+}
+
+#[derive(Clone, Debug)]
+pub enum TPart {
+    Lit(String),
+    Expr(TExpr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    // Io capability
+    Print,
+    Println,
+    Eprintln,
+    ReadLine,
+    ReadFile,
+    WriteFile,
+    Args,
+    Exit,
+    ClockMs,
+    RandomInt,
+    // arrays
+    ArrLen,
+    ArrPush,
+    ArrPop,
+    ArrInsert,
+    ArrRemove,
+    ArrSlice,
+    ArrConcat,
+    ArrContains,
+    ArrReverse,
+    ArrSort,
+    ArrJoin,
+    ArrRepeat,
+    ArrClear,
+    // strings
+    StrLen,
+    StrSlice,
+    StrSplit,
+    StrTrim,
+    StrContains,
+    StrStartsWith,
+    StrEndsWith,
+    StrFind,
+    StrUpper,
+    StrLower,
+    StrParseInt,
+    StrParseFloat,
+    StrByteAt,
+    StrChars,
+    StrReplace,
+    StrRepeat,
+    StrLines,
+    StrFromByte,
+    // numbers
+    IntToFloat,
+    FloatToInt,
+    FloatSqrt,
+    FloatFloor,
+    FloatCeil,
+    FloatRound,
+    FloatPow,
+    FloatSin,
+    FloatCos,
+    FloatLn,
+    FloatIsNan,
+    FloatAbs,
+    IntAbs,
+    // generic
+    Show,
+    Panic,
+    Todo,
+    Assert,
+}
+
+#[derive(Clone, Debug)]
+pub enum TExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Unit,
+    Local(LocalId),
+    Call {
+        func: String,
+        targs: Vec<Ty>,
+        args: Vec<TArg>,
+    },
+    Builtin {
+        op: Builtin,
+        args: Vec<TArg>,
+    },
+    CallValue {
+        callee: Box<TExpr>,
+        args: Vec<TExpr>,
+    },
+    FnRef {
+        func: String,
+        targs: Vec<Ty>,
+    },
+    Lambda {
+        func: String,
+        targs: Vec<Ty>,
+        captures: Vec<LocalId>,
+    },
+    Variant {
+        index: usize,
+        args: Vec<TExpr>,
+    },
+    StructLit(Vec<TExpr>),
+    Tuple(Vec<TExpr>),
+    Array(Vec<TExpr>),
+    Field(Box<TExpr>, usize),
+    TupleField(Box<TExpr>, usize),
+    Index(Box<TExpr>, Box<TExpr>),
+    Binary(BinOp, Box<TExpr>, Box<TExpr>),
+    Unary(UnOp, Box<TExpr>),
+    If(Box<TExpr>, TBlock, Option<TBlock>),
+    Match(Box<TExpr>, Vec<TArm>),
+    Block(TBlock),
+    Interp(Vec<TPart>),
+    /// `e?` on Option or Result; the function returns the same family.
+    Try(Box<TExpr>),
+    /// assert(cond) with source text; for `a == b` both sides are shown on failure.
+    Assert(Box<TExpr>, String),
+}
+
+#[derive(Clone, Debug)]
+pub struct TExpr {
+    pub kind: TExprKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructInfo {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<(String, Vec<Ty>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternInfo {
+    pub symbol: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+/// The whole checked program.
+#[derive(Debug, Default)]
+pub struct Program {
+    pub structs: HashMap<String, StructInfo>,
+    pub enums: HashMap<String, EnumInfo>,
+    pub fns: HashMap<String, TFn>,
+    pub externs: HashMap<String, ExternInfo>,
+    pub tests: Vec<String>,
+    pub main: Option<String>,
+    pub main_takes_io: bool,
+    pub main_returns_result: bool,
+    /// Source files (for panic locations).
+    pub file_names: Vec<String>,
+}

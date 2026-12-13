@@ -1,0 +1,324 @@
+//! Abstract syntax tree produced by the parser.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Span {
+    pub file: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Fn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Impl(ImplDecl),
+    Test(TestDecl),
+    Import(ImportDecl),
+    Extern(ExternDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: Option<TypeExpr>, // None only for `self`
+    pub inout: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub name: String,
+    pub public: bool,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub body: Block,
+    pub span: Span,
+    pub doc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub public: bool,
+    pub type_params: Vec<TypeParam>,
+    pub fields: Vec<(String, TypeExpr, Span)>,
+    pub span: Span,
+    pub doc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub public: bool,
+    pub type_params: Vec<TypeParam>,
+    pub variants: Vec<Variant>,
+    pub span: Span,
+    pub doc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub type_name: String,
+    pub type_params: Vec<TypeParam>,
+    pub fns: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestDecl {
+    pub name: String,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: Vec<String>,
+    pub alias: String,
+    pub span: Span,
+}
+
+/// `unsafe extern fn name(params) -> ret = "c_symbol"`
+#[derive(Debug, Clone)]
+pub struct ExternDecl {
+    pub name: String,
+    pub public: bool,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub symbol: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeExpr {
+    Name(String, Vec<TypeExpr>, Span),
+    Array(Box<TypeExpr>, Span),
+    Fn(Vec<TypeExpr>, Box<TypeExpr>, Span),
+    Tuple(Vec<TypeExpr>, Span),
+}
+
+impl TypeExpr {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeExpr::Name(_, _, s)
+            | TypeExpr::Array(_, s)
+            | TypeExpr::Fn(_, _, s)
+            | TypeExpr::Tuple(_, s) => *s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    Assign {
+        target: Expr,
+        op: Option<BinOp>,
+        value: Expr,
+        span: Span,
+    },
+    Expr(Expr),
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    For {
+        var: String,
+        iter: Expr,
+        body: Block,
+        span: Span,
+    },
+    Return(Option<Expr>, Span),
+    Break(Span),
+    Continue(Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arg {
+    pub expr: Expr,
+    pub inout: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum StrPart {
+    Lit(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pat: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wild(Span),
+    Bind(String, Span),
+    Int(i64, Span),
+    Str(String, Span),
+    Bool(bool, Span),
+    Variant(String, Vec<Pattern>, Span),
+    Tuple(Vec<Pattern>, Span),
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wild(s)
+            | Pattern::Bind(_, s)
+            | Pattern::Int(_, s)
+            | Pattern::Str(_, s)
+            | Pattern::Bool(_, s)
+            | Pattern::Variant(_, _, s)
+            | Pattern::Tuple(_, s) => *s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Str(Vec<StrPart>),
+    Bool(bool),
+    Unit,
+    Ident(String),
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Arg>,
+    },
+    Method {
+        recv: Box<Expr>,
+        name: String,
+        args: Vec<Arg>,
+    },
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    TupleField {
+        base: Box<Expr>,
+        index: usize,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    If {
+        cond: Box<Expr>,
+        then: Block,
+        else_: Option<Box<Expr>>,
+    },
+    Match {
+        scrut: Box<Expr>,
+        arms: Vec<Arm>,
+    },
+    Block(Block),
+    Array(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr, Span)>,
+    },
+    Lambda {
+        params: Vec<Param>,
+        ret: Option<TypeExpr>,
+        body: Block,
+    },
+    Try(Box<Expr>),
+    Range {
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        inclusive: bool,
+    },
+}

@@ -1,0 +1,361 @@
+/// The PG prelude: available in every module without an import.
+
+/// An optional value. PG has no null.
+pub enum Option[T] {
+    None,
+    Some(T),
+}
+
+/// The result of an operation that can fail.
+pub enum Result[T, E] {
+    Ok(T),
+    Err(E),
+}
+
+impl Option[T] {
+    pub fn is_some(self) -> Bool {
+        match self {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn is_none(self) -> Bool {
+        !self.is_some()
+    }
+
+    /// Returns the value or panics with a message.
+    pub fn unwrap(self) -> T {
+        match self {
+            Some(x) => x,
+            None => panic("called `unwrap` on `None`"),
+        }
+    }
+
+    pub fn expect(self, msg: Str) -> T {
+        match self {
+            Some(x) => x,
+            None => panic(msg),
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(x) => x,
+            None => default,
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Option[U] {
+        match self {
+            Some(x) => Some(f(x)),
+            None => None,
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U] {
+        match self {
+            Some(x) => f(x),
+            None => None,
+        }
+    }
+
+    pub fn ok_or[E](self, err: E) -> Result[T, E] {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(err),
+        }
+    }
+}
+
+impl Result[T, E] {
+    pub fn is_ok(self) -> Bool {
+        match self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_err(self) -> Bool {
+        !self.is_ok()
+    }
+
+    pub fn unwrap(self) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => panic("called `unwrap` on `Err`"),
+        }
+    }
+
+    pub fn expect(self, msg: Str) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => panic(msg),
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => default,
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Result[U, E] {
+        match self {
+            Ok(x) => Ok(f(x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F] {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Result[U, E]) -> Result[U, E] {
+        match self {
+            Ok(x) => f(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn ok(self) -> Option[T] {
+        match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ arrays
+
+pub fn map[T, U](xs: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in xs {
+        out.push(f(x))
+    }
+    out
+}
+
+pub fn filter[T](xs: [T], keep: fn(T) -> Bool) -> [T] {
+    var out: [T] = []
+    for x in xs {
+        if keep(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+pub fn fold[T, A](xs: [T], init: A, f: fn(A, T) -> A) -> A {
+    var acc = init
+    for x in xs {
+        acc = f(acc, x)
+    }
+    acc
+}
+
+pub fn each[T](xs: [T], f: fn(T)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+pub fn any[T](xs: [T], pred: fn(T) -> Bool) -> Bool {
+    for x in xs {
+        if pred(x) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn all[T](xs: [T], pred: fn(T) -> Bool) -> Bool {
+    for x in xs {
+        if !pred(x) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find[T](xs: [T], pred: fn(T) -> Bool) -> Option[T] {
+    for x in xs {
+        if pred(x) {
+            return Some(x)
+        }
+    }
+    None
+}
+
+pub fn position[T](xs: [T], pred: fn(T) -> Bool) -> Option[Int] {
+    for i in 0..xs.len() {
+        if pred(xs[i]) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn index_of[T: Eq](xs: [T], x: T) -> Option[Int] {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn first[T](xs: [T]) -> Option[T] {
+    if xs.len() == 0 { None } else { Some(xs[0]) }
+}
+
+pub fn last[T](xs: [T]) -> Option[T] {
+    if xs.len() == 0 { None } else { Some(xs[xs.len() - 1]) }
+}
+
+pub fn is_empty[T](xs: [T]) -> Bool {
+    xs.len() == 0
+}
+
+pub fn sorted[T: Ord](xs: [T]) -> [T] {
+    var ys = xs
+    ys.sort()
+    ys
+}
+
+pub fn reversed[T](xs: [T]) -> [T] {
+    var ys = xs
+    ys.reverse()
+    ys
+}
+
+/// Stable sort by a key.
+pub fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T] {
+    // merge sort on (key, index) pairs keeps it simple and stable
+    let n = xs.len()
+    if n < 2 {
+        return xs
+    }
+    let mid = n / 2
+    let left = sort_by_key(xs.slice(0, mid), key)
+    let right = sort_by_key(xs.slice(mid, n), key)
+    var out: [T] = []
+    var i = 0
+    var j = 0
+    while i < left.len() && j < right.len() {
+        if key(right[j]) < key(left[i]) {
+            out.push(right[j])
+            j += 1
+        } else {
+            out.push(left[i])
+            i += 1
+        }
+    }
+    while i < left.len() {
+        out.push(left[i])
+        i += 1
+    }
+    while j < right.len() {
+        out.push(right[j])
+        j += 1
+    }
+    out
+}
+
+pub fn zip[A, B](xs: [A], ys: [B]) -> [(A, B)] {
+    var out: [(A, B)] = []
+    let n = min(xs.len(), ys.len())
+    for i in 0..n {
+        out.push((xs[i], ys[i]))
+    }
+    out
+}
+
+pub fn enumerate[T](xs: [T]) -> [(Int, T)] {
+    var out: [(Int, T)] = []
+    for i in 0..xs.len() {
+        out.push((i, xs[i]))
+    }
+    out
+}
+
+pub fn flatten[T](xss: [[T]]) -> [T] {
+    var out: [T] = []
+    for xs in xss {
+        for x in xs {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// The integers `lo, lo+1, ..., hi-1`.
+pub fn range(lo: Int, hi: Int) -> [Int] {
+    var out: [Int] = []
+    for i in lo..hi {
+        out.push(i)
+    }
+    out
+}
+
+pub fn sum(xs: [Int]) -> Int {
+    var s = 0
+    for x in xs {
+        s += x
+    }
+    s
+}
+
+pub fn sum_float(xs: [Float]) -> Float {
+    var s = 0.0
+    for x in xs {
+        s += x
+    }
+    s
+}
+
+// ------------------------------------------------------------------ ordering
+
+pub fn min[T: Ord](a: T, b: T) -> T {
+    if b < a { b } else { a }
+}
+
+pub fn max[T: Ord](a: T, b: T) -> T {
+    if b > a { b } else { a }
+}
+
+pub fn clamp[T: Ord](x: T, lo: T, hi: T) -> T
+    requires lo <= hi
+{
+    min(max(x, lo), hi)
+}
+
+pub fn minimum[T: Ord](xs: [T]) -> Option[T] {
+    if xs.len() == 0 {
+        return None
+    }
+    var m = xs[0]
+    for x in xs {
+        if x < m {
+            m = x
+        }
+    }
+    Some(m)
+}
+
+pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
+    if xs.len() == 0 {
+        return None
+    }
+    var m = xs[0]
+    for x in xs {
+        if x > m {
+            m = x
+        }
+    }
+    Some(m)
+}

@@ -1,0 +1,6 @@
+fn main(io: Io) {
+    io.println("Hello, world!")
+    let xs = [1, 2, 3]
+    let doubled = xs.map(fn(x) { x * 2 })
+    io.println("doubled = {doubled}, sum = {doubled.sum()}")
+}

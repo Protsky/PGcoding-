@@ -1,0 +1,618 @@
+//! Lexer with Go-style automatic semicolon insertion.
+//!
+//! A newline ends a statement when the previous token can end one (identifier,
+//! literal, `)`, `]`, `}`, `?`, `return`, `break`, `continue`) and we are not
+//! inside `(...)` or `[...]`. A line that starts with `.` continues the previous one.
+
+use crate::ast::Span;
+use crate::diag::{err, Result};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawPart {
+    Lit(String),
+    Expr(String, Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(i64),
+    Float(f64),
+    Str(Vec<RawPart>),
+    // keywords
+    Fn,
+    Let,
+    Var,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Match,
+    Return,
+    Break,
+    Continue,
+    Struct,
+    Enum,
+    Impl,
+    Test,
+    Import,
+    As,
+    Pub,
+    Requires,
+    Ensures,
+    Extern,
+    Unsafe,
+    Inout,
+    True,
+    False,
+    // punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    DotDot,
+    DotDotEq,
+    Arrow,
+    FatArrow,
+    Question,
+    Amp,
+    Pipe,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    Underscore,
+    Eof,
+}
+
+impl Tok {
+    pub fn describe(&self) -> String {
+        match self {
+            Tok::Ident(s) => format!("identifier `{}`", s),
+            Tok::Int(i) => format!("integer `{}`", i),
+            Tok::Float(f) => format!("float `{}`", f),
+            Tok::Str(_) => "string literal".into(),
+            Tok::Semi => "end of statement".into(),
+            Tok::Eof => "end of file".into(),
+            other => format!("`{}`", tok_text(other)),
+        }
+    }
+}
+
+pub fn tok_text(t: &Tok) -> &'static str {
+    match t {
+        Tok::Fn => "fn",
+        Tok::Let => "let",
+        Tok::Var => "var",
+        Tok::If => "if",
+        Tok::Else => "else",
+        Tok::While => "while",
+        Tok::For => "for",
+        Tok::In => "in",
+        Tok::Match => "match",
+        Tok::Return => "return",
+        Tok::Break => "break",
+        Tok::Continue => "continue",
+        Tok::Struct => "struct",
+        Tok::Enum => "enum",
+        Tok::Impl => "impl",
+        Tok::Test => "test",
+        Tok::Import => "import",
+        Tok::As => "as",
+        Tok::Pub => "pub",
+        Tok::Requires => "requires",
+        Tok::Ensures => "ensures",
+        Tok::Extern => "extern",
+        Tok::Unsafe => "unsafe",
+        Tok::Inout => "inout",
+        Tok::True => "true",
+        Tok::False => "false",
+        Tok::LParen => "(",
+        Tok::RParen => ")",
+        Tok::LBrace => "{",
+        Tok::RBrace => "}",
+        Tok::LBracket => "[",
+        Tok::RBracket => "]",
+        Tok::Comma => ",",
+        Tok::Colon => ":",
+        Tok::Semi => ";",
+        Tok::Dot => ".",
+        Tok::DotDot => "..",
+        Tok::DotDotEq => "..=",
+        Tok::Arrow => "->",
+        Tok::FatArrow => "=>",
+        Tok::Question => "?",
+        Tok::Amp => "&",
+        Tok::Pipe => "|",
+        Tok::Plus => "+",
+        Tok::Minus => "-",
+        Tok::Star => "*",
+        Tok::Slash => "/",
+        Tok::Percent => "%",
+        Tok::Eq => "=",
+        Tok::EqEq => "==",
+        Tok::Ne => "!=",
+        Tok::Lt => "<",
+        Tok::Le => "<=",
+        Tok::Gt => ">",
+        Tok::Ge => ">=",
+        Tok::AndAnd => "&&",
+        Tok::OrOr => "||",
+        Tok::Bang => "!",
+        Tok::PlusEq => "+=",
+        Tok::MinusEq => "-=",
+        Tok::StarEq => "*=",
+        Tok::SlashEq => "/=",
+        Tok::PercentEq => "%=",
+        Tok::Underscore => "_",
+        _ => "?",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+    /// Doc comment (`/// ...`) lines immediately preceding this token.
+    pub doc: String,
+}
+
+fn keyword(s: &str) -> Option<Tok> {
+    Some(match s {
+        "fn" => Tok::Fn,
+        "let" => Tok::Let,
+        "var" => Tok::Var,
+        "if" => Tok::If,
+        "else" => Tok::Else,
+        "while" => Tok::While,
+        "for" => Tok::For,
+        "in" => Tok::In,
+        "match" => Tok::Match,
+        "return" => Tok::Return,
+        "break" => Tok::Break,
+        "continue" => Tok::Continue,
+        "struct" => Tok::Struct,
+        "enum" => Tok::Enum,
+        "impl" => Tok::Impl,
+        "test" => Tok::Test,
+        "import" => Tok::Import,
+        "as" => Tok::As,
+        "pub" => Tok::Pub,
+        "requires" => Tok::Requires,
+        "ensures" => Tok::Ensures,
+        "extern" => Tok::Extern,
+        "unsafe" => Tok::Unsafe,
+        "inout" => Tok::Inout,
+        "true" => Tok::True,
+        "false" => Tok::False,
+        "_" => Tok::Underscore,
+        _ => return None,
+    })
+}
+
+fn ends_statement(t: &Tok) -> bool {
+    matches!(
+        t,
+        Tok::Ident(_)
+            | Tok::Int(_)
+            | Tok::Float(_)
+            | Tok::Str(_)
+            | Tok::True
+            | Tok::False
+            | Tok::RParen
+            | Tok::RBracket
+            | Tok::RBrace
+            | Tok::Question
+            | Tok::Return
+            | Tok::Break
+            | Tok::Continue
+            | Tok::Underscore
+    )
+}
+
+pub struct Lexer<'a> {
+    src: &'a [u8],
+    pos: usize,
+    line: u32,
+    col: u32,
+    file: u32,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str, file: u32) -> Self {
+        Lexer {
+            src: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+            file,
+        }
+    }
+
+    pub fn with_start(src: &'a str, start: Span) -> Self {
+        Lexer {
+            src: src.as_bytes(),
+            pos: 0,
+            line: start.line,
+            col: start.col,
+            file: start.file,
+        }
+    }
+
+    fn span(&self) -> Span {
+        Span {
+            file: self.file,
+            line: self.line,
+            col: self.col,
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        *self.src.get(self.pos).unwrap_or(&0)
+    }
+    fn peek2(&self) -> u8 {
+        *self.src.get(self.pos + 1).unwrap_or(&0)
+    }
+
+    fn bump(&mut self) -> u8 {
+        let c = self.peek();
+        self.pos += 1;
+        if c == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else if (c & 0xC0) != 0x80 {
+            // count columns in characters, not UTF-8 continuation bytes
+            self.col += 1;
+        }
+        c
+    }
+
+    pub fn tokenize(mut self) -> Result<Vec<Token>> {
+        let mut out: Vec<Token> = Vec::new();
+        let mut stack: Vec<u8> = Vec::new(); // bracket stack: b'(', b'[', b'{'
+        let mut doc = String::new();
+        loop {
+            // skip whitespace and comments, noting newlines
+            let mut saw_newline = false;
+            let nl_span = self.span();
+            loop {
+                let c = self.peek();
+                if c == b'\n' {
+                    saw_newline = true;
+                    self.bump();
+                } else if c == b' ' || c == b'\t' || c == b'\r' {
+                    self.bump();
+                } else if c == b'/' && self.peek2() == b'/' {
+                    let is_doc = self.src.get(self.pos + 2) == Some(&b'/');
+                    let start = self.pos + if is_doc { 3 } else { 2 };
+                    while self.peek() != b'\n' && self.peek() != 0 {
+                        self.bump();
+                    }
+                    if is_doc {
+                        let text = String::from_utf8_lossy(&self.src[start..self.pos]);
+                        doc.push_str(text.trim_start_matches(' '));
+                        doc.push('\n');
+                    }
+                } else if c == b'/' && self.peek2() == b'*' {
+                    let sp = self.span();
+                    self.bump();
+                    self.bump();
+                    let mut depth = 1;
+                    while depth > 0 {
+                        if self.peek() == 0 {
+                            return Err(err(sp, "E0001", "unterminated block comment"));
+                        }
+                        if self.peek() == b'/' && self.peek2() == b'*' {
+                            depth += 1;
+                            self.bump();
+                        } else if self.peek() == b'*' && self.peek2() == b'/' {
+                            depth -= 1;
+                            self.bump();
+                        }
+                        if self.bump() == b'\n' {
+                            saw_newline = true;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            let in_braces = matches!(stack.last(), None | Some(b'{'));
+            if (saw_newline || self.peek() == 0) && in_braces {
+                if let Some(last) = out.last() {
+                    let continues = self.peek() == b'.' && self.peek2() != b'.';
+                    if ends_statement(&last.tok) && !continues {
+                        out.push(Token {
+                            tok: Tok::Semi,
+                            span: nl_span,
+                            doc: String::new(),
+                        });
+                    }
+                }
+            }
+            let span = self.span();
+            let c = self.peek();
+            if c == 0 {
+                out.push(Token {
+                    tok: Tok::Eof,
+                    span,
+                    doc: String::new(),
+                });
+                return Ok(out);
+            }
+            let tok = if c.is_ascii_alphabetic() || c == b'_' {
+                let start = self.pos;
+                while self.peek().is_ascii_alphanumeric() || self.peek() == b'_' {
+                    self.bump();
+                }
+                let s = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+                keyword(s).unwrap_or_else(|| Tok::Ident(s.to_string()))
+            } else if c.is_ascii_digit() {
+                self.number(span)?
+            } else if c == b'"' {
+                self.string(span)?
+            } else {
+                self.bump();
+                let two = |l: &mut Self, next: u8, a: Tok, b: Tok| {
+                    if l.peek() == next {
+                        l.bump();
+                        a
+                    } else {
+                        b
+                    }
+                };
+                match c {
+                    b'(' => {
+                        stack.push(b'(');
+                        Tok::LParen
+                    }
+                    b'[' => {
+                        stack.push(b'[');
+                        Tok::LBracket
+                    }
+                    b'{' => {
+                        stack.push(b'{');
+                        Tok::LBrace
+                    }
+                    b')' | b']' | b'}' => {
+                        stack.pop();
+                        match c {
+                            b')' => Tok::RParen,
+                            b']' => Tok::RBracket,
+                            _ => {
+                                // a `}` also ends the last statement of a block
+                                if let Some(last) = out.last() {
+                                    if ends_statement(&last.tok) {
+                                        out.push(Token {
+                                            tok: Tok::Semi,
+                                            span,
+                                            doc: String::new(),
+                                        });
+                                    }
+                                }
+                                Tok::RBrace
+                            }
+                        }
+                    }
+                    b',' => Tok::Comma,
+                    b':' => Tok::Colon,
+                    b';' => Tok::Semi,
+                    b'?' => Tok::Question,
+                    b'.' => {
+                        if self.peek() == b'.' {
+                            self.bump();
+                            two(&mut self, b'=', Tok::DotDotEq, Tok::DotDot)
+                        } else {
+                            Tok::Dot
+                        }
+                    }
+                    b'-' => {
+                        if self.peek() == b'>' {
+                            self.bump();
+                            Tok::Arrow
+                        } else {
+                            two(&mut self, b'=', Tok::MinusEq, Tok::Minus)
+                        }
+                    }
+                    b'=' => {
+                        if self.peek() == b'>' {
+                            self.bump();
+                            Tok::FatArrow
+                        } else {
+                            two(&mut self, b'=', Tok::EqEq, Tok::Eq)
+                        }
+                    }
+                    b'+' => two(&mut self, b'=', Tok::PlusEq, Tok::Plus),
+                    b'*' => two(&mut self, b'=', Tok::StarEq, Tok::Star),
+                    b'/' => two(&mut self, b'=', Tok::SlashEq, Tok::Slash),
+                    b'%' => two(&mut self, b'=', Tok::PercentEq, Tok::Percent),
+                    b'!' => two(&mut self, b'=', Tok::Ne, Tok::Bang),
+                    b'<' => two(&mut self, b'=', Tok::Le, Tok::Lt),
+                    b'>' => two(&mut self, b'=', Tok::Ge, Tok::Gt),
+                    b'&' => two(&mut self, b'&', Tok::AndAnd, Tok::Amp),
+                    b'|' => two(&mut self, b'|', Tok::OrOr, Tok::Pipe),
+                    _ => {
+                        return Err(err(
+                            span,
+                            "E0002",
+                            format!("unexpected character `{}`", c as char),
+                        ));
+                    }
+                }
+            };
+            out.push(Token {
+                tok,
+                span,
+                doc: std::mem::take(&mut doc),
+            });
+        }
+    }
+
+    fn number(&mut self, span: Span) -> Result<Tok> {
+        let start = self.pos;
+        if self.peek() == b'0' && (self.peek2() == b'x' || self.peek2() == b'b') {
+            let radix = if self.peek2() == b'x' { 16 } else { 2 };
+            self.bump();
+            self.bump();
+            let s = self.pos;
+            while self.peek().is_ascii_hexdigit() || self.peek() == b'_' {
+                self.bump();
+            }
+            let txt: String = std::str::from_utf8(&self.src[s..self.pos])
+                .unwrap()
+                .replace('_', "");
+            return i64::from_str_radix(&txt, radix)
+                .map(Tok::Int)
+                .map_err(|_| err(span, "E0003", "invalid integer literal"));
+        }
+        while self.peek().is_ascii_digit() || self.peek() == b'_' {
+            self.bump();
+        }
+        let mut is_float = false;
+        if self.peek() == b'.' && self.peek2().is_ascii_digit() {
+            is_float = true;
+            self.bump();
+            while self.peek().is_ascii_digit() || self.peek() == b'_' {
+                self.bump();
+            }
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            let save = (self.pos, self.line, self.col);
+            self.bump();
+            if self.peek() == b'+' || self.peek() == b'-' {
+                self.bump();
+            }
+            if self.peek().is_ascii_digit() {
+                is_float = true;
+                while self.peek().is_ascii_digit() {
+                    self.bump();
+                }
+            } else {
+                (self.pos, self.line, self.col) = save;
+            }
+        }
+        let txt: String = std::str::from_utf8(&self.src[start..self.pos])
+            .unwrap()
+            .replace('_', "");
+        if is_float {
+            txt.parse::<f64>()
+                .map(Tok::Float)
+                .map_err(|_| err(span, "E0003", "invalid float literal"))
+        } else {
+            txt.parse::<i64>().map(Tok::Int).map_err(|_| {
+                err(span, "E0003", "integer literal does not fit in 64 bits")
+            })
+        }
+    }
+
+    fn string(&mut self, span: Span) -> Result<Tok> {
+        self.bump(); // opening quote
+        let mut parts = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        loop {
+            let c = self.peek();
+            match c {
+                0 => return Err(err(span, "E0004", "unterminated string literal")),
+                b'"' => {
+                    self.bump();
+                    break;
+                }
+                b'\\' => {
+                    let esc_span = self.span();
+                    self.bump();
+                    let e = self.bump();
+                    match e {
+                        b'n' => cur.push(b'\n'),
+                        b't' => cur.push(b'\t'),
+                        b'r' => cur.push(b'\r'),
+                        b'0' => cur.push(0),
+                        b'\\' => cur.push(b'\\'),
+                        b'"' => cur.push(b'"'),
+                        b'{' => cur.push(b'{'),
+                        b'}' => cur.push(b'}'),
+                        _ => {
+                            return Err(err(
+                                esc_span,
+                                "E0005",
+                                format!("unknown escape `\\{}`", e as char),
+                            )
+                            .help("valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\}"));
+                        }
+                    }
+                }
+                b'{' => {
+                    self.bump();
+                    let inner_span = self.span();
+                    let start = self.pos;
+                    let mut depth = 1;
+                    loop {
+                        match self.peek() {
+                            0 | b'\n' => {
+                                return Err(err(
+                                    span,
+                                    "E0004",
+                                    "unterminated `{` in string interpolation",
+                                ));
+                            }
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            b'"' => {
+                                return Err(err(
+                                    self.span(),
+                                    "E0004",
+                                    "string literals are not allowed inside interpolation",
+                                )
+                                .help("bind the value to a variable first"));
+                            }
+                            _ => {}
+                        }
+                        self.bump();
+                    }
+                    let text = String::from_utf8_lossy(&self.src[start..self.pos]).to_string();
+                    self.bump(); // closing }
+                    if !cur.is_empty() {
+                        parts.push(RawPart::Lit(
+                            String::from_utf8_lossy(&std::mem::take(&mut cur)).to_string(),
+                        ));
+                    }
+                    parts.push(RawPart::Expr(text, inner_span));
+                }
+                _ => {
+                    cur.push(self.bump());
+                }
+            }
+        }
+        if !cur.is_empty() || parts.is_empty() {
+            parts.push(RawPart::Lit(String::from_utf8_lossy(&cur).to_string()));
+        }
+        Ok(Tok::Str(parts))
+    }
+}
