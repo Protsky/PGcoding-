@@ -127,6 +127,8 @@ pub struct Local {
     pub inout: bool,
     pub is_param: bool,
     pub is_capture: bool,
+    /// where the variable is declared (for editors)
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]

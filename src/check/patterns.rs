@@ -86,7 +86,8 @@ impl Checker {
     pub(super) fn check_pattern(&mut self, p: &Pattern, ty: &Ty) -> Result<TPat> {
         match p {
             Pattern::Wild(_) => Ok(TPat::Wild),
-            Pattern::Bind(name, _) => {
+            Pattern::Bind(name, span) => {
+                self.decl_span = *span;
                 let id = self.new_local(name, ty.clone(), false);
                 Ok(TPat::Bind(id))
             }

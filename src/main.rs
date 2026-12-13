@@ -5,7 +5,9 @@ mod check;
 mod codegen;
 mod diag;
 mod fmt;
+mod json;
 mod lexer;
+mod lsp;
 mod parser;
 mod pkg;
 mod tir;
@@ -16,6 +18,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const PRELUDE: &str = include_str!("../std/prelude.pg");
+
+thread_local! {
+    /// In-memory file contents that shadow the disk (the language server's open documents).
+    static OVERLAY: std::cell::RefCell<HashMap<PathBuf, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn set_overlay(m: HashMap<PathBuf, String>) {
+    OVERLAY.with(|o| *o.borrow_mut() = m);
+}
+
+/// Read a source file, preferring an open editor buffer.
+fn read_source(path: &Path) -> std::io::Result<String> {
+    let key = std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    if let Some(s) = OVERLAY.with(|o| o.borrow().get(&key).cloned()) {
+        return Ok(s);
+    }
+    std::fs::read_to_string(path)
+}
 
 const USAGE: &str = "PG - a small, safe, fast programming language
 
@@ -33,6 +53,7 @@ usage:
   pg doc FILE.pg              print API docs (Markdown) from `///` comments
   pg audit FILE.pg            report which modules use Io and unsafe extern
   pg emit-c FILE.pg           print the generated C
+  pg lsp                      run the language server (stdin/stdout)
   pg version
 
 Inside a project, FILE.pg may be omitted: the manifest's entry is used.
@@ -70,6 +91,7 @@ fn main() -> ExitCode {
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
+        "lsp" => return lsp::run(),
         _ => {}
     }
     let mut rest = Vec::new();
@@ -295,7 +317,7 @@ fn load_and_check(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Re
 fn load_modules(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Resolved>) -> Result<Vec<check::ModuleSrc>, Vec<diag::Diag>> {
     let pid = sm.add("<prelude>", PRELUDE.to_string());
     let prelude_ast = parser::parse_module(PRELUDE, pid).map_err(|d| vec![d])?;
-    let src = std::fs::read_to_string(file).map_err(|e| {
+    let src = read_source(Path::new(file)).map_err(|e| {
         vec![diag::err(
             ast::Span::default(),
             "E0000",
@@ -352,7 +374,7 @@ fn load_modules(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Reso
                         }
                         path.set_extension("pg");
                     }
-                    let src = std::fs::read_to_string(&path).map_err(|e| {
+                    let src = read_source(&path).map_err(|e| {
                         vec![diag::err(
                             imp.span,
                             "E0002",

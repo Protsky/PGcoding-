@@ -216,3 +216,65 @@ fn packages() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The language server: diagnostics, hover, definition over JSON-RPC.
+#[test]
+fn language_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = std::env::temp_dir().join(format!("pg-lsp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.pg");
+    let good = "/// Add one.\nfn inc(n: Int) -> Int {\n    n + 1\n}\n\nfn main(io: Io) {\n    let total = inc(41)\n    io.println(\"{total}\")\n}\n";
+    std::fs::write(&file, good).unwrap();
+    let uri = format!("file://{}", file.display());
+    let mut child = pg()
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |body: String| {
+        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut recv = || -> String {
+        let mut len = 0;
+        loop {
+            let mut l = String::new();
+            out.read_line(&mut l).unwrap();
+            let l = l.trim();
+            if l.is_empty() {
+                break;
+            }
+            if let Some(v) = l.strip_prefix("Content-Length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut b = vec![0; len];
+        out.read_exact(&mut b).unwrap();
+        String::from_utf8(b).unwrap()
+    };
+    send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into());
+    assert!(recv().contains("hoverProvider"));
+    let bad = "fn main() {\\n    let x: Int = \\\"s\\\"\\n}\\n";
+    send(format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","text":"{}"}}}}}}"#, uri, bad));
+    let d = recv();
+    assert!(d.contains("publishDiagnostics") && d.contains("E0300"), "{}", d);
+    let good_json = good.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    send(format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}"}},"contentChanges":[{{"text":"{}"}}]}}}}"#, uri, good_json));
+    let d = recv();
+    assert!(d.contains("\"diagnostics\":[]"), "{}", d);
+    send(format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#, uri));
+    let h = recv();
+    assert!(h.contains("fn inc(n: Int) -> Int") && h.contains("Add one."), "{}", h);
+    send(format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#, uri));
+    let d = recv();
+    assert!(d.contains("\"line\":1"), "{}", d);
+    send(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#.into());
+    recv();
+    send(r#"{"jsonrpc":"2.0","method":"exit"}"#.into());
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

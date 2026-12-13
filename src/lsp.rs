@@ -1,0 +1,749 @@
+//! `pg lsp`: a Language Server Protocol server over stdin/stdout.
+//!
+//! Diagnostics on open/change, hover (types and signatures), go to definition,
+//! completion (after `.`, and names in scope), document symbols, formatting.
+//! Every request re-checks the document from its in-memory text; the checker is
+//! fast enough for that, and it keeps the server stateless and simple.
+
+use crate::ast::{Item, Module, Span};
+use crate::json::{self, n, obj, s, Json};
+use crate::lexer::{Lexer, Tok};
+use crate::tir::{Program, TExpr, TExprKind, TBlock, TStmt, TPart, Ty, ty_key};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+struct Doc {
+    text: String,
+}
+
+/// Result of checking one document.
+struct Analysis {
+    prog: Option<Program>,
+    /// (module prefix, file id, AST) of every loaded module
+    mods: Vec<(String, u32, Module)>,
+    files: Vec<String>,
+    /// file id of the analyzed document
+    fid: u32,
+    diags: Vec<crate::diag::Diag>,
+}
+
+pub fn run() -> std::process::ExitCode {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut docs: HashMap<String, Doc> = HashMap::new();
+    let mut shutdown = false;
+    loop {
+        let Some(msg) = read_message(&mut input) else { break };
+        let Ok(req) = json::parse(&msg) else { continue };
+        let method = req.get("method").str().unwrap_or("").to_string();
+        let id = req.get("id").clone();
+        let params = req.get("params").clone();
+        let result: Option<Json> = match method.as_str() {
+            "initialize" => Some(obj(vec![
+                (
+                    "capabilities",
+                    obj(vec![
+                        ("textDocumentSync", n(1)),
+                        ("hoverProvider", Json::Bool(true)),
+                        ("definitionProvider", Json::Bool(true)),
+                        ("documentFormattingProvider", Json::Bool(true)),
+                        ("documentSymbolProvider", Json::Bool(true)),
+                        ("completionProvider", obj(vec![("triggerCharacters", Json::Arr(vec![s(".")]))])),
+                    ]),
+                ),
+                ("serverInfo", obj(vec![("name", s("pg")), ("version", s(env!("CARGO_PKG_VERSION")))])),
+            ])),
+            "shutdown" => {
+                shutdown = true;
+                Some(Json::Null)
+            }
+            "exit" => break,
+            "textDocument/didOpen" => {
+                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                let text = params.at("textDocument.text").str().unwrap_or("").to_string();
+                docs.insert(uri.clone(), Doc { text });
+                publish(&uri, &docs);
+                None
+            }
+            "textDocument/didChange" => {
+                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                if let Json::Arr(changes) = params.get("contentChanges") {
+                    if let Some(text) = changes.last().and_then(|c| c.get("text").str()) {
+                        docs.insert(uri.clone(), Doc { text: text.to_string() });
+                    }
+                }
+                publish(&uri, &docs);
+                None
+            }
+            "textDocument/didSave" => {
+                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                publish(&uri, &docs);
+                None
+            }
+            "textDocument/didClose" => {
+                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                docs.remove(&uri);
+                send(&obj(vec![
+                    ("jsonrpc", s("2.0")),
+                    ("method", s("textDocument/publishDiagnostics")),
+                    ("params", obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(vec![]))])),
+                ]));
+                None
+            }
+            "textDocument/hover" => Some(with_doc(&params, &docs, hover)),
+            "textDocument/definition" => Some(with_doc(&params, &docs, definition)),
+            "textDocument/completion" => Some(with_doc(&params, &docs, completion)),
+            "textDocument/documentSymbol" => Some(with_doc(&params, &docs, symbols)),
+            "textDocument/formatting" => {
+                let uri = params.at("textDocument.uri").str().unwrap_or("");
+                Some(match docs.get(uri) {
+                    Some(d) => match crate::fmt::format(&d.text, 0) {
+                        Ok(out) if out != d.text => {
+                            let lines = d.text.lines().count() + 1;
+                            Json::Arr(vec![obj(vec![("range", range(0, 0, lines as u32, 0)), ("newText", s(out))])])
+                        }
+                        _ => Json::Arr(vec![]),
+                    },
+                    None => Json::Null,
+                })
+            }
+            _ => {
+                if !id.is_null() {
+                    // unknown request: answer with "method not found"
+                    send(&obj(vec![
+                        ("jsonrpc", s("2.0")),
+                        ("id", id.clone()),
+                        ("error", obj(vec![("code", n(-32601)), ("message", s(format!("unsupported: {}", method)))])),
+                    ]));
+                }
+                None
+            }
+        };
+        if let Some(r) = result {
+            if !id.is_null() {
+                send(&obj(vec![("jsonrpc", s("2.0")), ("id", id), ("result", r)]));
+            }
+        }
+    }
+    if shutdown { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(1) }
+}
+
+// ------------------------------------------------------------------ transport
+
+fn read_message(r: &mut impl BufRead) -> Option<String> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Content-Length:") {
+            len = v.trim().parse::<usize>().ok();
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    r.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn send(j: &Json) {
+    let body = j.to_string();
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body);
+    let _ = out.flush();
+}
+
+// ------------------------------------------------------------------ documents and analysis
+
+pub fn uri_to_path(uri: &str) -> PathBuf {
+    let p = uri.strip_prefix("file://").unwrap_or(uri);
+    let mut out = Vec::new();
+    let b = p.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&p[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).to_string())
+}
+
+fn path_to_uri(p: &str) -> String {
+    let abs = std::fs::canonicalize(p).map(|x| x.to_string_lossy().to_string()).unwrap_or(p.to_string());
+    let mut o = String::from("file://");
+    for c in abs.bytes() {
+        if c.is_ascii_alphanumeric() || b"/-_.~".contains(&c) {
+            o.push(c as char);
+        } else {
+            o.push_str(&format!("%{:02X}", c));
+        }
+    }
+    o
+}
+
+fn analyze(uri: &str, docs: &HashMap<String, Doc>) -> Analysis {
+    let path = uri_to_path(uri);
+    // open documents shadow the files on disk
+    let overlay: HashMap<PathBuf, String> = docs
+        .iter()
+        .map(|(u, d)| (std::fs::canonicalize(uri_to_path(u)).unwrap_or(uri_to_path(u)), d.text.clone()))
+        .collect();
+    crate::set_overlay(overlay);
+    let file = path.to_string_lossy().to_string();
+    let project = path.parent().and_then(crate::pkg::find_root).and_then(|r| crate::pkg::resolve(&r, false, false).ok());
+    let mut sm = crate::diag::SourceMap::default();
+    let mut a = Analysis {
+        prog: None,
+        mods: vec![],
+        files: vec![],
+        fid: 0,
+        diags: vec![],
+    };
+    match crate::load_modules(&file, &mut sm, project.as_ref()) {
+        Ok(mods) => {
+            a.mods = mods
+                .iter()
+                .map(|m| {
+                    let fid = m.ast.items.first().map(item_span).map(|s| s.file).unwrap_or(u32::MAX);
+                    (m.prefix.clone(), fid, m.ast.clone())
+                })
+                .collect();
+            let names: Vec<String> = sm.files.iter().map(|f| f.0.clone()).collect();
+            match crate::check::check_program(mods, names) {
+                Ok(p) => a.prog = Some(p),
+                Err(ds) => a.diags = ds,
+            }
+        }
+        Err(ds) => a.diags = ds,
+    }
+    a.files = sm.files.iter().map(|f| f.0.clone()).collect();
+    a.fid = a.files.iter().position(|f| *f == file).unwrap_or(1) as u32;
+    crate::set_overlay(HashMap::new());
+    a
+}
+
+fn item_span(i: &Item) -> Span {
+    match i {
+        Item::Fn(f) => f.span,
+        Item::Struct(s) => s.span,
+        Item::Enum(e) => e.span,
+        Item::Impl(im) => im.span,
+        Item::Trait(t) => t.span,
+        Item::Test(t) => t.span,
+        Item::Import(im) => im.span,
+        Item::Extern(e) => e.span,
+    }
+}
+
+fn range(l1: u32, c1: u32, l2: u32, c2: u32) -> Json {
+    obj(vec![
+        ("start", obj(vec![("line", n(l1)), ("character", n(c1))])),
+        ("end", obj(vec![("line", n(l2)), ("character", n(c2))])),
+    ])
+}
+
+/// Range of the token starting at `sp` (1-based line/col) in `text`.
+fn span_range(text: &str, sp: Span) -> Json {
+    let l = sp.line.saturating_sub(1);
+    let c = sp.col.saturating_sub(1);
+    let len = token_len_at(text, sp).max(1);
+    range(l, c, l, c + len)
+}
+
+fn token_len_at(text: &str, sp: Span) -> u32 {
+    let Ok(toks) = Lexer::new(text, sp.file).tokenize() else { return 1 };
+    for (i, t) in toks.iter().enumerate() {
+        if t.span.line == sp.line && t.span.col == sp.col {
+            if let Tok::Ident(name) = &t.tok {
+                return name.chars().count() as u32;
+            }
+            if let Some(nx) = toks.get(i + 1) {
+                if nx.span.line == sp.line && nx.span.col > sp.col {
+                    return nx.span.col - sp.col;
+                }
+            }
+            return 1;
+        }
+    }
+    1
+}
+
+fn publish(uri: &str, docs: &HashMap<String, Doc>) {
+    let a = analyze(uri, docs);
+    let text = docs.get(uri).map(|d| d.text.clone()).unwrap_or_default();
+    let mut out = vec![];
+    for d in &a.diags {
+        let in_doc = d.span.file == a.fid;
+        let (r, msg) = if in_doc {
+            (span_range(&text, Span { file: 0, ..d.span }), d.msg.clone())
+        } else {
+            // an error in another file: show it at the top of this one
+            let f = a.files.get(d.span.file as usize).cloned().unwrap_or_default();
+            (range(0, 0, 0, 1), format!("{} ({}:{}:{})", d.msg, f, d.span.line, d.span.col))
+        };
+        let mut message = msg;
+        if let Some(h) = &d.help {
+            message.push_str(&format!("\nhelp: {}", h));
+        }
+        out.push(obj(vec![
+            ("range", r),
+            ("severity", n(1)),
+            ("code", s(d.code)),
+            ("source", s("pg")),
+            ("message", s(message)),
+        ]));
+    }
+    send(&obj(vec![
+        ("jsonrpc", s("2.0")),
+        ("method", s("textDocument/publishDiagnostics")),
+        ("params", obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(out))])),
+    ]));
+}
+
+fn with_doc(params: &Json, docs: &HashMap<String, Doc>, f: fn(&Ctx) -> Json) -> Json {
+    let uri = params.at("textDocument.uri").str().unwrap_or("");
+    let Some(doc) = docs.get(uri) else { return Json::Null };
+    let line = params.at("position.line").num().unwrap_or(0.0) as u32 + 1;
+    let col = params.at("position.character").num().unwrap_or(0.0) as u32 + 1;
+    let a = analyze(uri, docs);
+    let ctx = Ctx {
+        text: &doc.text,
+        line,
+        col,
+        a: &a,
+    };
+    f(&ctx)
+}
+
+struct Ctx<'a> {
+    text: &'a str,
+    line: u32,
+    col: u32,
+    a: &'a Analysis,
+}
+
+impl Ctx<'_> {
+    /// The identifier under the cursor and its start column (also inside string interpolation).
+    fn ident(&self) -> Option<(String, u32)> {
+        let line: Vec<char> = self.text.lines().nth(self.line as usize - 1)?.chars().collect();
+        let is_id = |c: char| c.is_alphanumeric() || c == '_';
+        let mut i = (self.col as usize).saturating_sub(1).min(line.len());
+        if i == line.len() || !is_id(line[i]) {
+            if i > 0 && is_id(line[i - 1]) {
+                i -= 1;
+            } else {
+                return None;
+            }
+        }
+        let mut a = i;
+        while a > 0 && is_id(line[a - 1]) {
+            a -= 1;
+        }
+        let mut b = i;
+        while b < line.len() && is_id(line[b]) {
+            b += 1;
+        }
+        let w: String = line[a..b].iter().collect();
+        if w.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((w, a as u32 + 1))
+    }
+}
+
+// ------------------------------------------------------------------ typed-IR queries
+
+/// What an expression refers to, by name, for hover and definition.
+enum Target {
+    Local { name: String, ty: Ty, decl: Span },
+    Func(String),
+    Field { name: String, ty: Ty },
+    Variant { name: String, ty: Ty },
+}
+
+fn target_name(t: &Target) -> &str {
+    match t {
+        Target::Local { name, .. } | Target::Field { name, .. } | Target::Variant { name, .. } => name,
+        Target::Func(f) => f.rsplit('.').next().unwrap_or(f),
+    }
+}
+
+/// Every named reference in the program, with its span.
+fn references(p: &Program) -> Vec<(Span, Target)> {
+    let mut out = vec![];
+    for f in p.fns.values() {
+        for (i, l) in f.locals.iter().enumerate() {
+            if !l.is_capture && l.span.line > 0 {
+                let _ = i;
+                out.push((l.span, Target::Local { name: l.name.clone(), ty: l.ty.clone(), decl: l.span }));
+            }
+        }
+        let mut v = |e: &TExpr| {
+            let t = match &e.kind {
+                TExprKind::Local(id) => {
+                    let l = &f.locals[*id];
+                    Some(Target::Local { name: l.name.clone(), ty: l.ty.clone(), decl: l.span })
+                }
+                TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } => Some(Target::Func(func.clone())),
+                TExprKind::Field(b, idx) => match &b.ty {
+                    Ty::Adt(sn, _) => p.structs.get(sn).and_then(|s| s.fields.get(*idx)).map(|(fname, _)| Target::Field { name: fname.clone(), ty: e.ty.clone() }),
+                    _ => None,
+                },
+                TExprKind::Variant { index, .. } => match &e.ty {
+                    Ty::Adt(en, _) => p.enums.get(en).and_then(|x| x.variants.get(*index)).map(|(vn, _)| Target::Variant { name: vn.clone(), ty: e.ty.clone() }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(t) = t {
+                out.push((e.span, t));
+            }
+        };
+        walk_block(&f.body, &mut v);
+        for e in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(e, &mut v);
+        }
+    }
+    out
+}
+
+fn walk_block(b: &TBlock, v: &mut dyn FnMut(&TExpr)) {
+    for st in &b.stmts {
+        match st {
+            TStmt::Let(_, e) | TStmt::Expr(e) => walk_expr(e, v),
+            TStmt::Assign(_, e) => walk_expr(e, v),
+            TStmt::While(c, body) => {
+                walk_expr(c, v);
+                walk_block(body, v);
+            }
+            TStmt::ForRange { lo, hi, body, .. } => {
+                walk_expr(lo, v);
+                walk_expr(hi, v);
+                walk_block(body, v);
+            }
+            TStmt::ForArray { arr, body, .. } => {
+                walk_expr(arr, v);
+                walk_block(body, v);
+            }
+            TStmt::Return(Some(e), _) => walk_expr(e, v),
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, v);
+    }
+}
+
+fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr)) {
+    v(e);
+    match &e.kind {
+        TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+            for a in args {
+                walk_expr(&a.expr, v);
+            }
+        }
+        TExprKind::CallValue { callee, args } => {
+            walk_expr(callee, v);
+            for a in args {
+                walk_expr(a, v);
+            }
+        }
+        TExprKind::Variant { args, .. } | TExprKind::StructLit(args) | TExprKind::Tuple(args) | TExprKind::Array(args) => {
+            for a in args {
+                walk_expr(a, v);
+            }
+        }
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) => walk_expr(b, v),
+        TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
+            walk_expr(a, v);
+            walk_expr(b, v);
+        }
+        TExprKind::If(c, t, f) => {
+            walk_expr(c, v);
+            walk_block(t, v);
+            if let Some(f) = f {
+                walk_block(f, v);
+            }
+        }
+        TExprKind::Match(s, arms) => {
+            walk_expr(s, v);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, v);
+                }
+                walk_expr(&a.body, v);
+            }
+        }
+        TExprKind::Block(b) => walk_block(b, v),
+        TExprKind::Interp(parts) => {
+            for p in parts {
+                if let TPart::Expr(e) = p {
+                    walk_expr(e, v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The reference under the cursor: same name, same line, nearest start at or before it.
+fn target_at(c: &Ctx) -> Option<Target> {
+    let p = c.a.prog.as_ref()?;
+    let (name, col) = c.ident()?;
+    let mut best: Option<(u32, Target)> = None;
+    for (sp, t) in references(p) {
+        if sp.file != c.a.fid || sp.line != c.line || sp.col > col || target_name(&t) != name {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bc, _)| sp.col >= *bc) {
+            best = Some((sp.col, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+fn show_ty(t: &Ty) -> String {
+    t.to_string().replace("main.", "").replace("std.", "")
+}
+
+fn fn_signature(p: &Program, func: &str) -> Option<String> {
+    let f = p.fns.get(func)?;
+    let ps: Vec<String> = f
+        .params
+        .iter()
+        .map(|&id| {
+            let l = &f.locals[id];
+            let io = if l.inout { "inout " } else { "" };
+            if l.name == "self" { format!("{}self", io) } else { format!("{}{}: {}", io, l.name, show_ty(&l.ty)) }
+        })
+        .collect();
+    let tps = if f.type_params.is_empty() { String::new() } else { format!("[{}]", f.type_params.join(", ")) };
+    let name = func.strip_prefix("main.").or_else(|| func.strip_prefix("std.")).unwrap_or(func);
+    Some(format!("fn {}{}({}) -> {}", name, tps, ps.join(", "), show_ty(&f.ret)))
+}
+
+fn doc_of(a: &Analysis, func: &str) -> String {
+    let short = func.rsplit('.').next().unwrap_or(func);
+    for (_, _, m) in &a.mods {
+        for it in &m.items {
+            match it {
+                Item::Fn(f) if f.name == short => return f.doc.clone(),
+                Item::Impl(im) => {
+                    if let Some(f) = im.fns.iter().find(|f| f.name == short && func.contains(&format!("{}.", im.type_name))) {
+                        return f.doc.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    String::new()
+}
+
+fn hover(c: &Ctx) -> Json {
+    let Some(t) = target_at(c) else { return Json::Null };
+    let p = c.a.prog.as_ref().unwrap();
+    let text = match &t {
+        Target::Local { name, ty, .. } => format!("```pg\n{}: {}\n```", name, show_ty(ty)),
+        Target::Func(f) => {
+            let sig = fn_signature(p, f).unwrap_or_else(|| f.clone());
+            let doc = doc_of(c.a, f);
+            if doc.trim().is_empty() { format!("```pg\n{}\n```", sig) } else { format!("```pg\n{}\n```\n\n{}", sig, doc.trim()) }
+        }
+        Target::Field { name, ty } => format!("```pg\n(field) {}: {}\n```", name, show_ty(ty)),
+        Target::Variant { name, ty } => format!("```pg\n{}: {}\n```", name, show_ty(ty)),
+    };
+    obj(vec![("contents", obj(vec![("kind", s("markdown")), ("value", s(text))]))])
+}
+
+fn location(a: &Analysis, sp: Span) -> Json {
+    let file = a.files.get(sp.file as usize).cloned().unwrap_or_default();
+    let text = crate::read_source(Path::new(&file)).unwrap_or_default();
+    obj(vec![("uri", s(path_to_uri(&file))), ("range", span_range(&text, Span { file: 0, ..sp }))])
+}
+
+fn definition(c: &Ctx) -> Json {
+    if let Some(t) = target_at(c) {
+        match t {
+            Target::Local { decl, .. } => return location(c.a, decl),
+            Target::Func(f) => {
+                if let Some(tf) = c.a.prog.as_ref().and_then(|p| p.fns.get(&f)) {
+                    return location(c.a, tf.span);
+                }
+            }
+            _ => {}
+        }
+    }
+    // fall back to declarations by name (works even when the program has type errors)
+    let Some((name, _)) = c.ident() else { return Json::Null };
+    for (_, _, m) in &c.a.mods {
+        for it in &m.items {
+            let hit = match it {
+                Item::Fn(f) if f.name == name => Some(f.span),
+                Item::Struct(s) if s.name == name => Some(s.span),
+                Item::Struct(s) => s.fields.iter().find(|f| f.0 == name).map(|f| f.2),
+                Item::Enum(e) if e.name == name => Some(e.span),
+                Item::Enum(e) => e.variants.iter().find(|v| v.name == name).map(|v| v.span),
+                Item::Trait(t) if t.name == name => Some(t.span),
+                Item::Trait(t) => t.methods.iter().find(|(f, _)| f.name == name).map(|(f, _)| f.span),
+                Item::Impl(im) => im.fns.iter().find(|f| f.name == name).map(|f| f.span),
+                Item::Extern(e) if e.name == name => Some(e.span),
+                _ => None,
+            };
+            if let Some(sp) = hit {
+                return location(c.a, sp);
+            }
+        }
+    }
+    Json::Null
+}
+
+const KEYWORDS: [&str; 23] = [
+    "fn", "let", "var", "if", "else", "while", "for", "in", "match", "return", "break", "continue", "struct", "enum",
+    "trait", "impl", "test", "import", "pub", "requires", "ensures", "inout", "unsafe",
+];
+
+fn completion(c: &Ctx) -> Json {
+    let mut items: Vec<(String, u32, String)> = vec![]; // label, kind, detail
+    let line_text = c.text.lines().nth(c.line as usize - 1).unwrap_or("");
+    let before: String = line_text.chars().take(c.col as usize - 1).collect();
+    let trimmed = before.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+    if let Some(recv) = trimmed.strip_suffix('.') {
+        // members of the receiver's type
+        let rname: String = recv.chars().rev().take_while(|ch| ch.is_alphanumeric() || *ch == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let ty = c.a.prog.as_ref().and_then(|p| {
+            p.fns.values().flat_map(|f| f.locals.iter()).find(|l| l.name == rname).map(|l| l.ty.clone())
+        });
+        if let (Some(ty), Some(p)) = (ty, c.a.prog.as_ref()) {
+            if let Ty::Adt(n, _) = &ty {
+                if let Some(st) = p.structs.get(n) {
+                    for (f, ft) in &st.fields {
+                        items.push((f.clone(), 5, show_ty(ft)));
+                    }
+                }
+            }
+            if let Some(k) = ty_key(&ty) {
+                for ((tk, m), fq) in &p.methods {
+                    if *tk == k {
+                        items.push((m.clone(), 2, fn_signature(p, fq).unwrap_or_default()));
+                    }
+                }
+            }
+            for m in crate::check::method_names(&ty) {
+                items.push((m.to_string(), 2, "built-in".into()));
+            }
+            // prelude functions callable with method syntax
+            for f in p.fns.keys().filter(|f| f.starts_with("std.") && f.matches('.').count() == 1) {
+                let short = &f[4..];
+                let first = p.fns[f].params.first().map(|&id| p.fns[f].locals[id].ty.clone());
+                if first.is_some_and(|t| !matches!(t, Ty::Param(_)) && param_accepts(&t, &ty)) {
+                    items.push((short.to_string(), 3, fn_signature(p, f).unwrap_or_default()));
+                }
+            }
+        }
+    } else {
+        for k in KEYWORDS {
+            items.push((k.to_string(), 14, "keyword".into()));
+        }
+        for (_, _, m) in &c.a.mods {
+            for it in &m.items {
+                match it {
+                    Item::Fn(f) => items.push((f.name.clone(), 3, String::new())),
+                    Item::Struct(s) => items.push((s.name.clone(), 22, "struct".into())),
+                    Item::Enum(e) => {
+                        items.push((e.name.clone(), 13, "enum".into()));
+                        for v in &e.variants {
+                            items.push((v.name.clone(), 20, e.name.clone()));
+                        }
+                    }
+                    Item::Trait(t) => items.push((t.name.clone(), 8, "trait".into())),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(p) = &c.a.prog {
+            for f in p.fns.values() {
+                if f.span.file == c.a.fid {
+                    for l in &f.locals {
+                        if !l.name.starts_with('$') && l.span.line <= c.line {
+                            items.push((l.name.clone(), 6, show_ty(&l.ty)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items.sort();
+    items.dedup_by(|a, b| a.0 == b.0);
+    Json::Arr(
+        items
+            .into_iter()
+            .map(|(l, k, d)| obj(vec![("label", s(l)), ("kind", n(k)), ("detail", s(d))]))
+            .collect(),
+    )
+}
+
+/// Could a value of type `actual` be passed where `param` (possibly generic) is expected?
+fn param_accepts(param: &Ty, actual: &Ty) -> bool {
+    match (param, actual) {
+        (Ty::Param(_), _) => true,
+        (Ty::Array(a), Ty::Array(b)) => param_accepts(a, b),
+        (Ty::Adt(x, xa), Ty::Adt(y, ya)) => x == y && xa.iter().zip(ya.iter()).all(|(a, b)| param_accepts(a, b)),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| param_accepts(a, b)),
+        _ => param == actual,
+    }
+}
+
+fn symbols(c: &Ctx) -> Json {
+    let Ok(m) = crate::parser::parse_module(c.text, 0) else { return Json::Arr(vec![]) };
+    let sym = |name: &str, kind: u32, sp: Span, children: Vec<Json>| {
+        let r = span_range(c.text, sp);
+        obj(vec![
+            ("name", s(name)),
+            ("kind", n(kind)),
+            ("range", r.clone()),
+            ("selectionRange", r),
+            ("children", Json::Arr(children)),
+        ])
+    };
+    let mut out = vec![];
+    for it in &m.items {
+        match it {
+            Item::Fn(f) => out.push(sym(&f.name, 12, f.span, vec![])),
+            Item::Struct(st) => {
+                let ch = st.fields.iter().map(|(f, _, sp)| sym(f, 8, *sp, vec![])).collect();
+                out.push(sym(&st.name, 23, st.span, ch));
+            }
+            Item::Enum(e) => {
+                let ch = e.variants.iter().map(|v| sym(&v.name, 22, v.span, vec![])).collect();
+                out.push(sym(&e.name, 10, e.span, ch));
+            }
+            Item::Trait(t) => {
+                let ch = t.methods.iter().map(|(f, _)| sym(&f.name, 6, f.span, vec![])).collect();
+                out.push(sym(&t.name, 11, t.span, ch));
+            }
+            Item::Impl(im) => {
+                let ch = im.fns.iter().map(|f| sym(&f.name, 6, f.span, vec![])).collect();
+                let label = match &im.trait_name {
+                    Some(t) => format!("impl {} for {}", t, im.type_name),
+                    None => format!("impl {}", im.type_name),
+                };
+                out.push(sym(&label, 19, im.span, ch));
+            }
+            Item::Test(t) => out.push(sym(&format!("test \"{}\"", t.name), 12, t.span, vec![])),
+            _ => {}
+        }
+    }
+    Json::Arr(out)
+}

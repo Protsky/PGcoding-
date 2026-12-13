@@ -85,6 +85,8 @@ pub struct Checker {
     trait_methods: HashSet<String>,
     /// what `Self` means while resolving types (impl blocks)
     self_alias: Option<Ty>,
+    /// declaration site recorded for the next local
+    decl_span: Span,
 }
 
 #[derive(Clone)]
@@ -135,6 +137,7 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         trait_impls: HashMap::new(),
         trait_methods: HashSet::new(),
         self_alias: None,
+        decl_span: Span::default(),
     };
     let mut pending = Vec::new();
     let mut tests = Vec::new();
@@ -1176,6 +1179,7 @@ impl Checker {
     }
 
     fn new_local(&mut self, name: &str, ty: Ty, mutable: bool) -> LocalId {
+        let span = self.decl_span;
         let c = self.ctx();
         c.locals.push(Local {
             name: name.to_string(),
@@ -1184,6 +1188,7 @@ impl Checker {
             inout: false,
             is_param: false,
             is_capture: false,
+            span,
         });
         let id = c.locals.len() - 1;
         c.scopes.last_mut().unwrap().insert(name.to_string(), id);
@@ -1227,6 +1232,7 @@ impl Checker {
                 inout: false,
                 is_param: false,
                 is_capture: true,
+                span: outer_local.span,
             });
             let inner = c.locals.len() - 1;
             c.capture_map.push((id, inner));
@@ -1262,7 +1268,8 @@ impl Checker {
     fn check_fn_inner(&mut self, p: &Pending, sig: &FnSig, f: &FnDecl) -> Result<()> {
         let _ = &p.self_ty;
         let mut params = Vec::new();
-        for (name, ty, inout) in &sig.params {
+        for (i, (name, ty, inout)) in sig.params.iter().enumerate() {
+            self.decl_span = f.params.get(i).map(|p| p.span).unwrap_or(f.span);
             let id = self.new_local(name, ty.clone(), *inout);
             let l = &mut self.ctx().locals[id];
             l.inout = *inout;
@@ -1295,6 +1302,7 @@ impl Checker {
         let mut result_local = None;
         if !f.ensures.is_empty() {
             self.push_scope();
+            self.decl_span = f.span;
             let id = self.new_local("result", ret.clone(), false);
             result_local = Some(id);
             for e in &f.ensures {
@@ -1581,6 +1589,7 @@ impl Checker {
                 if self.resolve(&t) == Ty::Never {
                     return Ok(TStmt::Expr(v));
                 }
+                self.decl_span = *span;
                 let id = self.new_local(name, t, *mutable);
                 Ok(TStmt::Let(id, v))
             }
@@ -1631,7 +1640,8 @@ impl Checker {
                 b.ty = Ty::Unit;
                 Ok(TStmt::While(c, b))
             }
-            Stmt::For { var, iter, body, .. } => {
+            Stmt::For { var, iter, body, span } => {
+                self.decl_span = *span;
                 if let ExprKind::Range { lo, hi, inclusive } = &iter.kind {
                     let l = self.check_expr(lo, Some(&Ty::Int))?;
                     self.expect_ty(&Ty::Int, &l.ty, lo.span, "range start")?;
@@ -2254,6 +2264,7 @@ impl Checker {
         let r = (|| -> Result<(Vec<LocalId>, TBlock)> {
             let mut pids = Vec::new();
             for (p, t) in params.iter().zip(ptys.iter()) {
+                self.decl_span = p.span;
                 let id = self.new_local(&p.name, t.clone(), false);
                 self.ctx().locals[id].is_param = true;
                 pids.push(id);
@@ -2322,6 +2333,11 @@ fn short(q: &str) -> &str {
     let mut parts = q.splitn(2, '.');
     let first = parts.next().unwrap_or(q);
     parts.next().unwrap_or(first)
+}
+
+/// Names of the built-in methods of a type (for editor completion).
+pub fn method_names(t: &Ty) -> &'static [&'static str] {
+    calls::builtin_names(t)
 }
 
 pub fn expr_source(e: &Expr) -> String {

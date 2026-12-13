@@ -709,7 +709,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
     })
 }
 
-fn builtin_names(rt: &Ty) -> &'static [&'static str] {
+pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
     match rt {
         Ty::Io => &["print", "println", "eprintln", "read_line", "read_file", "write_file", "args", "exit", "clock_ms", "random_int"],
         Ty::Array(_) => &["len", "push", "pop", "insert", "remove", "clear", "slice", "concat", "contains", "reverse", "sort", "repeat", "join"],
