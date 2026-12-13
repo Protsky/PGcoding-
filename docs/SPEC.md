@@ -868,11 +868,14 @@ and parameters of generatable types (`Int`, `Bool`, `Float`, `Str`, arrays and `
 of these, and pairs). The test calls the function with 100 pseudo-random inputs that grow
 in size; inputs rejected by the function's own `requires` are discarded. Any other panic
 (a violated `ensures`, an overflow, an index out of bounds, a contract of a function it
-calls) fails the test, and the failing input is shrunk to a minimal counterexample:
+calls) fails the test, and the failing input is shrunk to a minimal counterexample.
+About one generated `Float` in sixteen is a value that breaks float code (NaN, `inf`,
+`-inf`, `-0.0`, `±1e308`, the smallest subnormal) and another is very large; a function
+that does not handle them should say so with `requires x.is_finite()`.
 
 ```
 test contract of `abs_val` (100 generated cases) ... panic at <property tests>:36:13:
-  contract of `abs_val` fails for abs_val(x = -1) after 27 cases:
+  contract of `abs_val` fails for abs_val(x = -1) after 46 cases:
   postcondition violated: ensures result >= 0 (at buggy.pg:5:20)
 ```
 

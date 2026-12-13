@@ -1299,12 +1299,18 @@ pub fn par_all[T](tasks: [fn() -> T]) -> [T] {
 // ------------------------------------------------------------------ property tests
 // Generators and shrinkers for the tests `pg test` derives from contracts (see src/props.rs).
 
+// SplitMix64: every output bit depends on every input bit, so `x % n` on the result is
+// well spread (the low bits of a power-of-two LCG repeat with a short period).
 pub fn __prop_next(s: Int) -> Int {
-    (s * 1103515245 + 12345) % 2147483648
+    __prop_mix(s, 1)
 }
 
 pub fn __prop_mix(s: Int, k: Int) -> Int {
-    __prop_next((s + k * 7919 + 1) % 2147483648)
+    var x = s.wrapping_add(k.wrapping_mul(-7046029254386353131))
+    x = (x ^ (x >> 30)).wrapping_mul(-4658895280553007687)
+    x = (x ^ (x >> 27)).wrapping_mul(-7723592293110705685)
+    x = x ^ (x >> 31)
+    (x >> 32) & 2147483647
 }
 
 pub fn __prop_int(s: Int, z: Int) -> Int {
@@ -1321,7 +1327,16 @@ pub fn __prop_bool(s: Int) -> Bool {
 }
 
 pub fn __prop_float(s: Int, z: Int) -> Float {
-    __prop_int(s, z * 100).to_float() / 100.0
+    let k = __prop_mix(s, 7) % 16
+    if k == 0 {
+        // the values that break float code: NaN, infinities, signed zero, extremes
+        let zero = 0.0
+        [zero / zero, 1.0 / zero, -1.0 / zero, -zero, 1e308, -1e308, 5e-324, 1e-9][__prop_mix(s, 8) % 8]
+    } else if k == 1 {
+        __prop_int(s, z).to_float() * 1e12
+    } else {
+        __prop_int(s, z * 100).to_float() / 100.0
+    }
 }
 
 pub fn __prop_str(s: Int, z: Int) -> Str {
@@ -1391,9 +1406,16 @@ pub fn __prop_shrink_float(x: Float) -> [Float] {
         return []
     }
     var out = [0.0]
+    if !x.is_finite() {
+        // NaN and the infinities are already minimal unless a finite value fails too
+        return [0.0, 1.0, -1.0]
+    }
     let t = x.round()
     if t != x {
         out.push(t)
+    }
+    if t.abs() > 1.0 {
+        out.push((t / 2.0).trunc())
     }
     out
 }

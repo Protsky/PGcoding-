@@ -21,3 +21,18 @@ fn third(xs: [Int]) -> Int
 {
     if xs.len() >= 3 { xs[xs.len()] } else { 0 }
 }
+
+/// Generated floats include NaN, the infinities and -0.0: `x == x` is false for NaN.
+fn ident(x: Float) -> Float
+    ensures result == x
+{
+    x
+}
+
+/// Excludes them in the precondition, so it passes.
+fn scaled(x: Float) -> Float
+    requires x.is_finite() && x.abs() < 1e9
+    ensures result == x * 2.0
+{
+    x + x
+}

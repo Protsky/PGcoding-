@@ -934,7 +934,9 @@ fn property_tests() {
         "postcondition violated: ensures result >= 0 (at tests/props/buggy.pg:5:20)",
         "test contract of `half` (100 generated cases) ... ok",
         "contract of `third` fails for third(xs = [0, 0, 0])",
-        "1 passed, 2 failed",
+        "contract of `ident` fails for ident(x = NaN)",
+        "test contract of `scaled` (100 generated cases) ... ok",
+        "2 passed, 3 failed",
     ];
     for w in want {
         assert!(all.contains(w), "missing `{}` in:\n{}", w, all);
