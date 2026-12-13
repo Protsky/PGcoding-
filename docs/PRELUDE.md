@@ -301,7 +301,7 @@ fn swap[T](inout xs: [T], i: Int, j: Int)
 
 ## fn `sort_by_key`
 
-Stable sort by a key.
+Stable sort by a key, computed once per element.
 
 ```pg
 fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T]
@@ -347,11 +347,16 @@ fn sum_float(xs: [Float]) -> Float
 
 ## fn `min`
 
+The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts
+NaN after every number, so `min(x, NaN) == x` in either order.
+
 ```pg
 fn min[T: Ord](a: T, b: T) -> T
 ```
 
 ## fn `max`
+
+The larger of `a` and `b` by `cmp` (`a` if they are equal).
 
 ```pg
 fn max[T: Ord](a: T, b: T) -> T
@@ -1024,12 +1029,12 @@ fn is_subset(self, other: Set[T]) -> Bool
 
 ## struct `StrBuilder`
 
-Builds a string piece by piece in linear time (`s = s + x` in a loop copies `s`).
+Builds a string piece by piece in amortized linear time. (`s = s + x` on a local or a
+field is linear too: the string grows in place when nothing else holds it.)
 
 ```pg
 struct StrBuilder {
-    parts: [Str],
-    size: Int,
+    buf: Str,
 }
 ```
 

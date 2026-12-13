@@ -1,0 +1,46 @@
+// `x = x + r` grows the string in place only when nothing else holds it
+struct W {
+    name: Str,
+    n: Int,
+}
+
+fn grow(inout w: W, s: Str) {
+    w.name = w.name + s
+}
+
+fn main(io: Io) {
+    var s = "ab"
+    let t = s
+    s = s + "c"
+    io.println("{s} {t}")
+    s = s + s
+    io.println(s)
+    var u = ""
+    for i in 0..5 {
+        u = u + "{i},"
+    }
+    io.println(u)
+    var w = W { name: "w", n: 1 }
+    let w2 = w
+    grow(&w, "x")
+    grow(&w, "y")
+    io.println("{w.name} {w2.name}")
+    var arr = ["p", "q"]
+    let keep = arr
+    arr[0] = arr[0] + "!"
+    io.println("{arr} {keep}")
+    var pair = ("l", 2)
+    pair.0 = pair.0 + "m"
+    io.println(pair.0)
+    var sb = StrBuilder.new()
+    sb.push("he")
+    let snap = sb.to_str()
+    sb.push("llo")
+    sb.push_line("!")
+    io.println("{snap} {sb.len()} {sb.to_str()}")
+    var big = ""
+    for i in 0..100000 {
+        big = big + "ab"
+    }
+    io.println(big.len())
+}

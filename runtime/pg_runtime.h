@@ -403,6 +403,7 @@ static inline int64_t pg_neg_i(int64_t a, const char *loc) {
 typedef struct {
     int64_t rc; /* < 0: immortal (literals) */
     int64_t len;
+    int64_t cap; /* bytes allocated for data, the terminating NUL included */
     char data[];
 } PgStr;
 
@@ -417,12 +418,13 @@ static PgStr *pg_str_new(const char *data, int64_t len) {
     PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)len + 1);
     s->rc = 1;
     s->len = len;
+    s->cap = len + 1;
     if (len) memcpy(s->data, data, (size_t)len);
     s->data[len] = 0;
     return s;
 }
 
-static struct { int64_t rc; int64_t len; char d[1]; } pg_empty_str_lit = {-1, 0, ""};
+static struct { int64_t rc; int64_t len; int64_t cap; char d[1]; } pg_empty_str_lit = {-1, 0, 1, ""};
 #define PG_EMPTY_STR ((PgStr *)&pg_empty_str_lit)
 
 /* a string returned by C code: copied, so C keeps ownership of its buffer */
@@ -431,10 +433,36 @@ static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
     PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)(a->len + b->len) + 1);
     s->rc = 1;
     s->len = a->len + b->len;
+    s->cap = s->len + 1;
     memcpy(s->data, a->data, (size_t)a->len);
     memcpy(s->data + a->len, b->data, (size_t)b->len);
     s->data[s->len] = 0;
     return s;
+}
+/* `a + b` where the caller owns its reference to `a` (which it gives up): when that is
+ * the only reference, `b` is appended in place, growing the buffer geometrically, so a
+ * loop of `s = s + t` is linear instead of quadratic. */
+static PgStr *pg_str_append(PgStr *a, PgStr *b) {
+    if (a->rc != 1 || a == b) {
+        PgStr *s = pg_str_concat(a, b);
+        pg_str_release(a);
+        return s;
+    }
+    int64_t n = a->len + b->len;
+    if (n + 1 > a->cap) {
+        int64_t cap = a->cap * 2 > n + 1 ? a->cap * 2 : n + 1;
+        PgStr *g = realloc(a, sizeof(PgStr) + (size_t)cap);
+        if (!g) {
+            fprintf(stderr, "out of memory\n");
+            exit(1);
+        }
+        a = g;
+        a->cap = cap;
+    }
+    memcpy(a->data + a->len, b->data, (size_t)b->len);
+    a->len = n;
+    a->data[n] = 0;
+    return a;
 }
 
 static inline bool pg_str_eq(PgStr *a, PgStr *b) {
@@ -828,9 +856,14 @@ static int pg_cmp_Int(const void *a, const void *b) {
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return x < y ? -1 : x > y;
 }
-static int pg_cmp_Float(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
+/* Float's `cmp` is a total order: NaN equals NaN and sorts after every number. */
+static inline int pg_fcmp(double x, double y) {
+    if (x != x) return y != y ? 0 : 1;
+    if (y != y) return -1;
     return x < y ? -1 : x > y;
+}
+static int pg_cmp_Float(const void *a, const void *b) {
+    return pg_fcmp(*(const double *)a, *(const double *)b);
 }
 static int pg_cmp_Bool(const void *a, const void *b) {
     return (int)*(const bool *)a - (int)*(const bool *)b;

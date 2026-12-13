@@ -320,37 +320,46 @@ pub fn swap[T](inout xs: [T], i: Int, j: Int) {
     xs[j] = t
 }
 
-/// Stable sort by a key.
+/// Stable sort by a key, computed once per element.
 pub fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T] {
-    // merge sort on (key, index) pairs keeps it simple and stable
     let n = xs.len()
     if n < 2 {
         return xs
     }
-    let mid = n / 2
-    let left = sort_by_key(xs.slice(0, mid), key)
-    let right = sort_by_key(xs.slice(mid, n), key)
-    var out: [T] = []
-    var i = 0
-    var j = 0
-    while i < left.len() && j < right.len() {
-        if key(right[j]) < key(left[i]) {
-            out.push(right[j])
-            j += 1
-        } else {
-            out.push(left[i])
-            i += 1
+    let keys = xs.map(key)
+    var idx: [Int] = []
+    for i in 0..n {
+        idx.push(i)
+    }
+    // bottom-up merge sort of the indices: runs of `w` merged pairwise into `buf`
+    var buf = idx
+    var w = 1
+    while w < n {
+        var lo = 0
+        while lo < n {
+            let mid = min(lo + w, n)
+            let hi = min(lo + 2 * w, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi {
+                if i < mid && (j >= hi || keys[idx[j]].cmp(keys[idx[i]]) >= 0) {
+                    buf[k] = idx[i]
+                    i += 1
+                } else {
+                    buf[k] = idx[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo = hi
         }
+        let t = idx
+        idx = buf
+        buf = t
+        w = w * 2
     }
-    while i < left.len() {
-        out.push(left[i])
-        i += 1
-    }
-    while j < right.len() {
-        out.push(right[j])
-        j += 1
-    }
-    out
+    idx.map(fn(i: Int) -> T { xs[i] })
 }
 
 pub fn zip[A, B](xs: [A], ys: [B]) -> [(A, B)] {
@@ -407,12 +416,15 @@ pub fn sum_float(xs: [Float]) -> Float {
 
 // ------------------------------------------------------------------ ordering
 
+/// The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts
+/// NaN after every number, so `min(x, NaN) == x` in either order.
 pub fn min[T: Ord](a: T, b: T) -> T {
-    if b < a { b } else { a }
+    if b.cmp(a) < 0 { b } else { a }
 }
 
+/// The larger of `a` and `b` by `cmp` (`a` if they are equal).
 pub fn max[T: Ord](a: T, b: T) -> T {
-    if b > a { b } else { a }
+    if b.cmp(a) > 0 { b } else { a }
 }
 
 pub fn clamp[T: Ord](x: T, lo: T, hi: T) -> T
@@ -427,7 +439,7 @@ pub fn minimum[T: Ord](xs: [T]) -> Option[T] {
     }
     var m = xs[0]
     for x in xs {
-        if x < m {
+        if x.cmp(m) < 0 {
             m = x
         }
     }
@@ -440,7 +452,7 @@ pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
     }
     var m = xs[0]
     for x in xs {
-        if x > m {
+        if x.cmp(m) > 0 {
             m = x
         }
     }
@@ -885,11 +897,11 @@ impl Map[K: Ord, V] {
         var hi = self.keys.len()
         while lo < hi {
             let mid = (lo + hi) / 2
-            let key = self.keys[mid]
-            if key == k {
+            let c = self.keys[mid].cmp(k)
+            if c == 0 {
                 return (true, mid)
             }
-            if key < k {
+            if c < 0 {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -1183,41 +1195,34 @@ impl Show for Set[T: Hash + Show] {
     }
 }
 
-/// Builds a string piece by piece in linear time (`s = s + x` in a loop copies `s`).
+/// Builds a string piece by piece in amortized linear time. (`s = s + x` on a local or a
+/// field is linear too: the string grows in place when nothing else holds it.)
 pub struct StrBuilder {
-    parts: [Str],
-    size: Int,
+    buf: Str,
 }
 
 impl StrBuilder {
     pub fn new() -> StrBuilder {
-        StrBuilder { parts: [], size: 0 }
+        StrBuilder { buf: "" }
     }
 
     pub fn push(inout self, s: Str) {
-        self.size += s.len()
-        self.parts.push(s)
-        // keep the parts few: merge them once there are many small ones
-        if self.parts.len() >= 64 {
-            let all = self.parts.join("")
-            self.parts.clear()
-            self.parts.push(all)
-        }
+        self.buf = self.buf + s
     }
 
     /// Appends `s` and a newline.
     pub fn push_line(inout self, s: Str) {
-        self.push(s)
-        self.push("\n")
+        self.buf = self.buf + s
+        self.buf = self.buf + "\n"
     }
 
     /// Length in bytes so far.
     pub fn len(self) -> Int {
-        self.size
+        self.buf.len()
     }
 
     pub fn to_str(self) -> Str {
-        self.parts.join("")
+        self.buf
     }
 }
 

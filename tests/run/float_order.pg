@@ -1,0 +1,16 @@
+// `<` on Float follows IEEE; `cmp` is a total order where NaN equals NaN and sorts last
+fn main(io: Io) {
+    let nan = 0.0 / 0.0
+    var xs = [3.0, nan, 1.0, nan, 2.0]
+    xs.sort()
+    io.println(xs)
+    io.println("{min(1.0, nan)} {min(nan, 1.0)} {max(1.0, nan)} {max(nan, 1.0)}")
+    io.println("{nan < 1.0} {nan == nan} {nan.cmp(nan)} {nan.cmp(1.0)} {1.0.cmp(nan)}")
+    var m: Map[Float, Int] = Map.new()
+    m.set(nan, 1)
+    m.set(nan, 2)
+    m.set(0.5, 3)
+    io.println("{m.len()} {m.get(nan)}")
+    let ys = [(2, "b"), (1, "a"), (2, "c"), (1, "d")].sort_by_key(fn(p) { p.0 })
+    io.println(ys)
+}

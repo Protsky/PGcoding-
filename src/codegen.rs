@@ -921,7 +921,8 @@ impl<'a> Gen<'a> {
             "static int {name}({c} a, {c} b);\nstatic int cmpv_{m}(const void *a, const void *b);"
         );
         let body = match t {
-            Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool => "return (a > b) - (a < b);".to_string(),
+            Ty::Int | Ty::IntN(_) | Ty::Bool => "return (a > b) - (a < b);".to_string(),
+            Ty::Float => "return pg_fcmp(a, b);".to_string(),
             Ty::Unit | Ty::Never | Ty::Io => "(void)a; (void)b; return 0;".to_string(),
             Ty::Str => "int c = pg_str_cmp(a, b); return (c > 0) - (c < 0);".to_string(),
             Ty::Array(e) => {
@@ -1295,10 +1296,11 @@ impl<'a> Gen<'a> {
         }
         let _ = writeln!(
             self.globals,
-            "static struct {{ int64_t rc; int64_t len; char d[{}]; }} {} = {{ -1, {}, \"{}\" }};",
+            "static struct {{ int64_t rc; int64_t len; int64_t cap; char d[{}]; }} {} = {{ -1, {}, {}, \"{}\" }};",
             s.len() + 1,
             n,
             s.len(),
+            s.len() + 1,
             c_escape(s)
         );
         self.lits.insert(s.to_string(), n.clone());
@@ -1782,6 +1784,28 @@ impl<'a> Gen<'a> {
             }
             TStmt::Assign(place, e) => {
                 let t = self.sub(&place.ty);
+                if t == Ty::Str
+                    && let TExprKind::Binary(BinOp::Add, l, r) = &e.kind
+                    && same_place(l, place)
+                    && simple_operand(r)
+                {
+                    // `x = x + r`: the place gives its reference to `pg_str_append`, which
+                    // grows the string in place when nothing else holds it
+                    let rv = self.gen_expr(r);
+                    let rt = self.materialize(rv.code.clone(), &Ty::Str);
+                    let ptr = self.place_ptr(place);
+                    let p = self.fresh();
+                    self.emit(format!("PgStr **{p} = {ptr};"));
+                    self.emit(format!("*{p} = pg_str_append(*{p}, {rt});"));
+                    self.drop_val(
+                        &Val {
+                            code: rt,
+                            owned: rv.owned,
+                        },
+                        &Ty::Str,
+                    );
+                    return;
+                }
                 let v = self.gen_expr(e);
                 if e.ty == Ty::Never {
                     return;
@@ -2933,6 +2957,15 @@ impl<'a> Gen<'a> {
             (BinOp::Sub, Ty::Float) => format!("({} - {})", a, b),
             (BinOp::Mul, Ty::Float) => format!("({} * {})", a, b),
             (BinOp::Div, Ty::Float) => format!("({} / {})", a, b),
+            (BinOp::Add, Ty::Str) if vals[0].owned => {
+                // the left string is ours: append in place when no one else holds it
+                let res = self.materialize(format!("pg_str_append({}, {})", a, b), ty);
+                self.drop_val(&vals[1], &lt);
+                return Val {
+                    code: res,
+                    owned: true,
+                };
+            }
             (BinOp::Add, Ty::Str) => {
                 let res = self.materialize(format!("pg_str_concat({}, {})", a, b), ty);
                 self.drop_val(&vals[0], &lt);
@@ -4291,5 +4324,45 @@ fn tail_variants(e: &TExpr, out: &mut HashSet<(u32, u32, u32)>) {
             }
         }
         _ => {}
+    }
+}
+
+/// `e` reads exactly `p` (a local followed by field projections).
+fn same_place(e: &TExpr, p: &TPlace) -> bool {
+    let mut e = e;
+    let mut path = p.path.iter().rev();
+    loop {
+        match (&e.kind, path.next()) {
+            (TExprKind::Local(id), None) => return *id == p.root,
+            (TExprKind::Field(b, i), Some(PlaceElem::Field(j))) if i == j => e = b,
+            (TExprKind::TupleField(b, i), Some(PlaceElem::TupleField(j))) if i == j => e = b,
+            _ => return false,
+        }
+    }
+}
+
+/// An operand whose evaluation cannot write any local: no blocks (which may assign), no
+/// inout arguments, no calls through values.
+fn simple_operand(e: &TExpr) -> bool {
+    match &e.kind {
+        TExprKind::Local(_)
+        | TExprKind::Int(_)
+        | TExprKind::Float(_)
+        | TExprKind::Bool(_)
+        | TExprKind::Str(_) => true,
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) => {
+            simple_operand(b)
+        }
+        TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
+            simple_operand(a) && simple_operand(b)
+        }
+        TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args
+            .iter()
+            .all(|a| a.inout.is_none() && simple_operand(&a.expr)),
+        TExprKind::Interp(parts) => parts.iter().all(|p| match p {
+            TPart::Expr(e) => simple_operand(e),
+            _ => true,
+        }),
+        _ => false,
     }
 }

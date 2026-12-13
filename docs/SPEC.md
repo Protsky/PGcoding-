@@ -114,7 +114,9 @@ most types satisfy them without an `impl`:
 | `Hash` | `hash(self) -> Int` | `HashMap` keys | every `Eq` type, unless it has a custom `Eq`/`Ord` impl and no `Hash` impl |
 
 An explicit `impl` replaces the derived behaviour; structs and enums become `Ord` only
-through an `impl Ord` or `@derive(Ord)` (§5). `cmp` returns a negative number, zero or a positive number.
+through an `impl Ord` or `@derive(Ord)` (§5). `cmp` returns a negative number, zero or a positive number. On `Float`, `<` and `==` follow IEEE 754
+(every comparison with NaN is false) while `cmp` is a total order: NaN equals NaN and sorts
+after every number, so `sort`, `min`, `max` and `Map` keys stay consistent with NaNs.
 
 ### Type aliases and refinement types
 
@@ -195,6 +197,11 @@ how fast it runs:
   unshared list allocates nothing (Perceus-style reuse). The same holds for fields of
   tuples: `let (a, b) = pair`, a `match` arm `(a, b) => ...` and the `..base` of a struct
   update take the fields over instead of sharing them, so `a` stays unique.
+- **In-place string append.** Strings carry a capacity. `x = x + r`, where `x` is a local
+  or a field path rooted in one (including an `inout` parameter) and `r` cannot write any
+  variable, appends to `x`'s buffer in place when no other value holds that string,
+  growing it geometrically, so building a string in a loop is linear. A shared string is
+  copied first, as before.
 
 `--no-moves` turns these off; tests check that programs print the same either way.
 
