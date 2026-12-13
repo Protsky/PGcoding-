@@ -999,10 +999,11 @@ impl HashMap[K: Hash, V] {
         HashMap { slots: [0].repeat(8), keys: [], vals: [], used: 0 }
     }
 
-    /// (found, slot): the slot holding `k`, or the slot where it would go.
+    /// (found, slot): the slot holding `k`, or the slot where it would go. The number of
+    /// slots is a power of two, so `& mask` is the remainder (non-negative for any hash).
     fn find(self, k: K) -> (Bool, Int) {
-        let n = self.slots.len()
-        var i = ((k.hash() % n) + n) % n
+        let mask = self.slots.len() - 1
+        var i = k.hash() & mask
         var free = -1
         while true {
             let s = self.slots[i]
@@ -1016,10 +1017,11 @@ impl HashMap[K: Hash, V] {
             } else if self.keys[s - 1] == k {
                 return (true, i)
             }
-            i = (i + 1) % n
+            i = (i + 1) & mask
         }
     }
 
+    /// `size` is a power of two (see `find`).
     fn rebuild(inout self, size: Int) {
         self.slots = [0].repeat(size)
         self.used = self.keys.len()
