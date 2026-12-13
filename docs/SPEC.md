@@ -473,6 +473,41 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
   Grants are transitive but can only shrink: a dependency of a dependency gets at most
   what its parent was granted. `pg audit` lists the grants and the actual use.
 
+### Registries and signed releases
+
+A registry is a directory, local or a git repository, that holds signed releases:
+
+```toml
+[registry]
+default = "https://example.com/pg-registry.git"   # or a local path
+
+[dependencies]
+json = { version = "1.2" }                         # from the default registry
+csv = { version = "=0.3.1", registry = "../registry", key = "9f2c…" }
+```
+
+- **Versions** are `MAJOR.MINOR.PATCH`. A requirement `1.2` or `1.2.0` means any
+  compatible release (`>=1.2.0, <2.0.0`; for `0.x`, the same minor). `=1.2.3` means
+  exactly that release, and `*` means any. The newest matching release that is not
+  yanked is chosen, then pinned in `pg.lock` with its version and checksum.
+- **Publishing.** `pg keygen` creates an Ed25519 key in `~/.pg/signing.key` (`$PG_HOME`
+  overrides the directory). `pg publish --registry DIR` packs the manifest, `src/`, the
+  native `link` files and `README.md` into a deterministic archive. It signs
+  `name, version, SHA-256(archive)` and adds the release to `index/NAME.toml`. Published
+  versions are immutable, and a published package may not depend on local paths.
+  For a git registry, publish into a clone, then commit and push.
+- **Owners.** The first publisher's key signs its own owner record. `pg owner add KEY`
+  lets another key publish; the grant is signed by an existing owner. `pg yank VERSION`
+  hides a release from new resolutions, while lockfiles that name it keep working.
+- **Verification.** When it fetches a release, `pg` checks the archive's SHA-256
+  against the signed checksum and the lockfile. It checks the Ed25519 signature, and that
+  the signing key is trusted. The trusted keys are the one pinned in `pg.lock` (or the
+  manifest's `key`), plus every owner that key granted, directly or not. On the first
+  fetch, the package's first owner is pinned. The pin survives `pg update`, so a
+  registry that is compromised or rewritten cannot slip in a release signed by a
+  stranger: it fails with "not trusted". To accept new owners on purpose, delete the
+  package's entry from `pg.lock` or set `key`.
+
 ## 10. Tests
 
 ```pg

@@ -522,3 +522,138 @@ fn wasm_target() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+/// Registry: signed publishing, version resolution, tamper and key checks.
+#[test]
+fn registry() {
+    let dir = std::env::temp_dir().join(format!("pg-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |cwd: &Path, home: &str, args: &[&str]| {
+        let out = pg()
+            .current_dir(cwd)
+            .env("PG_HOME", dir.join(home))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let write = |p: std::path::PathBuf, s: &str| std::fs::write(p, s).unwrap();
+    let set_version = |p: &Path, from: &str, to: &str| {
+        let t = std::fs::read_to_string(p.join("pg.toml")).unwrap();
+        write(
+            p.join("pg.toml"),
+            &t.replace(
+                &format!("version = \"{}\"", from),
+                &format!("version = \"{}\"", to),
+            ),
+        );
+    };
+    assert!(run(&dir, "alice", &["keygen"]).0);
+    assert!(run(&dir, "bob", &["keygen"]).0);
+    assert!(run(&dir, "mallory", &["keygen"]).0);
+    let (_, bob) = run(&dir, "bob", &["key"]);
+    let bob = bob.trim().to_string();
+
+    // alice publishes greet 1.0.0; releases are immutable
+    assert!(run(&dir, "alice", &["new", "greet", "--lib"]).0);
+    let greet = dir.join("greet");
+    set_version(&greet, "0.1.0", "1.0.0");
+    write(
+        greet.join("src/lib.pg"),
+        "pub fn hi(n: Str) -> Str { \"hi {n}\" }\n",
+    );
+    let (ok, out) = run(&greet, "alice", &["publish", "--registry", "../reg"]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&greet, "alice", &["publish", "--registry", "../reg"]);
+    assert!(!ok && out.contains("immutable"), "{}", out);
+
+    // an application depends on it by version
+    assert!(run(&dir, "alice", &["new", "app"]).0);
+    let app = dir.join("app");
+    let (ok, out) = run(
+        &app,
+        "alice",
+        &["add", "greet", "--version", "1", "--registry", "../reg"],
+    );
+    assert!(ok, "{}", out);
+    write(
+        app.join("src/main.pg"),
+        "import greet\nfn main(io: Io) { io.println(greet.hi(\"pg\")) }\n",
+    );
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hi pg"), "{}", out);
+    let lock = std::fs::read_to_string(app.join("pg.lock")).unwrap();
+    assert!(
+        lock.contains("version = \"1.0.0\"") && lock.contains("key = "),
+        "{}",
+        lock
+    );
+
+    // bob is not an owner until alice grants him
+    set_version(&greet, "1.0.0", "1.1.0");
+    write(
+        greet.join("src/lib.pg"),
+        "pub fn hi(n: Str) -> Str { \"hello {n}\" }\n",
+    );
+    let (ok, out) = run(&greet, "bob", &["publish", "--registry", "../reg"]);
+    assert!(!ok && out.contains("not an owner"), "{}", out);
+    assert!(
+        run(
+            &greet,
+            "alice",
+            &["owner", "add", &bob, "--registry", "../reg"]
+        )
+        .0
+    );
+    assert!(run(&greet, "bob", &["publish", "--registry", "../reg"]).0);
+
+    // the lockfile keeps 1.0.0 until `pg update`, which accepts bob's release
+    let (_, out) = run(&app, "alice", &["run"]);
+    assert!(out.contains("hi pg"), "{}", out);
+    let (ok, out) = run(&app, "alice", &["update"]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hello pg"), "{}", out);
+
+    // a modified archive is rejected
+    let archive = dir.join("reg/pkg/greet/greet-1.1.0.pgpkg");
+    let good = std::fs::read(&archive).unwrap();
+    let bad = String::from_utf8_lossy(&good).replace("hello", "HACKD");
+    std::fs::write(&archive, bad).unwrap();
+    let _ = std::fs::remove_dir_all(app.join(".pg/deps"));
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(!ok && out.contains("does not match the signed"), "{}", out);
+    std::fs::write(&archive, good).unwrap();
+
+    // mallory rewrites the index with herself as owner: updates refuse her release
+    let evil = dir.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    assert!(run(&evil, "mallory", &["new", "greet", "--lib"]).0);
+    set_version(&evil.join("greet"), "0.1.0", "1.2.0");
+    assert!(
+        run(
+            &evil.join("greet"),
+            "mallory",
+            &["publish", "--registry", "../reg"]
+        )
+        .0
+    );
+    std::fs::copy(
+        evil.join("reg/index/greet.toml"),
+        dir.join("reg/index/greet.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        evil.join("reg/pkg/greet/greet-1.2.0.pgpkg"),
+        dir.join("reg/pkg/greet/greet-1.2.0.pgpkg"),
+    )
+    .unwrap();
+    let (ok, out) = run(&app, "alice", &["update"]);
+    assert!(!ok && out.contains("not trusted"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}

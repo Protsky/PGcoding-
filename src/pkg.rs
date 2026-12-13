@@ -378,7 +378,16 @@ fn collect_pg(root: &Path, dir: &Path, out: &mut Vec<String>) {
 #[derive(Clone, Debug)]
 pub enum Source {
     Path(PathBuf),
-    Git { url: String, rev: Option<String> },
+    Git {
+        url: String,
+        rev: Option<String>,
+    },
+    /// a signed release from a registry (a local directory or a git URL)
+    Registry {
+        url: String,
+        req: String,
+        key: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +486,13 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
             }
         }
     }
+    let default_registry = match t.get("registry") {
+        Some(Value::Table(r)) => r
+            .get("default")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        _ => None,
+    };
     let mut deps = vec![];
     if let Some(Value::Table(ds)) = t.get("dependencies") {
         for (dname, v) in ds {
@@ -494,7 +510,33 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
                     dname
                 ));
             };
-            let source = if let Some(p) = spec.get("path").and_then(|v| v.as_str()) {
+            let source = if let Some(req) = spec.get("version").and_then(|v| v.as_str()) {
+                let reg = spec
+                    .get("registry")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| default_registry.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: dependency `{}` has a version but no registry (add `registry = \"...\"` or a [registry] default)",
+                            path.display(),
+                            dname
+                        )
+                    })?;
+                let url = if crate::registry::is_remote(&reg) {
+                    reg
+                } else {
+                    dir.join(&reg).to_string_lossy().to_string()
+                };
+                Source::Registry {
+                    url,
+                    req: req.to_string(),
+                    key: spec
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                }
+            } else if let Some(p) = spec.get("path").and_then(|v| v.as_str()) {
                 Source::Path(dir.join(p))
             } else if let Some(u) = spec.get("git").and_then(|v| v.as_str()) {
                 Source::Git {
@@ -506,7 +548,7 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
                 }
             } else {
                 return Err(format!(
-                    "{}: dependency `{}` needs `path` or `git`",
+                    "{}: dependency `{}` needs `path`, `git` or `version`",
                     path.display(),
                     dname
                 ));
@@ -593,6 +635,9 @@ struct LockEntry {
     source: String,
     commit: String,
     checksum: String,
+    /// registry packages: the release and the pinned owner key
+    version: String,
+    key: String,
 }
 
 fn read_lock(root: &Path) -> BTreeMap<String, LockEntry> {
@@ -611,6 +656,8 @@ fn read_lock(root: &Path) -> BTreeMap<String, LockEntry> {
                         source: g("source"),
                         commit: g("commit"),
                         checksum: g("checksum"),
+                        version: g("version"),
+                        key: g("key"),
                     },
                 );
             }
@@ -628,8 +675,14 @@ fn write_lock(root: &Path, entries: &BTreeMap<String, LockEntry>) -> Result<(), 
             toml_str(name),
             toml_str(&e.source)
         ));
+        if !e.version.is_empty() {
+            s.push_str(&format!("version = {}\n", toml_str(&e.version)));
+        }
         if !e.commit.is_empty() {
             s.push_str(&format!("commit = {}\n", toml_str(&e.commit)));
+        }
+        if !e.key.is_empty() {
+            s.push_str(&format!("key = {}\n", toml_str(&e.key)));
         }
         s.push_str(&format!("checksum = {}\n", toml_str(&e.checksum)));
     }
@@ -684,6 +737,8 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
     } else {
         read_lock(root)
     };
+    // owner keys stay pinned across `pg update`: only versions are re-resolved
+    let pinned = read_lock(root);
     let mut new_lock: BTreeMap<String, LockEntry> = BTreeMap::new();
     let mut packages = vec![Package {
         name: m.name.clone(),
@@ -699,7 +754,34 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
     let mut queue: Vec<(usize, PathBuf, Manifest)> = vec![(0, root.to_path_buf(), m.clone())];
     while let Some((pi, dir, man)) = queue.pop() {
         for d in &man.deps {
+            let mut reg_info: Option<(String, String, String)> = None;
             let (pkg_dir, source_id, commit) = match &d.source {
+                Source::Registry { url, req, key } => {
+                    let src = if crate::registry::is_remote(url) {
+                        format!("registry+{}", url)
+                    } else {
+                        let abs = std::fs::canonicalize(url).unwrap_or_else(|_| PathBuf::from(url));
+                        format!("registry+{}", relative(root, &abs))
+                    };
+                    let locked = lock.get(&d.name).filter(|e| e.source == src);
+                    let f = crate::registry::fetch(
+                        root,
+                        url,
+                        &d.name,
+                        req,
+                        key.as_deref(),
+                        locked.map(|e| (e.version.as_str(), e.checksum.as_str())),
+                        pinned
+                            .get(&d.name)
+                            .filter(|e| e.source == src)
+                            .map(|e| e.key.as_str()),
+                        update,
+                        frozen,
+                    )
+                    .map_err(|e| format!("dependency `{}`: {}", d.name, e))?;
+                    reg_info = Some((f.version.clone(), f.checksum.clone(), f.key.clone()));
+                    (f.dir, format!("{}#{}", src, f.version), String::new())
+                }
                 Source::Path(p) => {
                     let p = std::fs::canonicalize(p)
                         .map_err(|e| format!("dependency `{}`: {}: {}", d.name, p.display(), e))?;
@@ -779,8 +861,26 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                     d.name, dm.name
                 ));
             }
+            if let Some((version, checksum, key)) = reg_info {
+                new_lock.insert(
+                    d.name.clone(),
+                    LockEntry {
+                        source: source_id
+                            .rsplit_once('#')
+                            .map(|x| x.0.to_string())
+                            .unwrap_or_default(),
+                        commit: String::new(),
+                        checksum,
+                        version,
+                        key,
+                    },
+                );
+            }
             let checksum = tree_hash(&pkg_dir);
-            if let Some(e) = lock.get(&d.name) {
+            if let Some(e) = lock
+                .get(&d.name)
+                .filter(|_| !source_id.starts_with("registry+"))
+            {
                 // path dependencies are edited in place; git dependencies must match their pin
                 if e.source == source_id
                     && !commit.is_empty()
@@ -797,14 +897,17 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                     ));
                 }
             }
-            new_lock.insert(
-                d.name.clone(),
-                LockEntry {
-                    source: source_id.clone(),
-                    commit,
-                    checksum,
-                },
-            );
+            if !source_id.starts_with("registry+") {
+                new_lock.insert(
+                    d.name.clone(),
+                    LockEntry {
+                        source: source_id.clone(),
+                        commit,
+                        checksum,
+                        ..Default::default()
+                    },
+                );
+            }
             let idx = packages.len();
             packages.push(Package {
                 name: d.name.clone(),

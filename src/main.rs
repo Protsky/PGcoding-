@@ -4,6 +4,7 @@ mod ast;
 mod check;
 mod codegen;
 mod diag;
+mod ed25519;
 mod fmt;
 mod json;
 mod lastuse;
@@ -11,6 +12,7 @@ mod lexer;
 mod lsp;
 mod parser;
 mod pkg;
+mod registry;
 mod tir;
 mod tools;
 mod verify;
@@ -47,6 +49,15 @@ usage:
              [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, unsafe (default: none)
   pg fetch                    resolve dependencies and write pg.lock
   pg update                   re-resolve dependencies to their newest revisions
+  pg add NAME --version REQ [--registry R] [--key KEY]
+                              add a package from a registry (signed releases)
+  pg keygen [--force]         create your Ed25519 signing key (~/.pg/signing.key)
+  pg key                      print your public key
+  pg publish [--registry R]   sign this package's version and add it to a registry
+  pg owner add KEY [--registry R]
+                              let another key publish this package
+  pg yank VERSION [--undo] [--registry R]
+                              hide a release from new resolutions
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
@@ -54,6 +65,7 @@ usage:
   pg fmt FILE.pg [--check]    format source in place
   pg doc FILE.pg              print API docs (Markdown) from `///` comments
   pg audit FILE.pg            report which modules use Io and unsafe extern
+  pg verify FILE.pg           show which contracts are proved at compile time
   pg emit-c FILE.pg           print the generated C
   pg lsp                      run the language server (stdin/stdout)
   pg version
@@ -103,6 +115,7 @@ fn main() -> ExitCode {
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
+        "keygen" | "key" | "publish" | "owner" | "yank" => return registry_cmd(&cmd, &args),
         "lsp" => return lsp::run(),
         _ => {}
     }
@@ -739,6 +752,71 @@ fn list_pg_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Registry commands: keys, publishing, owners, yanking.
+fn registry_cmd(cmd: &str, args: &[String]) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("error: {}", e);
+        ExitCode::from(1)
+    };
+    let done = |r: Result<String, String>| match r {
+        Ok(m) => {
+            println!("{}", m);
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    };
+    let mut reg: Option<String> = std::env::var("PG_REGISTRY").ok();
+    let mut pos: Vec<&str> = vec![];
+    let mut flags: Vec<&str> = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--registry" => {
+                i += 1;
+                reg = args.get(i).cloned();
+            }
+            f if f.starts_with("--") => flags.push(f),
+            p => pos.push(p),
+        }
+        i += 1;
+    }
+    match cmd {
+        "keygen" => {
+            return done(
+                registry::keygen(flags.contains(&"--force")).map(|k| format!("public key: {}", k)),
+            );
+        }
+        "key" => return done(registry::public_hex()),
+        _ => {}
+    }
+    let Some(root) = pkg::find_root(Path::new(".")) else {
+        return fail("no pg.toml here or in a parent directory".into());
+    };
+    if reg.is_none() {
+        reg = std::fs::read_to_string(root.join(pkg::MANIFEST))
+            .ok()
+            .and_then(|s| pkg::parse_toml(&s).ok())
+            .and_then(|t| match t.get("registry") {
+                Some(pkg::Value::Table(r)) => r
+                    .get("default")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                _ => None,
+            });
+    }
+    let Some(reg) = reg else {
+        return fail(
+            "which registry? pass --registry DIR (or set [registry] default in pg.toml)".into(),
+        );
+    };
+    match (cmd, pos.as_slice()) {
+        ("publish", []) => done(registry::publish(&root, &reg)),
+        ("owner", ["add", key]) => done(registry::owner_add(&root, &reg, key)),
+        ("yank", [v]) => done(registry::yank(&root, &reg, v, flags.contains(&"--undo"))),
+        _ => fail(format!("usage: see `pg help` ({} {})", cmd, pos.join(" "))),
+    }
+}
+
 fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
     let fail = |e: String| {
         eprintln!("error: {}", e);
@@ -772,7 +850,7 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    k @ ("--path" | "--git" | "--rev") => {
+                    k @ ("--path" | "--git" | "--rev" | "--version" | "--registry" | "--key") => {
                         i += 1;
                         let Some(v) = args.get(i) else {
                             return fail(format!("{} needs a value", k));
@@ -797,12 +875,18 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             }
             let Some(name) = name else {
                 return fail(
-                    "usage: pg add NAME --path DIR | --git URL [--rev REV] [--allow io,unsafe]"
+                    "usage: pg add NAME --path DIR | --git URL [--rev REV] | --version REQ [--registry R] [--allow io,unsafe]"
                         .into(),
                 );
             };
-            if !spec.iter().any(|(k, _)| k == "path" || k == "git") {
-                return fail("give the dependency's location with --path DIR or --git URL".into());
+            if !spec
+                .iter()
+                .any(|(k, _)| k == "path" || k == "git" || k == "version")
+            {
+                return fail(
+                    "give the dependency's location with --path DIR, --git URL or --version REQ"
+                        .into(),
+                );
             }
             if let Err(e) = pkg::add_dependency(&root, &name, &spec, &allow) {
                 return fail(e);
