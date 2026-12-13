@@ -29,7 +29,10 @@ pub fn pg_home() -> PathBuf {
     if let Ok(h) = std::env::var("PG_HOME") {
         return PathBuf::from(h);
     }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".pg")
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".pg")
 }
 
 fn key_file() -> PathBuf {
@@ -46,10 +49,7 @@ pub fn keygen(force: bool) -> Result<String, String> {
             public_hex()?
         ));
     }
-    let mut seed = [0u8; 32];
-    let mut r = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("cannot read /dev/urandom: {}", e))?;
-    std::io::Read::read_exact(&mut r, &mut seed).map_err(|e| e.to_string())?;
+    let seed = os_random()?;
     std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&f, ed25519::hex(&seed) + "\n").map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -58,6 +58,31 @@ pub fn keygen(force: bool) -> Result<String, String> {
         let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
     }
     Ok(ed25519::hex(&ed25519::public_key(&seed)))
+}
+
+/// 32 bytes from the operating system's random number generator.
+#[cfg(not(windows))]
+fn os_random() -> Result<[u8; 32], String> {
+    let mut seed = [0u8; 32];
+    let mut r = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("cannot read /dev/urandom: {}", e))?;
+    std::io::Read::read_exact(&mut r, &mut seed).map_err(|e| e.to_string())?;
+    Ok(seed)
+}
+
+#[cfg(windows)]
+fn os_random() -> Result<[u8; 32], String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut u8, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    let mut seed = [0u8; 32];
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    let st = unsafe { BCryptGenRandom(std::ptr::null_mut(), seed.as_mut_ptr(), 32, 2) };
+    if st != 0 {
+        return Err(format!("BCryptGenRandom failed ({:#x})", st));
+    }
+    Ok(seed)
 }
 
 fn load_seed() -> Result<[u8; 32], String> {

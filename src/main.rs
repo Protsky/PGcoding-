@@ -140,7 +140,7 @@ fn main() -> ExitCode {
         release: false,
         contracts: true,
         moves: true,
-        cc: std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        cc: std::env::var("CC").unwrap_or_else(|_| default_cc()),
         cc_explicit: std::env::var_os("CC").is_some(),
         link: vec![],
         target: None,
@@ -432,6 +432,8 @@ fn main() -> ExitCode {
     let wasm = opts.target.is_some();
     let out_name = if wasm {
         format!("{}.wasm", stem)
+    } else if cfg!(windows) {
+        format!("{}.exe", stem)
     } else {
         stem.clone()
     };
@@ -450,6 +452,7 @@ fn main() -> ExitCode {
         && opts.link.is_empty()
         && !uses_threads
         && std::env::var_os("PG_NO_TCC").is_none()
+        && !cfg!(windows)
         && on_path("tcc").is_some()
     {
         "tcc".to_string()
@@ -528,6 +531,11 @@ fn main() -> ExitCode {
     ldflags.push("-lm".into());
     if !wasm {
         cflags.push("-pthread".into());
+    }
+    if !wasm && cfg!(windows) {
+        // sockets come from Winsock; a static build runs without MinGW's DLLs on PATH
+        ldflags.push("-lws2_32".into());
+        ldflags.push("-static".into());
     }
     let job = build::Job {
         compiler: &compiler,
@@ -627,12 +635,26 @@ fn main() -> ExitCode {
 }
 
 fn on_path(p: &str) -> Option<String> {
+    let names: Vec<String> = if cfg!(windows) && Path::new(p).extension().is_none() {
+        vec![format!("{}.exe", p), p.to_string()]
+    } else {
+        vec![p.to_string()]
+    };
     std::env::var_os("PATH").and_then(|ps| {
         std::env::split_paths(&ps)
-            .map(|d| d.join(p))
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
             .find(|f| f.is_file())
             .map(|f| f.to_string_lossy().to_string())
     })
+}
+
+/// The C compiler when $CC is not set: `cc`, else `gcc`, else `clang`.
+fn default_cc() -> String {
+    ["cc", "gcc", "clang"]
+        .iter()
+        .find(|c| on_path(c).is_some())
+        .unwrap_or(&"cc")
+        .to_string()
 }
 
 /// `wasm-tools`: $PG_WASM_TOOLS or the one on PATH.
