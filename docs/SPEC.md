@@ -682,7 +682,7 @@ conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min 
 clamp` from the prelude.
 **Int8 … UInt32:** `to_int to_float to_str`.
 **[UInt8]:** `utf8` (to `Option[Str]`), plus every array method.
-**Float:** `to_int abs sqrt floor ceil round pow sin cos ln is_nan to_str`.
+**Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
 parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` builds a
 one-byte string.
@@ -713,6 +713,7 @@ functions that do I/O take the capability as a parameter like any other code.
 | `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
 | `std.path` | `join join_all base_name dir_name extension stem with_extension is_absolute normalize components` (pure string operations, `/` separated) |
 | `std.csv` | RFC 4180: `parse(text)`, `parse_with(text, sep)` (quoted fields, `""` escapes, fields spanning lines, `\r\n`), `format(rows)`, `format_row`, `quote_field`; `parse_table(text) -> Table` with a header row: `column get values len to_csv`. Errors name the line |
+| `std.math` | Constants `PI TAU E SQRT_2 LN_2 LN_10`; `inf() nan() degrees radians lerp clamp_f approx_eq(a, b, tol)`; `gcd lcm` on `Int` |
 | `std.cli` | Command-line parsing: `app(name, about)` then `.flag(long, short, help)`, `.option(long, short, help, default)`, `.positional(name, help)`, `.rest(name, help)`; `parse(io.args()) -> Result[Args, Str]` (`--name=v`, `--name v`, `-n v`, `-nv`, `-abc`, `--`; errors end with the usage); `Args.flag value values int get rest`; `usage()`; `--help`/`-h` built in |
 
 In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`.

@@ -4007,6 +4007,22 @@ impl<'a> Gen<'a> {
                 code: format!("(bool)isnan({})", v(0)),
                 owned: false,
             },
+            FloatIsInf => Val {
+                code: format!("(bool)isinf({})", v(0)),
+                owned: false,
+            },
+            FloatIsFinite => Val {
+                code: format!("(bool)isfinite({})", v(0)),
+                owned: false,
+            },
+            FloatMath(f) => Val {
+                code: format!("{}({})", f, v(0)),
+                owned: false,
+            },
+            FloatMath2(f) => Val {
+                code: format!("{}({}, {})", f, v(0), v(1)),
+                owned: false,
+            },
             Show => {
                 let buf = self.fresh();
                 self.emit(format!("PgBuf {}; pg_buf_init(&{});", buf, buf));

@@ -408,6 +408,12 @@ pub enum Builtin {
     FloatLn,
     FloatIsNan,
     FloatAbs,
+    /// `x.tan()`, `x.exp()`, ...: a one-argument C math function (its name)
+    FloatMath(&'static str),
+    /// `y.atan2(x)`, `x.hypot(y)`: two-argument C math functions
+    FloatMath2(&'static str),
+    FloatIsInf,
+    FloatIsFinite,
     IntAbs,
     /// `n.to_uint8()` etc.: checked narrowing
     IntToW(IntW),

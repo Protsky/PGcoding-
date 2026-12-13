@@ -1,0 +1,98 @@
+// std.math: mathematical constants and small numeric helpers. The functions themselves
+// are methods: `x.sin()`, `y.atan2(x)`, `x.exp()`, `x.hypot(y)`, `x.is_finite()`, ...
+//
+//     import std.math
+//     let area = math.PI * r * r
+//     let deg = math.degrees(y.atan2(x))
+
+/// π, the ratio of a circle's circumference to its diameter.
+pub const PI: Float = 3.141592653589793
+/// τ = 2π.
+pub const TAU: Float = 6.283185307179586
+/// Euler's number e.
+pub const E: Float = 2.718281828459045
+/// √2.
+pub const SQRT_2: Float = 1.4142135623730951
+/// ln 2.
+pub const LN_2: Float = 0.6931471805599453
+/// ln 10.
+pub const LN_10: Float = 2.302585092994046
+
+/// Positive infinity.
+pub fn inf() -> Float {
+    1.0 / 0.0
+}
+
+/// A quiet NaN.
+pub fn nan() -> Float {
+    0.0 / 0.0
+}
+
+/// Radians to degrees.
+pub fn degrees(rad: Float) -> Float {
+    rad * (180.0 / PI)
+}
+
+/// Degrees to radians.
+pub fn radians(deg: Float) -> Float {
+    deg * (PI / 180.0)
+}
+
+/// Linear interpolation: `a` at `t == 0`, `b` at `t == 1`.
+pub fn lerp(a: Float, b: Float, t: Float) -> Float {
+    a + (b - a) * t
+}
+
+/// `x` limited to `[lo, hi]` (NaN stays NaN).
+pub fn clamp_f(x: Float, lo: Float, hi: Float) -> Float {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Whether `a` and `b` differ by at most `tol` in absolute terms or relative to the
+/// larger of the two.
+pub fn approx_eq(a: Float, b: Float, tol: Float) -> Bool {
+    if a == b {
+        return true
+    }
+    let d = (a - b).abs()
+    d <= tol || d <= tol * max(a.abs(), b.abs())
+}
+
+/// Greatest common divisor (non-negative; `gcd(0, 0) == 0`).
+pub fn gcd(a: Int, b: Int) -> Int {
+    var x = a.abs()
+    var y = b.abs()
+    while y != 0 invariant x >= 0 invariant y >= 0 decreases y {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// Least common multiple (non-negative; zero if either argument is).
+pub fn lcm(a: Int, b: Int) -> Int {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    (a / gcd(a, b) * b).abs()
+}
+
+test "constants and helpers" {
+    assert(approx_eq(PI.sin(), 0.0, 1e - 12))
+    assert(approx_eq(degrees(PI), 180.0, 1e - 12))
+    assert(approx_eq(radians(90.0), PI / 2.0, 1e - 12))
+    assert(approx_eq(1.0.atan2(1.0), PI / 4.0, 1e - 12))
+    assert(approx_eq(E.ln(), 1.0, 1e - 12))
+    assert(approx_eq(3.0.hypot(4.0), 5.0, 1e - 12))
+    assert(inf().is_inf() && !inf().is_finite() && nan().is_nan())
+    assert(lerp(2.0, 4.0, 0.5) == 3.0)
+    assert(clamp_f(5.0, 0.0, 1.0) == 1.0 && clamp_f(-1.0, 0.0, 1.0) == 0.0)
+    assert(gcd(12, -18) == 6 && gcd(0, 0) == 0 && lcm(4, 6) == 12)
+}

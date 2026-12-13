@@ -41,6 +41,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("http", include_str!("../std/http.pg")),
     ("csv", include_str!("../std/csv.pg")),
     ("cli", include_str!("../std/cli.pg")),
+    ("math", include_str!("../std/math.pg")),
 ];
 
 thread_local! {

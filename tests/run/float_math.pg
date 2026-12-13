@@ -1,0 +1,17 @@
+import std.math
+
+// rounded so the output does not depend on the platform's libm (last-bit differences)
+fn r(x: Float) -> Float {
+    (x * 1e9).round() / 1e9
+}
+
+fn main(io: Io) {
+    let rad = 2.0
+    io.println("{r(math.PI * rad * rad)}")
+    io.println("{r(1.0.atan2(-1.0))} {r(math.degrees(1.0.atan()))} {r(0.5.tan())}")
+    io.println("{r(1.0.exp())} {r(8.0.log2())} {r(1000.0.log10())} {r(27.0.cbrt())} {r(3.0.hypot(4.0))}")
+    io.println("{r(0.5.asin())} {r(0.5.acos())} {r(1.0.sinh())} {r(1.0.cosh())} {r(1.0.tanh())} {(-2.7).trunc()}")
+    let inf = math.inf()
+    io.println("{inf} {-inf} {inf.is_inf()} {inf.is_finite()} {1.0.is_finite()} {math.nan().is_finite()}")
+    io.println("{math.gcd(84, 36)} {math.lcm(21, 6)} {math.lerp(0.0, 10.0, 0.25)} {math.approx_eq(0.1 + 0.2, 0.3, 1e-12)}")
+}
