@@ -216,6 +216,28 @@ static inline int64_t pg_mul_i(int64_t a, int64_t b, const char *loc) {
     if (__builtin_mul_overflow(a, b, &r)) pg_panic("integer overflow in `*`", loc);
     return r;
 }
+/* fixed-width integers: a 64-bit result must fit the width */
+#define PG_FIT(short, ctype, lo, hi, name) \
+    static inline ctype pg_fit_##short(int64_t v, const char *loc) { \
+        if (v < (lo) || v > (hi)) pg_panic("integer overflow: value out of range for " name, loc); \
+        return (ctype)v; \
+    }
+PG_FIT(i8, int8_t, INT8_MIN, INT8_MAX, "Int8")
+PG_FIT(i16, int16_t, INT16_MIN, INT16_MAX, "Int16")
+PG_FIT(i32, int32_t, INT32_MIN, INT32_MAX, "Int32")
+PG_FIT(u8, uint8_t, 0, UINT8_MAX, "UInt8")
+PG_FIT(u16, uint16_t, 0, UINT16_MAX, "UInt16")
+PG_FIT(u32, uint32_t, 0, (int64_t)UINT32_MAX, "UInt32")
+static inline int64_t pg_shl_i(int64_t a, int64_t n, const char *loc) {
+    if (n < 0 || n > 63) pg_panic("shift amount out of range in `<<`", loc);
+    int64_t r = (int64_t)((uint64_t)a << n);
+    if ((r >> n) != a) pg_panic("integer overflow in `<<`", loc);
+    return r;
+}
+static inline int64_t pg_shr_i(int64_t a, int64_t n, const char *loc) {
+    if (n < 0 || n > 63) pg_panic("shift amount out of range in `>>`", loc);
+    return a >> n;
+}
 static inline int64_t pg_div_i(int64_t a, int64_t b, const char *loc) {
     if (b == 0) pg_panic("division by zero", loc);
     if (a == INT64_MIN && b == -1) pg_panic("integer overflow in `/`", loc);
@@ -725,6 +747,39 @@ static PgArr *pg_str_lines(PgStr *s) {
     }
     return a;
 }
+static const PgTypeDesc pg_desc_u8 = {1, NULL, NULL};
+static PgArr *pg_str_bytes(PgStr *s) {
+    PgArr *a = pg_arr_new(&pg_desc_u8, s->len);
+    memcpy(a->data, s->data, (size_t)s->len);
+    a->len = s->len;
+    return a;
+}
+/* a string from UTF-8 bytes; NULL if they are not valid UTF-8 */
+static PgStr *pg_bytes_utf8(PgArr *a) {
+    const unsigned char *p = (const unsigned char *)a->data;
+    int64_t n = a->len, i = 0;
+    while (i < n) {
+        unsigned c = p[i];
+        int k;
+        if (c < 0x80) k = 0;
+        else if (c >= 0xC2 && c <= 0xDF) k = 1;
+        else if ((c & 0xF0) == 0xE0) k = 2;
+        else if (c >= 0xF0 && c <= 0xF4) k = 3;
+        else return NULL;
+        if (i + k >= n) return NULL;
+        for (int j = 1; j <= k; j++)
+            if ((p[i + j] & 0xC0) != 0x80) return NULL;
+        if (k == 2) {
+            unsigned cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return NULL;
+        } else if (k == 3) {
+            unsigned cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return NULL;
+        }
+        i += k + 1;
+    }
+    return pg_str_new(a->data, n);
+}
 /* split into UTF-8 code points */
 static PgArr *pg_str_chars(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_Str, s->len);
@@ -804,6 +859,22 @@ static PgStr *pg_io_write_file(PgStr *path, PgStr *content) {
     FILE *f = fopen(path->data, "wb");
     if (!f) return pg_cstr_err("cannot create", path);
     fwrite(content->data, 1, (size_t)content->len, f);
+    fclose(f);
+    return NULL;
+}
+static PgArr *pg_io_read_bytes(PgStr *path, PgStr **err) {
+    PgStr *s = pg_io_read_file(path, err);
+    if (!s) return NULL;
+    PgArr *a = pg_arr_new(&pg_desc_u8, s->len);
+    memcpy(a->data, s->data, (size_t)s->len);
+    a->len = s->len;
+    pg_str_release(s);
+    return a;
+}
+static PgStr *pg_io_write_bytes(PgStr *path, PgArr *bytes) {
+    FILE *f = fopen(path->data, "wb");
+    if (!f) return pg_cstr_err("cannot create", path);
+    fwrite(bytes->data, 1, (size_t)bytes->len, f);
     fclose(f);
     return NULL;
 }

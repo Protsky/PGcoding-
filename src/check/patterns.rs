@@ -243,6 +243,17 @@ impl Checker {
                 Ok(TPat::Slice(tpre, trest, tsuf))
             }
             Pattern::Int(i, sp) => {
+                if let Ty::IntN(w) = self.resolve(ty) {
+                    let (lo, hi) = w.range();
+                    if *i < lo || *i > hi {
+                        return Err(err(
+                            *sp,
+                            "E0300",
+                            format!("{} does not fit in `{}`", i, w.name()),
+                        ));
+                    }
+                    return Ok(TPat::Int(*i));
+                }
                 self.expect_ty(ty, &Ty::Int, *sp, "pattern")?;
                 Ok(TPat::Int(*i))
             }

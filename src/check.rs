@@ -466,6 +466,7 @@ impl Checker {
             )),
             TypeExpr::Name(name, args, span) => {
                 let prim = match name.as_str() {
+                    n if IntW::from_name(n).is_some() => IntW::from_name(n).map(Ty::IntN),
                     "Int" => Some(Ty::Int),
                     "Float" => Some(Ty::Float),
                     "Bool" => Some(Ty::Bool),
@@ -535,15 +536,15 @@ impl Checker {
     /// Types that may cross the C boundary of an `extern fn`.
     fn ffi_ok(&self, t: &Ty, ret: bool) -> bool {
         match t {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str => true,
+            Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Str => true,
             Ty::Unit => ret,
-            Ty::Array(e) => !ret && matches!(**e, Ty::Int | Ty::Float),
+            Ty::Array(e) => !ret && matches!(**e, Ty::Int | Ty::IntN(_) | Ty::Float),
             // a callback: C gets a function pointer and a context pointer
             Ty::Fn(ps, r) => {
                 !ret && ps
                     .iter()
-                    .all(|p| matches!(p, Ty::Int | Ty::Float | Ty::Bool))
-                    && matches!(**r, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit)
+                    .all(|p| matches!(p, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool))
+                    && matches!(**r, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit)
             }
             Ty::Adt(n, args) if args.is_empty() => self.c_struct(n),
             _ => false,
@@ -555,7 +556,7 @@ impl Checker {
         match self.structs.get(n) {
             Some(si) if si.type_params.is_empty() && !si.fields.is_empty() => {
                 si.fields.iter().all(|(_, ft)| match ft {
-                    Ty::Int | Ty::Float | Ty::Bool => true,
+                    Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool => true,
                     Ty::Adt(m, a) if a.is_empty() => self.c_struct(m),
                     _ => false,
                 })
@@ -1117,6 +1118,7 @@ impl Checker {
         let trait_q = trait_qname(&tkey);
         let tinfo = self.traits[&trait_q].clone();
         let prim = match im.type_name.as_str() {
+            n if IntW::from_name(n).is_some() => IntW::from_name(n).map(Ty::IntN),
             "Int" => Some(Ty::Int),
             "Float" => Some(Ty::Float),
             "Bool" => Some(Ty::Bool),
@@ -1477,7 +1479,7 @@ impl Checker {
                 }
                 match bound {
                     "Ord" => match &t {
-                        Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::Unit => true,
+                        Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Str | Ty::Bool | Ty::Unit => true,
                         Ty::Array(e) => self.satisfies(e, bound),
                         Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
                         _ => false,
@@ -2527,6 +2529,17 @@ impl Checker {
         match &e.kind {
             ExprKind::Int(i) => {
                 if let Some(t) = expected {
+                    if let Ty::IntN(w) = self.resolve(t) {
+                        let (lo, hi) = w.range();
+                        if *i < lo || *i > hi {
+                            return Err(err(
+                                span,
+                                "E0300",
+                                format!("{} does not fit in `{}` ({}..={})", i, w.name(), lo, hi),
+                            ));
+                        }
+                        return Ok(self.mk(TExprKind::Int(*i), Ty::IntN(w), span));
+                    }
                     if self.resolve(t) == Ty::Float {
                         return Err(err(
                             span,
@@ -2615,12 +2628,15 @@ impl Checker {
                     )),
                 }
             }
-            ExprKind::Binary(op, l, r) => self.check_binary(*op, l, r, span),
+            ExprKind::Binary(op, l, r) => self.check_binary(*op, l, r, span, expected),
             ExprKind::Unary(op, x) => {
                 let te = self.check_expr(x, expected)?;
                 let t = self.resolve(&te.ty);
                 match op {
-                    UnOp::Neg if matches!(t, Ty::Int | Ty::Float) => {
+                    UnOp::Neg
+                        if matches!(t, Ty::Int | Ty::Float)
+                            || matches!(t, Ty::IntN(w) if w.signed()) =>
+                    {
                         Ok(self.mk(TExprKind::Unary(*op, Box::new(te)), t, span))
                     }
                     UnOp::Not if t == Ty::Bool => {
@@ -2944,9 +2960,46 @@ impl Checker {
         Err(d)
     }
 
-    fn check_binary(&mut self, op: BinOp, l: &Expr, r: &Expr, span: Span) -> Result<TExpr> {
-        let lt = self.check_expr(l, None)?;
-        let rt = self.check_expr(r, Some(&lt.ty.clone()))?;
+    fn check_binary(
+        &mut self,
+        op: BinOp,
+        l: &Expr,
+        r: &Expr,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Result<TExpr> {
+        // the expected type flows into arithmetic operands, so literals take a fixed width
+        let arith = !matches!(
+            op,
+            BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+        );
+        let lexp = if arith {
+            expected
+                .filter(|t| matches!(self.resolve(t), Ty::IntN(_)))
+                .cloned()
+        } else {
+            None
+        };
+        // `1 + x` with `x: UInt8`: type the literal after the other operand
+        let (lt, rt) = if lexp.is_none()
+            && matches!(l.kind, ExprKind::Int(_))
+            && !matches!(r.kind, ExprKind::Int(_))
+        {
+            let rt = self.check_expr(r, None)?;
+            let lt = self.check_expr(l, Some(&rt.ty.clone()))?;
+            (lt, rt)
+        } else {
+            let lt = self.check_expr(l, lexp.as_ref())?;
+            let rt = self.check_expr(r, Some(&lt.ty.clone()))?;
+            (lt, rt)
+        };
         let a = self.resolve(&lt.ty);
         match op {
             BinOp::And | BinOp::Or => {
@@ -2988,8 +3041,13 @@ impl Checker {
                 } else {
                     a
                 };
+                let bits = matches!(
+                    op,
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                );
                 let ok = match a {
-                    Ty::Int | Ty::Float => true,
+                    Ty::Int | Ty::IntN(_) => true,
+                    Ty::Float => !bits,
                     Ty::Str => op == BinOp::Add,
                     Ty::Array(_) => op == BinOp::Add,
                     _ => false,

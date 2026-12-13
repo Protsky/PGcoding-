@@ -31,6 +31,7 @@ and put it in one coherent, deliberately small design:
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
   (`pg fmt`), stable error codes with fix hints, and JSON diagnostics (`--json`) for
   editors and AI coding agents.
+- **Systems-ready.** Fixed-width integers (`Int8` … `UInt32`) stored in their width, bitwise operators, and `[UInt8]` byte buffers, all overflow-checked.
 - **Fast to run and to build.** Monomorphized generics and C output put it within a small
   factor of hand-written C. Debug builds go through tcc when it is installed, large
   programs are split into C units compiled in parallel, and builds are cached by content.

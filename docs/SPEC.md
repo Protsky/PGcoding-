@@ -36,6 +36,7 @@ trailing commas in multi-line lists.
 | Type | Meaning |
 |---|---|
 | `Int` | 64-bit signed integer; overflow panics |
+| `Int8` `Int16` `Int32` `UInt8` `UInt16` `UInt32` | fixed-width integers, stored in their width; overflow panics |
 | `Float` | 64-bit IEEE float |
 | `Bool` | `true` / `false` |
 | `Str` | immutable UTF-8 string |
@@ -49,7 +50,17 @@ trailing commas in multi-line lists.
 | `Never` | the type of `return`, `break`, `panic(...)`; coerces to any type |
 
 There is no null, no implicit numeric conversion (`n.to_float()`, `x.to_int()`), and no
-subtyping. Strings cannot be indexed; use `chars()`, `byte_at(i)` or `slice(a, b)`.
+subtyping.
+
+Fixed-width integers take integer literals when their type is known
+(`let b: UInt8 = 200`); a literal that does not fit is a compile error (E0300). Arithmetic
+is checked against the width (`b + 100` panics), both operands have the same type, and
+conversions are explicit and checked: `n.to_uint8()` panics if `n` is out of range,
+`b.to_int()` and `b.to_float()` always succeed. Arrays of them are packed, so `[UInt8]`
+is a byte buffer: `s.bytes()` gives a string's UTF-8 bytes, `bs.utf8()` decodes them
+(`None` if they are not valid UTF-8), and `fs.read_bytes` / `fs.write_bytes` read and
+write binary files. They cross `extern` as the matching C types (`uint8_t`, `int32_t`,
+...). Strings cannot be indexed; use `chars()`, `byte_at(i)` or `slice(a, b)`.
 
 ### Structs
 
@@ -339,6 +350,16 @@ Operator precedence, from loosest to tightest:
 | 7 | unary `-` `!` |
 | 8 | call, method call, field, index, `?` |
 
+(The bitwise operators sit between comparisons and `+`/`-`: `|`, then `^`, then `&`, then
+`<<` / `>>`, from loosest to tightest.)
+
+Bitwise operators work on `Int` and the fixed-width types: `&`, `|`, `^`, and the shifts
+`<<` / `>>` (arithmetic for signed values). A shift by a negative amount or by 64 or more
+panics, and so does `<<` when bits are lost, as with `*`. For hashing and checksums,
+`a.wrapping_add(b)`, `wrapping_sub` and `wrapping_mul` wrap around instead of panicking.
+Unlike C, the bitwise operators bind tighter than comparisons: `a & mask == 0` means
+`(a & mask) == 0`.
+
 `+` also concatenates strings and arrays. Integer `/` and `%` panic on division by zero
 and on overflow.
 
@@ -457,7 +478,7 @@ fn main(io: Io) {
 |---|---|---|
 | `Io` | `main` | everything below, plus `print println eprintln read_line read_file write_file args exit clock_ms random_int` |
 | `Console` | `io.console()` | `print(s)`, `println(s)`, `eprintln(s)`, `read_line() -> Option[Str]` |
-| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]` |
+| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]`, `get(name) -> Option[Str]` |
@@ -478,10 +499,14 @@ Rules that keep authority visible in signatures:
 
 ## 8. Built-in methods
 
-**Int:** `to_float abs to_str`, plus `min max clamp` from the prelude.
+**Int:** `to_float abs to_str wrapping_add wrapping_sub wrapping_mul`, the checked
+conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min max
+clamp` from the prelude.
+**Int8 … UInt32:** `to_int to_float to_str`.
+**[UInt8]:** `utf8` (to `Option[Str]`), plus every array method.
 **Float:** `to_int abs sqrt floor ceil round pow sin cos ln is_nan to_str`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars replace repeat lines`; `chr(n)` builds a
+parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` builds a
 one-byte string.
 **[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.

@@ -1,0 +1,5 @@
+// error: E0300
+fn main(io: Io) {
+    let b: UInt8 = 256
+    io.println("{b}")
+}

@@ -4,9 +4,85 @@ use crate::ast::{BinOp, Span, UnOp};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// Fixed-width integers: stored in their C width, checked on every operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IntW {
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+}
+
+impl IntW {
+    pub const ALL: [IntW; 6] = [
+        IntW::I8,
+        IntW::I16,
+        IntW::I32,
+        IntW::U8,
+        IntW::U16,
+        IntW::U32,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IntW::I8 => "Int8",
+            IntW::I16 => "Int16",
+            IntW::I32 => "Int32",
+            IntW::U8 => "UInt8",
+            IntW::U16 => "UInt16",
+            IntW::U32 => "UInt32",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<IntW> {
+        IntW::ALL.into_iter().find(|w| w.name() == s)
+    }
+
+    /// short form used in C names: `i8`, `u32`
+    pub fn short(self) -> &'static str {
+        match self {
+            IntW::I8 => "i8",
+            IntW::I16 => "i16",
+            IntW::I32 => "i32",
+            IntW::U8 => "u8",
+            IntW::U16 => "u16",
+            IntW::U32 => "u32",
+        }
+    }
+
+    pub fn c_type(self) -> &'static str {
+        match self {
+            IntW::I8 => "int8_t",
+            IntW::I16 => "int16_t",
+            IntW::I32 => "int32_t",
+            IntW::U8 => "uint8_t",
+            IntW::U16 => "uint16_t",
+            IntW::U32 => "uint32_t",
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, IntW::I8 | IntW::I16 | IntW::I32)
+    }
+
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            IntW::I8 => (i8::MIN as i64, i8::MAX as i64),
+            IntW::I16 => (i16::MIN as i64, i16::MAX as i64),
+            IntW::I32 => (i32::MIN as i64, i32::MAX as i64),
+            IntW::U8 => (0, u8::MAX as i64),
+            IntW::U16 => (0, u16::MAX as i64),
+            IntW::U32 => (0, u32::MAX as i64),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Int,
+    IntN(IntW),
     Float,
     Bool,
     Str,
@@ -27,6 +103,7 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Ty::Int => write!(f, "Int"),
+            Ty::IntN(w) => write!(f, "{}", w.name()),
             Ty::Float => write!(f, "Float"),
             Ty::Bool => write!(f, "Bool"),
             Ty::Str => write!(f, "Str"),
@@ -79,6 +156,7 @@ impl fmt::Display for Ty {
 pub fn ty_key(t: &Ty) -> Option<String> {
     match t {
         Ty::Int => Some("Int".into()),
+        Ty::IntN(w) => Some(w.name().into()),
         Ty::Float => Some("Float".into()),
         Ty::Bool => Some("Bool".into()),
         Ty::Str => Some("Str".into()),
@@ -323,6 +401,20 @@ pub enum Builtin {
     FloatIsNan,
     FloatAbs,
     IntAbs,
+    /// `n.to_uint8()` etc.: checked narrowing
+    IntToW(IntW),
+    /// `x.to_int()` / `x.to_float()` on a fixed-width integer
+    WToInt,
+    WToFloat,
+    IntWrapAdd,
+    IntWrapSub,
+    IntWrapMul,
+    /// `s.bytes()`: the UTF-8 bytes of a string
+    StrBytes,
+    FsReadBytes,
+    FsWriteBytes,
+    /// `bs.utf8()`: a string from UTF-8 bytes, `None` if they are not valid UTF-8
+    BytesUtf8,
     // generic
     Show,
     Panic,

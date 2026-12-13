@@ -1,0 +1,5 @@
+// error: E0314
+fn main(io: Io) {
+    let x = 1.5 & 2.0
+    io.println("{x}")
+}

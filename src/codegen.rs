@@ -104,6 +104,7 @@ pub struct Gen<'a> {
 pub fn mangle(t: &Ty) -> String {
     match t {
         Ty::Int => "I".into(),
+        Ty::IntN(w) => format!("W{}", w.short()),
         Ty::Float => "F".into(),
         Ty::Bool => "B".into(),
         Ty::Str => "S".into(),
@@ -558,6 +559,7 @@ impl<'a> Gen<'a> {
         let defer = self.ty_depth > 1;
         match t {
             Ty::Int => return "int64_t".into(),
+            Ty::IntN(w) => return w.c_type().into(),
             Ty::Float => return "double".into(),
             Ty::Bool => return "bool".into(),
             Ty::Unit | Ty::Never | Ty::Io => return "pg_unit".into(),
@@ -817,7 +819,7 @@ impl<'a> Gen<'a> {
     /// C expression computing `a == b` for type t.
     fn eq_expr(&mut self, a: &str, b: &str, t: &Ty) -> String {
         match t {
-            Ty::Int | Ty::Float | Ty::Bool => format!("({} == {})", a, b),
+            Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool => format!("({} == {})", a, b),
             Ty::Unit | Ty::Never | Ty::Io => "true".into(),
             Ty::Str => format!("pg_str_eq({}, {})", a, b),
             Ty::Fn(..) => "false".into(),
@@ -868,7 +870,7 @@ impl<'a> Gen<'a> {
             "static int {name}({c} a, {c} b);\nstatic int cmpv_{m}(const void *a, const void *b);"
         );
         let body = match t {
-            Ty::Int | Ty::Float | Ty::Bool => "return (a > b) - (a < b);".to_string(),
+            Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool => "return (a > b) - (a < b);".to_string(),
             Ty::Unit | Ty::Never | Ty::Io => "(void)a; (void)b; return 0;".to_string(),
             Ty::Str => "int c = pg_str_cmp(a, b); return (c > 0) - (c < 0);".to_string(),
             Ty::Array(e) => {
@@ -915,6 +917,7 @@ impl<'a> Gen<'a> {
         let _ = writeln!(self.helper_protos, "static int64_t {name}({c} v);");
         let body = match t {
             Ty::Int => "return pg_hash_mix((uint64_t)v);".to_string(),
+            Ty::IntN(_) => "return pg_hash_mix((uint64_t)(int64_t)v);".to_string(),
             Ty::Bool => "return pg_hash_mix(v ? 1 : 2);".to_string(),
             Ty::Float => {
                 "if (v == 0.0) v = 0.0; uint64_t u; memcpy(&u, &v, 8); return pg_hash_mix(u);"
@@ -987,6 +990,7 @@ impl<'a> Gen<'a> {
     fn show_call(&mut self, buf: &str, v: &str, t: &Ty, top: bool) -> String {
         match t {
             Ty::Int => format!("pg_show_Int({}, {})", buf, v),
+            Ty::IntN(_) => format!("pg_show_Int({}, (int64_t)({}))", buf, v),
             Ty::Float => format!("pg_show_Float({}, {})", buf, v),
             Ty::Bool => format!("pg_show_Bool({}, {})", buf, v),
             Ty::Unit | Ty::Never => format!("pg_show_Unit({}, {})", buf, v),
@@ -1914,6 +1918,9 @@ impl<'a> Gen<'a> {
         let ty = self.sub(&e.ty);
         let b = |code: String| Val { code, owned: false };
         match &e.kind {
+            TExprKind::Int(i) if matches!(ty, Ty::IntN(_)) => {
+                b(format!("(({}){})", self.cty(&ty), i))
+            }
             TExprKind::Int(i) => {
                 if *i == i64::MIN {
                     b("(-9223372036854775807LL - 1)".into())
@@ -2212,6 +2219,15 @@ impl<'a> Gen<'a> {
                 let loc = self.loc(e.span);
                 match op {
                     UnOp::Neg if ty == Ty::Int => b(format!("pg_neg_i({}, {})", v.code, loc)),
+                    UnOp::Neg if matches!(ty, Ty::IntN(_)) => {
+                        let Ty::IntN(w) = ty else { unreachable!() };
+                        b(format!(
+                            "pg_fit_{}(-(int64_t)({}), {})",
+                            w.short(),
+                            v.code,
+                            loc
+                        ))
+                    }
                     UnOp::Neg => b(format!("(-{})", v.code)),
                     UnOp::Not => b(format!("(!{})", v.code)),
                 }
@@ -2523,11 +2539,7 @@ impl<'a> Gen<'a> {
                     // may change their elements but not their length
                     match t {
                         Ty::Array(e) => {
-                            let ec = if **e == Ty::Float {
-                                "double"
-                            } else {
-                                "int64_t"
-                            };
+                            let ec = self.cty(e);
                             self.emit(format!("pg_arr_unique({});", code));
                             pcs.push(format!("{} *", ec));
                             pcs.push("int64_t".into());
@@ -2587,11 +2599,7 @@ impl<'a> Gen<'a> {
                         *code = format!("((const char *)({})->data)", code);
                     }
                     Ty::Array(e) => {
-                        let ec = if **e == Ty::Float {
-                            "double"
-                        } else {
-                            "int64_t"
-                        };
+                        let ec = self.cty(e);
                         pcs.push(format!("const {} *", ec));
                         pcs.push("int64_t".into());
                         let a = self.materialize(code.clone(), t);
@@ -2735,12 +2743,36 @@ impl<'a> Gen<'a> {
         }
         let vals = self.gen_seq(&[l, r], false);
         let (a, b) = (vals[0].code.clone(), vals[1].code.clone());
+        if let Ty::IntN(w) = lt {
+            // computed in 64 bits, then checked to fit the width
+            let (a, b) = (format!("(int64_t)({})", a), format!("(int64_t)({})", b));
+            let wide = match op {
+                BinOp::Add => format!("pg_add_i({}, {}, {})", a, b, loc),
+                BinOp::Sub => format!("pg_sub_i({}, {}, {})", a, b, loc),
+                BinOp::Mul => format!("pg_mul_i({}, {}, {})", a, b, loc),
+                BinOp::Div => format!("pg_div_i({}, {}, {})", a, b, loc),
+                BinOp::Rem => format!("pg_rem_i({}, {}, {})", a, b, loc),
+                BinOp::Shl => format!("pg_shl_i({}, {}, {})", a, b, loc),
+                BinOp::Shr => format!("pg_shr_i({}, {}, {})", a, b, loc),
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    format!("({} {} {})", a, op.symbol(), b)
+                }
+                _ => format!("({} {} {})", a, op.symbol(), b),
+            };
+            let code = match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => wide,
+                _ => format!("pg_fit_{}({}, {})", w.short(), wide, loc),
+            };
+            return Val { code, owned: false };
+        }
         let code = match (op, &lt) {
             (BinOp::Add, Ty::Int) => format!("pg_add_i({}, {}, {})", a, b, loc),
             (BinOp::Sub, Ty::Int) => format!("pg_sub_i({}, {}, {})", a, b, loc),
             (BinOp::Mul, Ty::Int) => format!("pg_mul_i({}, {}, {})", a, b, loc),
             (BinOp::Div, Ty::Int) => format!("pg_div_i({}, {}, {})", a, b, loc),
             (BinOp::Rem, Ty::Int) => format!("pg_rem_i({}, {}, {})", a, b, loc),
+            (BinOp::Shl, Ty::Int) => format!("pg_shl_i({}, {}, {})", a, b, loc),
+            (BinOp::Shr, Ty::Int) => format!("pg_shr_i({}, {}, {})", a, b, loc),
             (BinOp::Add, Ty::Float) => format!("({} + {})", a, b),
             (BinOp::Sub, Ty::Float) => format!("({} - {})", a, b),
             (BinOp::Mul, Ty::Float) => format!("({} * {})", a, b),
@@ -2776,7 +2808,7 @@ impl<'a> Gen<'a> {
                 format!("(pg_str_cmp({}, {}) {} 0)", a, b, sym)
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, t)
-                if !matches!(t, Ty::Int | Ty::Float | Ty::Bool) =>
+                if !matches!(t, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool) =>
             {
                 let f = self.cmp_fn(&lt);
                 format!("({}({}, {}) {} 0)", f, a, b, op.symbol())
@@ -3275,31 +3307,31 @@ impl<'a> Gen<'a> {
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("{} ? {} : {}", s, some, none))
             }
-            ReadFile | WriteFile => {
+            ReadFile | WriteFile | FsReadBytes | FsWriteBytes => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
                 let r = self.fresh();
                 let errv = self.fresh();
-                if op == ReadFile {
+                if op == ReadFile || op == FsReadBytes {
                     self.emit(format!("PgStr *{} = NULL;", errv));
                     let content = self.fresh();
-                    self.emit(format!(
-                        "PgStr *{} = pg_io_read_file({}, &{});",
-                        content,
-                        v(1),
-                        errv
-                    ));
+                    let (ct, f) = if op == ReadFile {
+                        ("PgStr", "pg_io_read_file")
+                    } else {
+                        ("PgArr", "pg_io_read_bytes")
+                    };
+                    self.emit(format!("{} *{} = {}({}, &{});", ct, content, f, v(1), errv));
                     self.emit(format!(
                         "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}({content});"
                     ));
                 } else {
-                    self.emit(format!(
-                        "PgStr *{} = pg_io_write_file({}, {});",
-                        errv,
-                        v(1),
-                        v(2)
-                    ));
+                    let f = if op == WriteFile {
+                        "pg_io_write_file"
+                    } else {
+                        "pg_io_write_bytes"
+                    };
+                    self.emit(format!("PgStr *{} = {}({}, {});", errv, f, v(1), v(2)));
                     self.emit(format!(
                         "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"
                     ));
@@ -3626,6 +3658,41 @@ impl<'a> Gen<'a> {
                 code: format!("((double){})", v(0)),
                 owned: false,
             },
+            IntToW(w) => Val {
+                code: format!("pg_fit_{}({}, {})", w.short(), v(0), loc),
+                owned: false,
+            },
+            WToInt => Val {
+                code: format!("((int64_t)({}))", v(0)),
+                owned: false,
+            },
+            WToFloat => Val {
+                code: format!("((double)({}))", v(0)),
+                owned: false,
+            },
+            IntWrapAdd | IntWrapSub | IntWrapMul => {
+                let o = match op {
+                    IntWrapAdd => "+",
+                    IntWrapSub => "-",
+                    _ => "*",
+                };
+                Val {
+                    code: format!(
+                        "((int64_t)((uint64_t)({}) {} (uint64_t)({})))",
+                        v(0),
+                        o,
+                        v(1)
+                    ),
+                    owned: false,
+                }
+            }
+            StrBytes => owned_result(self, format!("pg_str_bytes({})", v(0))),
+            BytesUtf8 => {
+                let s = self.materialize(format!("pg_bytes_utf8({})", v(0)), &Ty::Str);
+                let some = self.mk_option(ty, Some(s.clone()));
+                let none = self.mk_option(ty, None);
+                owned_result(self, format!("{} ? {} : {}", s, some, none))
+            }
             IntAbs => Val {
                 code: format!("pg_abs_i({}, {})", v(0), loc),
                 owned: false,

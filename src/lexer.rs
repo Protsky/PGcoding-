@@ -82,6 +82,9 @@ pub enum Tok {
     Ge,
     AndAnd,
     OrOr,
+    Caret,
+    Shl,
+    Shr,
     Bang,
     PlusEq,
     MinusEq,
@@ -168,6 +171,9 @@ pub fn tok_text(t: &Tok) -> &'static str {
         Tok::Gt => ">",
         Tok::Ge => ">=",
         Tok::AndAnd => "&&",
+        Tok::Caret => "^",
+        Tok::Shl => "<<",
+        Tok::Shr => ">>",
         Tok::OrOr => "||",
         Tok::Bang => "!",
         Tok::PlusEq => "+=",
@@ -462,6 +468,15 @@ impl<'a> Lexer<'a> {
                     b'/' => two(&mut self, b'=', Tok::SlashEq, Tok::Slash),
                     b'%' => two(&mut self, b'=', Tok::PercentEq, Tok::Percent),
                     b'!' => two(&mut self, b'=', Tok::Ne, Tok::Bang),
+                    b'<' if self.peek() == b'<' => {
+                        self.bump();
+                        Tok::Shl
+                    }
+                    b'>' if self.peek() == b'>' => {
+                        self.bump();
+                        Tok::Shr
+                    }
+                    b'^' => Tok::Caret,
                     b'<' => two(&mut self, b'=', Tok::Le, Tok::Lt),
                     b'>' => two(&mut self, b'=', Tok::Ge, Tok::Gt),
                     b'&' => two(&mut self, b'&', Tok::AndAnd, Tok::Amp),

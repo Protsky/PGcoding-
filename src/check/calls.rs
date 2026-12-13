@@ -802,6 +802,16 @@ impl Checker {
             ReadLine => s(false, vec![], opt_ty(Ty::Str)),
             ReadFile => s(false, vec![Ty::Str], res_ty(Ty::Str, Ty::Str)),
             WriteFile => s(false, vec![Ty::Str, Ty::Str], res_ty(Ty::Unit, Ty::Str)),
+            FsReadBytes => s(
+                false,
+                vec![Ty::Str],
+                res_ty(Ty::Array(Box::new(Ty::IntN(IntW::U8))), Ty::Str),
+            ),
+            FsWriteBytes => s(
+                false,
+                vec![Ty::Str, Ty::Array(Box::new(Ty::IntN(IntW::U8)))],
+                res_ty(Ty::Unit, Ty::Str),
+            ),
             Args => s(false, vec![], Ty::Array(Box::new(Ty::Str))),
             Exit => s(false, vec![Ty::Int], Ty::Never),
             ClockMs => s(false, vec![], Ty::Int),
@@ -873,6 +883,12 @@ impl Checker {
             StrFromByte => s(false, vec![Ty::Int], Ty::Str),
             IntToFloat => s(false, vec![], Ty::Float),
             IntAbs => s(false, vec![], Ty::Int),
+            IntToW(w) => s(false, vec![], Ty::IntN(w)),
+            WToInt => s(false, vec![], Ty::Int),
+            WToFloat => s(false, vec![], Ty::Float),
+            IntWrapAdd | IntWrapSub | IntWrapMul => s(false, vec![Ty::Int], Ty::Int),
+            StrBytes => s(false, vec![], Ty::Array(Box::new(Ty::IntN(IntW::U8)))),
+            BytesUtf8 => s(false, vec![], opt_ty(Ty::Str)),
             FloatToInt => s(false, vec![], Ty::Int),
             FloatSqrt | FloatFloor | FloatCeil | FloatRound | FloatSin | FloatCos | FloatLn
             | FloatAbs => s(false, vec![], Ty::Float),
@@ -920,6 +936,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
         Ty::Adt(n, _) if n.starts_with("std.") => match (&n[4..], name) {
             ("Fs", "read_file") => ReadFile,
             ("Fs", "write_file") => WriteFile,
+            ("Fs", "read_bytes") => FsReadBytes,
+            ("Fs", "write_bytes") => FsWriteBytes,
             ("Fs", "append_file") => FsAppend,
             ("Fs", "exists") => FsExists,
             ("Fs", "remove_file") => FsRemove,
@@ -958,6 +976,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "sort" => ArrSort,
             "repeat" => ArrRepeat,
             "join" if **t == Ty::Str => ArrJoin,
+            "utf8" if **t == Ty::IntN(IntW::U8) => BytesUtf8,
             _ => return None,
         },
         Ty::Str => match name {
@@ -978,11 +997,30 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "replace" => StrReplace,
             "repeat" => StrRepeat,
             "lines" => StrLines,
+            "bytes" => StrBytes,
+            _ => return None,
+        },
+        Ty::IntN(_) => match name {
+            "to_int" => WToInt,
+            "to_float" => WToFloat,
             _ => return None,
         },
         Ty::Int => match name {
             "to_float" => IntToFloat,
             "abs" => IntAbs,
+            "wrapping_add" => IntWrapAdd,
+            "wrapping_sub" => IntWrapSub,
+            "wrapping_mul" => IntWrapMul,
+            n if n.starts_with("to_")
+                && IntW::ALL.iter().any(|w| w.name().to_lowercase() == n[3..]) =>
+            {
+                IntToW(
+                    *IntW::ALL
+                        .iter()
+                        .find(|w| w.name().to_lowercase() == n[3..])
+                        .unwrap(),
+                )
+            }
             _ => return None,
         },
         Ty::Float => match name {
@@ -1159,8 +1197,12 @@ fn prec(op: BinOp) -> u8 {
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne => 3,
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
-        BinOp::Add | BinOp::Sub => 5,
-        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
+        BinOp::BitOr => 5,
+        BinOp::BitXor => 6,
+        BinOp::BitAnd => 7,
+        BinOp::Shl | BinOp::Shr => 8,
+        BinOp::Add | BinOp::Sub => 9,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 10,
     }
 }
 

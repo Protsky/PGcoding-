@@ -496,7 +496,7 @@ impl<'a> Verifier<'a> {
 
     fn fresh_val(&mut self, t: &Ty) -> Val {
         let l = self.fresh();
-        if *t == Ty::Int {
+        if matches!(t, Ty::Int | Ty::IntN(_)) {
             Val::Int(l)
         } else {
             Val::Obj(l)
@@ -508,7 +508,7 @@ impl<'a> Verifier<'a> {
             Some(k) => self.atom(k).0,
             None => self.fresh(),
         };
-        if *t == Ty::Int {
+        if matches!(t, Ty::Int | Ty::IntN(_)) {
             Val::Int(l)
         } else if *t == Ty::Bool {
             Val::Unknown
@@ -1171,6 +1171,9 @@ impl<'a> Verifier<'a> {
                 BinOp::Gt => Val::Bool(F::Ge(x.sub(&y)?.add(&Lin::konst(-1))?)),
                 BinOp::Lt => Val::Bool(F::Ge(y.sub(&x)?.add(&Lin::konst(-1))?)),
                 BinOp::And | BinOp::Or => unreachable!(),
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    return None;
+                }
             })
         })();
         match r {
@@ -1178,7 +1181,7 @@ impl<'a> Verifier<'a> {
             None => {
                 // non-linear: an opaque term keyed by its operands
                 let k = format!("({}){:?}({})", x.key(), op, y.key());
-                if *ty != Ty::Int {
+                if !matches!(ty, Ty::Int | Ty::IntN(_)) {
                     return self.opaque(Some(k), ty);
                 }
                 let (v, new) = self.atom(k);
@@ -1773,7 +1776,10 @@ fn fix_int_binds(v: &mut Verifier, p: &TPat, st: &mut State) {
     let f = prog.fns.get(&v.cur);
     for id in ids {
         if let Some(f) = f {
-            if f.locals.get(id).is_some_and(|l| l.ty == Ty::Int) {
+            if f.locals
+                .get(id)
+                .is_some_and(|l| matches!(l.ty, Ty::Int | Ty::IntN(_)))
+            {
                 let l = v.fresh();
                 st.env.insert(id, Val::Int(l));
             }

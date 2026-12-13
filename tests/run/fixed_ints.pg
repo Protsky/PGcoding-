@@ -1,0 +1,41 @@
+struct Pixel { r: UInt8, g: UInt8, b: UInt8 }
+
+fn checksum(bs: [UInt8]) -> UInt32 {
+    var h: UInt32 = 0
+    for b in bs {
+        h = (h * 31 + b.to_int().to_uint32()) % 65521
+    }
+    h
+}
+
+fn main(io: Io) {
+    let a: UInt8 = 200
+    let b: UInt8 = 55
+    io.println("{a + b} {a - b} {a & 0x0F} {a >> 4} {a == 200} {a < b}")
+    let x: Int8 = -100
+    io.println("{x} {-x} {x.to_int() * 3} {x.to_float()}")
+    let bs = "héllo".bytes()
+    io.println("{bs} {bs.len()} {bs.utf8()}")
+    io.println("{checksum(bs)} {bs.sorted()} {[b, a].contains(a)}")
+    let p = Pixel { r: 255, g: 128, b: 0 }
+    io.println("{p} {300.to_uint16()} {1 + a}")
+    var m: HashMap[UInt16, Str] = HashMap.new()
+    m.set(7, "seven")
+    io.println("{m.get(7)} {(1 << 62).wrapping_mul(4)}")
+    io.println("{kind(0)} {kind(13)} {kind(65)} {12 & 10} {12 | 10} {12 ^ 10} {1 << 10} {-16 >> 2}")
+}
+
+fn kind(b: UInt8) -> Str {
+    match b {
+        0 => "nul",
+        10 | 13 => "newline",
+        _ => "other",
+    }
+}
+
+test "bytes round trip" {
+    assert("añb".bytes().utf8() == Some("añb"))
+    let bad: [UInt8] = [0xC3, 0x28]
+    assert(bad.utf8() == None)
+    assert(kind(13) == "newline")
+}
