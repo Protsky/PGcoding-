@@ -836,3 +836,268 @@ fn array_value_semantics() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------ integer overflow proofs
+
+const OCONSTS: [i64; 12] = [
+    0,
+    1,
+    2,
+    3,
+    7,
+    100,
+    65_536,
+    3_037_000_499,
+    1 << 31,
+    1 << 40,
+    1 << 62,
+    i64::MAX - 5,
+];
+
+const OMAGS: [i64; 9] = [
+    0,
+    10,
+    1000,
+    1 << 20,
+    1 << 31,
+    3_037_000_499,
+    1 << 40,
+    1 << 62,
+    i64::MAX,
+];
+
+/// An integer expression over `x`, `y` and earlier `let`s, and its value (None: overflow).
+fn oexpr(rng: &mut Rng, depth: usize, vars: &[&str]) -> String {
+    if depth == 0 || rng.below(4) == 0 {
+        return if rng.below(3) > 0 {
+            vars[rng.below(vars.len())].to_string()
+        } else {
+            let c = OCONSTS[rng.below(OCONSTS.len())];
+            if rng.below(3) == 0 && c != 0 {
+                format!("(0 - {})", c)
+            } else {
+                c.to_string()
+            }
+        };
+    }
+    let l = oexpr(rng, depth - 1, vars);
+    match rng.below(6) {
+        5 => format!("h({})", l),
+        0 => format!("({} + {})", l, oexpr(rng, depth - 1, vars)),
+        1 => format!("({} - {})", l, oexpr(rng, depth - 1, vars)),
+        2 => format!("({} * {})", l, oexpr(rng, depth - 1, vars)),
+        k => {
+            let mut c = OCONSTS[1 + rng.below(OCONSTS.len() - 1)];
+            if rng.below(3) == 0 {
+                c = -c;
+            }
+            let op = if k == 3 { "/" } else { "%" };
+            format!(
+                "({} {} {})",
+                l,
+                op,
+                if c < 0 {
+                    format!("(0 - {})", -c)
+                } else {
+                    c.to_string()
+                }
+            )
+        }
+    }
+}
+
+/// Evaluate what `oexpr` produced, with PG's semantics (checked `+ - *`, truncating
+/// `/` and `%`, `x % -1 == 0`); None when the program must stop with an overflow.
+fn oeval(src: &str, env: &[(&str, i64)]) -> Option<i64> {
+    fn atom(s: &[u8], i: &mut usize, env: &[(&str, i64)]) -> Option<i64> {
+        if s[*i..].starts_with(b"h(") {
+            // fn h(v: Int) -> Int { v - v % 5 }: rounds toward zero, never overflows
+            *i += 2;
+            let v = atom(s, i, env)?;
+            *i += 1;
+            return Some(v - v % 5);
+        }
+        if s[*i] == b'(' {
+            *i += 1;
+            let l = atom(s, i, env)?;
+            *i += 1; // space
+            let op = s[*i];
+            *i += 2;
+            let r = atom(s, i, env)?;
+            *i += 1; // ')'
+            return match op {
+                b'+' => l.checked_add(r),
+                b'-' => l.checked_sub(r),
+                b'*' => l.checked_mul(r),
+                b'/' => l.checked_div(r),
+                _ => {
+                    if r == -1 {
+                        Some(0)
+                    } else {
+                        l.checked_rem(r)
+                    }
+                }
+            };
+        }
+        let start = *i;
+        while *i < s.len() && (s[*i].is_ascii_alphanumeric() || s[*i] == b'_') {
+            *i += 1;
+        }
+        let w = std::str::from_utf8(&s[start..*i]).unwrap();
+        match w.parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => Some(env.iter().rev().find(|e| e.0 == w).unwrap().1),
+        }
+    }
+    // a failed sub-expression stops the evaluation (the program panics there)
+    let s = src.as_bytes();
+    let mut i = 0;
+    atom(s, &mut i, env)
+}
+
+/// Random integer functions with range preconditions on their parameters. The verifier
+/// removes the overflow check of each `+ - *` it proves cannot overflow; every function
+/// is then run on the ends of its ranges and points inside, in debug and release builds,
+/// and must print exactly the value computed here, or stop with an overflow error
+/// exactly when the computation here overflows.
+#[test]
+fn overflow_proofs_hold() {
+    let mut rng = Rng(seed() ^ 0x0F10_0F10);
+    let dir = std::env::temp_dir().join(format!("pg-oproof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    const PER: usize = 40;
+    let mut removed_total = 0;
+    for round in 0..cases(160).div_ceil(PER) {
+        let mut src = String::from("fn h(v: Int) -> Int {\n    v - v % 5\n}\n\n");
+        let mut fns = Vec::new();
+        let mut arms = String::new();
+        for k in 0..PER {
+            let mut range = || {
+                let a = OMAGS[rng.below(OMAGS.len())];
+                let b = OMAGS[rng.below(OMAGS.len())];
+                let a = if rng.below(2) == 0 { -a } else { a };
+                (a.min(b), a.max(b))
+            };
+            let (rx, ry) = (range(), range());
+            let lit = |v: i64| {
+                if v == i64::MIN {
+                    "(0 - 9223372036854775807 - 1)".to_string()
+                } else if v < 0 {
+                    format!("(0 - {})", -v)
+                } else {
+                    v.to_string()
+                }
+            };
+            let la = oexpr(&mut rng, 2, &["x", "y"]);
+            let lb = oexpr(&mut rng, 2, &["x", "y", "a"]);
+            let body = oexpr(&mut rng, 3, &["x", "y", "a", "b"]);
+            src.push_str(&format!(
+                "fn f{k}(x: Int, y: Int) -> Int\n    requires {} <= x && x <= {} && {} <= y && y <= {}\n{{\n    let a = {la}\n    let b = {lb}\n    {body}\n}}\n\n",
+                lit(rx.0),
+                lit(rx.1),
+                lit(ry.0),
+                lit(ry.1)
+            ));
+            arms.push_str(&format!("        {k} => f{k}(x, y),\n"));
+            fns.push((rx, ry, la, lb, body));
+        }
+        src.push_str(&format!(
+            "fn main(io: Io) {{\n    let args = io.args()\n    let k = args[0].parse_int().unwrap_or(0)\n    let x = args[1].parse_int().unwrap_or(0)\n    let y = args[2].parse_int().unwrap_or(0)\n    let r = match k {{\n{arms}        _ => 0,\n    }}\n    io.println(r)\n}}\n"
+        ));
+        let file = dir.join(format!("round{}.pg", round));
+        std::fs::write(&file, &src).unwrap();
+        let rep = pg().arg("verify").arg(&file).output().unwrap();
+        let rep = String::from_utf8_lossy(&rep.stdout);
+        // "... removed: ..., 12 integer overflow checks"
+        if let Some(before) = rep
+            .split(" integer overflow check")
+            .next()
+            .filter(|b| b.len() < rep.len())
+        {
+            let n = before.rsplit([' ', ',']).next().unwrap_or("");
+            removed_total += n.parse::<usize>().unwrap_or(0);
+        }
+        for mode in [&[][..], &["--release"][..]] {
+            let exe = dir.join(format!("round{}{}", round, mode.len()));
+            let out = pg()
+                .arg("build")
+                .args(mode)
+                .arg(&file)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for (k, (rx, ry, la, lb, body)) in fns.iter().enumerate() {
+                let pts = |r: (i64, i64), rng: &mut Rng| {
+                    let mut v = vec![
+                        r.0,
+                        r.1,
+                        r.0.saturating_add(1).min(r.1),
+                        r.1.saturating_sub(1).max(r.0),
+                    ];
+                    if r.0 <= 0 && 0 <= r.1 {
+                        v.push(0);
+                    }
+                    let span = (r.1 as i128 - r.0 as i128) as u128;
+                    if span > 0 {
+                        v.push((r.0 as i128 + (rng.next() as u128 % (span + 1)) as i128) as i64);
+                    }
+                    v
+                };
+                let (xs, ys) = (pts(*rx, &mut rng), pts(*ry, &mut rng));
+                for (i, &x) in xs.iter().enumerate() {
+                    let y = ys[i % ys.len()];
+                    let expect = (|| {
+                        let a = oeval(la, &[("x", x), ("y", y)])?;
+                        let b = oeval(lb, &[("x", x), ("y", y), ("a", a)])?;
+                        oeval(body, &[("x", x), ("y", y), ("a", a), ("b", b)])
+                    })();
+                    let out = Command::new(&exe)
+                        .args([k.to_string(), x.to_string(), y.to_string()])
+                        .output()
+                        .unwrap();
+                    let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    match expect {
+                        Some(v) => assert!(
+                            out.status.success() && got == v.to_string(),
+                            "{} {:?}: f{}({}, {}) gave {:?} {}, expected {}",
+                            file.display(),
+                            mode,
+                            k,
+                            x,
+                            y,
+                            got,
+                            err,
+                            v
+                        ),
+                        None => assert!(
+                            !out.status.success() && err.contains("overflow"),
+                            "{} {:?}: f{}({}, {}) gave {:?}, expected an overflow error",
+                            file.display(),
+                            mode,
+                            k,
+                            x,
+                            y,
+                            got
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "overflow_proofs_hold: {} overflow checks removed and tested",
+        removed_total
+    );
+    assert!(
+        removed_total > 0,
+        "the verifier proved no operation safe: the test tests nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

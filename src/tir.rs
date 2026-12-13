@@ -572,6 +572,8 @@ pub struct Program {
     pub ensures_static: HashSet<String>,
     /// loop invariants (by the position of their clause) proved statically
     pub invariants_static: HashSet<(u32, u32, u32)>,
+    /// `Int` `+ - *` (by function and position) proved not to overflow: no run-time check
+    pub ops_static: HashSet<(String, u32, u32, u32)>,
     /// every contract obligation and its static outcome (for `pg verify`)
     pub contracts: Vec<crate::verify::Obligation>,
 }

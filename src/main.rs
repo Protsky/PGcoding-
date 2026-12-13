@@ -918,6 +918,19 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
             if n_inv == 1 { "" } else { "s" }
         ));
     }
+    // integer overflow checks proved unnecessary, outside the standard library
+    let n_ops = prog
+        .ops_static
+        .iter()
+        .filter(|k| !k.0.starts_with("std."))
+        .count();
+    if n_ops > 0 {
+        dropped.push(format!(
+            "{} integer overflow check{}",
+            n_ops,
+            if n_ops == 1 { "" } else { "s" }
+        ));
+    }
     out.push_str(&format!(
         "\n{} proved, {} left to run-time checks.\n",
         proved, unknown

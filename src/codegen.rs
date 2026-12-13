@@ -73,6 +73,8 @@ pub struct Gen<'a> {
     /// arrays made unique before the enclosing loop (see `uniq.rs`): element writes skip
     /// the copy-on-write check
     uniq: HashSet<LocalId>,
+    /// the TIR function being generated (keys of `ops_static`)
+    cur_fn: String,
     /// hidden locals of destructuring (`let (a, b) = ...`) and struct update (`..base`):
     /// each of their fields is read once, so the reads move the fields out
     hidden: Vec<bool>,
@@ -225,6 +227,7 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             uniq: HashSet::new(),
+            cur_fn: String::new(),
             hidden: vec![],
             in_frame: false,
             ty_depth: 0,
@@ -1409,6 +1412,7 @@ impl<'a> Gen<'a> {
         self.indent = 1;
         self.locals = vec![None; f.locals.len()];
         self.uniq.clear();
+        self.cur_fn = name.to_string();
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
         self.local_names = f
             .locals
@@ -2999,6 +3003,17 @@ impl<'a> Gen<'a> {
                 _ => format!("pg_fit_{}({}, {})", w.short(), wide, loc),
             };
             return Val { code, owned: false };
+        }
+        let key = (self.cur_fn.clone(), span.file, span.line, span.col);
+        if lt == Ty::Int
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+            && self.p.ops_static.contains(&key)
+        {
+            // the verifier proved the result fits in 64 bits
+            return Val {
+                code: format!("({} {} {})", a, op.symbol(), b),
+                owned: false,
+            };
         }
         let code = match (op, &lt) {
             (BinOp::Add, Ty::Int) => format!("pg_add_i({}, {}, {})", a, b, loc),

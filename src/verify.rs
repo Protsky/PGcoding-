@@ -582,6 +582,9 @@ pub struct Report {
     pub ensures_proved: HashSet<String>,
     /// loop invariants (by clause position) proved on entry and preserved
     pub invariants_proved: HashSet<(u32, u32, u32)>,
+    /// `Int` additions, subtractions and multiplications, by function and position, whose
+    /// result was proved to fit in 64 bits on every path (no overflow check needed)
+    pub ops_proved: HashSet<(String, u32, u32, u32)>,
 }
 
 struct Verifier<'a> {
@@ -605,6 +608,11 @@ struct Verifier<'a> {
     unfolding: bool,
     /// functions whose body can be unfolded at a call: no `return`, not too large
     unfoldable: HashMap<String, bool>,
+    /// the operands of the last integer `binary` (for the overflow proof of a product)
+    last_ops: Option<(Lin, Lin)>,
+    /// overflow outcome of each `Int` `+ - *`, by (function, position): proved on every
+    /// evaluation so far
+    ops: HashMap<(String, u32, u32, u32), bool>,
 }
 
 impl<'a> Verifier<'a> {
@@ -997,6 +1005,130 @@ impl<'a> Verifier<'a> {
     }
 
     /// The atom for the product of two variables (a monomial over base variables).
+    /// After an `Int` `+ - *`: record whether its result provably fits in 64 bits here.
+    /// The prover gives up when a constant passes 2^60 (`BIG`), also while it combines
+    /// constraints, so the goal is kept well below: a sum fits when each side is safe by
+    /// the signs of its operands or the result is within ±2^52 there (`sum_fits`). A
+    /// product of two non-constant factors fits when both
+    /// are within ±B for B in 2^10, 2^15, 2^20, 2^25, 2^29 or 3037000499 (the square root of
+    /// `i64::MAX`); the first B that holds also bounds the product by ±B² for what
+    /// follows, when B² is at most 2^52 (true on every path that continues, since an
+    /// overflow stops the program).
+    fn overflow(&mut self, op: BinOp, span: Span, v: &Val, st: &mut State) {
+        if st.dead {
+            return;
+        }
+        const LIM: i128 = 1 << 52;
+        // -b <= l <= b
+        let within = |l: &Lin, b: i128| -> Option<F> {
+            Some(F::And(vec![
+                F::Ge(l.add(&Lin::konst(b))?),
+                F::Ge(Lin::konst(b).sub(l)?),
+            ]))
+        };
+        let product = match (&self.last_ops, op) {
+            (Some((x, y)), BinOp::Mul) if x.as_const().is_none() && y.as_const().is_none() => {
+                Some((x.clone(), y.clone()))
+            }
+            _ => None,
+        };
+        let record = !self.quiet && !self.unfolding;
+        let proved = match &product {
+            Some((x, y)) => {
+                let mut ok = false;
+                for b in [
+                    1i128 << 10,
+                    1 << 15,
+                    1 << 20,
+                    1 << 25,
+                    1 << 29,
+                    3_037_000_499,
+                ] {
+                    let (Some(fx), Some(fy)) = (within(x, b), within(y, b)) else {
+                        break;
+                    };
+                    if self.lin_status(F::And(vec![fx, fy]), st) == Status::Proved {
+                        ok = true;
+                        if let (Some(r), true) = (in_range_of(v), b * b <= LIM) {
+                            if let Some(f) = within(&r, b * b) {
+                                st.facts.push(f);
+                            }
+                        }
+                        break;
+                    }
+                }
+                ok
+            }
+            None if record => match self.sum_fits(op, v, LIM) {
+                Some(g) => self.lin_status(g, st) == Status::Proved,
+                None => false,
+            },
+            None => false,
+        };
+        if record {
+            let key = (self.cur.clone(), span.file, span.line, span.col);
+            *self.ops.entry(key).or_insert(true) &= proved;
+        }
+    }
+
+    /// The goal that `x + y`, `x - y` (or a product with a constant) with value `v` fits
+    /// in 64 bits. Both operands are
+    /// already 64-bit values, so the result cannot pass the top when the added term is
+    /// `<= 0` (for `+`, either operand; for `-`, when `y >= 0`) and cannot pass the bottom
+    /// when it is `>= 0`; otherwise that side needs the result within ±`lim`.
+    fn sum_fits(&self, op: BinOp, v: &Val, lim: i128) -> Option<F> {
+        let r = in_range_of(v)?;
+        let (x, y) = self.last_ops.clone()?;
+        let ge0 = |l: &Lin| F::Ge(l.clone());
+        let le0 = |l: &Lin| l.scale(-1).map(F::Ge);
+        let upper = F::Ge(Lin::konst(lim).sub(&r)?);
+        let lower = F::Ge(r.add(&Lin::konst(lim))?);
+        Some(match op {
+            BinOp::Add => F::And(vec![
+                F::Or(vec![upper, le0(&x)?, le0(&y)?]),
+                F::Or(vec![lower, ge0(&x), ge0(&y)]),
+            ]),
+            BinOp::Sub => F::And(vec![
+                F::Or(vec![upper, ge0(&y)]),
+                F::Or(vec![lower, le0(&y)?]),
+            ]),
+            // a product with a constant factor: no sign argument
+            _ => F::And(vec![upper, lower]),
+        })
+    }
+
+    /// After `x / c` or `x % c` with a constant `c > 0` (truncating, as in C): the quotient
+    /// lies between 0 and `x`, and the remainder within ±(c - 1). Facts, so that bounds
+    /// on `x` carry over to what is computed from the quotient.
+    fn quotient_bounds(&mut self, op: BinOp, v: &Val, st: &mut State) {
+        let (Some((x, y)), Val::Int(q)) = (self.last_ops.clone(), v) else {
+            return;
+        };
+        let Some(c) = y.as_const().filter(|c| *c > 0) else {
+            return;
+        };
+        if x.as_const().is_some() {
+            return;
+        }
+        let f = (|| -> Option<F> {
+            Some(if op == BinOp::Div {
+                let (nx, nq) = (x.scale(-1)?, q.scale(-1)?);
+                F::Or(vec![
+                    F::And(vec![F::Ge(x.clone()), F::Ge(q.clone()), F::Ge(x.sub(q)?)]),
+                    F::And(vec![F::Ge(nx), F::Ge(nq), F::Ge(q.sub(&x)?)]),
+                ])
+            } else {
+                F::And(vec![
+                    F::Ge(q.add(&Lin::konst(c - 1))?),
+                    F::Ge(Lin::konst(c - 1).sub(q)?),
+                ])
+            })
+        })();
+        if let Some(f) = f {
+            st.facts.push(f);
+        }
+    }
+
     fn mono_atom(&mut self, v: usize, w: usize) -> Option<Lin> {
         let mut f = self.mono.get(&v).cloned().unwrap_or(vec![v]);
         f.extend(self.mono.get(&w).cloned().unwrap_or(vec![w]));
@@ -1089,7 +1221,17 @@ impl<'a> Verifier<'a> {
                     v
                 }
             },
-            TExprKind::Binary(op, l, r) => self.binary(*op, l, r, &e.ty, st),
+            TExprKind::Binary(op, l, r) => {
+                self.last_ops = None;
+                let v = self.binary(*op, l, r, &e.ty, st);
+                if e.ty == Ty::Int && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                    self.overflow(*op, e.span, &v, st);
+                }
+                if e.ty == Ty::Int && matches!(op, BinOp::Div | BinOp::Rem) {
+                    self.quotient_bounds(*op, &v, st);
+                }
+                v
+            }
             TExprKind::Unary(UnOp::Neg, x) => match self.eval(x, st) {
                 Val::Int(l) => l.scale(-1).map(Val::Int).unwrap_or(Val::Unknown),
                 v if x.ty == Ty::Float => {
@@ -1480,6 +1622,8 @@ impl<'a> Verifier<'a> {
         }
         let a = self.eval(l, st);
         let b = self.eval(r, st);
+        // operands of this operation only, never of one inside them
+        self.last_ops = None;
         if l.ty == Ty::Float && r.ty == Ty::Float {
             let (ia, ib) = (self.fget(&a, st), self.fget(&b, st));
             if let Some(cmp) = cmp_of(op) {
@@ -1530,6 +1674,7 @@ impl<'a> Verifier<'a> {
                 };
             }
         };
+        self.last_ops = Some((x.clone(), y.clone()));
         if op == BinOp::Mul && x.as_const().is_none() && y.as_const().is_none() {
             if let Some(p) = self.mul_poly(&x, &y) {
                 return Val::Int(p);
@@ -2598,6 +2743,8 @@ pub fn verify(p: &Program) -> Report {
         mono: HashMap::new(),
         unfolding: false,
         unfoldable: HashMap::new(),
+        last_ops: None,
+        ops: HashMap::new(),
     };
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();
@@ -2605,6 +2752,7 @@ pub fn verify(p: &Program) -> Report {
         let f = &p.fns[name];
         v.function(name, f);
     }
+    let v_ops = std::mem::take(&mut v.ops);
     let mut rep = Report {
         obligations: v.out,
         ..Default::default()
@@ -2644,7 +2792,15 @@ pub fn verify(p: &Program) -> Report {
             rep.invariants_proved.insert(k);
         }
     }
+    rep.ops_proved = v_ops.into_iter().filter(|e| e.1).map(|e| e.0).collect();
     rep
+}
+
+fn in_range_of(v: &Val) -> Option<Lin> {
+    match v {
+        Val::Int(l) => Some(l.clone()),
+        _ => None,
+    }
 }
 
 fn cmp_of(op: BinOp) -> Option<Cmp> {

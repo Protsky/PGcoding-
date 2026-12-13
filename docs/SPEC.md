@@ -295,6 +295,30 @@ from the signs of its factors, `x*y >= y` when `x >= 1` and `y >= 0`, and the bo
 `x / k` and `x % k` for a positive constant `k`. Facts that need a case split are applied
 in each case separately.
 
+**Overflow checks.** Every `Int` `+`, `-` and `*` panics on overflow. The verifier also
+tries to prove, for each one, that its result fits in 64 bits on every path to it: a sum
+or difference when its value is within ±2^52 given the facts at that point, a product of
+two non-constant factors when both are within ±3037000499 (so the product is below
+`2^63`). An operation proved this way in every place the verifier reaches it is compiled
+to the plain C operation, without the check. Because a program stops at an overflow,
+the result of every operation is in range on the paths that continue, so a proved
+product also bounds what follows (a product whose factors are within ±B is known to be
+within ±B², for B up to 2^25), and `x / k` lies between 0 and `x`. In practice the
+ranges come from `requires`, conditions and loop bounds:
+
+```
+fn a(i: Int, j: Int) -> Float
+    requires 0 <= i && i < 1000000 && 0 <= j && j < 1000000
+{
+    1.0 / ((i + j) * (i + j + 1) / 2 + i + 1).to_float()   // no overflow checks
+}
+```
+
+`pg verify` reports how many overflow checks it removed. `tests/fuzz.rs` runs random
+functions with range preconditions at the ends of their ranges, in debug and release
+builds, and checks that each prints the exact value or stops with an overflow error
+exactly when the exact computation leaves 64 bits.
+
 Loops keep the facts that their bodies do not touch; what they change is forgotten unless
 an **invariant** says otherwise:
 

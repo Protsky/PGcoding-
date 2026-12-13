@@ -34,7 +34,9 @@ and put it in one coherent, deliberately small design:
   and fields of a refinement type are checked by the verifier where possible and at run
   time otherwise; with `PG_Z3=1` open obligations also go to an SMT solver.
 - **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
-  contracts panic with `file:line:col` instead of corrupting memory.
+  contracts panic with `file:line:col` instead of corrupting memory. An overflow check
+  the verifier proves can never fail (from `requires`, conditions and loop bounds) is
+  left out of the executable.
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
   (`pg fmt`), stable error codes with fix hints and explanations (`pg explain`), JSON
   diagnostics (`--json`), and an MCP server (`pg mcp`) for AI coding agents.

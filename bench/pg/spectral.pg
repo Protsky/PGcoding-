@@ -1,9 +1,15 @@
-// spectral-norm: the largest eigenvalue of an infinite matrix, by power iteration
-fn a(i: Int, j: Int) -> Float {
+// spectral-norm: the largest eigenvalue of an infinite matrix, by power iteration.
+// The preconditions bound the indices; the verifier proves them at every call and
+// then that the integer arithmetic in `a` cannot overflow, so it has no checks.
+fn a(i: Int, j: Int) -> Float
+    requires 0 <= i && i < 1000000 && 0 <= j && j < 1000000
+{
     1.0 / ((i + j) * (i + j + 1) / 2 + i + 1).to_float()
 }
 
-fn mul_av(v: [Float], n: Int) -> [Float] {
+fn mul_av(v: [Float], n: Int) -> [Float]
+    requires n <= 1000000
+{
     var out = [0.0].repeat(n)
     for i in 0..n {
         var s = 0.0
@@ -15,7 +21,9 @@ fn mul_av(v: [Float], n: Int) -> [Float] {
     out
 }
 
-fn mul_atv(v: [Float], n: Int) -> [Float] {
+fn mul_atv(v: [Float], n: Int) -> [Float]
+    requires n <= 1000000
+{
     var out = [0.0].repeat(n)
     for i in 0..n {
         var s = 0.0
