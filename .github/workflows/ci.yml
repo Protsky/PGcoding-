@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Tests
+        run: cargo test
+      - name: Tests under AddressSanitizer and UBSan
+        run: PG_ASAN=1 cargo test
+      - name: Examples
+        run: |
+          ./target/release/pg run examples/hello.pg
+          echo "1 + 2 * 3" | ./target/release/pg run examples/calc.pg
