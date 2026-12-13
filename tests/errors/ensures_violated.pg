@@ -1,0 +1,8 @@
+// error: E0361
+fn sign(x: Int) -> Int
+    ensures result >= -1 && result <= 1
+{
+    if x > 0 { 1 } else if x < 0 { -2 } else { 0 }
+}
+
+fn main() {}

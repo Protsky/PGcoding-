@@ -1,0 +1,10 @@
+// error: E0360
+fn withdraw(balance: Int, amount: Int) -> Int
+    requires amount <= balance
+{
+    balance - amount
+}
+
+fn main(io: Io) {
+    io.println("{withdraw(10, 30)}")
+}

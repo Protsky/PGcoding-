@@ -432,4 +432,9 @@ pub struct Program {
     pub trait_impls: HashSet<(String, String)>,
     /// trait key -> methods in declaration order: (name, parameter types after `self`, return type)
     pub trait_sigs: HashMap<String, Vec<(String, Vec<Ty>, Ty)>>,
+    /// functions whose `requires` / `ensures` were proved statically (no run-time check)
+    pub requires_static: HashSet<String>,
+    pub ensures_static: HashSet<String>,
+    /// every contract obligation and its static outcome (for `pg verify`)
+    pub contracts: Vec<crate::verify::Obligation>,
 }

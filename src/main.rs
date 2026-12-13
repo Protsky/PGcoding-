@@ -12,6 +12,7 @@ mod parser;
 mod pkg;
 mod tir;
 mod tools;
+mod verify;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -181,7 +182,7 @@ fn main() -> ExitCode {
     let project = project.as_ref();
     match cmd.as_str() {
         "fmt" => return fmt_cmd(&file, &opts),
-        "check" | "run" | "build" | "test" | "emit-c" => {}
+        "check" | "run" | "build" | "test" | "emit-c" | "verify" => {}
         "doc" | "audit" => {
             let mut sm = diag::SourceMap::default();
             let mods = match load_modules(&file, &mut sm, project) {
@@ -228,6 +229,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if cmd == "verify" {
+        print!("{}", verify_report(&prog, &sm));
+        return ExitCode::SUCCESS;
+    }
     if cmd == "check" {
         if opts.json {
             println!("{{\"ok\":true}}");
@@ -306,6 +311,43 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `pg verify`: which contracts were proved at compile time.
+fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
+    let mut out = String::from("PG contract verification\n\n");
+    let (mut proved, mut unknown) = (0, 0);
+    let mut obs: Vec<&verify::Obligation> = prog.contracts.iter().filter(|o| !o.site.starts_with("std.")).collect();
+    obs.sort_by_key(|o| (o.span.file, o.span.line, o.span.col));
+    for o in obs {
+        let st = match o.status {
+            verify::Status::Proved => {
+                proved += 1;
+                "proved "
+            }
+            verify::Status::Violated => "VIOLATED",
+            verify::Status::Unknown => {
+                unknown += 1;
+                "runtime"
+            }
+        };
+        let site = if o.is_requires { format!("call to {}", o.func.trim_start_matches("main.")) } else { format!("return from {}", o.func.trim_start_matches("main.")) };
+        out.push_str(&format!("  {}  {}:{}:{}  {} ({})\n", st, sm.path(o.span.file), o.span.line, o.span.col, o.text, site));
+    }
+    let mut dropped: Vec<String> = prog
+        .requires_static
+        .iter()
+        .map(|f| format!("{} (requires)", f))
+        .chain(prog.ensures_static.iter().map(|f| format!("{} (ensures)", f)))
+        .filter(|f| !f.starts_with("std."))
+        .map(|f| f.trim_start_matches("main.").to_string())
+        .collect();
+    dropped.sort();
+    out.push_str(&format!("\n{} proved, {} left to run-time checks.\n", proved, unknown));
+    if !dropped.is_empty() {
+        out.push_str(&format!("Run-time checks removed: {}\n", dropped.join(", ")));
+    }
+    out
 }
 
 fn load_and_check(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Resolved>) -> Result<tir::Program, Vec<diag::Diag>> {

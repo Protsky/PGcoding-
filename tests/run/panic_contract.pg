@@ -7,5 +7,7 @@ fn withdraw(balance: Int, amount: Int) -> Int
 }
 fn main(io: Io) {
     io.println("{withdraw(100, 30)}")
-    io.println("{withdraw(10, 30)}")
+    // the balance is only known at run time, so the check stays dynamic
+    let balance = 10 + io.args().len()
+    io.println("{withdraw(balance, 30)}")
 }

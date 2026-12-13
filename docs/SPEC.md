@@ -161,6 +161,26 @@ pub fn clamp[T: Ord](x: T, lo: T, hi: T) -> T
 the return value bound to `result`. A failed check panics with the contract text and the
 location of the call. `--no-contracts` removes the checks.
 
+#### Static verification
+
+Before code generation the compiler tries to settle each contract at compile time. It runs
+the program symbolically, tracking linear integer facts about `Int` values, array and
+string lengths and calls to pure functions. A small decision procedure (equality
+substitution, then Fourier–Motzkin elimination with gcd tightening) checks the goal.
+Each obligation ends up in one of three states:
+
+- **proved**: the condition holds on every path. A `requires` proved at every call site, or
+  an `ensures` proved at every return, loses its run-time check, unless the function can be
+  reached indirectly (passed as a value, through a trait or `dyn`, or `main`).
+- **violated**: the condition is false on some path. A call that can never satisfy a
+  precondition is error E0360. A return value that can never satisfy the postcondition is
+  E0361.
+- **unknown**: the run-time check stays. Nonlinear arithmetic, values read from effects and
+  loops after widening all fall here.
+
+`pg verify FILE` lists every obligation with its state and the run-time checks that were
+removed.
+
 ### Lambdas
 
 ```pg

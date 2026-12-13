@@ -1011,6 +1011,14 @@ impl<'a> Gen<'a> {
             }
         }
         let params_s = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        // contracts proved at compile time need no run-time check
+        let mut f = f;
+        if self.p.requires_static.contains(name) {
+            f.requires.clear();
+        }
+        if self.p.ensures_static.contains(name) {
+            f.ensures.clear();
+        }
         let has_contracts = self.opts.contracts && (!f.requires.is_empty() || !f.ensures.is_empty());
         let body_name = if has_contracts { format!("{}__impl", cname) } else { cname.to_string() };
         if f.is_lambda {

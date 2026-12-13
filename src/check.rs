@@ -246,6 +246,34 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
     for f in c.out_fns.drain(..) {
         prog.fns.insert(f.name.clone(), f);
     }
+    // static contract checking: violations are errors, proofs remove run-time checks
+    let rep = crate::verify::verify(&prog);
+    let mut errs = Vec::new();
+    for o in &rep.obligations {
+        if o.status != crate::verify::Status::Violated {
+            continue;
+        }
+        let (code, msg, help) = if o.is_requires {
+            (
+                "E0360",
+                format!("this call violates the precondition of `{}`: `{}`", short(&o.func), o.text),
+                "the arguments here can never satisfy it; check the values or the contract",
+            )
+        } else {
+            (
+                "E0361",
+                format!("`{}` breaks its postcondition here: `{}`", short(&o.func), o.text),
+                "the value returned here can never satisfy it",
+            )
+        };
+        errs.push(err(o.span, code, msg).help(help));
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    prog.requires_static = rep.requires_proved.clone();
+    prog.ensures_static = rep.ensures_proved.clone();
+    prog.contracts = rep.obligations;
     Ok(prog)
 }
 
