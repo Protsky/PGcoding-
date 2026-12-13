@@ -395,6 +395,8 @@ pub struct Manifest {
     /// entry file of an application (`src/main.pg`)
     pub entry: String,
     pub deps: Vec<DepSpec>,
+    /// native C sources/objects linked into programs that use the package
+    pub link: Vec<String>,
 }
 
 pub const CAPABILITIES: [&str; 8] = [
@@ -461,6 +463,20 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("src/main.pg")
         .to_string();
+    let mut link = vec![];
+    if let Some(Value::Array(a)) = pkg.get("link") {
+        for v in a {
+            match v.as_str() {
+                Some(f) if !f.starts_with('-') && !f.contains("..") => link.push(f.to_string()),
+                _ => {
+                    return Err(format!(
+                        "{}: `link` entries must be paths inside the package (e.g. \"native/lib.c\")",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
     let mut deps = vec![];
     if let Some(Value::Table(ds)) = t.get("dependencies") {
         for (dname, v) in ds {
@@ -521,6 +537,7 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
         version,
         entry,
         deps,
+        link,
     })
 }
 
@@ -559,6 +576,8 @@ pub struct Package {
     /// dependency name -> index into `Resolved::packages`
     pub deps: HashMap<String, usize>,
     pub is_root: bool,
+    /// native files from the manifest's `link`, as absolute paths
+    pub link: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -673,6 +692,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
         allow: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
         deps: HashMap::new(),
         is_root: true,
+        link: m.link.iter().map(|f| root.join(f)).collect(),
     }];
     let mut by_name: HashMap<String, (usize, String)> = HashMap::new();
     // breadth-first over manifests
@@ -793,6 +813,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                 allow: attenuate(&d.allow, &packages[pi].allow),
                 deps: HashMap::new(),
                 is_root: false,
+                link: dm.link.iter().map(|f| pkg_dir.join(f)).collect(),
             });
             by_name.insert(d.name.clone(), (idx, source_id));
             packages[pi].deps.insert(d.name.clone(), idx);

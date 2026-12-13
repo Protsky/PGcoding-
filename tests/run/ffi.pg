@@ -1,0 +1,24 @@
+// Calling C: plain structs by value, strings, and arrays as pointer + length.
+// The C side lives in ffi.c next to this file (`pg run --link ffi.c ffi.pg`).
+
+struct Vec2 { x: Float, y: Float }
+struct Rect { min: Vec2, max: Vec2 }
+
+unsafe extern fn vec2_add(a: Vec2, b: Vec2) -> Vec2 = "vec2_add"
+unsafe extern fn rect_area(r: Rect) -> Float = "rect_area"
+unsafe extern fn count_vowels(s: Str) -> Int = "count_vowels"
+unsafe extern fn shout(s: Str) -> Str = "shout"
+unsafe extern fn sum_ints(xs: [Int]) -> Int = "sum_ints"
+unsafe extern fn dot(a: [Float], b: [Float]) -> Float = "dot"
+
+fn main(io: Io) {
+    let v = vec2_add(Vec2 { x: 1.5, y: 2.0 }, Vec2 { x: 0.5, y: -1.0 })
+    io.println("{v}")
+    io.println("{rect_area(Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 3.0, y: 2.0 } })}")
+    let word = "interoperability"
+    io.println("{count_vowels(word)} vowels in {word}")
+    io.println(shout("hello " + word))
+    var xs = [1, 2, 3]
+    xs.push(4)
+    io.println("{sum_ints(xs)} {dot([1.0, 2.0], [3.0, 4.0])}")
+}

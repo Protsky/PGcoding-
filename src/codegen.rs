@@ -2171,8 +2171,35 @@ impl<'a> Gen<'a> {
             }
         }
         let call = if let Some(ext) = self.p.externs.get(func) {
-            let rc = self.cty(&ext.ret.clone());
-            let pcs: Vec<String> = ext.params.clone().iter().map(|t| self.cty(t)).collect();
+            // C views of PG values: strings as NUL-terminated `const char *`, arrays as
+            // pointer and length, plain structs by value
+            let mut pcs: Vec<String> = Vec::new();
+            for (t, code) in ext.params.clone().iter().zip(codes.iter_mut()) {
+                match t {
+                    Ty::Str => {
+                        pcs.push("const char *".into());
+                        *code = format!("((const char *)({})->data)", code);
+                    }
+                    Ty::Array(e) => {
+                        let ec = if **e == Ty::Float {
+                            "double"
+                        } else {
+                            "int64_t"
+                        };
+                        pcs.push(format!("const {} *", ec));
+                        pcs.push("int64_t".into());
+                        let a = self.materialize(code.clone(), t);
+                        *code = format!("((const {} *){}->data), {}->len", ec, a, a);
+                    }
+                    _ => pcs.push(self.cty(t)),
+                }
+            }
+            let ret_str = ext.ret == Ty::Str;
+            let rc = if ret_str {
+                "const char *".to_string()
+            } else {
+                self.cty(&ext.ret.clone())
+            };
             let decl = format!(
                 "extern {} {}({});\n",
                 if ext.ret == Ty::Unit {
@@ -2193,6 +2220,8 @@ impl<'a> Gen<'a> {
             if ext.ret == Ty::Unit {
                 self.emit(format!("{}({});", ext.symbol, codes.join(", ")));
                 "0".to_string()
+            } else if ret_str {
+                format!("pg_str_from_c({}({}))", ext.symbol, codes.join(", "))
             } else {
                 format!("{}({})", ext.symbol, codes.join(", "))
             }

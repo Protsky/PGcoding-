@@ -490,8 +490,47 @@ test "parsing" {
 unsafe extern fn c_abs(x: Int) -> Int = "llabs"
 ```
 
-Only `Int`, `Float` and `Bool` may cross the boundary, and the declaration must be
-marked `unsafe` (E0102). `pg audit` lists every `unsafe extern` in a program.
+The declaration must be marked `unsafe` (E0102). `pg audit` lists every `unsafe extern`
+in a program. These types may cross the boundary (anything else is E0209):
+
+| PG type | C parameter | C return |
+|---|---|---|
+| `Int`, `Float`, `Bool` | `int64_t`, `double`, `bool` | same |
+| `()` | — | `void` |
+| `Str` | `const char *` (NUL-terminated, borrowed for the call) | `const char *`, copied; C keeps ownership |
+| `[Int]`, `[Float]` | two arguments: `const int64_t *` / `const double *` and `int64_t` length | — |
+| struct of `Int`/`Float`/`Bool` fields, or of such structs | the same C struct, by value | same |
+
+A struct crosses with the layout C gives the equivalent declaration, fields in order:
+
+```pg
+struct Vec2 { x: Float, y: Float }               // typedef struct { double x, y; } Vec2;
+unsafe extern fn vec2_add(a: Vec2, b: Vec2) -> Vec2 = "vec2_add"
+unsafe extern fn shout(s: Str) -> Str = "shout"
+unsafe extern fn sum(xs: [Int]) -> Int = "sum_ints"  // int64_t sum_ints(const int64_t *, int64_t)
+```
+
+C code is compiled and linked with `--link`, which takes C sources, objects, archives,
+`-lNAME` and `-LDIR`: `pg run --link native/vec.c main.pg`. A package lists its native
+files in its manifest, `link = ["native/vec.c"]` under `[package]`. A dependency that
+links native code must be granted `unsafe` (E0601).
+
+### WebAssembly
+
+`pg build --target wasm32-wasi main.pg` produces `main.wasm`, a WASI preview 1 module.
+`pg run --target wasm32-wasi` runs it with `wasmtime` if installed, otherwise with
+Node's built-in WASI. This needs clang with the wasm32 target and a WASI sysroot:
+`$WASI_SYSROOT`, the WASI SDK in `/opt/wasi-sdk`, or a distribution's `wasi-libc` package.
+`$PG_WASM_CC` overrides the compiler. `--link` files are compiled for wasm too.
+
+WASI has one thread, no stack unwinding and no sockets, so on this target:
+
+- `par_map`, `par` and `par_all` run sequentially, with the same results.
+- `concurrently` runs its tasks one after another. `race` runs the first task, which
+  wins. `with_timeout` cancels cooperatively: sleeps and `io.cancelled()` see the
+  deadline.
+- `tcp_connect` and `tcp_listen` return `Err`. A panic ends the program with exit
+  code 101. `pg test` runs natively only.
 
 ## 12. Tooling
 

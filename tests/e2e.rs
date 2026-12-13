@@ -30,6 +30,8 @@ fn run_programs() {
     for f in files("tests/run") {
         let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
         let stdin_path = f.with_extension("in");
+        // a C file next to the program is native code it calls through `extern`
+        let native = f.with_extension("c");
         let out = if asan {
             let dir = std::env::temp_dir().join(format!("pg-asan-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -51,6 +53,7 @@ fn run_programs() {
                     "-fno-sanitize-recover=undefined",
                 ])
                 .arg(&c)
+                .args(native.exists().then_some(&native))
                 .arg("-o")
                 .arg(&exe)
                 .arg("-lm")
@@ -72,7 +75,11 @@ fn run_programs() {
             cmd.output().unwrap()
         } else {
             let mut cmd = pg();
-            cmd.arg("run").arg(&f);
+            cmd.arg("run");
+            if native.exists() {
+                cmd.arg("--link").arg(&native);
+            }
+            cmd.arg(&f);
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
@@ -320,6 +327,48 @@ fn packages() {
         "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n",
     )
     .unwrap();
+    // native code in a package needs the `unsafe` grant
+    assert!(run(&dir, &["new", "fastmath", "--lib"]).0);
+    let fm = dir.join("fastmath");
+    let toml = std::fs::read_to_string(fm.join("pg.toml")).unwrap();
+    std::fs::write(
+        fm.join("pg.toml"),
+        toml.replace(
+            "entry = \"src/lib.pg\"",
+            "entry = \"src/lib.pg\"\nlink = [\"native/fm.c\"]",
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(fm.join("native")).unwrap();
+    std::fs::write(
+        fm.join("native/fm.c"),
+        "#include <stdint.h>\nint64_t fm_cube(int64_t x) { return x * x * x; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fm.join("src/lib.pg"),
+        "unsafe extern fn c_cube(x: Int) -> Int = \"fm_cube\"\npub fn cube(x: Int) -> Int { c_cube(x) }\n",
+    )
+    .unwrap();
+    assert!(run(&app, &["add", "fastmath", "--path", "../fastmath"]).0);
+    std::fs::write(
+        app.join("src/main.pg"),
+        "import fastmath\nfn main(io: Io) { io.println(\"cube {fastmath.cube(3)}\") }\n",
+    )
+    .unwrap();
+    let (ok, out) = run(&app, &["run"]);
+    assert!(!ok && out.contains("E0601"), "{}", out);
+    let toml = std::fs::read_to_string(app.join("pg.toml")).unwrap();
+    std::fs::write(
+        app.join("pg.toml"),
+        toml.replace(
+            "fastmath = { path = \"../fastmath\" }",
+            "fastmath = { path = \"../fastmath\", allow = [\"unsafe\"] }",
+        ),
+    )
+    .unwrap();
+    let (ok, out) = run(&app, &["run"]);
+    assert!(ok && out.contains("cube 27"), "{}", out);
     let lock = std::fs::read_to_string(app.join("pg.lock")).unwrap();
     assert!(
         lock.contains("name = \"mathx\"") && lock.contains("checksum = "),
@@ -421,4 +470,55 @@ fn language_server() {
     send(r#"{"jsonrpc":"2.0","method":"exit"}"#.into());
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
+/// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
+#[test]
+fn wasm_target() {
+    let probe = pg()
+        .args(["run", "--target", "wasm32-wasi", "examples/hello.pg"])
+        .output()
+        .unwrap();
+    if !probe.status.success() {
+        assert!(
+            std::env::var("PG_WASM").is_err(),
+            "wasm32-wasi toolchain missing: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        eprintln!("skipping wasm_target: no WASI toolchain");
+        return;
+    }
+    // networking and real concurrency do not exist on wasm32-wasi
+    let native_only = ["capabilities", "tasks"];
+    let mut failures = Vec::new();
+    for f in files("tests/run") {
+        let stem = f.file_stem().unwrap().to_string_lossy().to_string();
+        if native_only.contains(&stem.as_str()) {
+            continue;
+        }
+        let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
+        let mut cmd = pg();
+        cmd.args(["run", "--target", "wasm32-wasi"]);
+        let native = f.with_extension("c");
+        if native.exists() {
+            cmd.arg("--link").arg(&native);
+        }
+        cmd.arg(&f);
+        let stdin_path = f.with_extension("in");
+        if stdin_path.exists() {
+            cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout != expected.replace("#panic\n", "") {
+            failures.push(format!(
+                "{}\n--- expected\n{}\n--- got\n{}",
+                f.display(),
+                expected,
+                stdout
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

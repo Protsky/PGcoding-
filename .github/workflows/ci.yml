@@ -10,10 +10,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: WASI toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld wasi-libc libclang-rt-18-dev-wasm32
       - name: Build
         run: cargo build --release
       - name: Tests
-        run: cargo test
+        run: PG_WASM=1 cargo test
       - name: Tests under AddressSanitizer and UBSan
         run: PG_ASAN=1 cargo test
       - name: Examples

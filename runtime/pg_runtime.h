@@ -7,18 +7,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <setjmp.h>
 #include <time.h>
 #include <errno.h>
-#include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#ifdef __wasi__
+/* wasm32-wasi: one thread, no unwinding, no sockets. Parallel code runs sequentially. */
+#define PG_WASI 1
+typedef int jmp_buf[1];
+#define setjmp(b) 0
+#define longjmp(b, v) abort()
+#else
+#include <setjmp.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <dirent.h>
 #include <poll.h>
+#endif
 
 typedef uint8_t pg_unit;
 
@@ -52,11 +60,21 @@ typedef struct PgParJob {
 typedef struct PgCancel {
     int flag;
     struct PgCancel *parent;
+#ifdef PG_WASI
+    int64_t deadline_ms; /* sequential timeouts: cancelled once the clock passes this */
+#endif
 } PgCancel;
 static __thread PgCancel *pg_cur_cancel;
+#ifdef PG_WASI
+static int64_t pg_now_ms(void);
+#endif
 static bool pg_is_cancelled(void) {
-    for (PgCancel *c = pg_cur_cancel; c; c = c->parent)
+    for (PgCancel *c = pg_cur_cancel; c; c = c->parent) {
         if (__atomic_load_n(&c->flag, __ATOMIC_ACQUIRE)) return true;
+#ifdef PG_WASI
+        if (c->deadline_ms && pg_now_ms() >= c->deadline_ms) return true;
+#endif
+    }
     return false;
 }
 
@@ -156,6 +174,8 @@ static PgStr *pg_str_new(const char *data, int64_t len) {
 static struct { int64_t rc; int64_t len; char d[1]; } pg_empty_str_lit = {-1, 0, ""};
 #define PG_EMPTY_STR ((PgStr *)&pg_empty_str_lit)
 
+/* a string returned by C code: copied, so C keeps ownership of its buffer */
+static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_new(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
 static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
     PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)(a->len + b->len) + 1);
     s->rc = 1;
@@ -716,6 +736,9 @@ static int64_t pg_io_clock_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#ifdef PG_WASI
+static int64_t pg_now_ms(void) { return pg_io_clock_ms(); }
+#endif
 static __thread uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
 static uint64_t pg_rng_next(void) {
     pg_rng_state ^= pg_rng_state << 13;
@@ -782,6 +805,7 @@ static void pg_clock_sleep_ms(int64_t ms) {
         ms -= step;
     }
 }
+#ifndef PG_WASI
 /* Wait until fd is readable; false (with *err set) if the task is cancelled first. */
 static bool pg_wait_readable(int fd, PgStr **err) {
     for (;;) {
@@ -792,12 +816,26 @@ static bool pg_wait_readable(int fd, PgStr **err) {
         if (r < 0 && errno != EINTR) { *err = pg_errno_err("poll", NULL); return false; }
     }
 }
+#endif
 static uint64_t pg_rng_next(void);
 static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
 static PgStr *pg_env_var(PgStr *name) {
     const char *v = getenv(name->data);
     return v ? pg_str_new(v, (int64_t)strlen(v)) : NULL;
 }
+#ifdef PG_WASI
+static PgStr *pg_no_net(void) {
+    const char *m = "networking is not available on wasm32-wasi";
+    return pg_str_new(m, (int64_t)strlen(m));
+}
+static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_listen(int64_t port, PgStr **err) { (void)port; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_port(int64_t fd) { (void)fd; return -1; }
+static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
+static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
+static void pg_tcp_close(int64_t fd) { (void)fd; }
+#else
 static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
     char ps[16];
     snprintf(ps, sizeof ps, "%lld", (long long)port);
@@ -880,12 +918,18 @@ static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
 static void pg_tcp_close(int64_t fd) {
     if (fd >= 0) close((int)fd);
 }
+#endif
 static void pg_init(int argc, char **argv) {
     pg_argc = argc;
     pg_argv = argv;
     pg_rng_state ^= (uint64_t)time(NULL) * 0x2545F4914F6CDD1Dull;
     const char *t = getenv("PG_THREADS");
+#ifdef PG_WASI
+    long n = 1;
+    (void)t;
+#else
     long n = t ? atol(t) : sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     pg_ncpu = n < 1 ? 1 : n > 256 ? 256 : (int)n;
 }
 
@@ -902,6 +946,11 @@ static inline int64_t pg_abs_i(int64_t x, const char *loc) {
 /* ------------------------------------------------------------------ structured parallelism */
 
 
+#ifdef PG_WASI
+static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
+    for (int64_t i = 0; i < n; i++) body(ctx, i);
+}
+#else
 static void pg_par_run(PgParJob *j) {
     PgParJob *outer_job = pg_cur_job;
     jmp_buf *outer_jmp = pg_cur_jmp;
@@ -960,11 +1009,33 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     if (j.panicked) pg_panic(j.msg, j.loc);
 }
 
+#endif
+
 /* ------------------------------------------------------------------ tasks
  * Each task runs on its own thread (tasks may block on I/O). The group waits for all of
  * them before returning. mode 0: all tasks (a panic cancels the rest and is re-raised);
  * 1: race (the first to finish wins, the rest are cancelled); 2: one task with a
  * deadline of timeout_ms. Returns the winner (race), 0, or -1 if the deadline passed. */
+#ifdef PG_WASI
+/* Sequential tasks: `all` runs each in turn, `race` runs the first (which therefore wins),
+ * a timeout cancels the task cooperatively once its deadline passes. */
+static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx, int mode, int64_t timeout_ms, const char *loc) {
+    (void)loc;
+    if (n <= 0) return -1;
+    PgCancel c;
+    memset(&c, 0, sizeof c);
+    c.parent = pg_cur_cancel;
+    if (timeout_ms >= 0) c.deadline_ms = pg_now_ms() + timeout_ms;
+    PgCancel *outer = pg_cur_cancel;
+    pg_cur_cancel = &c;
+    int64_t todo = mode == 0 ? n : 1;
+    for (int64_t i = 0; i < todo; i++) body(ctx, i);
+    pg_cur_cancel = outer;
+    if (mode == 1) return 0;
+    if (timeout_ms >= 0 && pg_now_ms() >= c.deadline_ms) return -1;
+    return 0;
+}
+#else
 typedef struct {
     PgParJob job;
     PgCancel cancel;
@@ -1055,3 +1126,4 @@ static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx,
     if (mode == 1) return g.winner;
     return timed_out ? -1 : 0;
 }
+#endif

@@ -513,6 +513,31 @@ impl Checker {
 
     // ------------------------------------------------------------ collection
 
+    /// Types that may cross the C boundary of an `extern fn`.
+    fn ffi_ok(&self, t: &Ty, ret: bool) -> bool {
+        match t {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str => true,
+            Ty::Unit => ret,
+            Ty::Array(e) => !ret && matches!(**e, Ty::Int | Ty::Float),
+            Ty::Adt(n, args) if args.is_empty() => self.c_struct(n),
+            _ => false,
+        }
+    }
+
+    /// A struct whose fields are Int, Float, Bool or such structs: it has a plain C layout.
+    fn c_struct(&self, n: &str) -> bool {
+        match self.structs.get(n) {
+            Some(si) if si.type_params.is_empty() && !si.fields.is_empty() => {
+                si.fields.iter().all(|(_, ft)| match ft {
+                    Ty::Int | Ty::Float | Ty::Bool => true,
+                    Ty::Adt(m, a) if a.is_empty() => self.c_struct(m),
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn collect(
         &mut self,
         mods: &[ModuleSrc],
@@ -811,12 +836,13 @@ impl Checker {
                         let mut params = Vec::new();
                         for p in &e.params {
                             let t = self.resolve_ty(p.ty.as_ref().unwrap(), &[])?;
-                            if !matches!(t, Ty::Int | Ty::Float | Ty::Bool) {
+                            if !self.ffi_ok(&t, false) {
                                 return Err(err(
                                     p.span,
                                     "E0209",
-                                    "extern functions may only take Int, Float or Bool in this version",
-                                ));
+                                    format!("type `{}` cannot cross the C boundary", t),
+                                )
+                                .help("extern parameters may be Int, Float, Bool, Str, [Int], [Float] or a struct of Int, Float and Bool fields"));
                             }
                             params.push((p.name.clone(), t, false));
                         }
@@ -824,12 +850,13 @@ impl Checker {
                             Some(t) => self.resolve_ty(t, &[])?,
                             None => Ty::Unit,
                         };
-                        if !matches!(ret, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit) {
+                        if !self.ffi_ok(&ret, true) {
                             return Err(err(
                                 e.span,
                                 "E0209",
-                                "extern functions may only return Int, Float, Bool or ()",
-                            ));
+                                format!("type `{}` cannot cross the C boundary", ret),
+                            )
+                            .help("extern functions may return Int, Float, Bool, (), Str or a struct of Int, Float and Bool fields"));
                         }
                         self.sigs.insert(
                             q,

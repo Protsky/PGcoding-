@@ -1,0 +1,4 @@
+// error: E0209
+unsafe extern fn bad(xs: [Str]) -> Int = "bad"
+
+fn main() {}
