@@ -211,6 +211,9 @@ pub enum TPat {
     Bool(bool),
     Variant(usize, Vec<TPat>),
     Tuple(Vec<TPat>),
+    Or(Vec<TPat>),
+    /// prefix, rest (`None`: fixed length; `Some(None)`: `..`; `Some(Some(id))`: `..name`), suffix
+    Slice(Vec<TPat>, Option<Option<LocalId>>, Vec<TPat>),
 }
 
 #[derive(Clone, Debug)]

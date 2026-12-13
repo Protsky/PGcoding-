@@ -1115,8 +1115,14 @@ impl Parser {
     fn struct_lit(&mut self, name: String, span: Span) -> Result<Expr> {
         self.expect(&Tok::LBrace, "`{`")?;
         let mut fields = Vec::new();
+        let mut base = None;
         self.list_sep();
         while !self.at(&Tok::RBrace) {
+            if self.eat(&Tok::DotDot) {
+                base = Some(Box::new(self.expr()?));
+                self.list_sep();
+                break;
+            }
             let (fname, fspan) = self.ident("field name")?;
             let value = if self.eat(&Tok::Colon) {
                 self.expr()?
@@ -1135,11 +1141,24 @@ impl Parser {
         self.expect(&Tok::RBrace, "`}`")?;
         Ok(Expr {
             span,
-            kind: ExprKind::StructLit { name, fields },
+            kind: ExprKind::StructLit { name, fields, base },
         })
     }
 
     fn pattern(&mut self) -> Result<Pattern> {
+        let span = self.span();
+        let first = self.pattern1()?;
+        if !self.at(&Tok::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(&Tok::Pipe) {
+            alts.push(self.pattern1()?);
+        }
+        Ok(Pattern::Or(alts, span))
+    }
+
+    fn pattern1(&mut self) -> Result<Pattern> {
         let span = self.span();
         match self.peek().clone() {
             Tok::Underscore => {
@@ -1182,7 +1201,42 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RParen, "`)`")?;
+                // `(A | B)` is grouping
+                if ps.len() == 1 && matches!(ps[0], Pattern::Or(..)) {
+                    return Ok(ps.pop().unwrap());
+                }
                 Ok(Pattern::Tuple(ps, span))
+            }
+            Tok::LBracket => {
+                self.bump();
+                let mut pre = Vec::new();
+                let mut suf = Vec::new();
+                let mut rest: Option<Option<String>> = None;
+                while !self.at(&Tok::RBracket) {
+                    if self.at(&Tok::DotDot) {
+                        let sp = self.bump().span;
+                        if rest.is_some() {
+                            return Err(err(sp, "E0105", "only one `..` is allowed in a slice pattern"));
+                        }
+                        let name = match self.peek().clone() {
+                            Tok::Ident(n) => {
+                                self.bump();
+                                Some(n)
+                            }
+                            _ => None,
+                        };
+                        rest = Some(name);
+                    } else if rest.is_some() {
+                        suf.push(self.pattern()?);
+                    } else {
+                        pre.push(self.pattern()?);
+                    }
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket, "`]`")?;
+                Ok(Pattern::Slice(pre, rest, suf, span))
             }
             Tok::Ident(name) => {
                 self.bump();
@@ -1198,6 +1252,12 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.eat(&Tok::LParen) {
                         while !self.at(&Tok::RParen) {
+                            if args.is_empty() && self.at(&Tok::DotDot) && self.peek_at(1) == &Tok::RParen {
+                                // `Variant(..)`: any fields
+                                let sp = self.bump().span;
+                                args.push(Pattern::Bind("..".into(), sp));
+                                break;
+                            }
                             args.push(self.pattern()?);
                             if !self.eat(&Tok::Comma) {
                                 break;

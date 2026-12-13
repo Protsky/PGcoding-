@@ -258,6 +258,10 @@ pub enum Pattern {
     Bool(bool, Span),
     Variant(String, Vec<Pattern>, Span),
     Tuple(Vec<Pattern>, Span),
+    /// `p1 | p2 | ...`
+    Or(Vec<Pattern>, Span),
+    /// `[a, b]`, `[first, ..rest]`, `[.., last]`: prefix, optional rest (binding name), suffix
+    Slice(Vec<Pattern>, Option<Option<String>>, Vec<Pattern>, Span),
 }
 
 impl Pattern {
@@ -269,7 +273,9 @@ impl Pattern {
             | Pattern::Str(_, s)
             | Pattern::Bool(_, s)
             | Pattern::Variant(_, _, s)
-            | Pattern::Tuple(_, s) => *s,
+            | Pattern::Tuple(_, s)
+            | Pattern::Or(_, s)
+            | Pattern::Slice(_, _, _, s) => *s,
         }
     }
 }
@@ -326,6 +332,8 @@ pub enum ExprKind {
     StructLit {
         name: String,
         fields: Vec<(String, Expr, Span)>,
+        /// struct update: `Point { x: 1, ..base }`
+        base: Option<Box<Expr>>,
     },
     Lambda {
         params: Vec<Param>,

@@ -1,0 +1,8 @@
+// error: E0341
+fn f(x: Option[Int]) -> Int {
+    match x {
+        Some(_) | None | Some(1) => 0,
+    }
+}
+
+fn main() {}

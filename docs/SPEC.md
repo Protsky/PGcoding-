@@ -62,6 +62,9 @@ pub struct Point {
 let p = Point { x: 1, y: 2 }
 ```
 
+Struct update syntax copies the remaining fields from another value of the same type:
+`Point { x: 5, ..p }` (the base is evaluated first).
+
 Fields are read with `p.x` and assigned with `p.x = 3` when `p` is a `var`. A struct may
 not contain itself directly (error E0206); recursion goes through an enum.
 
@@ -251,9 +254,21 @@ match shape {
 }
 ```
 
-Patterns: literals, `_`, bindings, variant patterns (nested), tuple patterns and guards
-(`if cond`). The compiler rejects non-exhaustive matches (E0342, naming a missing case)
-and arms that can never match (E0341).
+Patterns:
+
+| Pattern | Matches |
+|---|---|
+| `42`, `"text"`, `true`, `_`, `name` | a literal, anything, anything (binding it) |
+| `Some(x)`, `Rect(w, _)`, `Shape.Empty`, `Custom(..)` | a variant; `(..)` ignores all fields |
+| `(a, b)` | a tuple |
+| `p1 \| p2` | either alternative; every alternative must bind the same names with the same types (E0345) |
+| `[]`, `[x]`, `[a, b]` | an array of exactly that length |
+| `[first, ..rest]`, `[.., last]`, `[a, .., z]` | an array of at least that length; `..rest` binds the middle as a new array |
+
+Arms can have guards (`if cond`). The compiler rejects non-exhaustive matches (E0342,
+naming a missing case, e.g. `[_, _, ..]`) and arms or alternatives that can never match
+(E0341). A name may be bound only once per pattern (E0346), and `..rest` cannot appear
+inside an or-pattern (E0347).
 
 ### Error propagation
 

@@ -16,6 +16,8 @@ enum P {
     Wild,
     Ctor(Ctor, Vec<P>),
     Lit(String),
+    /// array pattern: prefix, and the suffix if it has a `..` (otherwise fixed length)
+    Slice(Vec<P>, Option<Vec<P>>),
 }
 
 impl Checker {
@@ -37,6 +39,8 @@ impl Checker {
         for arm in arms {
             self.push_scope();
             let r = (|| -> Result<TArm> {
+                self.pat_binds.clear();
+                self.or_reuse = None;
                 let pat = self.check_pattern(&arm.pat, &st)?;
                 let guard = match &arm.guard {
                     Some(g) => {
@@ -61,13 +65,37 @@ impl Checker {
         let st_z = self.zonk(&st);
         let mut rows: Vec<Vec<P>> = Vec::new();
         for (arm, ta) in arms.iter().zip(tarms.iter()) {
-            let row = vec![to_p(&ta.pat)];
-            if self.useful(&rows, &row, std::slice::from_ref(&st_z)).is_none() {
+            // each alternative of a top-level or-pattern is checked on its own
+            let alts: Vec<(Vec<P>, Span)> = match (&ta.pat, &arm.pat) {
+                (TPat::Or(tps), Pattern::Or(ps, _)) => {
+                    tps.iter().zip(ps.iter()).map(|(t, p)| (to_ps(t), p.span())).collect()
+                }
+                _ => vec![(to_ps(&ta.pat), arm.pat.span())],
+            };
+            let n_alts = alts.len();
+            let mut dead = 0;
+            for (ps, asp) in alts {
+                let mut useful_any = false;
+                for p in ps {
+                    let row = vec![p];
+                    if self.useful(&rows, &row, std::slice::from_ref(&st_z)).is_some() {
+                        useful_any = true;
+                        if ta.guard.is_none() {
+                            rows.push(row);
+                        }
+                    }
+                }
+                if !useful_any {
+                    dead += 1;
+                    if n_alts > 1 && dead < n_alts {
+                        return Err(err(asp, "E0341", "this alternative is unreachable: earlier patterns already cover it")
+                            .help("remove this alternative"));
+                    }
+                }
+            }
+            if dead == n_alts {
                 return Err(err(arm.pat.span(), "E0341", "this pattern is unreachable: earlier arms already cover it")
                     .help("remove the arm or move it before the arms that cover it"));
-            }
-            if ta.guard.is_none() {
-                rows.push(row);
             }
         }
         if let Some(w) = self.useful(&rows, &[P::Wild], std::slice::from_ref(&st_z)) {
@@ -87,9 +115,89 @@ impl Checker {
         match p {
             Pattern::Wild(_) => Ok(TPat::Wild),
             Pattern::Bind(name, span) => {
+                if self.pat_binds.iter().any(|(n, _)| n == name) {
+                    return Err(err(*span, "E0346", format!("`{}` is bound more than once in this pattern", name)));
+                }
+                if let Some(m) = &self.or_reuse {
+                    let Some(&id) = m.get(name) else {
+                        return Err(err(*span, "E0345", format!("`{}` is not bound in every alternative", name))
+                            .help("each alternative of an or-pattern must bind the same names"));
+                    };
+                    let lt = self.ctx().locals[id].ty.clone();
+                    self.expect_ty(&lt, ty, *span, &format!("`{}` in this alternative", name))?;
+                    self.pat_binds.push((name.clone(), id));
+                    return Ok(TPat::Bind(id));
+                }
                 self.decl_span = *span;
                 let id = self.new_local(name, ty.clone(), false);
+                self.pat_binds.push((name.clone(), id));
                 Ok(TPat::Bind(id))
+            }
+            Pattern::Or(alts, _) => {
+                let outer = std::mem::take(&mut self.pat_binds);
+                let first = self.check_pattern(&alts[0], ty)?;
+                let names: Vec<(String, LocalId)> = std::mem::take(&mut self.pat_binds);
+                let saved = self.or_reuse.replace(names.iter().cloned().collect());
+                let mut out = vec![first];
+                for a in &alts[1..] {
+                    let r = self.check_pattern(a, ty);
+                    let got = std::mem::take(&mut self.pat_binds);
+                    let tp = match r {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.or_reuse = saved;
+                            return Err(e);
+                        }
+                    };
+                    if let Some((n, _)) = names.iter().find(|(n, _)| !got.iter().any(|(g, _)| g == n)) {
+                        self.or_reuse = saved;
+                        return Err(err(a.span(), "E0345", format!("`{}` is not bound in every alternative", n))
+                            .help("each alternative of an or-pattern must bind the same names"));
+                    }
+                    out.push(tp);
+                }
+                self.or_reuse = saved;
+                self.pat_binds = outer;
+                self.pat_binds.extend(names);
+                Ok(TPat::Or(out))
+            }
+            Pattern::Slice(pre, rest, suf, sp) => {
+                let et = match self.resolve(ty) {
+                    Ty::Array(e) => *e,
+                    Ty::Var(_) => {
+                        let e = self.fresh();
+                        self.unify(ty, &Ty::Array(Box::new(e.clone())));
+                        e
+                    }
+                    t => {
+                        return Err(err(*sp, "E0343", format!("slice pattern cannot match `{}`", self.zonk(&t))));
+                    }
+                };
+                let mut tpre = Vec::new();
+                for p in pre {
+                    tpre.push(self.check_pattern(p, &et)?);
+                }
+                let trest = match rest {
+                    None => None,
+                    Some(None) => Some(None),
+                    Some(Some(name)) => {
+                        if self.or_reuse.is_some() {
+                            return Err(err(*sp, "E0347", "a `..rest` binding cannot appear inside an or-pattern"));
+                        }
+                        if self.pat_binds.iter().any(|(n, _)| n == name) {
+                            return Err(err(*sp, "E0346", format!("`{}` is bound more than once in this pattern", name)));
+                        }
+                        self.decl_span = *sp;
+                        let id = self.new_local(name, ty.clone(), false);
+                        self.pat_binds.push((name.clone(), id));
+                        Some(Some(id))
+                    }
+                };
+                let mut tsuf = Vec::new();
+                for p in suf {
+                    tsuf.push(self.check_pattern(p, &et)?);
+                }
+                Ok(TPat::Slice(tpre, trest, tsuf))
             }
             Pattern::Int(i, sp) => {
                 self.expect_ty(ty, &Ty::Int, *sp, "pattern")?;
@@ -148,6 +256,13 @@ impl Checker {
                     ));
                 }
                 let fields = info.variants[idx].1.clone();
+                let wild_all;
+                let args = if matches!(args.as_slice(), [Pattern::Bind(n, _)] if n == "..") {
+                    wild_all = vec![Pattern::Wild(*sp); fields.len()];
+                    &wild_all
+                } else {
+                    args
+                };
                 if fields.len() != args.len() {
                     return Err(err(
                         *sp,
@@ -198,7 +313,13 @@ impl Checker {
             return if rows.is_empty() { Some(vec![]) } else { None };
         }
         let ty = &tys[0];
+        if let Ty::Array(et) = ty {
+            if matches!(v[0], P::Slice(..)) || rows.iter().any(|r| matches!(r[0], P::Slice(..))) {
+                return self.useful_arr(rows, v, tys, et);
+            }
+        }
         match &v[0] {
+            P::Slice(..) => unreachable!(),
             P::Ctor(c, ps) => {
                 let ftys = self.field_tys(ty, c);
                 let arity = ps.len();
@@ -274,9 +395,67 @@ impl Checker {
         }
     }
 
+    /// Usefulness for array heads: lengths 0..L are distinct constructors, and every length
+    /// >= L behaves the same (L exceeds every fixed length and every prefix+suffix).
+    fn useful_arr(&self, rows: &[Vec<P>], v: &[P], tys: &[Ty], et: &Ty) -> Option<Vec<P>> {
+        // L = max(longest prefix + longest suffix, longest fixed length + 1), so that in the
+        // "length >= L" class no slot is both a prefix and a suffix position.
+        let heads = rows.iter().map(|r| &r[0]).chain(std::iter::once(&v[0]));
+        let (mut mp, mut ms, mut mf) = (0, 0, 0);
+        for h in heads {
+            match h {
+                P::Slice(pre, None) => mf = mf.max(pre.len() + 1),
+                P::Slice(pre, Some(suf)) => {
+                    mp = mp.max(pre.len());
+                    ms = ms.max(suf.len());
+                }
+                _ => {}
+            }
+        }
+        let l = (mp + ms).max(mf);
+        let mut cands: Vec<(usize, bool)> = (0..l).map(|n| (n, false)).collect();
+        cands.push((l, true));
+        for (n, min) in cands {
+            let Some(head) = spec_arr(&v[0], n, min) else { continue };
+            let srows: Vec<Vec<P>> = rows
+                .iter()
+                .filter_map(|r| {
+                    let mut h = spec_arr(&r[0], n, min)?;
+                    h.extend_from_slice(&r[1..]);
+                    Some(h)
+                })
+                .collect();
+            let mut nv = head;
+            nv.extend_from_slice(&v[1..]);
+            let mut ntys = vec![et.clone(); n];
+            ntys.extend_from_slice(&tys[1..]);
+            if let Some(w) = self.useful(&srows, &nv, &ntys) {
+                // a "length >= L" witness is shown as a length-L array, or `[_, .., _]` if all wild
+                let all_wild = w[..n].iter().all(|p| matches!(p, P::Wild));
+                let head = if min && all_wild { P::Slice(w[..n].to_vec(), Some(vec![])) } else { P::Slice(w[..n].to_vec(), None) };
+                let mut out = vec![head];
+                out.extend_from_slice(&w[n..]);
+                return Some(out);
+            }
+        }
+        None
+    }
+
     fn show_p(&self, p: &P, ty: &Ty) -> String {
         match p {
             P::Wild => "_".into(),
+            P::Slice(pre, rest) => {
+                let et = match ty {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => Ty::Unit,
+                };
+                let mut parts: Vec<String> = pre.iter().map(|p| self.show_p(p, &et)).collect();
+                if let Some(suf) = rest {
+                    parts.push("..".into());
+                    parts.extend(suf.iter().map(|p| self.show_p(p, &et)));
+                }
+                format!("[{}]", parts.join(", "))
+            }
             P::Lit(l) => l.clone(),
             P::Ctor(Ctor::True, _) => "true".into(),
             P::Ctor(Ctor::False, _) => "false".into(),
@@ -328,14 +507,70 @@ fn specialize(rows: &[Vec<P>], c: &Ctor, arity: usize) -> Vec<Vec<P>> {
         .collect()
 }
 
-fn to_p(p: &TPat) -> P {
+/// Expands or-patterns: one `P` per combination of alternatives.
+fn to_ps(p: &TPat) -> Vec<P> {
+    fn product(parts: &[Vec<P>]) -> Vec<Vec<P>> {
+        let mut acc: Vec<Vec<P>> = vec![vec![]];
+        for alts in parts {
+            let mut next = Vec::new();
+            for a in &acc {
+                for x in alts {
+                    let mut v = a.clone();
+                    v.push(x.clone());
+                    next.push(v);
+                }
+            }
+            acc = next;
+            if acc.len() > 4096 {
+                break;
+            }
+        }
+        acc
+    }
     match p {
-        TPat::Wild | TPat::Bind(_) => P::Wild,
-        TPat::Int(i) => P::Lit(i.to_string()),
-        TPat::Str(s) => P::Lit(format!("{:?}", s)),
-        TPat::Bool(true) => P::Ctor(Ctor::True, vec![]),
-        TPat::Bool(false) => P::Ctor(Ctor::False, vec![]),
-        TPat::Variant(i, ps) => P::Ctor(Ctor::Variant(*i), ps.iter().map(to_p).collect()),
-        TPat::Tuple(ps) => P::Ctor(Ctor::Tuple, ps.iter().map(to_p).collect()),
+        TPat::Wild | TPat::Bind(_) => vec![P::Wild],
+        TPat::Int(i) => vec![P::Lit(i.to_string())],
+        TPat::Str(s) => vec![P::Lit(format!("{:?}", s))],
+        TPat::Bool(true) => vec![P::Ctor(Ctor::True, vec![])],
+        TPat::Bool(false) => vec![P::Ctor(Ctor::False, vec![])],
+        TPat::Or(alts) => alts.iter().flat_map(to_ps).collect(),
+        TPat::Variant(i, ps) => {
+            let parts: Vec<Vec<P>> = ps.iter().map(to_ps).collect();
+            product(&parts).into_iter().map(|v| P::Ctor(Ctor::Variant(*i), v)).collect()
+        }
+        TPat::Tuple(ps) => {
+            let parts: Vec<Vec<P>> = ps.iter().map(to_ps).collect();
+            product(&parts).into_iter().map(|v| P::Ctor(Ctor::Tuple, v)).collect()
+        }
+        TPat::Slice(pre, rest, suf) => {
+            let mut parts: Vec<Vec<P>> = pre.iter().map(to_ps).collect();
+            parts.extend(suf.iter().map(to_ps));
+            let k = pre.len();
+            product(&parts)
+                .into_iter()
+                .map(|v| {
+                    let (a, b) = v.split_at(k);
+                    P::Slice(a.to_vec(), rest.as_ref().map(|_| b.to_vec()))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Specializes an array pattern head for "length is exactly `n`" (or, with `min`, "at least `n`").
+fn spec_arr(head: &P, n: usize, min: bool) -> Option<Vec<P>> {
+    match head {
+        P::Slice(pre, None) => (!min && pre.len() == n).then(|| pre.clone()),
+        P::Slice(pre, Some(suf)) => {
+            let fixed = pre.len() + suf.len();
+            if fixed > n {
+                return None;
+            }
+            let mut v = pre.clone();
+            v.extend(std::iter::repeat_n(P::Wild, n - fixed));
+            v.extend(suf.iter().cloned());
+            Some(v)
+        }
+        _ => Some(vec![P::Wild; n]),
     }
 }

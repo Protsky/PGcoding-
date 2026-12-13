@@ -1,0 +1,8 @@
+// error: E0345
+fn f(x: Option[Int]) -> Int {
+    match x {
+        Some(n) | None => n,
+    }
+}
+
+fn main() {}

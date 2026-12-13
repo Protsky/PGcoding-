@@ -65,6 +65,8 @@ pub struct Gen<'a> {
     subst: HashMap<String, Ty>,
     locals: Vec<Option<LKind>>,
     local_tys: Vec<Ty>,
+    /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
+    bind_assign: bool,
     scopes: Vec<Vec<(String, Ty)>>,
     /// owned temporaries held while sibling expressions are evaluated
     live: Vec<(String, Ty)>,
@@ -146,6 +148,7 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             local_tys: vec![],
+            bind_assign: false,
             scopes: vec![],
             live: vec![],
             loop_marks: vec![],
@@ -1803,6 +1806,52 @@ impl<'a> Gen<'a> {
                 }
                 format!("({})", conds.join(" && "))
             }
+            TPat::Or(alts) => {
+                let cs: Vec<String> = alts.iter().map(|a| self.pat_test(a, v, t)).collect();
+                if cs.iter().any(|c| c == "1") { "1".into() } else { format!("({})", cs.join(" || ")) }
+            }
+            TPat::Slice(pre, rest, suf) => {
+                let et = match t {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => unreachable!(),
+                };
+                let ec = self.cty(&et);
+                let fixed = pre.len() + suf.len();
+                let mut conds = vec![if rest.is_some() {
+                    format!("(({})->len >= {})", v, fixed)
+                } else {
+                    format!("(({})->len == {})", v, fixed)
+                }];
+                for (i, p) in pre.iter().enumerate() {
+                    let c = self.pat_test(p, &format!("(({}*)({})->data)[{}]", ec, v, i), &et);
+                    if c != "1" {
+                        conds.push(c);
+                    }
+                }
+                for (j, p) in suf.iter().enumerate() {
+                    let idx = format!("({})->len - {}", v, suf.len() - j);
+                    let c = self.pat_test(p, &format!("(({}*)({})->data)[{}]", ec, v, idx), &et);
+                    if c != "1" {
+                        conds.push(c);
+                    }
+                }
+                format!("({})", conds.join(" && "))
+            }
+        }
+    }
+
+    fn pat_ids(p: &TPat, out: &mut Vec<LocalId>) {
+        match p {
+            TPat::Bind(id) => out.push(*id),
+            TPat::Tuple(ps) | TPat::Variant(_, ps) => ps.iter().for_each(|p| Self::pat_ids(p, out)),
+            TPat::Or(alts) => Self::pat_ids(&alts[0], out),
+            TPat::Slice(pre, rest, suf) => {
+                pre.iter().chain(suf.iter()).for_each(|p| Self::pat_ids(p, out));
+                if let Some(Some(id)) = rest {
+                    out.push(*id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1811,8 +1860,66 @@ impl<'a> Gen<'a> {
             TPat::Bind(id) => {
                 let c = self.cty(t);
                 let name = format!("l{}", id);
-                self.emit(format!("{} {} = {}; (void){};", c, name, v, name));
+                if self.bind_assign {
+                    self.emit(format!("{} = {};", name, v));
+                } else {
+                    self.emit(format!("{} {} = {}; (void){};", c, name, v, name));
+                }
                 self.locals[*id] = Some(LKind::Borrowed(name));
+            }
+            TPat::Or(alts) => {
+                let mut ids = vec![];
+                Self::pat_ids(&alts[0], &mut ids);
+                if ids.is_empty() {
+                    return;
+                }
+                for id in &ids {
+                    let lt = self.local_tys[*id].clone();
+                    let c = self.cty(&lt);
+                    self.emit(format!("{} l{}; (void)l{};", c, id, id));
+                }
+                let saved = self.bind_assign;
+                self.bind_assign = true;
+                for (i, a) in alts.iter().enumerate() {
+                    let test = self.pat_test(a, v, t);
+                    if i + 1 == alts.len() {
+                        self.emit(if i == 0 { "{".to_string() } else { "else {".to_string() });
+                    } else {
+                        self.emit(format!("{}if ({}) {{", if i == 0 { "" } else { "else " }, test));
+                    }
+                    self.indent += 1;
+                    self.pat_bind(a, v, t);
+                    self.indent -= 1;
+                    self.emit("}");
+                }
+                self.bind_assign = saved;
+            }
+            TPat::Slice(pre, rest, suf) => {
+                let et = match t {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => unreachable!(),
+                };
+                let ec = self.cty(&et);
+                for (i, p) in pre.iter().enumerate() {
+                    self.pat_bind(p, &format!("(({}*)({})->data)[{}]", ec, v, i), &et);
+                }
+                for (j, p) in suf.iter().enumerate() {
+                    let idx = format!("({})->len - {}", v, suf.len() - j);
+                    self.pat_bind(p, &format!("(({}*)({})->data)[{}]", ec, v, idx), &et);
+                }
+                if let Some(Some(id)) = rest {
+                    let name = format!("l{}", id);
+                    self.emit(format!(
+                        "PgArr *{} = pg_arr_slice({}, {}, ({})->len - {}, \"\");",
+                        name,
+                        v,
+                        pre.len(),
+                        v,
+                        suf.len()
+                    ));
+                    self.locals[*id] = Some(LKind::Owned(name.clone()));
+                    self.scopes.last_mut().unwrap().push((name, t.clone()));
+                }
             }
             TPat::Tuple(ps) => {
                 let ts = match t {
@@ -1862,6 +1969,7 @@ impl<'a> Gen<'a> {
             let test = self.pat_test(&arm.pat, &scr, &st);
             self.emit(format!("if (!{} && {}) {{", done, test));
             self.indent += 1;
+            self.scopes.push(vec![]);
             self.pat_bind(&arm.pat, &scr, &st);
             let body_block = TBlock {
                 stmts: vec![],
@@ -1880,6 +1988,9 @@ impl<'a> Gen<'a> {
                 self.emit(format!("{} = 1;", done));
                 self.gen_block_scoped(&body_block, dest.as_deref());
             }
+            let n = self.scopes.len() - 1;
+            self.release_scopes_from(n);
+            self.scopes.pop();
             self.indent -= 1;
             self.emit("}");
         }

@@ -1,0 +1,9 @@
+true false true false
+empty
+one: 7
+two: 1 2
+many: 1..4
+15
+has zero has zero big small other
+greeting to ["ada", "alan"] farewell ?
+default 80 default 200 24 x 200 ["b", "c"]

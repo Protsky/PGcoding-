@@ -87,6 +87,10 @@ pub struct Checker {
     self_alias: Option<Ty>,
     /// declaration site recorded for the next local
     decl_span: Span,
+    /// while checking the 2nd+ alternative of an or-pattern: names bound by the first
+    or_reuse: Option<HashMap<String, LocalId>>,
+    /// names bound by the pattern being checked
+    pat_binds: Vec<(String, LocalId)>,
 }
 
 #[derive(Clone)]
@@ -138,6 +142,8 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         trait_methods: HashSet::new(),
         self_alias: None,
         decl_span: Span::default(),
+        or_reuse: None,
+        pat_binds: Vec::new(),
     };
     let mut pending = Vec::new();
     let mut tests = Vec::new();
@@ -1980,7 +1986,7 @@ impl Checker {
                 }
                 Ok(self.mk(TExprKind::Tuple(out), Ty::Tuple(tys), span))
             }
-            ExprKind::StructLit { name, fields } => self.check_struct_lit(name, fields, span, expected),
+            ExprKind::StructLit { name, fields, base } => self.check_struct_lit(name, fields, base.as_deref(), span, expected),
             ExprKind::Lambda { params, ret, body } => self.check_lambda(params, ret, body, span, expected),
             ExprKind::Try(inner) => {
                 let te = self.check_expr(inner, None)?;
@@ -2170,6 +2176,7 @@ impl Checker {
         &mut self,
         name: &str,
         fields: &[(String, Expr, Span)],
+        base: Option<&Expr>,
         span: Span,
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
@@ -2186,6 +2193,15 @@ impl Checker {
         }
         let sub: HashMap<String, Ty> = s.type_params.iter().cloned().zip(targs).collect();
         let mut vals: Vec<Option<TExpr>> = vec![None; s.fields.len()];
+        // struct update: the base is evaluated first, into a hidden local
+        let mut base_let = None;
+        if let Some(b) = base {
+            let tb = self.check_expr(b, Some(&ty))?;
+            self.expect_ty(&ty, &tb.ty, b.span, "struct update base")?;
+            self.decl_span = b.span;
+            let id = self.new_local("$base", ty.clone(), false);
+            base_let = Some((id, tb));
+        }
         for (fname, fe, fspan) in fields {
             let i = s.fields.iter().position(|(n, _)| n == fname).ok_or_else(|| {
                 err(*fspan, "E0311", format!("struct `{}` has no field `{}`", name, fname))
@@ -2205,9 +2221,21 @@ impl Checker {
             .filter(|(_, v)| v.is_none())
             .map(|((n, _), _)| n.as_str())
             .collect();
+        if let Some((id, tb)) = base_let {
+            for (i, v) in vals.iter_mut().enumerate() {
+                if v.is_none() {
+                    let ft = s.fields[i].1.subst(&sub);
+                    let bl = self.mk(TExprKind::Local(id), ty.clone(), span);
+                    *v = Some(self.mk(TExprKind::Field(Box::new(bl), i), ft, span));
+                }
+            }
+            let lit = self.mk(TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()), ty.clone(), span);
+            let block = TBlock { stmts: vec![TStmt::Let(id, tb)], tail: Some(Box::new(lit)), ty: ty.clone() };
+            return Ok(self.mk(TExprKind::Block(block), ty, span));
+        }
         if !missing.is_empty() {
             return Err(err(span, "E0320", format!("missing field(s) in `{}`: {}", name, missing.join(", ")))
-                .help("PG has no default values; every field must be given"));
+                .help("PG has no default values; every field must be given; `..base` copies the rest from another value"));
         }
         Ok(self.mk(TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()), ty, span))
     }

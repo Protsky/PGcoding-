@@ -1,0 +1,10 @@
+// error: E0342
+fn f(xs: [Bool]) -> Int {
+    match xs {
+        [true, ..] => 0,
+        [.., false] => 1,
+        [] => 2,
+    }
+}
+
+fn main() {}

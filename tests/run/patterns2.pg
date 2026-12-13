@@ -1,0 +1,68 @@
+enum Color {
+    Red,
+    Green,
+    Blue,
+    Custom(Int, Int, Int),
+}
+
+struct Config {
+    name: Str,
+    width: Int,
+    height: Int,
+    tags: [Str],
+}
+
+fn warm(c: Color) -> Bool {
+    match c {
+        Red | Custom(255, _, _) => true,
+        Green | Blue | Custom(..) => false,
+    }
+}
+
+fn describe(xs: [Int]) -> Str {
+    match xs {
+        [] => "empty",
+        [x] => "one: {x}",
+        [a, b] => "two: {a} {b}",
+        [first, .., last] => "many: {first}..{last}",
+    }
+}
+
+fn sum(xs: [Int]) -> Int {
+    match xs {
+        [] => 0,
+        [x, ..rest] => x + sum(rest),
+    }
+}
+
+fn kind(p: (Int, Option[Int])) -> Str {
+    match p {
+        (0, _) | (_, Some(0)) => "has zero",
+        (n, Some(_)) | (n, None) if n > 100 => "big",
+        (1 | 2 | 3, _) => "small",
+        _ => "other",
+    }
+}
+
+fn words(xs: [Str]) -> Str {
+    match xs {
+        ["hello", ..rest] => "greeting to {rest}",
+        [.., "bye"] => "farewell",
+        _ => "?",
+    }
+}
+
+fn main(io: Io) {
+    io.println("{warm(Red)} {warm(Blue)} {warm(Custom(255, 0, 0))} {warm(Custom(1, 2, 3))}")
+    io.println(describe([]))
+    io.println(describe([7]))
+    io.println(describe([1, 2]))
+    io.println(describe([1, 2, 3, 4]))
+    io.println("{sum([1, 2, 3, 4, 5])}")
+    io.println("{kind((0, None))} {kind((5, Some(0)))} {kind((200, Some(1)))} {kind((2, None))} {kind((50, None))}")
+    io.println("{words(["hello", "ada", "alan"])} {words(["see", "you", "bye"])} {words([])}")
+    let base = Config { name: "default", width: 80, height: 24, tags: ["a"] }
+    let wide = Config { width: 200, ..base }
+    let named = Config { name: "x", tags: ["b", "c"], ..wide }
+    io.println("{base.name} {base.width} {wide.name} {wide.width} {wide.height} {named.name} {named.width} {named.tags}")
+}
