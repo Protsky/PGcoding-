@@ -68,6 +68,9 @@ pub struct Gen<'a> {
     tmp: usize,
     subst: HashMap<String, Ty>,
     locals: Vec<Option<LKind>>,
+    /// hidden locals of destructuring (`let (a, b) = ...`) and struct update (`..base`):
+    /// each of their fields is read once, so the reads move the fields out
+    hidden: Vec<bool>,
     local_tys: Vec<Ty>,
     /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
     bind_assign: bool,
@@ -205,6 +208,7 @@ impl<'a> Gen<'a> {
             tmp: 0,
             subst: HashMap::new(),
             locals: vec![],
+            hidden: vec![],
             local_tys: vec![],
             bind_assign: false,
             vt_types: HashSet::new(),
@@ -1310,6 +1314,11 @@ impl<'a> Gen<'a> {
         self.indent = 1;
         self.locals = vec![None; f.locals.len()];
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
+        self.hidden = f
+            .locals
+            .iter()
+            .map(|l| l.name.starts_with("$t") || l.name == "$base")
+            .collect();
         self.scopes = vec![vec![]];
         self.live.clear();
         self.loop_marks.clear();
@@ -2058,11 +2067,17 @@ impl<'a> Gen<'a> {
                     Ty::Adt(n, args) => self.struct_fields(n, args)[*i].0.clone(),
                     _ => unreachable!(),
                 };
+                if let Some(v) = self.move_field(base, &format!("f_{}", fname), &ty) {
+                    return v;
+                }
                 let bv = self.gen_expr(base);
                 self.project(bv, &bt, format!("f_{}", fname), &ty)
             }
             TExprKind::TupleField(base, i) => {
                 let bt = self.sub(&base.ty);
+                if let Some(v) = self.move_field(base, &format!("_{}", i), &ty) {
+                    return v;
+                }
                 let bv = self.gen_expr(base);
                 self.project(bv, &bt, format!("_{}", i), &ty)
             }
@@ -2257,6 +2272,30 @@ impl<'a> Gen<'a> {
                 b("0".into())
             }
         }
+    }
+
+    /// A field read from a hidden destructuring / struct-update local takes the field's
+    /// reference instead of retaining it (the field is cleared; releases skip it).
+    fn move_field(&mut self, base: &TExpr, field: &str, ft: &Ty) -> Option<Val> {
+        let TExprKind::Local(id) = &base.kind else {
+            return None;
+        };
+        if !self.opts.moves || self.no_moves > 0 || !self.hidden.get(*id).copied().unwrap_or(false) {
+            return None;
+        }
+        let Some(LKind::Owned(c)) = self.locals[*id].clone() else {
+            return None;
+        };
+        if !self.managed(ft) {
+            return None;
+        }
+        let ct = self.cty(ft);
+        let tmp = self.fresh();
+        self.emit(format!("{ct} {tmp} = {c}.{field}; {c}.{field} = ({ct}){{0}};"));
+        Some(Val {
+            code: tmp,
+            owned: true,
+        })
     }
 
     /// Field projection out of a struct/tuple value.
@@ -2790,6 +2829,25 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Variables bound directly to fields of a tuple scrutinee (an owned temporary) take
+    /// over the fields' references.
+    fn take_tuple_fields(&mut self, p: &TPat, scr: &str) {
+        let TPat::Tuple(subs) = p else { return };
+        for (k, sp) in subs.iter().enumerate() {
+            if let TPat::Bind(id) = sp {
+                let t = self.local_tys[*id].clone();
+                if !self.managed(&t) {
+                    continue;
+                }
+                let c = self.cty(&t);
+                self.emit(format!("{}._{} = ({}){{0}};", scr, k, c));
+                let name = format!("l{}", id);
+                self.locals[*id] = Some(LKind::Owned(name.clone()));
+                self.scopes.last_mut().unwrap().push((name, t));
+            }
+        }
+    }
+
     fn pat_bind(&mut self, p: &TPat, v: &str, t: &Ty) {
         match p {
             TPat::Bind(id) => {
@@ -2930,6 +2988,9 @@ impl<'a> Gen<'a> {
             };
             if slot.is_some() && arm.guard.is_none() {
                 self.take_fields(&arm.pat, &scr);
+            }
+            if self.opts.moves && arm.guard.is_none() && matches!(st, Ty::Tuple(_)) {
+                self.take_tuple_fields(&arm.pat, &scr);
             }
             self.reuse.push(slot);
             let body_block = TBlock {

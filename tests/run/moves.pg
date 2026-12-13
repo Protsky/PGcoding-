@@ -120,4 +120,19 @@ fn main(io: Io) {
     let shared = l
     let l2 = inc(l)
     io.println("{show(shared)}| {show(l2)}")
+
+    // fields move out of destructured tuples and struct-update bases
+    let (fa, fb) = (["p"], "q")
+    var fa2 = fa
+    fa2.push("r")
+    io.println("{fa2} {fb}")
+    let src = Pair { a: [1], b: "src" }
+    let upd = Pair { b: "upd", ..src }
+    io.println("{upd.a} {upd.b} {src.a}")
+    let tup = (["m"], [2, 3])
+    let joined = match tup { (ms, ns) => "{ms} {ns.len()}" }
+    io.println(joined)
+    let kept = ([9], "k")
+    let viewed = match kept { (ks, _) => ks.len() }
+    io.println("{viewed} {kept.0}")
 }
