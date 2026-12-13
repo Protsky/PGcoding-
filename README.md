@@ -14,6 +14,12 @@ and put it in one coherent, deliberately small design:
   handed an `Io` value. `main(io: Io)` is the root of all effects, so a function's
   signature tells you whether it can touch the console, files, clock or randomness.
   `pg audit` prints a capability report for a program and its modules.
+- **Traits with coherent implementations.** `trait` / `impl Trait for Type`, default
+  methods, bounds on generics; `Eq`, `Ord`, `Show` and `Hash` are ordinary traits that are
+  derived automatically and can be overridden.
+- **Structured parallelism.** `par_map`, `par` and `par_all` run work on all cores and
+  return only when every task has finished; value semantics means tasks share no mutable
+  state, so there are no data races by construction.
 - **Contracts and tests in the language.** `requires` / `ensures` clauses are checked at
   run time, and `test "name" { ... }` blocks run with `pg test`.
 - **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
@@ -55,17 +61,25 @@ doubled = [2, 4, 6], sum = 12
 
 | Command | What it does |
 |---|---|
-| `pg run FILE.pg [args]` | compile and run |
-| `pg build FILE.pg [-o out]` | compile to a native executable |
-| `pg check FILE.pg` | type-check only |
-| `pg test FILE.pg` | run the file's `test` blocks |
-| `pg fmt FILE.pg [--check]` | format in place (or check formatting) |
-| `pg doc FILE.pg` | print Markdown API docs from `///` comments |
-| `pg audit FILE.pg` | report which modules use `Io` and `unsafe extern` |
-| `pg emit-c FILE.pg` | print the generated C |
+| `pg run [FILE.pg] [-- args]` | compile and run |
+| `pg build [FILE.pg] [-o out]` | compile to a native executable |
+| `pg check [FILE.pg]` | type-check only |
+| `pg test [FILE.pg]` | run the file's `test` blocks |
+| `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
+| `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
+| `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
+| `pg emit-c [FILE.pg]` | print the generated C |
+| `pg new NAME [--lib]` | create a package |
+| `pg add NAME --path DIR \| --git URL [--rev REV] [--allow io,unsafe]` | add a dependency |
+| `pg fetch` / `pg update` | fetch dependencies as locked / re-resolve them and rewrite `pg.lock` |
+| `pg lsp` | run the language server on stdin/stdout |
+
+Inside a package, the file argument can be left out: the manifest's entry file is used,
+and `pg fmt` formats all of `src/`.
 
 Options: `--release` (optimize with `-O2`), `--no-contracts` (drop `requires`/`ensures`
-checks), `--json` (machine-readable diagnostics), `--cc COMPILER`.
+checks), `--json` (machine-readable diagnostics), `--cc COMPILER`. `PG_THREADS=N` sets
+the number of worker threads used by parallel code.
 
 ## A short tour
 
@@ -213,10 +227,73 @@ fn main(io: Io) {
 }
 ```
 
-### Modules
+### Traits
 
 ```pg
-import lib.geom            // loads lib/geom.pg next to this file
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    fn describe(self) -> Str {            // default method
+        "{self.name()} with area {self.area()}"
+    }
+}
+
+struct Circle { r: Float }
+
+impl Shape for Circle {
+    fn area(self) -> Float { 3.14159 * self.r * self.r }
+    fn name(self) -> Str { "circle" }
+}
+
+fn total[T: Shape](xs: [T]) -> Float {
+    xs.fold(0.0, fn(acc, s) { acc + s.area() })
+}
+
+struct Version { major: Int, minor: Int }
+
+impl Ord for Version {                    // custom ordering: <, sort, maximum use it
+    fn cmp(self, other: Self) -> Int {
+        if self.major != other.major { self.major - other.major } else { self.minor - other.minor }
+    }
+}
+```
+
+Implementations are coherent: at most one `impl` of a trait per type, and only in the
+module of the trait or of the type.
+
+### Hash maps
+
+```pg
+var ages: HashMap[Str, Int] = HashMap.new()
+ages.set("ada", 36)
+ages.set("alan", 41)
+io.println("{ages.get_or("ada", 0)} {ages}")   // 36 {"ada": 36, "alan": 41}
+```
+
+`HashMap` keeps insertion order and works for any key type with `Hash` (every `Eq`
+type gets one derived). The ordered `Map[K: Ord, V]` is also available.
+
+### Parallelism
+
+```pg
+fn fib(n: Int) -> Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn main(io: Io) {
+    let xs = [30, 31, 32, 33].par_map(fib)          // one task per element, all cores
+    let (a, b) = par(fn() { fib(30) }, fn() { fib(31) })
+    io.println("{xs} {a + b}")
+}
+```
+
+Parallel calls are *structured*: they return only after every task has finished, and a
+panic in any task is re-raised in the caller. Closures capture copies of values, so tasks
+cannot race on shared state; reference counts become atomic only in programs that use
+parallelism. `par_map_io` hands the `Io` capability to tasks that need it.
+
+### Modules and packages
+
+```pg
+import lib.geom            // loads lib/geom.pg next to this file (or in src/ of a package)
 import lib.geom as g
 
 fn main(io: Io) {
@@ -226,6 +303,34 @@ fn main(io: Io) {
 ```
 
 Only `pub` items are visible outside their module.
+
+A package is a directory with a `pg.toml`:
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+geometry = { path = "../geometry" }
+logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"] }
+```
+
+`import geometry` loads the dependency's `src/lib.pg`, `import geometry.shapes` its
+`src/shapes.pg`. `pg.lock` pins every dependency to a commit and a SHA-256 checksum of
+its sources. Dependencies get **no capabilities by default**: a dependency module that
+mentions `Io` or `unsafe` is rejected (E0600 / E0601) unless the manifest grants it with
+`allow`, and grants only shrink down the dependency tree. `pg audit` shows the result.
+
+### Editor support
+
+`pg lsp` is a Language Server Protocol server: diagnostics as you type, hover with types
+and doc comments, go to definition, completion after `.`, document symbols and formatting.
+Any LSP-capable editor can use it; for example in Neovim:
+
+```lua
+vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { "pg.toml", ".git" }) })
+```
 
 ## Performance
 
@@ -241,7 +346,7 @@ reference counting; there is no garbage collector and no runtime beyond a small 
 
 ## Implementation
 
-The compiler is about 9k lines of Rust with no dependencies:
+The compiler is about 11k lines of Rust with no dependencies:
 
 | File | Role |
 |---|---|
@@ -249,19 +354,23 @@ The compiler is about 9k lines of Rust with no dependencies:
 | `src/parser.rs` | recursive descent + precedence climbing |
 | `src/check.rs`, `src/check/` | name resolution, bidirectional type inference, generics, exhaustiveness (Maranget's usefulness algorithm), `inout` / exclusivity rules |
 | `src/codegen.rs` | monomorphization and C generation with reference counting and copy-on-write |
-| `runtime/pg_runtime.h` | the runtime: strings, arrays, panics, checked arithmetic, I/O |
+| `runtime/pg_runtime.h` | the runtime: strings, arrays, panics, checked arithmetic, I/O, the thread pool |
 | `std/prelude.pg` | the standard prelude, written in PG |
 | `src/fmt.rs` | the formatter |
 | `src/tools.rs` | `pg doc` and `pg audit` |
+| `src/pkg.rs` | manifests, lockfile, dependency resolution, checksums |
+| `src/lsp.rs`, `src/json.rs` | the language server |
 
 Tests: `cargo test` runs every program in `tests/run` against its expected output, every
 file in `tests/errors` against its expected error code, the `test` blocks in `tests/test`,
 and checks that all PG sources are formatted. `PG_ASAN=1 cargo test` repeats the run with
 AddressSanitizer and UndefinedBehaviorSanitizer to catch leaks and memory errors in the
-generated code.
+generated code, and the parallel programs under ThreadSanitizer. Further tests cover
+packages (lockfile, checksums, capability grants) and the language server.
 
 ## Status
 
-PG 0.1 is a working prototype, not a production language. Missing pieces include
-concurrency, a hash map, traits beyond the built-in `Eq` / `Ord` / `Show` bounds,
-an LSP server and a package manager. See the roadmap in [`docs/DESIGN.md`](docs/DESIGN.md#roadmap).
+PG 0.2 is a working prototype, not a production language. Not there yet: finer-grained
+capabilities than `Io`, static verification of contracts, a WebAssembly target, richer
+foreign-function types and or-patterns. See the roadmap in
+[`docs/DESIGN.md`](docs/DESIGN.md#roadmap).

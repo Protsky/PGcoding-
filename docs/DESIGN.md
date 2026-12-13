@@ -46,6 +46,11 @@ main hurdle for beginners, and the most promising ergonomic improvements are
 - Sharing is an implementation detail: arrays and enum nodes are reference-counted and
   copied on write, so passing a large value is O(1) until someone mutates it.
 - Closures capture by value and cannot mutate what they capture.
+- The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
+  copies of what it captures, so tasks share no mutable state and there are no data
+  races to check for. The calls are structured (fork-join, no detached tasks), in line
+  with the structured-concurrency consensus (`concurrency_interop.md` §1–§3). Reference
+  counts switch to atomic operations only in programs that use these functions.
 
 **Trade-offs.** No cyclic data structures without an index-based encoding. Reference
 counting costs some throughput. There is no compile-time proof of uniqueness yet, so
@@ -61,12 +66,15 @@ do it", was the second most admired language in the 2025 Stack Overflow survey.
 
 **What PG does.** Structs, generic enums, tuples, `Option`/`Result`, no null.
 Bidirectional inference inside function bodies, with explicit signatures at function
-boundaries. Generics with three built-in bounds (`Eq`, `Ord`, `Show`), monomorphized.
+boundaries. Generics bounded by traits, monomorphized. Traits are coherent (one impl
+per type, orphan rule) and the core ones (`Eq`, `Ord`, `Show`, `Hash`) are derived
+structurally unless the user writes an impl.
 Exhaustiveness and redundancy checking with Maranget's usefulness algorithm, reporting
 a concrete missing pattern. No implicit numeric conversions.
 
-**Trade-offs.** There are no user-defined traits yet. This keeps the language small,
-but generic code over user-defined behaviour has to take function values.
+**Trade-offs.** Traits are static only: there are no trait objects or associated types,
+and trait methods cannot be generic. Runtime polymorphism uses enums or closures. This
+keeps dispatch predictable and the checker small.
 
 ## 3. Effects: capabilities, not ambient authority
 
@@ -82,10 +90,13 @@ with full authority. (`type_systems_effects.md` §3; `concurrency_interop.md` §
 as a parameter but never stored, so a function's signature says whether it can touch
 the outside world. `pg audit` prints, for each module, which functions take `Io` and
 which `unsafe extern` declarations it has. A module with neither is pure by
-construction.
+construction. The package manifest extends this to dependencies: a dependency gets no
+capability unless `pg.toml` grants it (`allow = ["io"]`), and grants shrink down the
+tree, so a compromised transitive dependency cannot start doing I/O unnoticed.
 
 **Trade-offs.** The capability is coarse: one `Io` for console, files, clock and
-randomness. Splitting it (e.g. `Fs`, `Net`, `Clock`) is on the roadmap. Passing `io`
+randomness, and grants are checked by scanning a dependency's source. Splitting it
+(e.g. `Fs`, `Net`, `Clock`) is on the roadmap. Passing `io`
 down a deep call stack is verbose. That is deliberate, but it is a cost.
 
 ## 4. Errors: values, `?`, and panics for bugs
@@ -123,7 +134,8 @@ that works is a fast debug path that does not run a heavy optimizer on every edi
 (`tooling_surveys_supply_chain.md` §2, §3)
 
 **What PG does.** A single `pg` binary with `run`, `build`, `check`, `test`, `fmt`,
-`doc`, `audit` and `emit-c`. Debug builds use `-O0`; `--release` uses `-O2`. The
+`doc`, `audit`, `emit-c`, a package manager (`new`, `add`, `fetch`, `update`, with a
+checksummed lockfile) and a language server (`lsp`). Debug builds use `-O0`; `--release` uses `-O2`. The
 compiler is plain Rust with no dependencies. Errors carry stable codes and
 `help:` hints.
 
@@ -159,21 +171,32 @@ null, and implicit conversions.
 
 ## Roadmap
 
-These items come from the research and are not implemented yet:
+Done in 0.2:
 
-1. **Structured concurrency.** Tasks that cannot outlive their scope, with cancellation
-   as an ordinary error, through a capability (`io.spawn` / task groups) in Zig's style,
-   so there is no async colouring. Value semantics makes data-race freedom much easier:
-   values sent to a task are copies. (`concurrency_interop.md` §1–§3)
-2. **Finer capabilities.** Split `Io` into `Fs`, `Net`, `Clock`, `Rand` and `Env`, and
-   add a package manifest that grants capabilities to dependencies.
-3. **User-defined traits** (interfaces with coherent implementations) to replace the
-   three built-in bounds.
-4. **Language server.** The checker already produces typed IR with spans, so it can back
-   hover, go-to-definition and diagnostics.
-5. **Static contracts.** Discharge simple `requires`/`ensures` at compile time with an
+- **User-defined traits** with default methods, generic impls, coherence and an orphan
+  rule; `Eq`, `Ord`, `Show` and `Hash` became ordinary (derived) traits.
+- **Structured parallelism** (`par_map`, `par`, `par_all`, `par_map_io`): fork-join
+  over a pthread pool, panics propagated to the caller, atomic reference counts only in
+  programs that need them. Value semantics gives data-race freedom without a borrow
+  checker; ThreadSanitizer runs in the test suite.
+- **A hash map** in the prelude (open addressing, insertion-ordered).
+- **A package manager** with a lockfile, content checksums and per-dependency capability
+  grants (`allow = ["io", "unsafe"]`), attenuated down the dependency tree: a
+  coarse-grained version of the manifest-granted capabilities from the research.
+- **A language server** backed by the checker's typed IR.
+
+Still open:
+
+1. **Finer capabilities.** Split `Io` into `Fs`, `Net`, `Clock`, `Rand` and `Env`, so a
+   grant can say "may read files" rather than "may do I/O".
+2. **Async I/O and cancellation.** The parallel primitives cover CPU-bound work; tasks
+   that wait on the network need cancellation as an ordinary error and an event loop
+   behind the `Io` capability, still without function colouring.
+3. **Static contracts.** Discharge simple `requires`/`ensures` at compile time with an
    SMT solver; keep the runtime check as a fallback.
-6. **Performance.** Uniqueness inference to skip copy-on-write checks, Perceus-style
-   in-place reuse of enum nodes, and a hash map in the prelude.
-7. **Interop.** Structs and strings across `extern` boundaries, and a WebAssembly target.
-8. **Or-patterns, slices in patterns, and struct update syntax.**
+4. **Performance.** Uniqueness inference to skip copy-on-write checks and Perceus-style
+   in-place reuse of enum nodes.
+5. **Interop.** Structs and strings across `extern` boundaries, and a WebAssembly target.
+6. **Or-patterns, slices in patterns, struct update syntax, and trait objects.**
+7. **A package registry** with signed releases; today dependencies come from paths and
+   git.

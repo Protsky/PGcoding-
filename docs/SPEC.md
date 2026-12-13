@@ -1,4 +1,4 @@
-# PG language reference (v0.1)
+# PG language reference (v0.2)
 
 This document describes the language as implemented by the compiler in this repository.
 Where the implementation and this text disagree, it is a bug in one of them.
@@ -11,7 +11,7 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants start with an uppercase
   letter by convention; struct literals require an uppercase name.
 - Keywords: `fn let var if else while for in match return break continue struct enum
-  impl test import as pub requires ensures extern unsafe inout true false _`.
+  impl trait test import as pub requires ensures extern unsafe inout true false _`.
 - Integer literals: `42`, `1_000_000`, `0xff`. Float literals: `3.14`, `1e9`, `2.5e-3`.
   A float literal always has a `.` or an exponent; integers never silently become floats.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}` and interpolation
@@ -82,14 +82,23 @@ expressions and in patterns. A variant constructor with fields is also a functio
 ### Generics and bounds
 
 Functions, structs, enums and impls take type parameters in brackets: `fn id[T](x: T) -> T`.
-Type arguments are inferred. Three built-in bounds exist:
+Type arguments are inferred. A parameter can be bounded by one or more traits
+(`[T: Ord]`, `[T: Show + Hash]`, `[T: geo.Shape]`); inside the body, the trait's methods
+can be called on values of type `T`. Generic code is monomorphized: each instantiation
+compiles to specialized C, and trait calls are resolved statically.
 
-- `Eq`: `==` and `!=`. Every type except functions and `Io` is `Eq`.
-- `Ord`: `<`, `<=`, `>`, `>=` and sorting. `Int`, `Float`, `Bool`, `Str`, and arrays and
-  tuples of `Ord` types are `Ord`. `Ord` implies `Eq`.
-- `Show`: string interpolation and `to_str()`. Every type except functions and `Io`.
+Four traits are built in (declared in the prelude) and **derived** structurally, so
+most types satisfy them without an `impl`:
 
-Generic code is monomorphized: each instantiation compiles to specialized C.
+| Trait | Method | Enables | Derived for |
+|---|---|---|---|
+| `Eq` | `eq(self, other: Self) -> Bool` | `==`, `!=`, `contains`, `index_of` | every type except functions and `Io` |
+| `Ord` | `cmp(self, other: Self) -> Int` | `<` `<=` `>` `>=`, `sort`, `minimum`, `maximum`, `Map` keys | `Int`, `Float`, `Bool`, `Str`, `()`, arrays and tuples of `Ord` types |
+| `Show` | `show(self) -> Str` | interpolation, `to_str()` | every type except functions and `Io` |
+| `Hash` | `hash(self) -> Int` | `HashMap` keys | every `Eq` type, unless it has a custom `Eq`/`Ord` impl and no `Hash` impl |
+
+An explicit `impl` replaces the derived behaviour; structs and enums become `Ord` only
+through an `impl Ord`. `cmp` returns a negative number, zero or a positive number.
 
 ## 3. Bindings and mutation
 
@@ -167,6 +176,40 @@ impl Point {
 
 impl Map[K: Ord, V] { ... }   // generic impl with bounds
 ```
+
+Methods are called as `p.norm1()`; a static function as `Point.origin()`. Enum variants
+can be written with their type, `Shape.Circle(1.0)` or `Tree.Leaf`, in expressions and
+patterns.
+
+### Traits
+
+```pg
+trait Shape {
+    fn area(self) -> Float
+    fn describe(self) -> Str {          // default body, used unless the impl overrides it
+        "shape with area {self.area()}"
+    }
+}
+
+impl Shape for Circle {
+    fn area(self) -> Float { 3.14159 * self.r * self.r }
+}
+
+impl Show for Tree[T: Show] { ... }     // generic impl with bounds
+
+fn total[T: Shape](xs: [T]) -> Float { xs.fold(0.0, fn(acc, s) { acc + s.area() }) }
+```
+
+- Every trait method takes `self` (E0215) and has no type parameters of its own. `Self`
+  names the implementing type inside a trait or impl.
+- An impl must define every method without a default (E0216), no others (E0217), with
+  exactly the declared signature (E0219).
+- Coherence: at most one impl of a trait per type (E0218), written in the module of the
+  trait or of the type (E0207, the orphan rule).
+- Calling a function with a type that lacks a required impl is E0301; an unknown trait in
+  a bound is E0212.
+- Traits are a compile-time mechanism only: there are no trait objects. Use an enum or a
+  closure for runtime polymorphism.
 
 ## 6. Expressions and statements
 
@@ -262,15 +305,61 @@ and `xs[i]` indexing with bounds checks.
 **Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position
 index_of first last is_empty sorted reversed swap sort_by_key zip enumerate flatten range sum
 sum_float minimum maximum`, `Option` / `Result` methods (`is_some is_none is_ok is_err
-unwrap expect unwrap_or map and_then ok_or map_err ok`), and `Map[K, V]` (`new get get_or
-contains set remove len is_empty keys values entries`).
+unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
+the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
+keys values entries`; `HashMap` iterates in insertion order), and the parallel functions
+below.
 
-## 9. Modules
+### Parallelism
 
-`import a.b` loads `a/b.pg` relative to the directory of the program's main file and
-binds the module name `b`; `import a.b as x` binds `x`. Items are accessed as `b.f()`,
-`b.Type`, `b.Type { ... }`, `b.Type.f()`, `b.Variant` or `b.Type.Variant`. Only `pub`
-items are visible. Each module is loaded once, and modules may import each other.
+| Function | Meaning |
+|---|---|
+| `xs.par_map(f)` | `xs.map(f)`, with elements processed on all cores |
+| `par_map_io(io, xs, f)` | the same for `f: fn(Io, T) -> U` |
+| `par(f, g)` | run two closures in parallel, return `(f(), g())` |
+| `par_all(tasks)` | run an array of closures in parallel, results in order |
+
+These calls are structured: they return only when every task is done. Tasks see copies
+of the values they capture (value semantics), so data races are impossible in safe code.
+A panic in a task is re-raised in the calling thread after the others finish. Nested
+parallel calls run inline when no core is free. The worker count defaults to the number
+of CPUs and can be set with the `PG_THREADS` environment variable. Programs that do not
+use parallelism keep non-atomic reference counts.
+
+## 9. Modules and packages
+
+`import a.b` loads `a/b.pg` and binds the module name `b`; `import a.b as x` binds `x`.
+Outside a package, paths are relative to the directory of the program's main file; inside
+a package, relative to its `src/`. Items are accessed as `b.f()`, `b.Type`,
+`b.Type { ... }`, `b.Type.f()`, `b.Variant` or `b.Type.Variant`. Only `pub` items are
+visible. Each module is loaded once, and modules may import each other.
+
+### Packages
+
+A package is a directory containing `pg.toml`:
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.pg"        # default
+
+[dependencies]
+geometry = { path = "../geometry" }
+logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"] }
+```
+
+- `import NAME` loads the dependency's `src/lib.pg`; `import NAME.sub` loads
+  `src/sub.pg`. A dependency's own imports resolve inside that dependency.
+- Git dependencies are cloned into `.pg/deps/`. `pg.lock` records, for each package, its
+  source, commit and a SHA-256 checksum of its `.pg` files and manifest. `pg fetch`
+  restores exactly the locked commits and fails if a checkout's contents no longer match
+  the checksum; `pg update` resolves again (honouring `rev`) and rewrites the lock.
+- **Capability grants.** The main package has every capability. A dependency has none
+  unless granted: `allow = ["io"]` lets its modules mention `Io` (otherwise E0600),
+  `allow = ["unsafe"]` lets them declare `unsafe extern` functions (otherwise E0601).
+  Grants are transitive but can only shrink: a dependency of a dependency gets at most
+  what its parent was granted. `pg audit` lists the grants and the actual use.
 
 ## 10. Tests
 
@@ -292,7 +381,15 @@ unsafe extern fn c_abs(x: Int) -> Int = "llabs"
 Only `Int`, `Float` and `Bool` may cross the boundary, and the declaration must be
 marked `unsafe` (E0102). `pg audit` lists every `unsafe extern` in a program.
 
-## 12. Diagnostics
+## 12. Tooling
+
+- `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
+- `pg doc` renders `///` comments, signatures, traits and impls as Markdown.
+- `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
+  diagnostics, hover (types, signatures, doc comments), go to definition, completion
+  (members after `.` and names in scope), document symbols and formatting.
+
+## 13. Diagnostics
 
 Every error has a stable code (`E0xxx`), a primary location and usually a `help:` line.
 `--json` prints one JSON object per diagnostic:
