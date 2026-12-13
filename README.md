@@ -496,7 +496,8 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
 tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and
-`pg_audit`, which take a file path or inline source. For example, in Claude Code:
+`pg_audit`, which take a file path or inline source (`pg_run` also takes `release`,
+`stdin` and `max_output_bytes`). For example, in Claude Code:
 
 ```sh
 claude mcp add pg -- pg mcp

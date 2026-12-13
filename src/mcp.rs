@@ -55,6 +55,24 @@ const TOOLS: &[Tool] = &[
                 "time limit (default 30)",
                 false,
             ),
+            (
+                "release",
+                "boolean",
+                "build with optimizations (for timing and heavy work; default: a fast debug build with checks and stack traces)",
+                false,
+            ),
+            (
+                "stdin",
+                "string",
+                "text given to the program on standard input",
+                false,
+            ),
+            (
+                "max_output_bytes",
+                "number",
+                "keep at most this much of each output stream: its start and its end (default 1048576)",
+                false,
+            ),
         ],
     },
     Tool {
@@ -319,7 +337,11 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
             cmd.arg("check").arg("--json").arg(&file);
         }
         "pg_run" => {
-            cmd.arg("run").arg(&file);
+            cmd.arg("run");
+            if matches!(args.get("release"), Json::Bool(true)) {
+                cmd.arg("--release");
+            }
+            cmd.arg(&file);
             if let Json::Arr(xs) = args.get("args") {
                 cmd.arg("--");
                 cmd.args(xs.iter().filter_map(|x| x.str()));
@@ -364,7 +386,19 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         }
         _ => unreachable!(),
     }
-    let (code, stdout, stderr, timed_out) = exec(&mut cmd, timeout);
+    let (code, stdout, stderr, timed_out) = if name == "pg_run" {
+        let max = args.get("max_output_bytes").num().unwrap_or(1048576.0);
+        let c = std::mem::replace(&mut cmd, Command::new("true"));
+        crate::playground::run_limited_with(
+            c,
+            Duration::from_secs_f64(timeout.clamp(1.0, 600.0)),
+            max.clamp(1024.0, 64.0 * 1048576.0) as usize,
+            args.get("stdin").str().map(String::from),
+        )
+        .unwrap_or_else(|e| (1, String::new(), e.to_string(), false))
+    } else {
+        exec(&mut cmd, timeout)
+    };
     let mut text = match name {
         "pg_check" if code == 0 => "ok: no errors".to_string(),
         "pg_check" => stdout,

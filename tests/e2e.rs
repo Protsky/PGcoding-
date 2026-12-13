@@ -1246,6 +1246,8 @@ fn mcp_server() {
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pg_fmt","arguments":{"source":"fn main() {\nlet x=1\n}\n"}}}"#,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pg_explain","arguments":{"code":"e0342"}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    for i in 0..100000 {\n        io.println(\"line {i}\")\n    }\n}\n","release":true,"max_output_bytes":2048}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    io.println(\"got {io.read_line()}\")\n}\n","stdin":"hello\n"}}}"#,
     ];
     let mut child = pg()
         .arg("mcp")
@@ -1261,7 +1263,7 @@ fn mcp_server() {
         .unwrap();
     let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     let replies: Vec<&str> = out.lines().collect();
-    assert_eq!(replies.len(), 7, "{}", out);
+    assert_eq!(replies.len(), 9, "{}", out);
     assert!(replies[0].contains("\"serverInfo\"") && replies[0].contains("\"tools\""));
     for tool in [
         "pg_check",
@@ -1296,6 +1298,20 @@ fn mcp_server() {
     );
     assert!(replies[5].contains("non-exhaustive"));
     assert!(replies[6].contains("-32601"));
+    // long output keeps its start and its end, cut at line boundaries
+    assert!(
+        replies[7].contains("line 0\\nline 1\\n")
+            && replies[7].contains("bytes of output left out ...]\\nline ")
+            && replies[7].contains("line 99999\\n")
+            && replies[7].len() < 4000,
+        "{}",
+        replies[7]
+    );
+    assert!(
+        replies[8].contains("got Some(\\\"hello\\\")"),
+        "{}",
+        replies[8]
+    );
 }
 
 /// A registry served over HTTP by `pg registry serve`: publishing, owners, yanks, and a

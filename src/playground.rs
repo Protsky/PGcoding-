@@ -281,9 +281,17 @@ fn execute(src: &str, test: bool, cfg: &Config) -> String {
 }
 
 /// Runs `cmd` with a time limit, keeping at most MAX_OUTPUT bytes of each stream.
-pub fn run_limited(
+pub fn run_limited(cmd: Command, limit: Duration) -> std::io::Result<(i32, String, String, bool)> {
+    run_limited_with(cmd, limit, MAX_OUTPUT, None)
+}
+
+/// Runs `cmd` with a time limit and `input` on its stdin. Of each output stream it keeps
+/// the first and the last `max_output / 2` bytes and says how many it left out between.
+pub fn run_limited_with(
     mut cmd: Command,
     limit: Duration,
+    max_output: usize,
+    input: Option<String>,
 ) -> std::io::Result<(i32, String, String, bool)> {
     #[cfg(unix)]
     {
@@ -292,27 +300,57 @@ pub fn run_limited(
         cmd.process_group(0);
     }
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let capture = |mut r: Box<dyn Read + Send>| {
+    if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
         std::thread::spawn(move || {
-            let mut kept = Vec::new();
+            use std::io::Write;
+            let _ = w.write_all(text.as_bytes()); // a program may stop reading early
+        });
+    }
+    let half = (max_output / 2).max(1);
+    let capture = move |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut head = Vec::new();
+            let mut tail = std::collections::VecDeque::new();
+            let mut dropped = 0usize;
             let mut buf = [0u8; 8192];
-            let mut dropped = false;
             while let Ok(n) = r.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                let room = MAX_OUTPUT.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-                dropped |= n > room;
+                let room = half.saturating_sub(head.len());
+                head.extend_from_slice(&buf[..n.min(room)]);
+                for &b in &buf[n.min(room)..n] {
+                    if tail.len() == half {
+                        tail.pop_front();
+                        dropped += 1;
+                    }
+                    tail.push_back(b);
+                }
             }
-            let mut s = String::from_utf8_lossy(&kept).to_string();
-            if dropped {
-                s.push_str("\n[output truncated]\n");
+            if dropped > 0 {
+                // start the kept end at a line boundary when one is near
+                let t = tail.make_contiguous();
+                if let Some(i) = t.iter().take(256).position(|&b| b == b'\n') {
+                    tail.drain(..=i);
+                    dropped += i + 1;
+                }
             }
+            let mut s = String::from_utf8_lossy(&head).to_string();
+            if dropped > 0 {
+                s.push_str(&format!(
+                    "\n[... {} bytes of output left out ...]\n",
+                    dropped
+                ));
+            }
+            s.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
             s
         })
     };

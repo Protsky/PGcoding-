@@ -993,7 +993,9 @@ Two more WASI targets:
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
   stdin/stdout) with the tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`,
-  `pg_explain`, `pg_doc` and `pg_audit`.
+  `pg_explain`, `pg_doc` and `pg_audit`. `pg_run` takes `release` (an optimized build),
+  `stdin` and `max_output_bytes` (default 1 MiB per stream; longer output keeps its start
+  and its end, cut at line boundaries, and says how much was left out).
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
   diagnostics, hover (types, signatures, doc comments), go to definition, find
   references, rename (locals and functions, across modules and inside string
