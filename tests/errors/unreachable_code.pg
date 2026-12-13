@@ -1,0 +1,5 @@
+// error: E0304
+fn f() -> Int {
+    return 1
+    2
+}

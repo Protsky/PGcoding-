@@ -7,6 +7,7 @@ use crate::lexer::{Lexer, RawPart, Tok, Token};
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    tmp_counter: usize,
     /// When false, `Name {` is not parsed as a struct literal (if/while/match/for heads).
     allow_struct: bool,
 }
@@ -16,6 +17,7 @@ pub fn parse_module(src: &str, file: u32) -> Result<Module> {
     let mut p = Parser {
         toks,
         pos: 0,
+        tmp_counter: 0,
         allow_struct: true,
     };
     p.module()
@@ -441,7 +443,7 @@ impl Parser {
             if self.at(&Tok::Eof) {
                 return Err(err(span, "E0103", "unclosed `{`"));
             }
-            stmts.push(self.stmt()?);
+            stmts.extend(self.stmt_multi()?);
             if !self.at(&Tok::RBrace) {
                 if !self.at(&Tok::Semi) {
                     return Err(self.unexpected("end of statement"));
@@ -452,6 +454,78 @@ impl Parser {
         self.bump();
         self.allow_struct = saved;
         Ok(Block { stmts, span })
+    }
+
+    /// Names in a destructuring pattern `(a, _, c)`.
+    fn tuple_names(&mut self) -> Result<Vec<(String, Span)>> {
+        self.expect(&Tok::LParen, "`(`")?;
+        let mut names = Vec::new();
+        while !self.at(&Tok::RParen) {
+            let sp = self.span();
+            if self.eat(&Tok::Underscore) {
+                names.push(("_".to_string(), sp));
+            } else {
+                names.push(self.ident("name in tuple pattern")?);
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen, "`)`")?;
+        Ok(names)
+    }
+
+    fn destructure(&mut self, tmp: &str, names: &[(String, Span)], mutable: bool) -> Vec<Stmt> {
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _))| n != "_")
+            .map(|(i, (n, sp))| Stmt::Let {
+                name: n.clone(),
+                mutable,
+                ty: None,
+                value: Expr {
+                    span: *sp,
+                    kind: ExprKind::TupleField {
+                        base: Box::new(Expr { span: *sp, kind: ExprKind::Ident(tmp.to_string()) }),
+                        index: i,
+                    },
+                },
+                span: *sp,
+            })
+            .collect()
+    }
+
+    fn stmt_multi(&mut self) -> Result<Vec<Stmt>> {
+        if matches!(self.peek(), Tok::Let | Tok::Var) && self.peek_at(1) == &Tok::LParen {
+            let span = self.span();
+            let mutable = self.bump().tok == Tok::Var;
+            let names = self.tuple_names()?;
+            self.expect(&Tok::Eq, "`=`")?;
+            let value = self.expr()?;
+            let tmp = format!("$t{}", self.tmp_counter);
+            self.tmp_counter += 1;
+            let mut out = vec![Stmt::Let { name: tmp.clone(), mutable: false, ty: None, value, span }];
+            out.extend(self.destructure(&tmp, &names, mutable));
+            return Ok(out);
+        }
+        if self.at(&Tok::For) && self.peek_at(1) == &Tok::LParen {
+            let span = self.bump().span;
+            let names = self.tuple_names()?;
+            self.expect(&Tok::In, "`in`")?;
+            let saved = self.allow_struct;
+            self.allow_struct = false;
+            let iter = self.expr()?;
+            self.allow_struct = saved;
+            let mut body = self.block()?;
+            let tmp = format!("$t{}", self.tmp_counter);
+            self.tmp_counter += 1;
+            let mut stmts = self.destructure(&tmp, &names, false);
+            stmts.extend(body.stmts);
+            body.stmts = stmts;
+            return Ok(vec![Stmt::For { var: tmp, iter, body, span }]);
+        }
+        Ok(vec![self.stmt()?])
     }
 
     fn stmt(&mut self) -> Result<Stmt> {
@@ -724,6 +798,13 @@ impl Parser {
                         continue;
                     }
                     let (name, nspan) = self.ident("field or method name")?;
+                    if self.allow_struct && is_upper(&name) && self.at(&Tok::LBrace) {
+                        if let ExprKind::Ident(m) = &e.kind {
+                            let full = format!("{}.{}", m, name);
+                            e = self.struct_lit(full, e.span)?;
+                            continue;
+                        }
+                    }
                     if self.at(&Tok::LParen) {
                         let args = self.call_args()?;
                         e = Expr {
@@ -802,6 +883,7 @@ impl Parser {
                             let mut sub = Parser {
                                 toks,
                                 pos: 0,
+                                tmp_counter: 0,
                                 allow_struct: true,
                             };
                             let e = sub.expr()?;
@@ -921,7 +1003,7 @@ impl Parser {
     fn arm_body(&mut self) -> Result<Expr> {
         let span = self.span();
         match self.peek() {
-            Tok::Return | Tok::Break | Tok::Continue => {
+            Tok::Return | Tok::Break | Tok::Continue | Tok::Let | Tok::Var | Tok::While | Tok::For => {
                 let s = self.stmt()?;
                 Ok(Expr {
                     span,
@@ -931,7 +1013,13 @@ impl Parser {
                     }),
                 })
             }
-            _ => self.expr(),
+            _ => match self.stmt()? {
+                Stmt::Expr(e) => Ok(e),
+                s => Ok(Expr {
+                    span,
+                    kind: ExprKind::Block(Block { stmts: vec![s], span }),
+                }),
+            },
         }
     }
 

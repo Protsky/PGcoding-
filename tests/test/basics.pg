@@ -1,0 +1,33 @@
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+test "fibonacci" {
+    assert(fib(10) == 55)
+    assert(fib(0) == 0)
+}
+
+test "strings" {
+    let s = "a,b,,c"
+    assert(s.split(",") == ["a", "b", "", "c"])
+    assert("  x ".trim() == "x")
+    assert("abc".slice(1, 3) == "bc")
+    assert("héllo".chars().len() == 5)
+}
+
+test "arrays are values" {
+    var a = [1, 2, 3]
+    var b = a
+    b[0] = 9
+    assert(a == [1, 2, 3])
+    assert(b == [9, 2, 3])
+    assert(a.pop() == Some(3))
+    assert(a.len() == 2)
+}
+
+test "option helpers" {
+    let x: Option[Int] = None
+    assert(x.unwrap_or(4) == 4)
+    assert(Some(2).map(fn(v) { v * 3 }) == Some(6))
+    assert("12".parse_int().ok_or("bad") == Ok(12))
+}

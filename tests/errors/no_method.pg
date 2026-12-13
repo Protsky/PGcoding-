@@ -1,0 +1,2 @@
+// error: E0333
+fn main() { let x = 5.lenght() }

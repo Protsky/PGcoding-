@@ -1,0 +1,5 @@
+// error: E0310
+fn main() {
+    var n = 0
+    let f = fn() { n = n + 1 }
+}

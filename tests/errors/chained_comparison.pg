@@ -1,0 +1,2 @@
+// error: E0104
+fn f(a: Int, b: Int, c: Int) -> Bool { a < b < c }

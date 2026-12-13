@@ -585,12 +585,21 @@ impl<'a> Lexer<'a> {
                                 }
                             }
                             b'"' => {
-                                return Err(err(
-                                    self.span(),
-                                    "E0004",
-                                    "string literals are not allowed inside interpolation",
-                                )
-                                .help("bind the value to a variable first"));
+                                // nested string literal inside the interpolation
+                                self.bump();
+                                loop {
+                                    match self.peek() {
+                                        0 | b'\n' => {
+                                            return Err(err(span, "E0004", "unterminated string in interpolation"));
+                                        }
+                                        b'\\' => {
+                                            self.bump();
+                                        }
+                                        b'"' => break,
+                                        _ => {}
+                                    }
+                                    self.bump();
+                                }
                             }
                             _ => {}
                         }

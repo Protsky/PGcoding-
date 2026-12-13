@@ -1,0 +1,4 @@
+// error: E0300
+fn main() {
+    let x: Float = 1
+}

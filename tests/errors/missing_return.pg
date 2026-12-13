@@ -1,0 +1,6 @@
+// error: E0302
+fn f(x: Int) -> Int {
+    if x > 0 {
+        return 1
+    }
+}

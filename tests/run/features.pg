@@ -1,0 +1,172 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Point {
+    fn add(self, other: Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    fn scale(inout self, k: Int) {
+        self.x *= k
+        self.y *= k
+    }
+}
+
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Empty,
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => 3.0 * r * r,
+        Rect(w, h) => w * h,
+        Empty => 0.0,
+    }
+}
+
+enum List[T] {
+    Nil,
+    Cons(T, List[T]),
+}
+
+fn length[T](l: List[T]) -> Int {
+    match l {
+        Nil => 0,
+        Cons(_, rest) => 1 + length(rest),
+    }
+}
+
+fn safe_div(a: Int, b: Int) -> Result[Int, Str] {
+    if b == 0 {
+        return Err("division by zero")
+    }
+    Ok(a / b)
+}
+
+fn compute(a: Int, b: Int, c: Int) -> Result[Int, Str] {
+    let x = safe_div(a, b)?
+    let y = safe_div(x, c)?
+    Ok(x + y)
+}
+
+fn push_twice(inout xs: [Int], v: Int) {
+    xs.push(v)
+    xs.push(v)
+}
+
+fn isqrt(n: Int) -> Int
+    requires n >= 0
+    ensures result * result <= n
+{
+    var r = 0
+    while (r + 1) * (r + 1) <= n {
+        r += 1
+    }
+    r
+}
+
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    fn(x) { x + n }
+}
+
+fn classify(n: Int) -> Str {
+    match n {
+        0 => "zero",
+        _ if n < 0 => "negative",
+        _ => "positive",
+    }
+}
+
+fn main(io: Io) {
+    // structs and methods
+    var p = Point { x: 1, y: 2 }
+    let q = p.add(Point { x: 10, y: 20 })
+    p.scale(3)
+    io.println("p = {p}, q = {q}")
+
+    // enums and match
+    let shapes = [Circle(1.0), Rect(2.0, 3.5), Empty]
+    for s in shapes {
+        io.println("area {s} = {area(s)}")
+    }
+
+    // generic recursive enum
+    let l = Cons(1, Cons(2, Cons(3, Nil)))
+    io.println("length = {length(l)}")
+
+    // Result and ?
+    io.println("{compute(100, 5, 2)} {compute(1, 0, 1)}")
+
+    // value semantics: copies are independent
+    var a = [1, 2, 3]
+    let b = a
+    a.push(4)
+    a[0] = 100
+    io.println("a = {a}, b = {b}")
+
+    // inout
+    var v: [Int] = []
+    push_twice(&v, 7)
+    io.println("v = {v}")
+
+    // contracts
+    io.println("isqrt(50) = {isqrt(50)}")
+
+    // closures
+    let add5 = make_adder(5)
+    io.println("add5(10) = {add5(10)}")
+    let evens = range(0, 10).filter(fn(x) { x % 2 == 0 })
+    io.println("evens = {evens}")
+    let total = evens.fold(0, fn(acc, x) { acc + x })
+    io.println("total = {total}")
+
+    // strings
+    let s = "Hello, PG world"
+    io.println("{s.len()} {s.to_upper()} {s.split(" ")} {s.contains("PG")}")
+    io.println("{s.find("PG")} {s.find("xyz")} {"42".parse_int()} {"x".parse_int()}")
+    let words = ["b", "c", "a"]
+    io.println("{sorted(words)} {words.join("-")}")
+
+    // tuples
+    let t = (1, "two", 3.0)
+    io.println("t = {t}, t.1 = {t.1}")
+    let pairs = zip([1, 2, 3], ["a", "b", "c"])
+    for (i, pair) in enumerate(pairs) {
+        io.println("{i}: {pair.0} {pair.1}")
+    }
+
+    // loops with break/continue
+    var found = -1
+    for i in 0..100 {
+        if i % 7 != 0 || i == 0 {
+            continue
+        }
+        if i > 30 {
+            found = i
+            break
+        }
+    }
+    io.println("found = {found}")
+    for i in 1..=3 {
+        io.print("{i} ")
+    }
+    io.println("")
+
+    // options
+    let m = maximum([3, 9, 2])
+    io.println("max = {m.unwrap_or(0)} {minimum([5.5, 1.5])}")
+    io.println("{classify(0)} {classify(-5)} {classify(5)}")
+
+    // nested data
+    var grid = [[0, 0], [0, 0]]
+    grid[1][0] = 5
+    io.println("grid = {grid}")
+
+    // if as expression
+    let label = if total > 10 { "big" } else { "small" }
+    io.println("label = {label}")
+}

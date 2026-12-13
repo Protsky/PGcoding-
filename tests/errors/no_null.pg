@@ -1,0 +1,4 @@
+// error: E0309
+fn main() {
+    let x = null
+}

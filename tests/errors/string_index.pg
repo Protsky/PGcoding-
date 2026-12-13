@@ -1,0 +1,5 @@
+// error: E0312
+fn main() {
+    let s = "abc"
+    let c = s[0]
+}

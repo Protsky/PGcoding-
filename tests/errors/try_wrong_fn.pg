@@ -1,0 +1,5 @@
+// error: E0315
+fn f() -> Int {
+    let x = "1".parse_int()?
+    x
+}

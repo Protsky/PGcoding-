@@ -1,0 +1,6 @@
+// error: E0311
+struct P { x: Int }
+fn main() {
+    let p = P { x: 1 }
+    let z = p.z
+}

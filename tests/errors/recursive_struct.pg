@@ -1,0 +1,2 @@
+// error: E0206
+struct Node { value: Int, next: Node }

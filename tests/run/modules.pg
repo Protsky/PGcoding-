@@ -1,0 +1,11 @@
+import lib.geom
+
+fn main(io: Io) {
+    let v = geom.Vec2 { x: 3.0, y: 4.0 }
+    io.println("len = {v.len()}")
+    io.println("origin = {geom.origin()}")
+    let d = geom.flip(geom.North)
+    io.println("flip(North) = {d}")
+    let o: geom.Vec2 = geom.origin()
+    io.println("{o.x}")
+}

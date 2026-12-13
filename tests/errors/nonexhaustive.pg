@@ -1,0 +1,8 @@
+// error: E0342
+enum Color { Red, Green, Blue }
+fn name(c: Color) -> Str {
+    match c {
+        Red => "red",
+        Green => "green",
+    }
+}

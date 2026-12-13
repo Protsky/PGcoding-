@@ -1,0 +1,43 @@
+fn compose[A, B, C](f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C {
+    fn(x) { g(f(x)) }
+}
+
+fn apply_n(f: fn(Int) -> Int, n: Int, x: Int) -> Int {
+    var v = x
+    for _ in 0..n {
+        v = f(v)
+    }
+    v
+}
+
+fn counter_names(prefix: Str) -> [fn(Int) -> Str] {
+    var out: [fn(Int) -> Str] = []
+    for i in 0..3 {
+        let p = "{prefix}{i}"
+        out.push(fn(n) { "{p}:{n}" })
+    }
+    out
+}
+
+fn main(io: Io) {
+    let inc = fn(x: Int) -> Int { x + 1 }
+    let dbl = fn(x: Int) -> Int { x * 2 }
+    let both = compose(inc, dbl)
+    io.println("{both(5)} {apply_n(dbl, 10, 1)}")
+    let to_s = compose(dbl, fn(x: Int) -> Str { "<{x}>" })
+    io.println(to_s(21))
+    for f in counter_names("item") {
+        io.println(f(7))
+    }
+    let words = ["apple", "kiwi", "banana", "fig"]
+    let long = words.filter(fn(w) { w.len() > 3 }).map(fn(w) { w.to_upper() })
+    io.println("{long}")
+    let by_len = words.sort_by_key(fn(w) { w.len() })
+    io.println("{by_len}")
+    let captured = [1, 2, 3]
+    let sum_with = fn(k: Int) -> Int { captured.sum() + k }
+    io.println("{sum_with(10)}")
+    let nested = fn(a: Int) -> fn(Int) -> Int { fn(b) { a * 10 + b } }
+    io.println("{nested(4)(2)}")
+    io.println("{[3, 1, 2].map(Some)}")
+}

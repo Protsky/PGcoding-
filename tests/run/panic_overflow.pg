@@ -1,0 +1,7 @@
+fn fact(n: Int) -> Int {
+    if n <= 1 { 1 } else { n * fact(n - 1) }
+}
+fn main(io: Io) {
+    io.println("{fact(20)}")
+    io.println("{fact(21)}")
+}

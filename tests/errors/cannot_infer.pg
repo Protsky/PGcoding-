@@ -1,0 +1,4 @@
+// error: E0303
+fn main() {
+    let xs = []
+}

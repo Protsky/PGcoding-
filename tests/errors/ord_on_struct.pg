@@ -1,0 +1,6 @@
+// error: E0301
+struct P { x: Int }
+fn main() {
+    let a = P { x: 1 }
+    let b = a < a
+}

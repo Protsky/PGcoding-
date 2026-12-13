@@ -386,7 +386,7 @@ impl Checker {
             }
         }
         let r = self.check_expr(recv, None)?;
-        let rt = self.resolve(&r.ty);
+        let rt = self.zonk(&r.ty);
         if let Ty::Adt(n, _) = &rt {
             if let Some(fq) = self.methods.get(&(n.clone(), name.to_string())).cloned() {
                 return self.call_sig(&fq, Some(r), args, span, expected);

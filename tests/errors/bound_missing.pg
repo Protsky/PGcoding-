@@ -1,0 +1,4 @@
+// error: E0301
+fn biggest[T](a: T, b: T) -> T {
+    if a > b { a } else { b }
+}

@@ -1,0 +1,10 @@
+12 1024
+<42>
+item0:7
+item1:7
+item2:7
+["APPLE", "KIWI", "BANANA"]
+["fig", "kiwi", "apple", "banana"]
+16
+42
+[Some(3), Some(1), Some(2)]

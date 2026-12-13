@@ -1,0 +1,11 @@
+fn withdraw(balance: Int, amount: Int) -> Int
+    requires amount > 0
+    requires amount <= balance
+    ensures result >= 0
+{
+    balance - amount
+}
+fn main(io: Io) {
+    io.println("{withdraw(100, 30)}")
+    io.println("{withdraw(10, 30)}")
+}

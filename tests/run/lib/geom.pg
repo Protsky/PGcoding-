@@ -1,0 +1,27 @@
+/// A tiny geometry module.
+pub struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+impl Vec2 {
+    pub fn len(self) -> Float {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+}
+
+pub enum Dir {
+    North,
+    South,
+}
+
+pub fn origin() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn flip(d: Dir) -> Dir {
+    match d {
+        North => South,
+        South => North,
+    }
+}

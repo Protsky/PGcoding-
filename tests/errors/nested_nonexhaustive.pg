@@ -1,0 +1,7 @@
+// error: E0342
+fn f(x: Option[Option[Int]]) -> Int {
+    match x {
+        Some(Some(n)) => n,
+        None => 0,
+    }
+}

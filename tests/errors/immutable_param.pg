@@ -1,0 +1,4 @@
+// error: E0310
+fn f(xs: [Int]) {
+    xs.push(1)
+}

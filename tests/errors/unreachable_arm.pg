@@ -1,0 +1,7 @@
+// error: E0341
+fn f(x: Bool) -> Int {
+    match x {
+        _ => 1,
+        true => 2,
+    }
+}

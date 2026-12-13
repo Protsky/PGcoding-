@@ -1,0 +1,6 @@
+fn main(io: Io) {
+    let xs = [1, 2, 3]
+    io.println("before")
+    let i = 5
+    io.println("{xs[i]}")
+}

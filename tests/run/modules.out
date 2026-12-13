@@ -1,0 +1,4 @@
+len = 5.0
+origin = Vec2 { x: 0.0, y: 0.0 }
+flip(North) = South
+0.0

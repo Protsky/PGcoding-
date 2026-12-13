@@ -1,0 +1,6 @@
+// error: E0324
+fn bump(inout x: Int) { x += 1 }
+fn main() {
+    var a = 1
+    bump(a)
+}

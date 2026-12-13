@@ -1,0 +1,17 @@
+fn main(io: Io) {
+    var total = 0
+    var lines = 0
+    while true {
+        match io.read_line() {
+            Some(line) => {
+                lines += 1
+                match line.trim().parse_int() {
+                    Some(n) => total += n,
+                    None => io.eprintln("skipping {line}"),
+                }
+            }
+            None => break,
+        }
+    }
+    io.println("{lines} lines, total {total}")
+}

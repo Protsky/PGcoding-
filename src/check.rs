@@ -942,7 +942,7 @@ impl Checker {
         let ret = sig.ret.clone();
         let body = self.check_block(&f.body, Some(&ret))?;
         if ret != Ty::Unit {
-            if body.tail.is_none() && body.ty != Ty::Never {
+            if (body.tail.is_none() && body.ty != Ty::Never) || self.resolve(&body.ty) == Ty::Unit {
                 let sp = f.body.stmts.last().map(stmt_span).unwrap_or(f.body.span);
                 return Err(err(
                     sp,
@@ -1694,11 +1694,28 @@ impl Checker {
             let (eq, idx) = self.variants[&vq].clone();
             let info = self.enums[&eq].clone();
             if !info.variants[idx].1.is_empty() {
-                return Err(err(
+                // a constructor used as a function value: `xs.map(Some)`
+                let n = info.variants[idx].1.len();
+                let params: Vec<Param> = (0..n)
+                    .map(|i| Param { name: format!("$a{}", i), ty: None, inout: false, span })
+                    .collect();
+                let args: Vec<Arg> = (0..n)
+                    .map(|i| Arg {
+                        expr: Expr { span, kind: ExprKind::Ident(format!("$a{}", i)) },
+                        inout: false,
+                    })
+                    .collect();
+                let body = Block {
+                    stmts: vec![Stmt::Expr(Expr {
+                        span,
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr { span, kind: ExprKind::Ident(name.to_string()) }),
+                            args,
+                        },
+                    })],
                     span,
-                    "E0317",
-                    format!("variant `{}` needs {} argument(s)", short(name), info.variants[idx].1.len()),
-                ));
+                };
+                return self.check_lambda(&params, &None, &body, span, expected);
             }
             let targs: Vec<Ty> = info.type_params.iter().map(|_| self.fresh()).collect();
             let ty = Ty::Adt(eq, targs);

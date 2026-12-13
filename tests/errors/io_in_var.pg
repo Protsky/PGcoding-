@@ -1,0 +1,4 @@
+// error: E0305
+fn main(io: Io) {
+    var x = io
+}
