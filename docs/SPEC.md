@@ -633,8 +633,31 @@ WASI has one thread, no stack unwinding and no sockets, so on this target:
 - `tcp_connect` and `tcp_listen` return `Err`. A panic ends the program with exit
   code 101. `pg test` runs natively only.
 
+Two more WASI targets:
+
+- `--target wasm32-wasip2` builds a WASI preview 2 **component**. With `wasm-tools` and
+  the preview 1 adapter (`wasi_snapshot_preview1.command.wasm` from a wasmtime release,
+  found through `$PG_WASI_ADAPTER`) the preview 1 module is wrapped into a component;
+  otherwise clang builds it directly, which needs the WASI SDK 22 or later. It runs with
+  `wasmtime` (or `jco run`).
+- `--target wasm32-wasi-threads` builds a module with shared memory where `par_map`,
+  `par` and `par_all` run on real threads (`$PG_THREADS` threads, 4 by default). It needs
+  a sysroot with `lib/wasm32-wasi-threads` (the WASI SDK has one) and a runtime that
+  implements wasi-threads, such as wasmtime up to version 46 (`-W threads=y -S
+  threads=y`, which `pg run` passes). Tasks stay sequential: WASI cannot switch stacks.
+
 ## 12. Tooling
 
+- **Builds.** `pg run` and `pg build` cache finished programs under `$PG_HOME/cache`
+  (default `~/.pg/cache`), keyed by a hash of the generated C, the compiler and its
+  version, the flags and the linked files, so running an unchanged program does not
+  compile it again. Large programs are split into eight C units: each function goes to
+  a unit chosen by a hash of its name and each unit declares only what it uses, so the
+  units compile in parallel and an edit recompiles only the units it touches (objects are
+  cached too). `PG_UNITS=n` forces the number of units, `PG_NO_CACHE=1` turns caching
+  off. Debug builds use `tcc` when it is installed and the program starts no threads; it
+  compiles about twenty times faster than `cc -O0`. `--cc` or `$CC` picks a compiler
+  explicitly and `PG_NO_TCC=1` opts out.
 - `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
 - `pg doc` renders `///` comments, signatures, traits and impls as Markdown.
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):

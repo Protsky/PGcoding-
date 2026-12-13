@@ -47,6 +47,14 @@ impl SourceMap {
     }
 
     pub fn render(&self, d: &Diag) -> String {
+        if d.span.line == 0 {
+            // no source location (e.g. a file that cannot be read)
+            let mut out = format!("error[{}]: {}\n", d.code, d.msg);
+            if let Some(h) = &d.help {
+                out.push_str(&format!("  = help: {}\n", h));
+            }
+            return out;
+        }
         let path = self.path(d.span.file);
         let mut out = format!(
             "error[{}]: {}\n  --> {}:{}:{}\n",

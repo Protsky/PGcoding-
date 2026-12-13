@@ -476,20 +476,39 @@ fn language_server() {
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]
 fn wasm_target() {
+    wasm_suite("wasm32-wasi", "PG_WASM");
+}
+
+/// The same programs as WASI preview 2 components.
+#[test]
+fn wasm_component_target() {
+    wasm_suite("wasm32-wasip2", "PG_WASM_P2");
+}
+
+/// The same programs with threads (parallel functions run on real threads).
+#[test]
+fn wasm_threads_target() {
+    wasm_suite("wasm32-wasi-threads", "PG_WASM_THREADS");
+}
+
+/// Run every program of tests/run on a WebAssembly target. Skipped when the toolchain is
+/// missing, unless `required_env` is set.
+fn wasm_suite(target: &str, required_env: &str) {
     let probe = pg()
-        .args(["run", "--target", "wasm32-wasi", "examples/hello.pg"])
+        .args(["run", "--target", target, "examples/hello.pg"])
         .output()
         .unwrap();
     if !probe.status.success() {
         assert!(
-            std::env::var("PG_WASM").is_err(),
-            "wasm32-wasi toolchain missing: {}",
+            std::env::var(required_env).is_err(),
+            "{} toolchain missing: {}",
+            target,
             String::from_utf8_lossy(&probe.stderr)
         );
-        eprintln!("skipping wasm_target: no WASI toolchain");
+        eprintln!("skipping {}: no toolchain", target);
         return;
     }
-    // networking and real concurrency do not exist on wasm32-wasi
+    // networking and stack switching do not exist on WASI
     let native_only = ["capabilities", "tasks", "event_loop"];
     let mut failures = Vec::new();
     for f in files("tests/run") {
@@ -499,7 +518,7 @@ fn wasm_target() {
         }
         let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
         let mut cmd = pg();
-        cmd.args(["run", "--target", "wasm32-wasi"]);
+        cmd.args(["run", "--target", target]);
         let native = f.with_extension("c");
         if native.exists() {
             cmd.arg("--link").arg(&native);
@@ -513,10 +532,12 @@ fn wasm_target() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if stdout != expected.replace("#panic\n", "") {
             failures.push(format!(
-                "{}\n--- expected\n{}\n--- got\n{}",
+                "{} ({})\n--- expected\n{}\n--- got\n{}\n--- stderr\n{}",
                 f.display(),
+                target,
                 expected,
-                stdout
+                stdout,
+                String::from_utf8_lossy(&out.stderr)
             ));
         }
     }

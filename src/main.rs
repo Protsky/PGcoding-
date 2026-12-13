@@ -1,6 +1,7 @@
 //! `pg`: the single entry point of the PG toolchain.
 
 mod ast;
+mod build;
 mod check;
 mod codegen;
 mod diag;
@@ -74,13 +75,18 @@ Inside a project, FILE.pg may be omitted: the manifest's entry is used.
 
 options:
   --json            machine-readable diagnostics (one JSON object per line)
-  --release         optimize (-O2); default is a fast debug build (-O0 -g)
+  --release         optimize (-O2); default is a fast debug build (-O0 -g, with tcc
+                    when installed and the program starts no threads; PG_NO_TCC=1 opts out)
   --no-contracts    do not check `requires`/`ensures` at run time
   --no-moves        always copy references (disable last-use moves and owned parameters)
   --cc CC           C compiler to use (default: $CC or cc)
   --link FILE       also compile/link a C source, object or library (-lNAME, -LDIR); repeatable
   --target wasm32-wasi
                     build a WebAssembly module (clang + wasi-libc; run with wasmtime or node)
+  --target wasm32-wasip2
+                    build a WASI preview 2 component (run with wasmtime)
+  --target wasm32-wasi-threads
+                    build a module whose parallel functions use threads (run with wasmtime)
 ";
 
 struct Opts {
@@ -89,6 +95,8 @@ struct Opts {
     contracts: bool,
     moves: bool,
     cc: String,
+    /// the C compiler was chosen (`--cc` or $CC): no automatic fast debug backend
+    cc_explicit: bool,
     link: Vec<String>,
     target: Option<String>,
     out: Option<String>,
@@ -108,6 +116,7 @@ fn main() -> ExitCode {
         contracts: true,
         moves: true,
         cc: std::env::var("CC").unwrap_or_else(|_| "cc".into()),
+        cc_explicit: std::env::var_os("CC").is_some(),
         link: vec![],
         target: None,
         out: None,
@@ -140,6 +149,7 @@ fn main() -> ExitCode {
                 "--cc" => {
                     i += 1;
                     opts.cc = args.get(i).cloned().unwrap_or_default();
+                    opts.cc_explicit = true;
                 }
                 "-o" => {
                     i += 1;
@@ -155,10 +165,14 @@ fn main() -> ExitCode {
                         Some("wasm32-wasi") | Some("wasm32-wasip1") => {
                             opts.target = Some("wasm32-wasi".into())
                         }
+                        Some("wasm32-wasip2") => opts.target = Some("wasm32-wasip2".into()),
+                        Some("wasm32-wasi-threads") | Some("wasm32-wasip1-threads") => {
+                            opts.target = Some("wasm32-wasi-threads".into())
+                        }
                         Some("native") => opts.target = None,
                         other => {
                             eprintln!(
-                                "error: unknown target `{}` (known: native, wasm32-wasi)",
+                                "error: unknown target `{}` (known: native, wasm32-wasi, wasm32-wasip2, wasm32-wasi-threads)",
                                 other.unwrap_or("")
                             );
                             return ExitCode::from(2);
@@ -307,7 +321,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let c = codegen::Gen::new(
+    let units = codegen::Gen::new(
         &prog,
         codegen::Options {
             test_mode: cmd == "test",
@@ -315,9 +329,18 @@ fn main() -> ExitCode {
             moves: opts.moves,
         },
     )
-    .generate();
+    .generate_units(
+        std::env::var("PG_UNITS")
+            .ok()
+            .and_then(|u| u.parse().ok())
+            .or(if cmd == "emit-c" || opts.target.is_some() {
+                Some(1)
+            } else {
+                None
+            }),
+    );
     if cmd == "emit-c" {
-        print!("{}", c);
+        print!("{}", units.join("\n/* ---- next unit ---- */\n"));
         return ExitCode::SUCCESS;
     }
     // native code declared by packages; only packages granted `unsafe` may bring any
@@ -346,11 +369,6 @@ fn main() -> ExitCode {
     };
     let build_dir = std::env::temp_dir().join(format!("pg-build-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&build_dir);
-    let c_path = build_dir.join(format!("{}.c", stem));
-    if let Err(e) = std::fs::write(&c_path, &c) {
-        eprintln!("error: cannot write {}: {}", c_path.display(), e);
-        return ExitCode::from(1);
-    }
     let wasm = opts.target.is_some();
     if wasm && cmd == "test" {
         eprintln!(
@@ -368,72 +386,132 @@ fn main() -> ExitCode {
         ("build", None) => PathBuf::from(&out_name),
         _ => build_dir.join(&out_name),
     };
+    // debug builds of programs without threads use tcc when it is installed: it
+    // compiles about twenty times faster than an optimizing compiler
+    let uses_threads = units.iter().any(|u| u.contains("#define PG_ATOMIC_RC"));
     let compiler = if wasm {
         std::env::var("PG_WASM_CC").unwrap_or_else(|_| "clang".into())
+    } else if !opts.cc_explicit
+        && !opts.release
+        && opts.link.is_empty()
+        && !uses_threads
+        && std::env::var_os("PG_NO_TCC").is_none()
+        && on_path("tcc").is_some()
+    {
+        "tcc".to_string()
     } else {
         opts.cc.clone()
     };
-    let mut cc = Command::new(&compiler);
-    cc.arg(&c_path)
-        .arg("-o")
-        .arg(&exe)
-        .arg("-std=gnu11")
-        .arg("-w");
+    let target = opts.target.clone().unwrap_or_default();
+    // a preview 2 component is a preview 1 module wrapped with the adapter, when
+    // wasm-tools and the adapter are available; otherwise clang builds it directly
+    let adapt = if target == "wasm32-wasip2" {
+        match (wasm_tools(), wasi_adapter()) {
+            (Some(t), Some(a)) => Some((t, a)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let triple = match (target.as_str(), &adapt) {
+        ("wasm32-wasip2", Some(_)) => "wasm32-wasi",
+        (t, _) => t,
+    };
+    let core = if adapt.is_some() {
+        build_dir.join(format!("{}.core.wasm", stem))
+    } else {
+        exe.clone()
+    };
+    let mut cflags: Vec<String> = vec!["-std=gnu11".into(), "-w".into()];
+    let mut ldflags: Vec<String> = Vec::new();
     if wasm {
-        cc.arg("--target=wasm32-wasi");
-        match wasi_sysroot() {
-            Some(r) => {
-                cc.arg(format!("--sysroot={}", r));
-            }
+        cflags.push(format!("--target={}", triple));
+        match wasi_sysroot(triple) {
+            Some(r) => cflags.push(format!("--sysroot={}", r)),
             None => {
-                eprintln!("error: no WASI sysroot found");
-                eprintln!(
-                    "  = help: install wasi-libc (or the WASI SDK) and set WASI_SYSROOT to its sysroot"
-                );
+                eprintln!("error: no WASI sysroot for {} found", triple);
+                let help = match triple {
+                    "wasm32-wasip2" => {
+                        "install wasm-tools and set PG_WASI_ADAPTER to wasi_snapshot_preview1.command.wasm, or use the WASI SDK (22 or later) and set WASI_SYSROOT"
+                    }
+                    "wasm32-wasi-threads" => {
+                        "install the WASI SDK (its sysroot has lib/wasm32-wasi-threads) and set WASI_SYSROOT"
+                    }
+                    _ => "install wasi-libc (or the WASI SDK) and set WASI_SYSROOT to its sysroot",
+                };
+                eprintln!("  = help: {}", help);
                 return ExitCode::from(1);
             }
         }
+        if triple == "wasm32-wasi-threads" {
+            // threads share an imported memory, which needs a maximum size
+            cflags.push("-pthread".into());
+            ldflags.push("-Wl,--import-memory,--export-memory,--max-memory=1073741824".into());
+        }
     }
     if opts.release {
-        cc.arg("-O2");
+        cflags.push("-O2".into());
     } else if wasm {
-        cc.arg("-O1");
+        cflags.push("-O1".into());
     } else {
-        cc.arg("-O0").arg("-g");
+        cflags.push("-O0".into());
+        cflags.push("-g".into());
     }
-    for l in &opts.link {
-        cc.arg(l);
-    }
-    cc.arg("-lm");
+    ldflags.extend(opts.link.iter().cloned());
+    ldflags.push("-lm".into());
     if !wasm {
-        cc.arg("-pthread");
+        cflags.push("-pthread".into());
     }
-    let status = match cc.status() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot run C compiler `{}`: {}", opts.cc, e);
+    let job = build::Job {
+        compiler: &compiler,
+        units: &units,
+        cflags: &cflags,
+        ldflags: &ldflags,
+        out: &core,
+        dir: &build_dir,
+        stem: &stem,
+        cache: std::env::var_os("PG_NO_CACHE").is_none(),
+    };
+    match build::compile(&job) {
+        Ok(()) => {}
+        Err(build::Error::Spawn(e)) => {
+            eprintln!("error: cannot run C compiler `{}`: {}", compiler, e);
             eprintln!("  = help: install a C compiler (cc, gcc or clang) or pass --cc");
             return ExitCode::from(1);
         }
-    };
-    if !status.success() {
-        if !opts.link.is_empty() {
-            eprintln!("error: the C compiler failed (check the files passed with --link)");
+        Err(build::Error::Failed(c_path)) => {
+            if !opts.link.is_empty() {
+                eprintln!("error: the C compiler failed (check the files passed with --link)");
+                eprintln!("  generated C kept at {}", c_path.display());
+                return ExitCode::from(1);
+            }
+            eprintln!(
+                "error: the C compiler failed (this is a bug in the PG compiler; please report it)"
+            );
             eprintln!("  generated C kept at {}", c_path.display());
             return ExitCode::from(1);
         }
-        eprintln!(
-            "error: the C compiler failed (this is a bug in the PG compiler; please report it)"
-        );
-        eprintln!("  generated C kept at {}", c_path.display());
-        return ExitCode::from(1);
+    }
+    if let Some((tools, adapter)) = &adapt {
+        let st = Command::new(tools)
+            .args(["component", "new"])
+            .arg(&core)
+            .arg("--adapt")
+            .arg(format!("wasi_snapshot_preview1={}", adapter))
+            .arg("-o")
+            .arg(&exe)
+            .status();
+        if !matches!(st, Ok(s) if s.success()) {
+            eprintln!("error: `{} component new` failed", tools);
+            return ExitCode::from(1);
+        }
     }
     if cmd == "build" {
         let _ = std::fs::remove_dir_all(&build_dir);
         return ExitCode::SUCCESS;
     }
     let st = if wasm {
-        wasm_runner(&exe, &build_dir).and_then(|mut c| c.args(&rest).status())
+        wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())
     } else {
         Command::new(&exe).args(&rest).status()
     };
@@ -447,48 +525,111 @@ fn main() -> ExitCode {
     }
 }
 
-/// The WASI sysroot: $WASI_SYSROOT, the WASI SDK, or a distribution's wasi-libc.
-fn wasi_sysroot() -> Option<String> {
-    if let Ok(r) = std::env::var("WASI_SYSROOT") {
-        return Some(r);
-    }
-    for (root, probe) in [
-        (
-            "/opt/wasi-sdk/share/wasi-sysroot",
-            "/opt/wasi-sdk/share/wasi-sysroot/lib",
-        ),
-        ("/usr", "/usr/lib/wasm32-wasi/libc.a"),
-        ("/usr/share/wasi-sysroot", "/usr/share/wasi-sysroot/lib"),
-    ] {
-        if Path::new(probe).exists() {
-            return Some(root.to_string());
-        }
-    }
-    None
+fn on_path(p: &str) -> Option<String> {
+    std::env::var_os("PATH").and_then(|ps| {
+        std::env::split_paths(&ps)
+            .map(|d| d.join(p))
+            .find(|f| f.is_file())
+            .map(|f| f.to_string_lossy().to_string())
+    })
 }
 
-/// A command that runs a WASI module: wasmtime if installed, otherwise Node's WASI.
-fn wasm_runner(module: &Path, dir: &Path) -> std::io::Result<Command> {
-    let on_path = |p: &str| {
-        std::env::var_os("PATH")
-            .map(|ps| std::env::split_paths(&ps).any(|d| d.join(p).is_file()))
-            .unwrap_or(false)
+/// `wasm-tools`: $PG_WASM_TOOLS or the one on PATH.
+fn wasm_tools() -> Option<String> {
+    std::env::var("PG_WASM_TOOLS")
+        .ok()
+        .or_else(|| on_path("wasm-tools"))
+}
+
+/// The preview 1 to preview 2 adapter (`wasi_snapshot_preview1.command.wasm`, from a
+/// wasmtime release): $PG_WASI_ADAPTER or a few usual places.
+fn wasi_adapter() -> Option<String> {
+    if let Ok(a) = std::env::var("PG_WASI_ADAPTER") {
+        return Some(a);
+    }
+    let name = "wasi_snapshot_preview1.command.wasm";
+    let mut dirs = vec![
+        "/opt/wasi-sdk/share".to_string(),
+        "/usr/share/wasi-adapters".to_string(),
+        "/usr/local/share/wasi-adapters".to_string(),
+    ];
+    if let Some(t) = wasm_tools() {
+        if let Some(d) = Path::new(&t).parent() {
+            dirs.push(d.to_string_lossy().to_string());
+        }
+    }
+    dirs.into_iter()
+        .map(|d| Path::new(&d).join(name))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// The WASI sysroot holding `lib/<triple>`: $WASI_SYSROOT, the WASI SDK, or a
+/// distribution's wasi-libc.
+fn wasi_sysroot(triple: &str) -> Option<String> {
+    let has = |root: &str| {
+        let names: &[&str] = match triple {
+            "wasm32-wasi" => &["wasm32-wasi", "wasm32-wasip1"],
+            t => &[t],
+        };
+        names
+            .iter()
+            .any(|n| Path::new(root).join("lib").join(n).join("libc.a").exists())
     };
-    if on_path("wasmtime") {
-        let mut c = Command::new("wasmtime");
-        c.arg("run").arg("--dir=.").arg(module);
+    if let Ok(r) = std::env::var("WASI_SYSROOT") {
+        if has(&r) || triple == "wasm32-wasi" {
+            return Some(r);
+        }
+    }
+    [
+        "/opt/wasi-sdk/share/wasi-sysroot",
+        "/usr",
+        "/usr/share/wasi-sysroot",
+    ]
+    .into_iter()
+    .find(|r| has(r))
+    .map(|r| r.to_string())
+}
+
+/// A command that runs a WASI program: wasmtime if installed; otherwise Node's WASI for
+/// preview 1 modules, or `jco run` for components.
+fn wasm_runner(module: &Path, dir: &Path, target: &str) -> std::io::Result<Command> {
+    if let Some(w) = on_path("wasmtime") {
+        let mut c = Command::new(w);
+        c.arg("run");
+        if target == "wasm32-wasi-threads" {
+            c.args(["-W", "threads=y", "-S", "threads=y"]);
+        }
+        c.arg("--dir=.").arg(module);
         return Ok(c);
     }
-    if on_path("node") {
-        let js = dir.join("run_wasi.mjs");
-        std::fs::write(&js, WASI_NODE_RUNNER)?;
-        let mut c = Command::new("node");
-        c.arg("--no-warnings").arg(js).arg(module);
-        return Ok(c);
+    match target {
+        "wasm32-wasip2" => {
+            if let Some(j) = on_path("jco") {
+                let mut c = Command::new(j);
+                c.arg("run").arg(module);
+                return Ok(c);
+            }
+            Err(std::io::Error::other(
+                "running a WASI component needs wasmtime (or jco)",
+            ))
+        }
+        "wasm32-wasi-threads" => Err(std::io::Error::other(
+            "running wasm32-wasi-threads needs wasmtime",
+        )),
+        _ => {
+            if on_path("node").is_some() {
+                let js = dir.join("run_wasi.mjs");
+                std::fs::write(&js, WASI_NODE_RUNNER)?;
+                let mut c = Command::new("node");
+                c.arg("--no-warnings").arg(js).arg(module);
+                return Ok(c);
+            }
+            Err(std::io::Error::other(
+                "no WebAssembly runtime found (install wasmtime or node)",
+            ))
+        }
     }
-    Err(std::io::Error::other(
-        "no WebAssembly runtime found (install wasmtime or node)",
-    ))
 }
 
 const WASI_NODE_RUNNER: &str = r#"import { readFile } from 'node:fs/promises';

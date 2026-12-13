@@ -13,8 +13,13 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #ifdef __wasi__
-/* wasm32-wasi: one thread, no unwinding, no sockets. Parallel code runs sequentially. */
+/* wasm32-wasi: no unwinding, no sockets, no stack switching. Parallel code runs
+ * sequentially, except on wasm32-wasi-threads (-pthread), where it uses real threads. */
 #define PG_WASI 1
+#ifdef _REENTRANT
+#define PG_WASI_THREADS 1
+#include <pthread.h>
+#endif
 typedef int jmp_buf[1];
 #define setjmp(b) 0
 #define longjmp(b, v) abort()
@@ -31,7 +36,51 @@ typedef int jmp_buf[1];
 #include <ucontext.h>
 #endif
 
+#ifdef __TINYC__
+/* tcc, the fast debug backend: no thread-local storage, atomics or overflow builtins.
+ * It is only used for programs that never start a thread. */
+#define __thread
+#define __atomic_load_n(p, o) (*(p))
+#define __atomic_store_n(p, v, o) (*(p) = (v))
+#define __atomic_fetch_add(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) += (v); o_; })
+#define __atomic_fetch_sub(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) -= (v); o_; })
+#define __atomic_sub_fetch(p, v, o) (*(p) -= (v))
+#define __atomic_compare_exchange_n(p, e, d, w, s, f) \
+    ({ int ok_ = *(p) == *(e); if (ok_) *(p) = (d); else *(e) = *(p); ok_; })
+static inline int pg_tcc_add(int64_t a, int64_t b, int64_t *r) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return 1;
+    *r = a + b;
+    return 0;
+}
+static inline int pg_tcc_sub(int64_t a, int64_t b, int64_t *r) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 1;
+    *r = a - b;
+    return 0;
+}
+static inline int pg_tcc_mul(int64_t a, int64_t b, int64_t *r) {
+    if (a == 0 || b == 0) { *r = 0; return 0; }
+    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return 1;
+    int64_t p = (int64_t)((uint64_t)a * (uint64_t)b);
+    if (p / b != a) return 1;
+    *r = p;
+    return 0;
+}
+#define __builtin_add_overflow(a, b, r) pg_tcc_add(a, b, r)
+#define __builtin_sub_overflow(a, b, r) pg_tcc_sub(a, b, r)
+#define __builtin_mul_overflow(a, b, r) pg_tcc_mul(a, b, r)
+#endif
+
 typedef uint8_t pg_unit;
+
+/* Mutable runtime state: a single definition per program, also when the program is
+ * compiled as several units (PG_UNIT; the unit with PG_UNIT_STATE defines it). */
+#if !defined(PG_UNIT)
+#define PG_STATE(decl, init) static decl init
+#elif defined(PG_UNIT_STATE)
+#define PG_STATE(decl, init) decl init
+#else
+#define PG_STATE(decl, init) extern decl
+#endif
 
 /* Reference counts are atomic only in programs that use parallelism. */
 #ifdef PG_ATOMIC_RC
@@ -66,7 +115,7 @@ typedef struct PgCancel {
     struct PgCancel *parent;
     int64_t deadline_ms; /* 0: none */
 } PgCancel;
-static __thread PgCancel *pg_cur_cancel;
+PG_STATE(__thread PgCancel *pg_cur_cancel, );
 static int64_t pg_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -81,21 +130,29 @@ static bool pg_scope_cancelled(PgCancel *c) {
 }
 static bool pg_is_cancelled(void) { return pg_scope_cancelled(pg_cur_cancel); }
 
-static int pg_ncpu = 1;
-static int pg_active = 1; /* threads currently running PG code */
-static __thread PgParJob *pg_cur_job;
-static __thread jmp_buf *pg_cur_jmp;
+PG_STATE(int pg_ncpu, = 1);
+PG_STATE(int pg_active, = 1); /* threads currently running PG code */
+PG_STATE(__thread PgParJob *pg_cur_job, );
+PG_STATE(__thread jmp_buf *pg_cur_jmp, );
 
 /* ------------------------------------------------------------------ panics */
 
-static int pg_test_mode = 0;
-static jmp_buf pg_test_jmp;
-static int pg_argc;
-static char **pg_argv;
+PG_STATE(int pg_test_mode, = 0);
+PG_STATE(jmp_buf pg_test_jmp, );
+PG_STATE(int pg_argc, );
+PG_STATE(char **pg_argv, );
 
 static void pg_panic_flush(void) { fflush(stdout); }
 
 __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc) {
+#ifdef PG_WASI
+    /* no unwinding on WASI: a panic in a parallel task ends the program */
+    if (pg_cur_job) {
+        pg_panic_flush();
+        fprintf(stderr, "panic at %s: %s\n", loc, msg);
+        exit(101);
+    }
+#endif
     if (pg_cur_job) {
         /* inside a parallel task: record the first panic and unwind to the job */
         if (pg_cur_job->lenient && pg_scope_cancelled(pg_cur_job->lenient)) longjmp(*pg_cur_jmp, 1);
@@ -739,7 +796,7 @@ static int64_t pg_io_clock_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-static __thread uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
+PG_STATE(__thread uint64_t pg_rng_state, = 0x9E3779B97F4A7C15ull);
 static uint64_t pg_rng_next(void) {
     pg_rng_state ^= pg_rng_state << 13;
     pg_rng_state ^= pg_rng_state >> 7;
@@ -881,7 +938,7 @@ typedef struct {
     void *tsan;
 #endif
 } PgSched;
-static __thread PgSched *pg_sched;
+PG_STATE(__thread PgSched *pg_sched, );
 
 static PgCo *pg_co_self(void) { return pg_sched ? pg_sched->current : NULL; }
 
@@ -1339,7 +1396,9 @@ static void pg_init(int argc, char **argv) {
     pg_argv = argv;
     pg_rng_state ^= (uint64_t)time(NULL) * 0x2545F4914F6CDD1Dull;
     const char *t = getenv("PG_THREADS");
-#ifdef PG_WASI
+#if defined(PG_WASI_THREADS)
+    long n = t ? atol(t) : 4;
+#elif defined(PG_WASI)
     long n = 1;
     (void)t;
 #else
@@ -1361,7 +1420,7 @@ static inline int64_t pg_abs_i(int64_t x, const char *loc) {
 /* ------------------------------------------------------------------ structured parallelism */
 
 
-#ifdef PG_WASI
+#if defined(PG_WASI) && !defined(PG_WASI_THREADS)
 static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     for (int64_t i = 0; i < n; i++) body(ctx, i);
 }
