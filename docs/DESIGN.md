@@ -185,18 +185,38 @@ Done in 0.2:
   coarse-grained version of the manifest-granted capabilities from the research.
 - **A language server** backed by the checker's typed IR.
 
+Done in 0.3:
+
+1. **Finer capabilities.** `Io` splits into `Fs`, `Net`, `Clock`, `Rand`, `Env` and
+   `Console`, and package grants name them (`allow = ["fs"]`). Capabilities cannot be
+   stored, captured or forged.
+2. **Tasks and cancellation.** `concurrently`, `race` and `with_timeout` run tasks on
+   threads in a cancellation scope. Sleeps, accepts and reads are cancellation points,
+   and `io.cancelled()` lets loops cooperate. No function colouring: a task is an
+   ordinary `fn(Io) -> T`.
+3. **Static contracts.** A symbolic executor and a Fourier–Motzkin decision procedure
+   for linear integer arithmetic prove `requires`/`ensures` at compile time. Proved
+   checks are removed, refuted ones are errors (E0360/E0361), and the rest stay at run
+   time. `pg verify` reports the outcome. A full SMT solver is not needed for the common
+   cases (bounds, signs, lengths) and would break the zero-dependency build.
+4. **Performance.** Last-use analysis turns copies into moves, borrow inference passes
+   consumed parameters owned, and a unique matched enum cell is reused by the
+   constructor in tail position (Perceus-style). Unique arrays update in place, and a
+   list map allocates nothing.
+5. **Interop.** `Str`, `[Int]`/`[Float]` and plain C structs cross `extern`. C files link
+   with `--link` or the manifest's `link`, which needs the `unsafe` grant. A
+   `wasm32-wasi` target runs under wasmtime or Node.
+6. **Patterns and objects.** Or-patterns, slice patterns with rest bindings, struct
+   update syntax and `dyn Trait` objects (vtables, object-safety rules).
+7. **A registry with signed releases.** Ed25519 signatures (implemented in the compiler
+   and checked against the RFC 8032 vectors), owner chains, key pinning that survives
+   `pg update`, immutable versions and yanking.
+
 Still open:
 
-1. **Finer capabilities.** Split `Io` into `Fs`, `Net`, `Clock`, `Rand` and `Env`, so a
-   grant can say "may read files" rather than "may do I/O".
-2. **Async I/O and cancellation.** The parallel primitives cover CPU-bound work; tasks
-   that wait on the network need cancellation as an ordinary error and an event loop
-   behind the `Io` capability, still without function colouring.
-3. **Static contracts.** Discharge simple `requires`/`ensures` at compile time with an
-   SMT solver; keep the runtime check as a fallback.
-4. **Performance.** Uniqueness inference to skip copy-on-write checks and Perceus-style
-   in-place reuse of enum nodes.
-5. **Interop.** Structs and strings across `extern` boundaries, and a WebAssembly target.
-6. **Or-patterns, slices in patterns, struct update syntax, and trait objects.**
-7. **A package registry** with signed releases; today dependencies come from paths and
-   git.
+1. **An event loop for I/O.** Tasks use one OS thread each. That is fine for dozens of
+   connections, not for tens of thousands.
+2. **More verification.** Nonlinear arithmetic, loop invariants and quantified
+   contracts over arrays.
+3. **WASI preview 2 / components**, with threads where the host supports them.
+4. **Incremental compilation** and a faster backend than C for debug builds.

@@ -346,7 +346,7 @@ reference counting; there is no garbage collector and no runtime beyond a small 
 
 ## Implementation
 
-The compiler is about 11k lines of Rust with no dependencies:
+The compiler is about 18k lines of Rust with no dependencies:
 
 | File | Role |
 |---|---|
@@ -358,7 +358,10 @@ The compiler is about 11k lines of Rust with no dependencies:
 | `std/prelude.pg` | the standard prelude, written in PG |
 | `src/fmt.rs` | the formatter |
 | `src/tools.rs` | `pg doc` and `pg audit` |
+| `src/verify.rs` | static contract verification (symbolic execution + Fourier–Motzkin) |
+| `src/lastuse.rs` | last-use moves and owned-parameter inference (feeds Perceus-style reuse) |
 | `src/pkg.rs` | manifests, lockfile, dependency resolution, checksums |
+| `src/registry.rs`, `src/ed25519.rs` | the package registry and its signatures (SHA-512, Ed25519) |
 | `src/lsp.rs`, `src/json.rs` | the language server |
 
 Tests: `cargo test` runs every program in `tests/run` against its expected output, every
@@ -366,11 +369,13 @@ file in `tests/errors` against its expected error code, the `test` blocks in `te
 and checks that all PG sources are formatted. `PG_ASAN=1 cargo test` repeats the run with
 AddressSanitizer and UndefinedBehaviorSanitizer to catch leaks and memory errors in the
 generated code, and the parallel programs under ThreadSanitizer. Further tests cover
-packages (lockfile, checksums, capability grants) and the language server.
+packages (lockfile, checksums, capability grants), the registry (signatures, tampering,
+untrusted keys), the WebAssembly target and the language server.
 
 ## Status
 
-PG 0.2 is a working prototype, not a production language. Not there yet: finer-grained
-capabilities than `Io`, static verification of contracts, a WebAssembly target, richer
-foreign-function types and or-patterns. See the roadmap in
+PG 0.3 is a working prototype, not a production language. It has fine-grained
+capabilities, tasks with cancellation, statically verified contracts, last-use moves and
+in-place reuse, C interop with strings and structs, a WebAssembly target, and a registry
+with signed releases. The roadmap is in
 [`docs/DESIGN.md`](docs/DESIGN.md#roadmap).

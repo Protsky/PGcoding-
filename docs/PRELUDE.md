@@ -350,6 +350,83 @@ fn minimum[T: Ord](xs: [T]) -> Option[T]
 fn maximum[T: Ord](xs: [T]) -> Option[T]
 ```
 
+## struct `Fs`
+
+File system access: `read_file`, `write_file`, `append_file`, `exists`,
+`remove_file`, `list_dir`. Obtained with `io.fs()`.
+
+```pg
+struct Fs {
+}
+```
+
+## struct `Net`
+
+Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
+
+```pg
+struct Net {
+}
+```
+
+## struct `Clock`
+
+Time: `now_ms()` (monotonic milliseconds), `sleep_ms(ms)`. Obtained with `io.clock()`.
+
+```pg
+struct Clock {
+}
+```
+
+## struct `Rand`
+
+Randomness: `int(lo, hi)` (inclusive), `float()` in [0, 1). Obtained with `io.rand()`.
+
+```pg
+struct Rand {
+}
+```
+
+## struct `Env`
+
+The process environment: `args()`, `get(name)`. Obtained with `io.env()`.
+
+```pg
+struct Env {
+}
+```
+
+## struct `Console`
+
+Standard input and output: `print`, `println`, `eprintln`, `read_line`.
+Obtained with `io.console()`.
+
+```pg
+struct Console {
+}
+```
+
+## struct `TcpConn`
+
+An open TCP connection: `read(max)` (an empty string at end of stream),
+`write(data)`, `close()`. Holding one is the authority to use it.
+
+```pg
+struct TcpConn {
+    fd: Int,
+}
+```
+
+## struct `TcpListener`
+
+A listening TCP socket: `accept()`, `port()`, `close()`.
+
+```pg
+struct TcpListener {
+    fd: Int,
+}
+```
+
 ## struct `Map[K, V]`
 
 An ordered map from keys to values (sorted array with binary search).
@@ -550,6 +627,35 @@ Run two computations in parallel and return both results.
 
 ```pg
 fn par[A, B](f: fn() -> A, g: fn() -> B) -> (A, B)
+```
+
+## fn `concurrently`
+
+Runs every task concurrently, each on its own thread (tasks may block on I/O), and
+returns their results in order once all have finished. If one panics, the others are
+cancelled and the panic is re-raised here.
+
+```pg
+fn concurrently[T](io: Io, tasks: [fn(Io) -> T]) -> [T]
+```
+
+## fn `race`
+
+Runs the tasks concurrently and returns the result of the first to finish; the others
+are cancelled (their sleeps and socket reads end early with `Err("cancelled")`) and
+waited for before `race` returns.
+
+```pg
+fn race[T](io: Io, tasks: [fn(Io) -> T]) -> T
+```
+
+## fn `with_timeout`
+
+Runs `task` with a deadline: `Some(result)` if it finishes within `ms` milliseconds,
+otherwise it is cancelled, waited for, and the result is `None`.
+
+```pg
+fn with_timeout[T](io: Io, ms: Int, task: fn(Io) -> T) -> Option[T]
 ```
 
 ## fn `par_all`
