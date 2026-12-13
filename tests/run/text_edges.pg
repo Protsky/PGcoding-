@@ -1,0 +1,16 @@
+// Edge cases of integer formatting, `split` and `lines`.
+fn main(io: Io) {
+    let big = 9223372036854775807
+    let small = 0 - big - 1
+    io.println("{big} {small} {0} {0 - 7} {1000000}")
+    let parts = "a, b,, c, ".split(", ")
+    io.println("{parts} {parts.len()}")
+    io.println("{"abc".split("")} {"".split(",")} {"xx".split("xxx")} {"aaa".split("aa")}")
+    io.println("{",a,".split(",")} {"a--b---c".split("--")}")
+    io.println("{"one\ntwo\r\n\nthree".lines()} {"end\n".lines()} {"".lines()} {"\n\n".lines()}")
+    var interp = ""
+    for i in 0..40 {
+        interp = "{interp}{i % 10}"
+    }
+    io.println("{interp} {interp.len()}")
+}

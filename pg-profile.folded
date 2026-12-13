@@ -1,0 +1,6 @@
+main.main 2
+main.main;runtime: Str.split 2
+main.main;runtime: free 1
+main.main;runtime: int formatting 1
+main.main;runtime: malloc 7
+main.main;runtime: output 1

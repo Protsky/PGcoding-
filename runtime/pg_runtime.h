@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -503,23 +504,28 @@ static int pg_str_cmp(PgStr *a, PgStr *b) {
     return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0);
 }
 
-/* string builder */
+/* string builder: the bytes are written straight into the data of the PgStr that
+ * pg_buf_finish returns, so finishing neither allocates nor copies */
 typedef struct {
-    char *data;
+    char *data; /* the `data` of a PgStr block */
     int64_t len, cap;
 } PgBuf;
+#define PG_BUF_STR(b) ((PgStr *)(void *)((b)->data - offsetof(PgStr, data)))
 
 static void pg_buf_init(PgBuf *b) {
     b->cap = 32;
     b->len = 0;
-    b->data = pg_alloc((size_t)b->cap);
+    PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)b->cap);
+    b->data = s->data;
 }
+static void pg_buf_free(PgBuf *b) { free(PG_BUF_STR(b)); }
 static void pg_buf_bytes(PgBuf *b, const char *p, int64_t n) {
     PG_RT("string building");
     if (b->len + n + 1 > b->cap) {
         while (b->len + n + 1 > b->cap) b->cap *= 2;
-        b->data = realloc(b->data, (size_t)b->cap);
-        if (!b->data) pg_panic("out of memory", "runtime");
+        PgStr *s = realloc(PG_BUF_STR(b), sizeof(PgStr) + (size_t)b->cap);
+        if (!s) pg_panic("out of memory", "runtime");
+        b->data = s->data;
     }
     memcpy(b->data + b->len, p, (size_t)n);
     b->len += n;
@@ -527,16 +533,25 @@ static void pg_buf_bytes(PgBuf *b, const char *p, int64_t n) {
 static void pg_buf_cstr(PgBuf *b, const char *s) { pg_buf_bytes(b, s, (int64_t)strlen(s)); }
 static void pg_buf_str(PgBuf *b, PgStr *s) { pg_buf_bytes(b, s->data, s->len); }
 static PgStr *pg_buf_finish(PgBuf *b) {
-    PgStr *s = pg_str_new(b->data, b->len);
-    free(b->data);
+    PgStr *s = PG_BUF_STR(b);
+    s->rc = 1;
+    s->len = b->len;
+    s->cap = b->cap;
+    s->data[b->len] = 0;
     return s;
 }
 
 static void pg_show_Int(PgBuf *b, int64_t v) {
     PG_RT("int formatting");
-    char tmp[32];
-    snprintf(tmp, sizeof tmp, "%lld", (long long)v);
-    pg_buf_cstr(b, tmp);
+    char tmp[24], *end = tmp + sizeof tmp, *p = end;
+    /* the magnitude as unsigned, so INT64_MIN works too */
+    uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do {
+        *--p = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    if (v < 0) *--p = '-';
+    pg_buf_bytes(b, p, end - p);
 }
 static void pg_show_Float(PgBuf *b, double v) {
     PG_RT("float formatting");
@@ -944,6 +959,10 @@ static PgArr *pg_str_split(PgStr *s, PgStr *sep) {
     }
     int64_t start = 0;
     for (int64_t i = 0; i + sep->len <= s->len;) {
+        /* jump to the next occurrence of the separator's first byte */
+        const char *hit = memchr(s->data + i, sep->data[0], (size_t)(s->len - sep->len + 1 - i));
+        if (!hit) break;
+        i = hit - s->data;
         if (memcmp(s->data + i, sep->data, (size_t)sep->len) == 0) {
             PgStr *p = pg_str_new(s->data + start, i - start);
             pg_arr_push(&a, &p);
@@ -959,7 +978,10 @@ static PgArr *pg_str_lines(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_Str, 4);
     int64_t start = 0;
     for (int64_t i = 0; i < s->len; i++) {
-        if (s->data[i] == '\n') {
+        const char *nl = memchr(s->data + i, '\n', (size_t)(s->len - i));
+        if (!nl) break;
+        i = nl - s->data;
+        {
             int64_t e = i;
             if (e > start && s->data[e - 1] == '\r') e--;
             PgStr *p = pg_str_new(s->data + start, e - start);
@@ -1058,7 +1080,7 @@ static PgStr *pg_io_read_line(void) {
         char ch = (char)c;
         pg_buf_bytes(&b, &ch, 1);
     }
-    if (!any) { free(b.data); return NULL; }
+    if (!any) { pg_buf_free(&b); return NULL; }
     if (b.len && b.data[b.len - 1] == '\r') b.len--;
     return pg_buf_finish(&b);
 }
