@@ -607,6 +607,131 @@ fn fixes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `pg query`: symbols, hover, definition and references as JSON, and renames that are
+/// refused when they would not check or would change what a name refers to.
+#[test]
+fn semantic_queries() {
+    let dir = std::env::temp_dir().join(format!("pg-query-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("util.pg"),
+        "/// Twice `v`.\npub fn double(v: Int) -> Int {\n    v * 2\n}\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pg");
+    std::fs::write(
+        &main,
+        "import util\n\nstruct Point {\n    x: Int,\n    y: Int,\n}\n\nfn main(io: Io) {\n    let p = Point { x: 1, y: 2 }\n    let y = 1\n    let x = 2\n    io.println((x + y + util.double(p.x)).show())\n    let y = 5\n    io.println(y.show())\n}\n",
+    )
+    .unwrap();
+    let q = |args: &[&str]| -> (bool, String) {
+        let o = pg().arg("query").args(args).output().unwrap();
+        (o.status.success(), String::from_utf8(o.stdout).unwrap())
+    };
+    let m = main.to_str().unwrap();
+    let (ok, r) = q(&["symbols", m]);
+    assert!(ok, "{}", r);
+    assert!(
+        r.contains(r#""kind":"struct","line":3,"name":"Point""#)
+            && r.contains(r#""col":5,"end_col":6,"end_line":4,"kind":"field","line":4,"name":"x""#)
+            && r.contains(
+                r#""col":4,"end_col":8,"end_line":8,"kind":"function","line":8,"name":"main""#
+            ),
+        "{}",
+        r
+    );
+    // hover and definition of a function in another module, at its name
+    let (_, r) = q(&["hover", m, "12", "30"]);
+    assert!(
+        r.contains("fn util.double(v: Int) -> Int") && r.contains("Twice"),
+        "{}",
+        r
+    );
+    let (_, r) = q(&["definition", m, "12", "30"]);
+    assert!(
+        r.contains(r#""col":8,"end_col":14,"end_line":2"#) && r.contains("util.pg"),
+        "{}",
+        r
+    );
+    // a local's definition is its name, and references are exact
+    let (_, r) = q(&["definition", m, "14", "16"]);
+    assert!(r.contains(r#""col":9,"end_col":10,"end_line":13"#), "{}", r);
+    let (_, r) = q(&["references", m, "10", "9"]);
+    assert_eq!(r.matches("\"line\"").count(), 2, "{}", r);
+    assert!(
+        r.contains(r#""line":10"#) && r.contains(r#""col":21,"end_col":22,"end_line":12"#),
+        "{}",
+        r
+    );
+    // renaming `x` to `y` compiles (shadowing) but would make `x + y` mean `y + y`
+    let (ok, r) = q(&["rename", m, "11", "9", "y"]);
+    assert!(
+        !ok && r.contains("would change what a name refers to"),
+        "{}",
+        r
+    );
+    // renaming the first `y` to `x` would capture it the other way
+    let (ok, r) = q(&["rename", m, "10", "9", "x"]);
+    assert!(
+        !ok && r.contains("would change what a name refers to"),
+        "{}",
+        r
+    );
+    // renaming `p` to `io` would not check
+    let (ok, r) = q(&["rename", m, "9", "9", "io"]);
+    assert!(!ok && r.contains("would break the program"), "{}", r);
+    let (ok, r) = q(&["rename", m, "9", "9", "match"]);
+    assert!(!ok && r.contains("not a valid name"), "{}", r);
+    let before = std::fs::read_to_string(&main).unwrap();
+    let (ok, r) = q(&["rename", m, "11", "9", "z"]);
+    assert!(ok && r.contains(r#""written":false"#), "{}", r);
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), before);
+    // a checked rename across modules, written, keeps the program's behaviour
+    let (ok, r) = q(&["rename", m, "12", "30", "twice", "--write"]);
+    assert!(ok && r.contains(r#""written":true"#), "{}", r);
+    let (ok, r) = q(&["rename", m, "4", "5", "px", "--write"]);
+    assert!(ok, "{}", r);
+    let main_text = std::fs::read_to_string(&main).unwrap();
+    assert!(
+        main_text.contains("util.twice(p.px)") && main_text.contains("Point { px: 1, y: 2 }"),
+        "{}",
+        main_text
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("util.pg"))
+            .unwrap()
+            .contains("pub fn twice(")
+    );
+    let o = pg().arg("run").arg(&main).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "5\n5\n");
+    // fields are told apart by struct: renaming `Point.x` leaves `Other.x` alone, and
+    // covers the declaration, the literal, accesses and assignments
+    let f = dir.join("fields.pg");
+    std::fs::write(
+        &f,
+        "struct Point {\n    x: Int,\n}\n\nstruct Other {\n    x: Int,\n}\n\nfn bump(inout p: Point) {\n    p.x = p.x + 1\n}\n\nfn main(io: Io) {\n    var p = Point { x: 1 }\n    let o = Other { x: 3 }\n    bump(&p)\n    io.println((p.x + o.x).show())\n}\n",
+    )
+    .unwrap();
+    let fp = f.to_str().unwrap();
+    let (_, r) = q(&["references", fp, "17", "25"]);
+    assert_eq!(r.matches("\"line\"").count(), 3, "{}", r);
+    let (ok, r) = q(&["rename", fp, "2", "5", "px", "--write"]);
+    assert!(ok && r.matches("\"text\":\"px\"").count() == 5, "{}", r);
+    let t = std::fs::read_to_string(&f).unwrap();
+    assert!(
+        t.contains("    px: Int,\n}\n\nstruct Other {\n    x: Int,")
+            && t.contains("p.px = p.px + 1")
+            && t.contains("Point { px: 1 }")
+            && t.contains("(p.px + o.x)"),
+        "{}",
+        t
+    );
+    let o = pg().arg("run").arg(&f).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "5\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]
@@ -1382,6 +1507,8 @@ fn mcp_server() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    for i in 0..100000 {\n        io.println(\"line {i}\")\n    }\n}\n","release":true,"max_output_bytes":2048}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    io.println(\"got {io.read_line()}\")\n}\n","stdin":"hello\n"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pg_check","arguments":{"source":"fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pg_rename","arguments":{"source":"fn main(io: Io) {\n    let a = 1\n    io.println(a.show())\n}\n","line":2,"col":9,"new_name":"count"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"pg_query","arguments":{"source":"fn main(io: Io) {\n    let a = 1\n    io.println(a.show())\n}\n","query":"references","line":3,"col":16}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pg_fix","arguments":{"source":"fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n"}}}"#,
     ];
     let mut child = pg()
@@ -1398,7 +1525,7 @@ fn mcp_server() {
         .unwrap();
     let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     let replies: Vec<&str> = out.lines().collect();
-    assert_eq!(replies.len(), 11, "{}", out);
+    assert_eq!(replies.len(), 13, "{}", out);
     assert!(replies[0].contains("\"serverInfo\"") && replies[0].contains("\"tools\""));
     for tool in [
         "pg_check",
@@ -1410,6 +1537,8 @@ fn mcp_server() {
         "pg_doc",
         "pg_audit",
         "pg_fix",
+        "pg_query",
+        "pg_rename",
     ] {
         assert!(
             replies[1].contains(&format!("\"name\":\"{}\"", tool)),
@@ -1455,11 +1584,22 @@ fn mcp_server() {
         replies[9]
     );
     assert!(
-        replies[10].contains("--- fixed source ---")
-            && replies[10].contains("    var n = 1\\n")
-            && replies[10].contains("\"isError\":false"),
+        replies[10].contains("--- renamed source ---")
+            && replies[10].contains("    let count = 1\\n    io.println(count.show())"),
         "{}",
         replies[10]
+    );
+    assert!(
+        replies[11].contains(r#"\"file\":\"main.pg\",\"line\":2"#),
+        "{}",
+        replies[11]
+    );
+    assert!(
+        replies[12].contains("--- fixed source ---")
+            && replies[12].contains("    var n = 1\\n")
+            && replies[12].contains("\"isError\":false"),
+        "{}",
+        replies[12]
     );
 }
 

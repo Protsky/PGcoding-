@@ -100,6 +100,9 @@ usage:
   pg emit-c FILE.pg           print the generated C
   pg explain E0300            explain an error code (`pg explain --list` lists them)
   pg lsp                      run the language server (stdin/stdout)
+  pg query KIND FILE.pg [LINE COL] [NEW] [--write]
+                              semantic queries as JSON: symbols, hover, definition,
+                              references, rename (checked; `pg query` alone explains)
   pg bindgen HEADER.h [-o OUT.pg] [-IDIR] [-DNAME]
                               PG extern declarations, structs and constants for a C header
   pg debug [FILE.pg] [ARGS]   run the program under gdb or lldb, stopped at main, with
@@ -176,6 +179,7 @@ fn main() -> ExitCode {
         "keygen" | "key" | "publish" | "owner" | "yank" => return registry_cmd(&cmd, &args),
         "lsp" => return lsp::run(),
         "mcp" => return mcp::run(),
+        "query" => return lsp::query(&args),
         "registry" if args.first().map(|a| a.as_str()) == Some("serve") => {
             return regserver::run(&args[1..]);
         }

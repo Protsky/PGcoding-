@@ -1047,17 +1047,32 @@ Two more WASI targets:
   programs: compiled to `wasm32-wasi`, with no preopened directories, an empty
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
-  stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_run`, `pg_test`, `pg_fmt`,
-  `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`. `pg_fix` applies the fixes of §13
+  stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_run`,
+  `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`. `pg_query` and
+  `pg_rename` are `pg query` (below). `pg_fix` applies the fixes of §13
   (in place with `path`; with `source` it returns the fixed source). `pg_run` takes `release` (an optimized build),
   `stdin` and `max_output_bytes` (default 1 MiB per stream; longer output keeps its start
   and its end, cut at line boundaries, and says how much was left out).
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
   diagnostics, hover (types, signatures, doc comments), go to definition, find
-  references, rename (locals and functions, across modules and inside string
-  interpolation; items of the standard library are refused), inlay hints with the inferred
+  references, rename (locals, functions, methods and struct fields, across modules and
+  inside string interpolation; items of the standard library are refused; checked as
+  `pg query rename` below), inlay hints with the inferred
   types of `let`/`var` bindings, code actions (the fixes of §13), completion (members after `.` and names in
   scope), document symbols and formatting.
+
+- `pg query KIND FILE.pg [LINE COL] [NEW] [--write]` answers the language server's
+  semantic queries as one JSON value, for tools that do not speak LSP: `symbols` (the
+  file's declarations, nested, with `kind` such as `function`, `struct`, `field`),
+  `hover` (type or signature and doc comment), `definition` (the declaration's name) and
+  `references` (every place naming the same symbol; fields are told apart by struct).
+  Positions are 1-based `line`/`col`, ranges end at `end_line`/`end_col` (exclusive).
+  `rename` returns the edits of a rename and, with `--write`, applies them. A rename is
+  checked before anything is written: the renamed program is type-checked again, and the
+  new name's references must be exactly the renamed places. Because PG allows shadowing,
+  renaming `x` to `y` next to another `y` can type-check and still change what `x + y`
+  means; such renames are refused ("would change what a name refers to"), as are renames
+  that break the program. Errors are `{"error": "..."}` with exit status 1.
 
 ## 13. Diagnostics
 

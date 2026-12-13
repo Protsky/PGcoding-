@@ -113,6 +113,8 @@ pub struct Checker {
     aliases: HashMap<String, AliasInfo>,
     /// struct fields declared with a refinement type: (struct, field) -> aliases
     field_refine: HashMap<(String, String), Vec<String>>,
+    /// see `Program::field_uses`
+    field_uses: Vec<(Span, String, usize)>,
     consts: HashMap<String, consts::ConstInfo>,
 }
 
@@ -176,6 +178,7 @@ pub fn check_program(
         pat_binds: Vec::new(),
         aliases: HashMap::new(),
         field_refine: HashMap::new(),
+        field_uses: vec![],
         consts: HashMap::new(),
     };
     let mut pending = Vec::new();
@@ -248,6 +251,7 @@ pub fn check_program(
         trait_methods: c.trait_methods.clone(),
         lemmas: c.lemma_fns.clone(),
         methods: c.methods.clone(),
+        field_uses: std::mem::take(&mut c.field_uses),
         trait_impls: c
             .trait_impls
             .iter()
@@ -2912,6 +2916,7 @@ impl Checker {
                     .zip(args.iter().cloned())
                     .collect();
                 if let Some(i) = s.fields.iter().position(|(f, _)| f == name) {
+                    self.field_uses.push((span, n.clone(), i));
                     return Ok((i, s.fields[i].1.subst(&sub)));
                 }
                 let mut d = err(
@@ -3570,6 +3575,7 @@ impl Checker {
                         format!("struct `{}` has no field `{}`", name, fname),
                     )
                 })?;
+            self.field_uses.push((*fspan, q.clone(), i));
             if vals[i].is_some() {
                 return Err(err(
                     *fspan,

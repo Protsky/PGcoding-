@@ -3,7 +3,8 @@
 //! Diagnostics on open/change, hover (types and signatures), go to definition,
 //! find references, rename, inlay hints (inferred `let` types), code actions (quick fixes
 //! from diagnostics), completion (after `.`, and names in scope), document symbols,
-//! formatting.
+//! formatting. `pg query` answers the same queries as one-shot JSON commands, and renames
+//! are checked (`checked_rename`) in both.
 //! Every request re-checks the document from its in-memory text; the checker is
 //! fast enough for that, and it keeps the server stateless and simple.
 
@@ -15,6 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 struct Doc {
     text: String,
 }
@@ -439,6 +441,7 @@ fn with_doc(params: &Json, docs: &HashMap<String, Doc>, f: fn(&Ctx) -> Json) -> 
     let col = params.at("position.character").num().unwrap_or(0.0) as u32 + 1;
     let a = analyze(uri, docs);
     let ctx = Ctx {
+        uri,
         text: &doc.text,
         line,
         col,
@@ -448,6 +451,7 @@ fn with_doc(params: &Json, docs: &HashMap<String, Doc>, f: fn(&Ctx) -> Json) -> 
 }
 
 struct Ctx<'a> {
+    uri: &'a str,
     text: &'a str,
     line: u32,
     col: u32,
@@ -492,10 +496,22 @@ impl Ctx<'_> {
 
 /// What an expression refers to, by name, for hover and definition.
 enum Target {
-    Local { name: String, ty: Ty, decl: Span },
+    Local {
+        name: String,
+        ty: Ty,
+        decl: Span,
+    },
     Func(String),
-    Field { name: String, ty: Ty },
-    Variant { name: String, ty: Ty },
+    /// field `name` of struct `owner` (qualified)
+    Field {
+        name: String,
+        ty: Ty,
+        owner: String,
+    },
+    Variant {
+        name: String,
+        ty: Ty,
+    },
 }
 
 fn target_name(t: &Target) -> &str {
@@ -545,6 +561,7 @@ fn references(p: &Program) -> Vec<(Span, Target)> {
                             .map(|(fname, _)| Target::Field {
                                 name: fname.clone(),
                                 ty: e.ty.clone(),
+                                owner: sn.clone(),
                             })
                     }
                     _ => None,
@@ -572,7 +589,34 @@ fn references(p: &Program) -> Vec<(Span, Target)> {
             walk_expr(e, &mut v);
         }
     }
+    // field names in struct literals and assignments (accesses are also in the typed IR)
+    for (sp, q, i) in &p.field_uses {
+        if let Some((fname, ty)) = p.structs.get(q).and_then(|s| s.fields.get(*i)) {
+            out.push((
+                *sp,
+                Target::Field {
+                    name: fname.clone(),
+                    ty: ty.clone(),
+                    owner: q.clone(),
+                },
+            ));
+        }
+    }
     out
+}
+
+/// The declaration of field `name` of struct `owner`.
+fn field_decl(a: &Analysis, owner: &str, name: &str) -> Option<Span> {
+    for (prefix, _, m) in &a.mods {
+        for it in &m.items {
+            if let Item::Struct(st) = it {
+                if format!("{}.{}", prefix, st.name) == owner {
+                    return st.fields.iter().find(|f| f.0 == name).map(|f| f.2);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn walk_block(b: &TBlock, v: &mut dyn FnMut(&TExpr)) {
@@ -761,7 +805,7 @@ fn hover(c: &Ctx) -> Json {
                 format!("```pg\n{}\n```\n\n{}", sig, doc.trim())
             }
         }
-        Target::Field { name, ty } => format!("```pg\n(field) {}: {}\n```", name, show_ty(ty)),
+        Target::Field { name, ty, .. } => format!("```pg\n(field) {}: {}\n```", name, show_ty(ty)),
         Target::Variant { name, ty } => format!("```pg\n{}: {}\n```", name, show_ty(ty)),
     };
     obj(vec![(
@@ -770,22 +814,31 @@ fn hover(c: &Ctx) -> Json {
     )])
 }
 
-fn location(a: &Analysis, sp: Span) -> Json {
+/// The location of a declaration at `sp`: its name `name` when it is on that line at or
+/// after `sp` (a `let`, `fn`, ... span starts at the keyword), else the token at `sp`.
+fn location(a: &Analysis, sp: Span, name: &str) -> Json {
     let file = a.files.get(sp.file as usize).cloned().unwrap_or_default();
     let text = crate::read_source(Path::new(&file)).unwrap_or_default();
-    obj(vec![
-        ("uri", s(path_to_uri(&file))),
-        ("range", span_range(&text, Span { file: 0, ..sp })),
-    ])
+    let r = match name_at(&text, sp, name) {
+        Some(at) if !name.is_empty() => name_range(at, name),
+        _ => span_range(&text, Span { file: 0, ..sp }),
+    };
+    obj(vec![("uri", s(path_to_uri(&file))), ("range", r)])
 }
 
 fn definition(c: &Ctx) -> Json {
     if let Some(t) = target_at(c) {
         match t {
-            Target::Local { decl, .. } => return location(c.a, decl),
+            Target::Local { decl, name, .. } => return location(c.a, decl, &name),
+            Target::Field { owner, name, .. } => {
+                if let Some(sp) = field_decl(c.a, &owner, &name) {
+                    return location(c.a, sp, &name);
+                }
+            }
             Target::Func(f) => {
                 if let Some(tf) = c.a.prog.as_ref().and_then(|p| p.fns.get(&f)) {
-                    return location(c.a, tf.span);
+                    let short = f.rsplit('.').next().unwrap_or(&f);
+                    return location(c.a, tf.span, short);
                 }
             }
             _ => {}
@@ -816,7 +869,7 @@ fn definition(c: &Ctx) -> Json {
                 _ => None,
             };
             if let Some(sp) = hit {
-                return location(c.a, sp);
+                return location(c.a, sp, &name);
             }
         }
     }
@@ -949,7 +1002,11 @@ fn symbols(c: &Ctx) -> Json {
         return Json::Arr(vec![]);
     };
     let sym = |name: &str, kind: u32, sp: Span, children: Vec<Json>| {
-        let r = span_range(c.text, sp);
+        // the name, when the declaration's line has it (a span starts at `fn`, `struct`, ...)
+        let r = match name_at(c.text, sp, name) {
+            Some(at) => name_range(at, name),
+            None => span_range(c.text, sp),
+        };
         obj(vec![
             ("name", s(name)),
             ("kind", n(kind)),
@@ -1024,6 +1081,7 @@ fn with_doc_and_files<R>(
     let col = params.at("position.character").num().unwrap_or(0.0) as u32 + 1;
     let a = analyze(uri, docs);
     let ctx = Ctx {
+        uri,
         text: &doc.text,
         line,
         col,
@@ -1110,9 +1168,19 @@ fn occurrences(c: &Ctx, files: &Files) -> Option<(String, Vec<Span>)> {
             }
         }
         Target::Field { .. } | Target::Variant { .. } => {
+            if let Target::Field { owner, .. } = &t {
+                spans.extend(field_decl(c.a, owner, &name));
+            }
             for (sp, r) in references(p) {
                 let same = match (&t, &r) {
-                    (Target::Field { name: a, .. }, Target::Field { name: b, .. }) => a == b,
+                    (
+                        Target::Field {
+                            name: a, owner: x, ..
+                        },
+                        Target::Field {
+                            name: b, owner: y, ..
+                        },
+                    ) => a == b && x == y,
                     (Target::Variant { name: a, ty: x }, Target::Variant { name: b, ty: y }) => {
                         a == b && ty_key(x) == ty_key(y)
                     }
@@ -1139,10 +1207,34 @@ fn occurrences(c: &Ctx, files: &Files) -> Option<(String, Vec<Span>)> {
     Some((name, out))
 }
 
-/// A function whose declaration names the identifier under the cursor.
+/// A function or struct field whose declaration names the identifier under the cursor.
 fn decl_target(c: &Ctx) -> Option<Target> {
     let p = c.a.prog.as_ref()?;
     let (name, col) = c.ident()?;
+    for (prefix, fid, m) in &c.a.mods {
+        if *fid != c.a.fid {
+            continue;
+        }
+        for it in &m.items {
+            if let Item::Struct(st) = it {
+                for (fname, _, sp) in &st.fields {
+                    let here = sp.line == c.line
+                        && *fname == name
+                        && name_at(c.text, Span { file: 0, ..*sp }, &name)
+                            .is_some_and(|s| s.col == col);
+                    if here {
+                        let owner = format!("{}.{}", prefix, st.name);
+                        let ty = p
+                            .structs
+                            .get(&owner)
+                            .and_then(|s| s.fields.iter().find(|f| f.0 == name))
+                            .map(|f| f.1.clone())?;
+                        return Some(Target::Field { name, ty, owner });
+                    }
+                }
+            }
+        }
+    }
     p.fns
         .iter()
         .filter(|(q, f)| {
@@ -1214,21 +1306,13 @@ fn prepare_rename(c: &Ctx, files: &Files, _params: &Json) -> Json {
 
 fn rename(c: &Ctx, files: &Files, params: &Json) -> Result<Json, String> {
     let new = params.get("newName").str().unwrap_or("").to_string();
-    let valid = new.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
-        && new.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-        && crate::lexer::Lexer::new(&new, 0)
-            .tokenize()
-            .is_ok_and(|t| matches!(t.first().map(|x| &x.tok), Some(Tok::Ident(_))));
-    if !valid {
-        return Err(format!("`{}` is not a valid name", new));
-    }
-    let (name, spans) = renamable(c, files)?;
+    let r = checked_rename(c, files, &new)?;
     let mut changes: Vec<(String, Json)> = vec![];
-    for sp in spans {
+    for sp in &r.spans {
         let path = c.a.files.get(sp.file as usize).cloned().unwrap_or_default();
         let uri = path_to_uri(&path);
         let edit = obj(vec![
-            ("range", name_range(sp, &name)),
+            ("range", name_range(*sp, &r.name)),
             ("newText", s(new.clone())),
         ]);
         match changes.iter_mut().find(|(u, _)| *u == uri) {
@@ -1240,6 +1324,124 @@ fn rename(c: &Ctx, files: &Files, params: &Json) -> Result<Json, String> {
         "changes",
         Json::Obj(changes.into_iter().collect()),
     )]))
+}
+
+/// A rename that was checked: `spans` are the old name's places, `texts` the new contents
+/// of every file it changes (path, text).
+struct Renamed {
+    name: String,
+    spans: Vec<Span>,
+    texts: Vec<(String, String)>,
+}
+
+/// Rename the symbol under the cursor to `new`, refusing when the result would not check or
+/// when it would change what any name refers to. Shadowing is allowed in PG, so a rename
+/// can compile and still mean something else (renaming `x` to `y` next to another `y`);
+/// the renamed program is analyzed again and the new name's references must be exactly the
+/// renamed places.
+fn checked_rename(c: &Ctx, files: &Files, new: &str) -> Result<Renamed, String> {
+    let valid = new.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+        && new.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        && crate::lexer::Lexer::new(new, 0)
+            .tokenize()
+            .is_ok_and(|t| matches!(t.first().map(|x| &x.tok), Some(Tok::Ident(_))));
+    if !valid {
+        return Err(format!("`{}` is not a valid name", new));
+    }
+    let (name, spans) = renamable(c, files)?;
+    let delta = new.chars().count() as i64 - name.chars().count() as i64;
+    let len = name.chars().count() as u32;
+    let mut docs2: HashMap<String, Doc> = files.docs.clone();
+    let mut texts = vec![];
+    // where each renamed place is afterwards: (path, line, col)
+    let mut expected: Vec<(String, u32, u32)> = vec![];
+    let mut fids: Vec<u32> = spans.iter().map(|sp| sp.file).collect();
+    fids.dedup();
+    for fid in fids {
+        let path = c.a.files.get(fid as usize).cloned().unwrap_or_default();
+        let text = files.text(&path);
+        let mine: Vec<&Span> = spans.iter().filter(|sp| sp.file == fid).collect();
+        let edits: Vec<crate::diag::Edit> = mine
+            .iter()
+            .map(|sp| crate::diag::Edit {
+                line: sp.line,
+                col: sp.col,
+                end_line: sp.line,
+                end_col: sp.col + len,
+                text: new.to_string(),
+            })
+            .collect();
+        let (out, k) = crate::diag::apply_edits(&text, &edits);
+        if k != edits.len() {
+            return Err(format!("cannot rename `{}`: overlapping places", name));
+        }
+        for sp in &mine {
+            let before = mine
+                .iter()
+                .filter(|o| o.line == sp.line && o.col < sp.col)
+                .count() as i64;
+            let col = (sp.col as i64 + delta * before) as u32;
+            expected.push((path.clone(), sp.line, col));
+        }
+        // the open document for this file, if any, else a new one
+        let canon = std::fs::canonicalize(&path).ok();
+        let key = docs2
+            .keys()
+            .find(|u| {
+                **u == path_to_uri(&path)
+                    || (canon.is_some() && std::fs::canonicalize(uri_to_path(u)).ok() == canon)
+            })
+            .cloned()
+            .unwrap_or_else(|| path_to_uri(&path));
+        docs2.insert(key, Doc { text: out.clone() });
+        texts.push((path, out));
+    }
+    if new == name {
+        return Ok(Renamed { name, spans, texts });
+    }
+    let a2 = analyze(c.uri, &docs2);
+    if let Some(d) = a2.diags.first() {
+        let f = a2
+            .files
+            .get(d.span.file as usize)
+            .cloned()
+            .unwrap_or_default();
+        return Err(format!(
+            "renaming `{}` to `{}` would break the program: error[{}] {} ({}:{}:{})",
+            name, new, d.code, d.msg, f, d.span.line, d.span.col
+        ));
+    }
+    let main_path = c.a.files.get(c.a.fid as usize).cloned().unwrap_or_default();
+    let Some(&(_, line, col)) = expected.iter().find(|e| e.0 == main_path) else {
+        return Ok(Renamed { name, spans, texts });
+    };
+    let text2 = docs2.get(c.uri).map(|d| d.text.clone()).unwrap_or_default();
+    let c2 = Ctx {
+        uri: c.uri,
+        text: &text2,
+        line,
+        col,
+        a: &a2,
+    };
+    let mut got: Vec<(String, u32, u32)> = occurrences(&c2, &Files { docs: &docs2 })
+        .map(|(_, sps)| {
+            sps.iter()
+                .map(|sp| {
+                    let p = a2.files.get(sp.file as usize).cloned().unwrap_or_default();
+                    (p, sp.line, sp.col)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    got.sort();
+    expected.sort();
+    if got != expected {
+        return Err(format!(
+            "renaming `{}` to `{}` would change what a name refers to (another `{}` is in scope)",
+            name, new, new
+        ));
+    }
+    Ok(Renamed { name, spans, texts })
 }
 
 // ------------------------------------------------------------------ inlay hints
@@ -1360,4 +1562,195 @@ fn code_actions(params: &Json, docs: &HashMap<String, Doc>) -> Json {
         }
     }
     Json::Arr(out)
+}
+
+// ------------------------------------------------------------------ pg query
+
+/// LSP results in the form of the compiler's other JSON: `file` paths instead of URIs, and
+/// ranges as 1-based `line`, `col`, `end_line`, `end_col` (end exclusive).
+fn to_cli(j: &Json) -> Json {
+    match j {
+        Json::Obj(m) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in m {
+                match k.as_str() {
+                    "range" => {
+                        let at = |p: &str| v.at(p).num().unwrap_or(0.0) as u32 + 1;
+                        out.insert("line".into(), n(at("start.line")));
+                        out.insert("col".into(), n(at("start.character")));
+                        out.insert("end_line".into(), n(at("end.line")));
+                        out.insert("end_col".into(), n(at("end.character")));
+                    }
+                    "selectionRange" => {}
+                    "uri" => {
+                        let p = uri_to_path(v.str().unwrap_or(""));
+                        out.insert("file".into(), s(p.to_string_lossy().to_string()));
+                    }
+                    _ => {
+                        out.insert(k.clone(), to_cli(v));
+                    }
+                }
+            }
+            Json::Obj(out)
+        }
+        Json::Arr(xs) => Json::Arr(xs.iter().map(to_cli).collect()),
+        x => x.clone(),
+    }
+}
+
+/// LSP symbol kinds as words.
+fn kind_names(j: Json) -> Json {
+    match j {
+        Json::Obj(mut m) => {
+            if let Some(k) = m.get("kind").and_then(|k| k.num()) {
+                let w = match k as u32 {
+                    6 => "method",
+                    8 => "field",
+                    10 => "enum",
+                    11 => "trait",
+                    12 => "function",
+                    14 => "constant",
+                    19 => "impl",
+                    22 => "variant",
+                    23 => "struct",
+                    26 => "type",
+                    _ => "other",
+                };
+                m.insert("kind".into(), s(w));
+            }
+            if let Some(Json::Arr(ch)) = m.remove("children") {
+                m.insert(
+                    "children".into(),
+                    Json::Arr(ch.into_iter().map(kind_names).collect()),
+                );
+            }
+            Json::Obj(m)
+        }
+        Json::Arr(xs) => Json::Arr(xs.into_iter().map(kind_names).collect()),
+        x => x,
+    }
+}
+
+const QUERY_USAGE: &str = "usage:
+  pg query symbols FILE.pg                      the file's declarations, nested
+  pg query hover FILE.pg LINE COL               type or signature (and docs) at a position
+  pg query definition FILE.pg LINE COL          where the name at a position is declared
+  pg query references FILE.pg LINE COL          every place that names the same symbol
+  pg query rename FILE.pg LINE COL NEW [--write]
+                                                rename the symbol, checked: refused when the
+                                                program would not check or a name would change
+                                                what it refers to; --write applies it
+Lines and columns start at 1. Output is one JSON value; errors are {\"error\": ...}.";
+
+/// `pg query`: the language server's semantic queries as one-shot JSON commands, for tools
+/// and agents that do not speak LSP.
+pub fn query(args: &[String]) -> std::process::ExitCode {
+    let fail = |msg: String| {
+        println!("{}", obj(vec![("error", s(msg))]));
+        std::process::ExitCode::from(1)
+    };
+    let write = args.iter().any(|a| a == "--write");
+    let args: Vec<&String> = args.iter().filter(|a| *a != "--write").collect();
+    let (Some(kind), Some(file)) = (args.first(), args.get(1)) else {
+        eprintln!("{}", QUERY_USAGE);
+        return std::process::ExitCode::from(2);
+    };
+    let pos = |i: usize| {
+        args.get(i)
+            .and_then(|x| x.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+    };
+    let needs_pos = kind.as_str() != "symbols";
+    let (line, col) = match (pos(2), pos(3)) {
+        (Some(l), Some(c)) => (l, c),
+        _ if !needs_pos => (1, 1),
+        _ => {
+            eprintln!("{}", QUERY_USAGE);
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let text = match crate::read_source(Path::new(file.as_str())) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("cannot read `{}`: {}", file, e)),
+    };
+    let uri = path_to_uri(file);
+    let mut docs = HashMap::new();
+    docs.insert(uri.clone(), Doc { text: text.clone() });
+    let a = analyze(&uri, &docs);
+    let c = Ctx {
+        uri: &uri,
+        text: &text,
+        line,
+        col,
+        a: &a,
+    };
+    let files = Files { docs: &docs };
+    let semantic = !matches!(kind.as_str(), "symbols" | "definition");
+    if semantic && a.prog.is_none() {
+        let msg = a
+            .diags
+            .first()
+            .map(|d| {
+                format!(
+                    "the program has errors (first: error[{}] {})",
+                    d.code, d.msg
+                )
+            })
+            .unwrap_or_else(|| "the program has errors".into());
+        return fail(msg);
+    }
+    let out = match kind.as_str() {
+        "symbols" => kind_names(to_cli(&symbols(&c))),
+        "definition" => to_cli(&definition(&c)),
+        "references" => to_cli(&references_req(&c, &files, &Json::Null)),
+        "hover" => match hover(&c).at("contents.value").str() {
+            Some(md) => obj(vec![("info", s(md))]),
+            None => Json::Null,
+        },
+        "rename" => {
+            let Some(new) = args.get(4) else {
+                eprintln!("{}", QUERY_USAGE);
+                return std::process::ExitCode::from(2);
+            };
+            let r = match checked_rename(&c, &files, new) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            let len = r.name.chars().count() as u32;
+            let edits: Vec<Json> = r
+                .spans
+                .iter()
+                .map(|sp| {
+                    let f = a.files.get(sp.file as usize).cloned().unwrap_or_default();
+                    obj(vec![
+                        ("file", s(f)),
+                        ("line", n(sp.line)),
+                        ("col", n(sp.col)),
+                        ("end_line", n(sp.line)),
+                        ("end_col", n(sp.col + len)),
+                        ("text", s(new.as_str())),
+                    ])
+                })
+                .collect();
+            if write {
+                for (path, t) in &r.texts {
+                    if let Err(e) = std::fs::write(path, t) {
+                        return fail(format!("cannot write `{}`: {}", path, e));
+                    }
+                }
+            }
+            obj(vec![
+                ("name", s(r.name.clone())),
+                ("new_name", s(new.as_str())),
+                ("edits", Json::Arr(edits)),
+                ("written", Json::Bool(write)),
+            ])
+        }
+        _ => {
+            eprintln!("unknown query `{}`\n\n{}", kind, QUERY_USAGE);
+            return std::process::ExitCode::from(2);
+        }
+    };
+    println!("{}", out);
+    std::process::ExitCode::SUCCESS
 }

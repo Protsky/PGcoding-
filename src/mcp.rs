@@ -128,6 +128,34 @@ const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "pg_query",
+        description: "Semantic navigation from the type-checked program: `symbols` (the file's declarations, nested), `hover` (type or signature and docs at a position), `definition` (where the name at a position is declared), `references` (every place naming the same symbol, across modules). Positions are 1-based `line` and `col`; results are JSON with `file`, `line`, `col`, `end_line`, `end_col`.",
+        args: &[
+            PATH,
+            SOURCE,
+            (
+                "query",
+                "string",
+                "`symbols`, `hover`, `definition` or `references`",
+                true,
+            ),
+            ("line", "number", "1-based line (not for `symbols`)", false),
+            ("col", "number", "1-based column (not for `symbols`)", false),
+        ],
+    },
+    Tool {
+        name: "pg_rename",
+        description: "Rename the symbol at a position (local, function, method, field or variant) across modules, checked: refused when the renamed program would not type-check or when any name would refer to something else afterwards (PG allows shadowing, so a rename can compile and still change meaning). Returns the edits; with `path` and `write: true` the files are rewritten, with `source` the renamed source is returned too.",
+        args: &[
+            PATH,
+            SOURCE,
+            ("line", "number", "1-based line of the name", true),
+            ("col", "number", "1-based column of the name", true),
+            ("new_name", "string", "the new name", true),
+            ("write", "boolean", "rewrite the files (with `path`)", false),
+        ],
+    },
+    Tool {
         name: "pg_audit",
         description: "Report which modules of a PG program use I/O capabilities and `unsafe extern` functions.",
         args: &[PATH, SOURCE],
@@ -383,6 +411,32 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         "pg_fix" => {
             cmd.arg("fix").arg(&file);
         }
+        "pg_query" | "pg_rename" => {
+            let num = |k: &str| {
+                args.get(k)
+                    .num()
+                    .map(|v| (v as i64).to_string())
+                    .unwrap_or_default()
+            };
+            cmd.arg("query");
+            if name == "pg_query" {
+                cmd.arg(args.get("query").str().unwrap_or("")).arg(&file);
+                if args.get("line").num().is_some() {
+                    cmd.arg(num("line")).arg(num("col"));
+                }
+            } else {
+                cmd.arg("rename")
+                    .arg(&file)
+                    .arg(num("line"))
+                    .arg(num("col"))
+                    .arg(args.get("new_name").str().unwrap_or(""));
+                // inline source is renamed in its scratch copy and returned
+                if matches!(args.get("write"), Json::Bool(true)) || args.get("path").str().is_none()
+                {
+                    cmd.arg("--write");
+                }
+            }
+        }
         "pg_verify" => {
             cmd.arg("verify").arg(&file);
         }
@@ -415,6 +469,11 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
             code, stdout, stderr
         ),
         "pg_fmt" if code == 0 => "formatted".to_string(),
+        "pg_rename" if code == 0 && args.get("path").str().is_none() => format!(
+            "{}--- renamed source ---\n{}",
+            stdout,
+            std::fs::read_to_string(dir.join("main.pg")).unwrap_or_default()
+        ),
         "pg_fix" if args.get("path").str().is_none() => format!(
             "{}{}--- fixed source ---\n{}",
             stdout,
@@ -431,7 +490,11 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
 
 /// Scratch paths are noise to the caller.
 fn clean(text: &str, dir: &std::path::Path) -> String {
-    text.replace(&format!("{}/", dir.display()), "")
+    let mut t = text.to_string();
+    if let Ok(c) = std::fs::canonicalize(dir) {
+        t = t.replace(&format!("{}/", c.display()), "");
+    }
+    t.replace(&format!("{}/", dir.display()), "")
 }
 
 fn exec(cmd: &mut Command, timeout: f64) -> (i32, String, String, bool) {
