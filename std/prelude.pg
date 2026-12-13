@@ -423,12 +423,12 @@ impl Map[K: Ord, V] {
     }
 
     pub fn get(self, k: K) -> Option[V] {
-        let(found, i) = self.search(k)
+        let (found, i) = self.search(k)
         if found { Some(self.vals[i]) } else { None }
     }
 
     pub fn get_or(self, k: K, default: V) -> V {
-        let(found, i) = self.search(k)
+        let (found, i) = self.search(k)
         if found { self.vals[i] } else { default }
     }
 
@@ -437,7 +437,7 @@ impl Map[K: Ord, V] {
     }
 
     pub fn set(inout self, k: K, v: V) {
-        let(found, i) = self.search(k)
+        let (found, i) = self.search(k)
         if found {
             self.vals[i] = v
         } else {
@@ -447,7 +447,7 @@ impl Map[K: Ord, V] {
     }
 
     pub fn remove(inout self, k: K) -> Option[V] {
-        let(found, i) = self.search(k)
+        let (found, i) = self.search(k)
         if !found {
             return None
         }
@@ -473,5 +473,164 @@ impl Map[K: Ord, V] {
 
     pub fn entries(self) -> [(K, V)] {
         zip(self.keys, self.vals)
+    }
+}
+
+/// The text form of `x` as an element of a collection (strings are quoted).
+pub fn show_nested[T: Show](x: T) -> Str {
+    let s = "{[x]}"
+    s.slice(1, s.len() - 1)
+}
+
+impl Show for Map[K: Show, V: Show] {
+    fn show(self) -> Str {
+        var parts = []
+        for i in 0..self.keys.len() {
+            parts.push(show_nested(self.keys[i]) + ": " + show_nested(self.vals[i]))
+        }
+        "\{" + parts.join(", ") + "\}"
+    }
+}
+
+/// A hash map with insertion-ordered iteration (removal moves the last entry
+/// into the hole). Keys must be `Hash` (derived for every `Eq` type).
+pub struct HashMap[K, V] {
+    slots: [Int],
+    keys: [K],
+    vals: [V],
+    used: Int,
+}
+
+impl HashMap[K: Hash, V] {
+    pub fn new() -> HashMap[K, V] {
+        HashMap { slots: [0].repeat(8), keys: [], vals: [], used: 0 }
+    }
+
+    /// (found, slot): the slot holding `k`, or the slot where it would go.
+    fn find(self, k: K) -> (Bool, Int) {
+        let n = self.slots.len()
+        var i = ((k.hash() % n) + n) % n
+        var free = -1
+        while true {
+            let s = self.slots[i]
+            if s == 0 {
+                return (false, if free >= 0 { free } else { i })
+            }
+            if s == -1 {
+                if free < 0 {
+                    free = i
+                }
+            } else if self.keys[s - 1] == k {
+                return (true, i)
+            }
+            i = (i + 1) % n
+        }
+    }
+
+    fn rebuild(inout self, size: Int) {
+        self.slots = [0].repeat(size)
+        self.used = self.keys.len()
+        for idx in 0..self.keys.len() {
+            let (_, slot) = self.find(self.keys[idx])
+            self.slots[slot] = idx + 1
+        }
+    }
+
+    pub fn get(self, k: K) -> Option[V] {
+        let (found, slot) = self.find(k)
+        if found { Some(self.vals[self.slots[slot] - 1]) } else { None }
+    }
+
+    pub fn get_or(self, k: K, default: V) -> V {
+        let (found, slot) = self.find(k)
+        if found { self.vals[self.slots[slot] - 1] } else { default }
+    }
+
+    pub fn contains(self, k: K) -> Bool {
+        self.find(k).0
+    }
+
+    pub fn set(inout self, k: K, v: V) {
+        let (found, slot) = self.find(k)
+        if found {
+            self.vals[self.slots[slot] - 1] = v
+            return
+        }
+        if self.slots[slot] == 0 {
+            self.used += 1
+        }
+        self.keys.push(k)
+        self.vals.push(v)
+        self.slots[slot] = self.keys.len()
+        if self.used * 3 >= self.slots.len() * 2 {
+            var size = 8
+            while size < self.keys.len() * 3 {
+                size *= 2
+            }
+            self.rebuild(size)
+        }
+    }
+
+    pub fn remove(inout self, k: K) -> Option[V] {
+        let (found, slot) = self.find(k)
+        if !found {
+            return None
+        }
+        let idx = self.slots[slot] - 1
+        self.slots[slot] = -1
+        let last = self.keys.len() - 1
+        if idx != last {
+            let (_, moved) = self.find(self.keys[last])
+            self.slots[moved] = idx + 1
+            self.keys.swap(idx, last)
+            self.vals.swap(idx, last)
+        }
+        self.keys.pop()
+        self.vals.pop()
+    }
+
+    pub fn len(self) -> Int {
+        self.keys.len()
+    }
+
+    pub fn is_empty(self) -> Bool {
+        self.keys.len() == 0
+    }
+
+    pub fn keys(self) -> [K] {
+        self.keys
+    }
+
+    pub fn values(self) -> [V] {
+        self.vals
+    }
+
+    pub fn entries(self) -> [(K, V)] {
+        zip(self.keys, self.vals)
+    }
+}
+
+impl Eq for HashMap[K: Hash, V: Eq] {
+    fn eq(self, other: Self) -> Bool {
+        if self.keys.len() != other.keys.len() {
+            return false
+        }
+        for i in 0..self.keys.len() {
+            let (found, slot) = other.find(self.keys[i])
+            if !found || other.vals[other.slots[slot] - 1] != self.vals[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl Show for HashMap[K: Show, V: Show] {
+    fn show(self) -> Str {
+        var parts = []
+        for i in 0..self.keys.len() {
+            parts.push(show_nested(self.keys[i]) + ": " + show_nested(self.vals[i]))
+        }
+        "\{" + parts.join(", ") + "\}"
     }
 }

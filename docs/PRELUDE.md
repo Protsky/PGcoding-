@@ -429,3 +429,99 @@ fn values(self) -> [V]
 fn entries(self) -> [(K, V)]
 ```
 
+## fn `show_nested`
+
+The text form of `x` as an element of a collection (strings are quoted).
+
+```pg
+fn show_nested[T: Show](x: T) -> Str
+```
+
+## impl `Show` for `Map[K: Show, V: Show]`
+
+## struct `HashMap[K, V]`
+
+A hash map with insertion-ordered iteration (removal moves the last entry
+into the hole). Keys must be `Hash` (derived for every `Eq` type).
+
+```pg
+struct HashMap[K, V] {
+    slots: [Int],
+    keys: [K],
+    vals: [V],
+    used: Int,
+}
+```
+
+## impl `HashMap[K: Hash, V]`
+
+### `HashMap.new`
+
+```pg
+fn new() -> HashMap[K, V]
+```
+
+### `HashMap.get`
+
+```pg
+fn get(self, k: K) -> Option[V]
+```
+
+### `HashMap.get_or`
+
+```pg
+fn get_or(self, k: K, default: V) -> V
+```
+
+### `HashMap.contains`
+
+```pg
+fn contains(self, k: K) -> Bool
+```
+
+### `HashMap.set`
+
+```pg
+fn set(inout self, k: K, v: V)
+```
+
+### `HashMap.remove`
+
+```pg
+fn remove(inout self, k: K) -> Option[V]
+```
+
+### `HashMap.len`
+
+```pg
+fn len(self) -> Int
+```
+
+### `HashMap.is_empty`
+
+```pg
+fn is_empty(self) -> Bool
+```
+
+### `HashMap.keys`
+
+```pg
+fn keys(self) -> [K]
+```
+
+### `HashMap.values`
+
+```pg
+fn values(self) -> [V]
+```
+
+### `HashMap.entries`
+
+```pg
+fn entries(self) -> [(K, V)]
+```
+
+## impl `Eq` for `HashMap[K: Hash, V: Eq]`
+
+## impl `Show` for `HashMap[K: Show, V: Show]`
+

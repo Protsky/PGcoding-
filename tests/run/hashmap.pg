@@ -1,0 +1,35 @@
+struct P {
+    x: Int,
+    y: Int,
+}
+fn main(io: Io) {
+    var m: HashMap[Str, Int] = HashMap.new()
+    for w in "a b c a b a d e f g h i j k".split(" ") {
+        m.set(w, m.get_or(w, 0) + 1)
+    }
+    io.println("{m} len {m.len()}")
+    io.println("{m.remove("b")} {m.remove("zz")} {m}")
+    var big: HashMap[Int, Int] = HashMap.new()
+    for i in 0..100000 {
+        big.set(i * 7, i)
+    }
+    var s = 0
+    for i in 0..100000 {
+        s += big.get_or(i * 7, 0)
+    }
+    for i in 0..50000 {
+        big.remove(i * 7)
+    }
+    io.println("{s} {big.len()} {big.get(99999 * 7)} {big.get(7)}")
+    var pm: HashMap[P, Str] = HashMap.new()
+    pm.set(P { x: 1, y: 2 }, "a")
+    pm.set(P { x: 1, y: 2 }, "b")
+    io.println("{pm}")
+    var m2: HashMap[Str, Int] = HashMap.new()
+    for k in m.keys().reversed() { m2.set(k, m.get_or(k, 0)) }
+    io.println("{m == m2}")
+    var sm: Map[Str, Int] = Map.new()
+    sm.set("z", 1)
+    sm.set("a", 2)
+    io.println("{sm}")
+}

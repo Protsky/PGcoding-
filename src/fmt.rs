@@ -125,7 +125,7 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
     Ok(out)
 }
 
-const KEYWORDS_SPACE_PAREN: [&str; 9] = ["if", "while", "for", "match", "return", "in", "else", "requires", "ensures"];
+const KEYWORDS_SPACE_PAREN: [&str; 12] = ["if", "while", "for", "match", "return", "in", "else", "requires", "ensures", "let", "var", "as"];
 
 fn is_open(s: &str) -> bool {
     matches!(s, "(" | "[" | "{")
