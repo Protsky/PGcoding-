@@ -12,6 +12,12 @@
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <dirent.h>
 
 typedef uint8_t pg_unit;
 
@@ -694,13 +700,152 @@ static int64_t pg_io_clock_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 static __thread uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
-static int64_t pg_io_random_int(int64_t lo, int64_t hi, const char *loc) {
-    if (lo > hi) pg_panic("random_int: empty range", loc);
+static uint64_t pg_rng_next(void) {
     pg_rng_state ^= pg_rng_state << 13;
     pg_rng_state ^= pg_rng_state >> 7;
     pg_rng_state ^= pg_rng_state << 17;
+    return pg_rng_state;
+}
+static int64_t pg_io_random_int(int64_t lo, int64_t hi, const char *loc) {
+    if (lo > hi) pg_panic("random_int: empty range", loc);
+    uint64_t r = pg_rng_next();
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
-    return span == 0 ? (int64_t)pg_rng_state : lo + (int64_t)(pg_rng_state % span);
+    return span == 0 ? (int64_t)r : lo + (int64_t)(r % span);
+}
+/* ---- finer capabilities: files, clock, randomness, environment, TCP ---- */
+static PgStr *pg_errno_err(const char *what, PgStr *subject) {
+    char msg[512];
+    if (subject) snprintf(msg, sizeof msg, "%s %s: %s", what, subject->data, strerror(errno));
+    else snprintf(msg, sizeof msg, "%s: %s", what, strerror(errno));
+    return pg_str_new(msg, (int64_t)strlen(msg));
+}
+static PgStr *pg_fs_append(PgStr *path, PgStr *content) {
+    FILE *f = fopen(path->data, "ab");
+    if (!f) return pg_errno_err("cannot open", path);
+    fwrite(content->data, 1, (size_t)content->len, f);
+    fclose(f);
+    return NULL;
+}
+static bool pg_fs_exists(PgStr *path) {
+    struct stat st;
+    return stat(path->data, &st) == 0;
+}
+static PgStr *pg_fs_remove(PgStr *path) {
+    return remove(path->data) == 0 ? NULL : pg_errno_err("cannot remove", path);
+}
+static int pg_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
+    DIR *d = opendir(path->data);
+    if (!d) { *err = pg_errno_err("cannot open directory", path); return NULL; }
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); }
+        names[n++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (n) qsort(names, n, sizeof *names, pg_cmp_cstr);
+    PgArr *a = pg_arr_new(&pg_desc_Str, (int64_t)n);
+    for (size_t i = 0; i < n; i++) {
+        PgStr *s = pg_str_new(names[i], (int64_t)strlen(names[i]));
+        pg_arr_push(&a, &s);
+        free(names[i]);
+    }
+    free(names);
+    return a;
+}
+static void pg_clock_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+static uint64_t pg_rng_next(void);
+static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
+static PgStr *pg_env_var(PgStr *name) {
+    const char *v = getenv(name->data);
+    return v ? pg_str_new(v, (int64_t)strlen(v)) : NULL;
+}
+static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
+    char ps[16];
+    snprintf(ps, sizeof ps, "%lld", (long long)port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int rc = getaddrinfo(host->data, ps, &hints, &res);
+    if (rc != 0) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "cannot resolve %s: %s", host->data, gai_strerror(rc));
+        *err = pg_str_new(msg, (int64_t)strlen(msg));
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) *err = pg_errno_err("cannot connect to", host);
+    return fd;
+}
+static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { *err = pg_errno_err("socket", NULL); return -1; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 64) != 0) {
+        *err = pg_errno_err("cannot listen", NULL);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
+    int fd;
+    while ((fd = accept((int)lfd, NULL, NULL)) < 0 && errno == EINTR) {}
+    if (fd < 0) *err = pg_errno_err("accept", NULL);
+    return fd;
+}
+static int64_t pg_tcp_port(int64_t fd) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof addr;
+    if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) return -1;
+    return ntohs(addr.sin_port);
+}
+static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
+    if (max <= 0) max = 65536;
+    char *buf = pg_alloc((size_t)max);
+    ssize_t n;
+    while ((n = recv((int)fd, buf, (size_t)max, 0)) < 0 && errno == EINTR) {}
+    if (n < 0) { free(buf); *err = pg_errno_err("read", NULL); return NULL; }
+    PgStr *s = pg_str_new(buf, (int64_t)n);
+    free(buf);
+    return s;
+}
+static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
+    int64_t off = 0;
+    while (off < data->len) {
+        ssize_t n = send((int)fd, data->data + off, (size_t)(data->len - off), MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return pg_errno_err("write", NULL);
+        }
+        off += n;
+    }
+    return NULL;
+}
+static void pg_tcp_close(int64_t fd) {
+    if (fd >= 0) close((int)fd);
 }
 static void pg_init(int argc, char **argv) {
     pg_argc = argc;

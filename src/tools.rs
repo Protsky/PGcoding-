@@ -148,10 +148,26 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
     out
 }
 
-fn takes_io(f: &FnDecl) -> bool {
-    f.params
-        .iter()
-        .any(|p| matches!(&p.ty, Some(TypeExpr::Name(n, _, _)) if n == "Io"))
+const CAP_NAMES: [&str; 7] = ["Io", "Fs", "Net", "Clock", "Rand", "Env", "Console"];
+
+/// The capability types a function takes, e.g. `Io` or `Fs, Clock`.
+fn caps_taken(f: &FnDecl) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for p in &f.params {
+        if let Some(TypeExpr::Name(n, _, _)) = &p.ty {
+            if let Some(c) = CAP_NAMES.iter().find(|c| *c == n) {
+                if !out.contains(c) {
+                    out.push(*c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn takes_io(f: &FnDecl) -> Option<String> {
+    let cs = caps_taken(f);
+    if cs.is_empty() { None } else { Some(cs.join(", ")) }
 }
 
 /// Capability report: PG has no ambient authority, so a module can only do I/O
@@ -170,15 +186,15 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
             match item {
                 Item::Fn(f) => {
                     file = names(f.span.file);
-                    if takes_io(f) {
-                        io_fns.push(format!("{} (line {})", f.name, f.span.line));
+                    if let Some(cs) = takes_io(f) {
+                        io_fns.push(format!("{} [{}] (line {})", f.name, cs, f.span.line));
                     }
                 }
                 Item::Impl(im) => {
                     for f in &im.fns {
                         file = names(f.span.file);
-                        if takes_io(f) {
-                            io_fns.push(format!("{}.{} (line {})", im.type_name, f.name, f.span.line));
+                        if let Some(cs) = takes_io(f) {
+                            io_fns.push(format!("{}.{} [{}] (line {})", im.type_name, f.name, cs, f.span.line));
                         }
                     }
                 }
@@ -203,9 +219,9 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
             out.push_str(&format!("  package: {} (granted: {})\n", m.package, caps));
         }
         if io_fns.is_empty() {
-            out.push_str("  Io: none (pure: cannot touch files, network, clock or console)\n");
+            out.push_str("  capabilities: none (pure: cannot touch files, network, clock or console)\n");
         } else {
-            out.push_str(&format!("  Io: {}\n", io_fns.join(", ")));
+            out.push_str(&format!("  capabilities: {}\n", io_fns.join(", ")));
         }
         if externs.is_empty() {
             out.push_str("  unsafe extern: none\n");

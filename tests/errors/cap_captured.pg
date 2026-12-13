@@ -1,0 +1,5 @@
+// error: E0351
+fn main(io: Io) {
+    let f = fn() { io.println("hidden effect") }
+    f()
+}

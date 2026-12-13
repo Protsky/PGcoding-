@@ -203,6 +203,21 @@ fn packages() {
     std::fs::write(app.join("pg.toml"), granted).unwrap();
     let (ok, out) = run(&app, &["run"]);
     assert!(ok && out.contains("42") && out.contains("hello from talker"), "{}", out);
+    // fine-grained grants: `clock` allows `Clock` but not `Io`
+    assert!(run(&dir, &["new", "timer", "--lib"]).0);
+    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n").unwrap();
+    assert!(run(&app, &["add", "timer", "--path", "../timer", "--allow", "clock"]).0);
+    std::fs::write(
+        app.join("src/main.pg"),
+        "import mathx\nimport talker\nimport timer\nfn main(io: Io) {\n    io.println(\"{mathx.twice(21)} {timer.ok(io.clock())}\")\n    talker.hello(io)\n}\n",
+    )
+    .unwrap();
+    let (ok, out) = run(&app, &["run"]);
+    assert!(ok && out.contains("42 true"), "{}", out);
+    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(io: Io) -> Bool { true }\n").unwrap();
+    let (ok, out) = run(&app, &["check"]);
+    assert!(!ok && out.contains("E0600") && out.contains("`io`"), "{}", out);
+    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n").unwrap();
     let lock = std::fs::read_to_string(app.join("pg.lock")).unwrap();
     assert!(lock.contains("name = \"mathx\"") && lock.contains("checksum = "), "{}", lock);
     if git_ok {

@@ -536,7 +536,12 @@ impl Checker {
                             if !seen.insert(fname.clone()) {
                                 return Err(err(*fspan, "E0204", format!("duplicate field `{}`", fname)));
                             }
-                            fields.push((fname.clone(), self.resolve_ty(te, &tpn)?));
+                            let ft = self.resolve_ty(te, &tpn)?;
+                            if mentions_cap(&ft) && m.prefix != "std" {
+                                return Err(err(*fspan, "E0350", format!("field `{}` holds a capability (`{}`)", fname, ft))
+                                    .help("capabilities can only be passed as parameters, so that every function's signature shows its authority"));
+                            }
+                            fields.push((fname.clone(), ft));
                         }
                         self.structs.get_mut(&q).unwrap().fields = fields;
                     }
@@ -560,6 +565,10 @@ impl Checker {
                                 .iter()
                                 .map(|t| self.resolve_ty(t, &tpn))
                                 .collect::<Result<Vec<_>>>()?;
+                            if fs.iter().any(mentions_cap) && m.prefix != "std" {
+                                return Err(err(v.span, "E0350", format!("variant `{}` holds a capability", v.name))
+                                    .help("capabilities can only be passed as parameters, so that every function's signature shows its authority"));
+                            }
                             vs.push((v.name.clone(), fs));
                         }
                         self.enums.get_mut(&q).unwrap().variants = vs;
@@ -1618,8 +1627,8 @@ impl Checker {
                     }
                     None => v.ty.clone(),
                 };
-                if self.resolve(&t) == Ty::Io && *mutable {
-                    return Err(err(*span, "E0305", "the `Io` capability cannot be stored in a `var`"));
+                if is_cap(&self.resolve(&t)) && *mutable {
+                    return Err(err(*span, "E0305", format!("the `{}` capability cannot be stored in a `var`", self.zonk(&t))));
                 }
                 if name == "_" {
                     return Ok(TStmt::Expr(v));
@@ -1846,6 +1855,11 @@ impl Checker {
     }
 
     fn field_of(&mut self, bt: &Ty, name: &str, span: Span) -> Result<(usize, Ty)> {
+        if let Ty::Adt(n, _) = bt {
+            if (RESOURCE_TYPES.contains(&n.as_str()) || CAP_TYPES.contains(&n.as_str())) && self.m().prefix != "std" {
+                return Err(err(span, "E0602", format!("the fields of `{}` are private to the standard library", short(n))));
+            }
+        }
         if let Ty::Adt(n, args) = bt {
             if let Some(s) = self.structs.get(n).cloned() {
                 let sub: HashMap<String, Ty> = s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
@@ -2099,8 +2113,12 @@ impl Checker {
     fn check_ident(&mut self, name: &str, span: Span, expected: Option<&Ty>) -> Result<TExpr> {
         if !name.contains('.') {
             if let Some(id) = self.lookup_var(name) {
-                let t = self.ctx().locals[id].ty.clone();
-                return Ok(self.mk(TExprKind::Local(id), t, span));
+                let l = self.ctx().locals[id].clone();
+                if l.is_capture && mentions_cap(&self.resolve(&l.ty)) {
+                    return Err(err(span, "E0351", format!("a closure cannot capture the capability `{}`", name))
+                        .help("pass it to the closure as a parameter instead (e.g. `par_map_io`), so its type shows the authority"));
+                }
+                return Ok(self.mk(TExprKind::Local(id), l.ty, span));
             }
         }
         if let Some(vq) = self.resolve_variant(name) {
@@ -2234,6 +2252,10 @@ impl Checker {
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
         let q = self.resolve_type_name(name, span)?;
+        if (CAP_TYPES.contains(&q.as_str()) || RESOURCE_TYPES.contains(&q.as_str())) && self.m().prefix != "std" {
+            return Err(err(span, "E0602", format!("`{}` cannot be created directly", name))
+                .help("capabilities come from `Io` (`io.fs()`, `io.net()`, ...); connections from `Net`"));
+        }
         let s = self
             .structs
             .get(&q)
@@ -2485,5 +2507,29 @@ fn mentions_self(t: &TypeExpr) -> bool {
         TypeExpr::Tuple(ts, _) => ts.iter().any(mentions_self),
         TypeExpr::Fn(ps, r, _) => ps.iter().any(mentions_self) || mentions_self(r),
         TypeExpr::Dyn(..) => false,
+    }
+}
+
+/// Capability types: authority that may only be passed as parameters.
+pub const CAP_TYPES: [&str; 6] = ["std.Fs", "std.Net", "std.Clock", "std.Rand", "std.Env", "std.Console"];
+/// Unforgeable resources: only the standard library can create them or see inside.
+pub const RESOURCE_TYPES: [&str; 2] = ["std.TcpConn", "std.TcpListener"];
+
+pub fn is_cap(t: &Ty) -> bool {
+    match t {
+        Ty::Io => true,
+        Ty::Adt(n, _) => CAP_TYPES.contains(&n.as_str()),
+        _ => false,
+    }
+}
+
+/// Whether a capability appears anywhere inside a type.
+fn mentions_cap(t: &Ty) -> bool {
+    match t {
+        Ty::Array(e) => mentions_cap(e),
+        Ty::Tuple(ts) => ts.iter().any(mentions_cap),
+        Ty::Adt(_, a) => is_cap(t) || a.iter().any(mentions_cap),
+        Ty::Fn(ps, r) => ps.iter().any(mentions_cap) || mentions_cap(r),
+        _ => is_cap(t),
     }
 }

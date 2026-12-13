@@ -2281,6 +2281,73 @@ impl<'a> Gen<'a> {
                 code: self.materialize(format!("pg_io_random_int({}, {}, {})", v(1), v(2), loc), &Ty::Int),
                 owned: false,
             },
+            CapFs | CapNet | CapClock | CapRand | CapEnv | CapConsole => {
+                let c = self.cty(ty);
+                let r = self.fresh();
+                self.emit(format!("{} {} = {{ 0 }};", c, r));
+                Val { code: r, owned: false }
+            }
+            FsAppend | FsRemove | TcpWrite => {
+                let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
+                let m = mangle(ty);
+                let c = self.cty(ty);
+                let errv = self.fresh();
+                let call = match op {
+                    FsAppend => format!("pg_fs_append({}, {})", v(1), v(2)),
+                    FsRemove => format!("pg_fs_remove({})", v(1)),
+                    _ => format!("pg_tcp_write(({}).f_fd, {})", v(0), v(1)),
+                };
+                self.emit(format!("PgStr *{} = {};", errv, call));
+                let r = self.fresh();
+                self.emit(format!("{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"));
+                Val { code: r, owned: true }
+            }
+            FsExists => Val { code: self.materialize(format!("pg_fs_exists({})", v(1)), &Ty::Bool), owned: false },
+            FsListDir | TcpRead | TcpConnect | TcpListen | TcpAccept => {
+                let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
+                let m = mangle(ty);
+                let c = self.cty(ty);
+                let errv = self.fresh();
+                self.emit(format!("PgStr *{} = NULL;", errv));
+                let okv = self.fresh();
+                let ok_t = match ty {
+                    Ty::Adt(_, a) => a[0].clone(),
+                    _ => unreachable!(),
+                };
+                let okc = self.cty(&ok_t);
+                let call = match op {
+                    FsListDir => format!("pg_fs_list_dir({}, &{})", v(1), errv),
+                    TcpRead => format!("pg_tcp_read(({}).f_fd, {}, &{})", v(0), v(1), errv),
+                    TcpConnect => format!("pg_tcp_connect({}, {}, &{})", v(1), v(2), errv),
+                    TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
+                    _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),
+                };
+                if matches!(op, TcpConnect | TcpListen | TcpAccept) {
+                    self.emit(format!("{okc} {okv} = {{ {call} }};"));
+                } else {
+                    self.emit(format!("{okc} {okv} = {call};"));
+                }
+                let r = self.fresh();
+                self.emit(format!("{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}({okv});"));
+                Val { code: r, owned: true }
+            }
+            ClockSleep => {
+                self.emit(format!("pg_clock_sleep_ms({});", v(1)));
+                Val { code: "0".into(), owned: false }
+            }
+            RandFloat => Val { code: self.materialize("pg_rand_float()".into(), &Ty::Float), owned: false },
+            EnvVar => {
+                let sv = self.fresh();
+                self.emit(format!("PgStr *{} = pg_env_var({});", sv, v(1)));
+                let some = self.mk_option(ty, Some(sv.clone()));
+                let none = self.mk_option(ty, None);
+                owned_result(self, format!("{} ? {} : {}", sv, some, none))
+            }
+            TcpPort => Val { code: self.materialize(format!("pg_tcp_port(({}).f_fd)", v(0)), &Ty::Int), owned: false },
+            TcpClose => {
+                self.emit(format!("pg_tcp_close(({}).f_fd);", v(0)));
+                Val { code: "0".into(), owned: false }
+            }
             ArrLen => Val { code: format!("({})->len", v(0)), owned: false },
             ArrPush => {
                 let et = slot_elem.clone().unwrap();

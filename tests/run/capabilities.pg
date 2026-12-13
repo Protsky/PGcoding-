@@ -1,0 +1,51 @@
+fn save(fs: Fs, path: Str, n: Int) -> Result[(), Str] {
+    fs.write_file(path, "n = {n}\n")?
+    fs.append_file(path, "more\n")
+}
+
+fn serve(l: TcpListener) -> Str {
+    match l.accept() {
+        Ok(c) => {
+            let msg = c.read(100).unwrap_or("?")
+            let _ = c.write("echo: {msg}")
+            c.close()
+            msg
+        }
+        Err(e) => e,
+    }
+}
+
+fn client(net: Net, port: Int) -> Str {
+    match net.tcp_connect("127.0.0.1", port) {
+        Ok(c) => {
+            let _ = c.write("ping")
+            let r = c.read(100).unwrap_or("?")
+            c.close()
+            r
+        }
+        Err(e) => e,
+    }
+}
+
+fn main(io: Io) {
+    let fs = io.fs()
+    let dir = "/tmp/pg_caps_test"
+    let _ = save(fs, "{dir}.txt", 3)
+    io.println(fs.read_file("{dir}.txt").unwrap_or(""))
+    io.println("{fs.exists("{dir}.txt")} {fs.remove_file("{dir}.txt").is_ok()} {fs.exists("{dir}.txt")}")
+    let c = io.clock()
+    let t0 = c.now_ms()
+    c.sleep_ms(20)
+    io.println("{c.now_ms() - t0 >= 20}")
+    let r = io.rand()
+    let x = r.int(1, 6)
+    let f = r.float()
+    io.println("{x >= 1 && x <= 6} {f >= 0.0 && f < 1.0}")
+    io.println("{io.env().get("PATH").is_some()} {io.env().get("NO_SUCH_VAR_PG").is_none()}")
+    io.console().println("console ok")
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let out = par_map_io(io, [0, 1], fn(io, i) { if i == 0 { serve(l) } else { client(io.net(), port) } })
+    l.close()
+    io.println("{out}")
+}

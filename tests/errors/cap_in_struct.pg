@@ -1,0 +1,6 @@
+// error: E0350
+struct Logger {
+    out: Io,
+}
+
+fn main() {}

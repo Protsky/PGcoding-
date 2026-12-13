@@ -42,7 +42,7 @@ const USAGE: &str = "PG - a small, safe, fast programming language
 usage:
   pg new NAME [--lib]         create a project (pg.toml, src/main.pg)
   pg add NAME --path DIR      add a dependency (or --git URL [--rev REV]);
-             [--allow io,unsafe]  grant it capabilities (default: none)
+             [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, unsafe (default: none)
   pg fetch                    resolve dependencies and write pg.lock
   pg update                   re-resolve dependencies to their newest revisions
   pg run FILE.pg [ARGS...]    compile and run
@@ -413,21 +413,28 @@ fn load_modules(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Reso
 fn check_capabilities(src: &str, fid: u32, p: &pkg::Package) -> Result<(), Vec<diag::Diag>> {
     let toks = lexer::Lexer::new(src, fid).tokenize().map_err(|d| vec![d])?;
     for t in &toks {
-        let (cap, what) = match &t.tok {
-            lexer::Tok::Ident(n) if n == "Io" => ("io", "uses the `Io` capability"),
-            lexer::Tok::Unsafe => ("unsafe", "declares `unsafe extern` functions"),
+        let cap = match &t.tok {
+            lexer::Tok::Ident(n) => match n.as_str() {
+                "Io" => "io",
+                "Fs" => "fs",
+                "Net" | "TcpConn" | "TcpListener" => "net",
+                "Clock" => "clock",
+                "Rand" => "rand",
+                "Env" => "env",
+                "Console" => "console",
+                _ => continue,
+            },
+            lexer::Tok::Unsafe => "unsafe",
             _ => continue,
         };
-        if !p.allow.iter().any(|c| c == cap) {
-            return Err(vec![diag::err(
-                t.span,
-                if cap == "io" { "E0600" } else { "E0601" },
-                format!("package `{}` {} but was not granted `{}`", p.name, what, cap),
-            )
-            .help(format!(
-                "if you trust it, grant it in pg.toml: `{} = {{ ..., allow = [\"{}\"] }}`",
-                p.name, cap
-            ))]);
+        if !pkg::holds(&p.allow, cap) {
+            let (code, what) = match cap {
+                "unsafe" => ("E0601", "declares `unsafe extern` functions".to_string()),
+                "io" => ("E0600", "uses the `Io` capability".to_string()),
+                c => ("E0600", format!("uses the `{}` capability", c)),
+            };
+            return Err(vec![diag::err(t.span, code, format!("package `{}` {} but was not granted `{}`", p.name, what, cap))
+                .help(format!("if you trust it, grant it in pg.toml: `{} = {{ ..., allow = [\"{}\"] }}`", p.name, cap))]);
         }
     }
     Ok(())

@@ -2,7 +2,8 @@
 //! the `pg.lock` lockfile with content hashes, and capability grants.
 //!
 //! A dependency gets no capabilities unless the manifest grants them:
-//! `allow = ["io"]` lets it mention the `Io` capability, `allow = ["unsafe"]`
+//! `allow = ["fs", "net", "clock", "rand", "env", "console"]` each let it use one
+//! capability type, `"io"` grants all of them (and `Io` itself), and `"unsafe"`
 //! lets it declare `unsafe extern` functions. Everything else is pure code.
 
 use std::collections::{BTreeMap, HashMap};
@@ -348,7 +349,37 @@ pub struct Manifest {
     pub deps: Vec<DepSpec>,
 }
 
-pub const CAPABILITIES: [&str; 2] = ["io", "unsafe"];
+pub const CAPABILITIES: [&str; 8] = ["io", "fs", "net", "clock", "rand", "env", "console", "unsafe"];
+/// The capabilities that `io` stands for.
+pub const FINE_CAPS: [&str; 6] = ["fs", "net", "clock", "rand", "env", "console"];
+
+/// Whether a grant list includes capability `c` (`io` includes every fine capability).
+pub fn holds(allow: &[String], c: &str) -> bool {
+    allow.iter().any(|a| a == c) || (FINE_CAPS.contains(&c) && allow.iter().any(|a| a == "io"))
+}
+
+/// What a package holding `parent` can pass on of the grants `req`: grants only shrink,
+/// and a request for `io` from a parent without it becomes the parent's fine capabilities.
+pub fn attenuate(req: &[String], parent: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |c: &str| {
+        if !out.iter().any(|o| o == c) {
+            out.push(c.to_string());
+        }
+    };
+    for c in req {
+        if holds(parent, c) {
+            add(c);
+        } else if c == "io" {
+            for f in FINE_CAPS {
+                if holds(parent, f) {
+                    add(f);
+                }
+            }
+        }
+    }
+    out
+}
 
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join(MANIFEST);
@@ -388,7 +419,7 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
                 for c in a {
                     let c = c.as_str().unwrap_or("");
                     if !CAPABILITIES.contains(&c) {
-                        return Err(format!("{}: unknown capability `{}` (known: io, unsafe)", path.display(), c));
+                        return Err(format!("{}: unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)", path.display(), c));
                     }
                     allow.push(c.to_string());
                 }
@@ -575,7 +606,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                 let idx = *idx;
                 packages[pi].deps.insert(d.name.clone(), idx);
                 // a package can only pass on capabilities it holds itself
-                let granted: Vec<String> = d.allow.iter().filter(|c| packages[pi].allow.contains(c)).cloned().collect();
+                let granted = attenuate(&d.allow, &packages[pi].allow);
                 for c in granted {
                     if !packages[idx].allow.contains(&c) {
                         packages[idx].allow.push(c);
@@ -610,7 +641,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                 name: d.name.clone(),
                 version: dm.version.clone(),
                 src: pkg_dir.join("src"),
-                allow: d.allow.iter().filter(|c| packages[pi].allow.contains(c)).cloned().collect(),
+                allow: attenuate(&d.allow, &packages[pi].allow),
                 deps: HashMap::new(),
                 is_root: false,
             });
@@ -674,7 +705,7 @@ pub fn add_dependency(root: &Path, name: &str, spec: &[(String, String)], allow:
     }
     for c in allow {
         if !CAPABILITIES.contains(&c.as_str()) {
-            return Err(format!("unknown capability `{}` (known: io, unsafe)", c));
+            return Err(format!("unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)", c));
         }
     }
     let path = root.join(MANIFEST);

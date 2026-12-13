@@ -390,6 +390,39 @@ pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
     Some(m)
 }
 
+// ------------------------------------------------------------------ capabilities
+
+/// File system access: `read_file`, `write_file`, `append_file`, `exists`,
+/// `remove_file`, `list_dir`. Obtained with `io.fs()`.
+pub struct Fs {}
+
+/// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
+pub struct Net {}
+
+/// Time: `now_ms()` (monotonic milliseconds), `sleep_ms(ms)`. Obtained with `io.clock()`.
+pub struct Clock {}
+
+/// Randomness: `int(lo, hi)` (inclusive), `float()` in [0, 1). Obtained with `io.rand()`.
+pub struct Rand {}
+
+/// The process environment: `args()`, `get(name)`. Obtained with `io.env()`.
+pub struct Env {}
+
+/// Standard input and output: `print`, `println`, `eprintln`, `read_line`.
+/// Obtained with `io.console()`.
+pub struct Console {}
+
+/// An open TCP connection: `read(max)` (an empty string at end of stream),
+/// `write(data)`, `close()`. Holding one is the authority to use it.
+pub struct TcpConn {
+    fd: Int,
+}
+
+/// A listening TCP socket: `accept()`, `port()`, `close()`.
+pub struct TcpListener {
+    fd: Int,
+}
+
 // ------------------------------------------------------------------ maps
 
 /// An ordered map from keys to values (sorted array with binary search).

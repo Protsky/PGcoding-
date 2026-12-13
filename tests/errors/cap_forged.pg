@@ -1,0 +1,4 @@
+// error: E0602
+fn main() {
+    let fs = Fs {}
+}

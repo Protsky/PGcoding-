@@ -298,9 +298,9 @@ On an `Option[T]` it returns `None` from a function returning an `Option`.
 indexing and `unwrap()` on `None`/`Err` stop the program with a message and the source
 location. Panics are for bugs; recoverable errors use `Result`.
 
-## 7. Effects: the `Io` capability
+## 7. Effects: capabilities
 
-There is no ambient I/O. The program entry point receives the capability:
+There is no ambient I/O. The program entry point receives the root capability:
 
 ```pg
 fn main(io: Io) { ... }
@@ -308,20 +308,41 @@ fn main() { ... }                         // a program that does no I/O
 fn main(io: Io) -> Result[(), Str] { ... }
 ```
 
-`Io` cannot be stored in a `var`, a struct or a closure; it can only be passed as a
-parameter. A function without an `Io` parameter therefore cannot do I/O, directly or
-indirectly.
+`Io` can be narrowed into finer capabilities, so a function's signature can say exactly
+what it may touch:
 
-| Method | Type |
-|---|---|
-| `print(s)`, `println(s)`, `eprintln(s)` | `Str -> ()` |
-| `read_line()` | `Option[Str]` (`None` at end of input) |
-| `read_file(path)` | `Result[Str, Str]` |
-| `write_file(path, text)` | `Result[(), Str]` |
-| `args()` | `[Str]` |
-| `exit(code)` | `Never` |
-| `clock_ms()` | `Int` |
-| `random_int(lo, hi)` | `Int` |
+```pg
+fn save(fs: Fs, path: Str, text: Str) -> Result[(), Str] { fs.write_file(path, text) }
+fn jitter(r: Rand, c: Clock) { c.sleep_ms(r.int(1, 50)) }
+
+fn main(io: Io) {
+    let _ = save(io.fs(), "out.txt", "hi")
+    jitter(io.rand(), io.clock())
+}
+```
+
+| Capability | From | Methods |
+|---|---|---|
+| `Io` | `main` | everything below, plus `print println eprintln read_line read_file write_file args exit clock_ms random_int` |
+| `Console` | `io.console()` | `print(s)`, `println(s)`, `eprintln(s)`, `read_line() -> Option[Str]` |
+| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]` |
+| `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `sleep_ms(ms)` |
+| `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
+| `Env` | `io.env()` | `args() -> [Str]`, `get(name) -> Option[Str]` |
+| `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` |
+
+`TcpConn` (`read(max) -> Result[Str, Str]`, empty at end of stream; `write(s)`; `close()`)
+and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `port()`; `close()`) are
+*resources*: holding one is the authority to use that one socket. They can be stored and
+passed around, but not created or inspected outside the standard library (E0602).
+
+Rules that keep authority visible in signatures:
+
+- Capabilities cannot be created (`Fs {}` is E0602), only derived from `Io`.
+- They cannot be stored in a `var` (E0305), in a struct field or enum variant (E0350), or
+  captured by a closure (E0351). They can only be passed as parameters, so a function
+  without a capability parameter cannot do I/O, directly or indirectly.
+- Parallel tasks that need I/O receive it as a parameter: `par_map_io(io, xs, fn(io, x) { ... })`.
 
 ## 8. Built-in methods
 
@@ -387,7 +408,9 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
   restores exactly the locked commits and fails if a checkout's contents no longer match
   the checksum; `pg update` resolves again (honouring `rev`) and rewrites the lock.
 - **Capability grants.** The main package has every capability. A dependency has none
-  unless granted: `allow = ["io"]` lets its modules mention `Io` (otherwise E0600),
+  unless granted: `allow = ["fs"]` lets its modules use `Fs` (likewise `net` for `Net`,
+  `TcpConn` and `TcpListener`, and `clock`, `rand`, `env`, `console`); `allow = ["io"]`
+  grants all of these and `Io` itself; using one without the grant is E0600.
   `allow = ["unsafe"]` lets them declare `unsafe extern` functions (otherwise E0601).
   Grants are transitive but can only shrink: a dependency of a dependency gets at most
   what its parent was granted. `pg audit` lists the grants and the actual use.
