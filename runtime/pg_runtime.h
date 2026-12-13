@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <dirent.h>
+#include <poll.h>
 
 typedef uint8_t pg_unit;
 
@@ -40,9 +41,24 @@ typedef struct PgParJob {
     int64_t next;
     int stop;
     int panicked;
+    /* tasks: a panic after this flag is set is a consequence of cancellation, not recorded */
+    int *lenient_flag;
+    struct PgCancel *cancel; /* the submitting task's cancellation scope */
     char msg[512];
     char loc[256];
 } PgParJob;
+
+/* Cancellation scopes: a task is cancelled when its scope or any enclosing one is. */
+typedef struct PgCancel {
+    int flag;
+    struct PgCancel *parent;
+} PgCancel;
+static __thread PgCancel *pg_cur_cancel;
+static bool pg_is_cancelled(void) {
+    for (PgCancel *c = pg_cur_cancel; c; c = c->parent)
+        if (__atomic_load_n(&c->flag, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
 
 static int pg_ncpu = 1;
 static int pg_active = 1; /* threads currently running PG code */
@@ -61,6 +77,7 @@ static void pg_panic_flush(void) { fflush(stdout); }
 __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc) {
     if (pg_cur_job) {
         /* inside a parallel task: record the first panic and unwind to the job */
+        if (pg_cur_job->lenient_flag && __atomic_load_n(pg_cur_job->lenient_flag, __ATOMIC_ACQUIRE)) longjmp(*pg_cur_jmp, 1);
         int z = 0;
         if (__atomic_compare_exchange_n(&pg_cur_job->panicked, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             snprintf(pg_cur_job->msg, sizeof pg_cur_job->msg, "%s", msg);
@@ -757,9 +774,23 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     return a;
 }
 static void pg_clock_sleep_ms(int64_t ms) {
-    if (ms <= 0) return;
-    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    /* sleeps in short slices so that a cancelled task wakes up promptly */
+    while (ms > 0 && !pg_is_cancelled()) {
+        int64_t step = ms < 10 ? ms : 10;
+        struct timespec ts = { 0, (long)step * 1000000L };
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+        ms -= step;
+    }
+}
+/* Wait until fd is readable; false (with *err set) if the task is cancelled first. */
+static bool pg_wait_readable(int fd, PgStr **err) {
+    for (;;) {
+        if (pg_is_cancelled()) { *err = pg_str_new("cancelled", 9); return false; }
+        struct pollfd p = { fd, POLLIN, 0 };
+        int r = poll(&p, 1, pg_cur_cancel ? 10 : -1);
+        if (r > 0) return true;
+        if (r < 0 && errno != EINTR) { *err = pg_errno_err("poll", NULL); return false; }
+    }
 }
 static uint64_t pg_rng_next(void);
 static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
@@ -811,6 +842,7 @@ static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
     return fd;
 }
 static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
+    if (!pg_wait_readable((int)lfd, err)) return -1;
     int fd;
     while ((fd = accept((int)lfd, NULL, NULL)) < 0 && errno == EINTR) {}
     if (fd < 0) *err = pg_errno_err("accept", NULL);
@@ -824,6 +856,7 @@ static int64_t pg_tcp_port(int64_t fd) {
 }
 static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
     if (max <= 0) max = 65536;
+    if (!pg_wait_readable((int)fd, err)) return NULL;
     char *buf = pg_alloc((size_t)max);
     ssize_t n;
     while ((n = recv((int)fd, buf, (size_t)max, 0)) < 0 && errno == EINTR) {}
@@ -872,9 +905,11 @@ static inline int64_t pg_abs_i(int64_t x, const char *loc) {
 static void pg_par_run(PgParJob *j) {
     PgParJob *outer_job = pg_cur_job;
     jmp_buf *outer_jmp = pg_cur_jmp;
+    struct PgCancel *outer_cancel = pg_cur_cancel;
     jmp_buf jb;
     pg_cur_job = j;
     pg_cur_jmp = &jb;
+    pg_cur_cancel = j->cancel;
     if (setjmp(jb) == 0) {
         for (;;) {
             if (__atomic_load_n(&j->stop, __ATOMIC_RELAXED)) break;
@@ -887,6 +922,7 @@ static void pg_par_run(PgParJob *j) {
     }
     pg_cur_job = outer_job;
     pg_cur_jmp = outer_jmp;
+    pg_cur_cancel = outer_cancel;
 }
 
 static void *pg_par_thread(void *arg) {
@@ -905,6 +941,7 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     j.body = body;
     j.ctx = ctx;
     j.n = n;
+    j.cancel = pg_cur_cancel;
     enum { MAXT = 256 };
     pthread_t th[MAXT];
     int want = (int)(n - 1 < pg_ncpu - 1 ? n - 1 : pg_ncpu - 1), got = 0;
@@ -921,4 +958,100 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     pg_par_run(&j);
     for (int k = 0; k < got; k++) pthread_join(th[k], NULL);
     if (j.panicked) pg_panic(j.msg, j.loc);
+}
+
+/* ------------------------------------------------------------------ tasks
+ * Each task runs on its own thread (tasks may block on I/O). The group waits for all of
+ * them before returning. mode 0: all tasks (a panic cancels the rest and is re-raised);
+ * 1: race (the first to finish wins, the rest are cancelled); 2: one task with a
+ * deadline of timeout_ms. Returns the winner (race), 0, or -1 if the deadline passed. */
+typedef struct {
+    PgParJob job;
+    PgCancel cancel;
+    int mode;
+    int64_t winner;
+    int remaining;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} PgTaskGroup;
+typedef struct {
+    PgTaskGroup *g;
+    int64_t i;
+} PgTaskArg;
+
+static void *pg_task_thread(void *a_) {
+    PgTaskArg *a = a_;
+    PgTaskGroup *g = a->g;
+    pg_rng_state ^= (uint64_t)(uintptr_t)&a_ * 0x2545F4914F6CDD1Dull + (uint64_t)a->i;
+    pg_cur_cancel = &g->cancel;
+    jmp_buf jb;
+    pg_cur_job = &g->job;
+    pg_cur_jmp = &jb;
+    if (setjmp(jb) == 0) {
+        g->job.body(g->job.ctx, a->i);
+        if (g->mode == 1) {
+            int64_t none = -1;
+            if (__atomic_compare_exchange_n(&g->winner, &none, a->i, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                __atomic_store_n(&g->cancel.flag, 1, __ATOMIC_RELEASE);
+        }
+    } else {
+        __atomic_store_n(&g->cancel.flag, 1, __ATOMIC_RELEASE);
+    }
+    pg_cur_job = NULL;
+    pthread_mutex_lock(&g->mu);
+    g->remaining--;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return NULL;
+}
+
+static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx, int mode, int64_t timeout_ms, const char *loc) {
+    if (n <= 0) return -1;
+    PgTaskGroup g;
+    memset(&g, 0, sizeof g);
+    g.job.body = body;
+    g.job.ctx = ctx;
+    g.job.n = n;
+    if (mode != 0) g.job.lenient_flag = &g.cancel.flag;
+    g.cancel.parent = pg_cur_cancel;
+    g.mode = mode;
+    g.winner = -1;
+    g.remaining = (int)n;
+    pthread_mutex_init(&g.mu, NULL);
+    pthread_cond_init(&g.cv, NULL);
+    pthread_t *th = pg_alloc(sizeof(pthread_t) * (size_t)n);
+    PgTaskArg *args = pg_alloc(sizeof(PgTaskArg) * (size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+        args[i].g = &g;
+        args[i].i = i;
+        if (pthread_create(&th[i], NULL, pg_task_thread, &args[i]) != 0) pg_panic("cannot start a task thread", loc);
+    }
+    int timed_out = 0;
+    struct timespec deadline;
+    if (timeout_ms >= 0) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    }
+    pthread_mutex_lock(&g.mu);
+    while (g.remaining > 0) {
+        if (timeout_ms >= 0 && !timed_out) {
+            if (pthread_cond_timedwait(&g.cv, &g.mu, &deadline) == ETIMEDOUT && g.remaining > 0) {
+                timed_out = 1;
+                __atomic_store_n(&g.cancel.flag, 1, __ATOMIC_RELEASE);
+            }
+        } else {
+            pthread_cond_wait(&g.cv, &g.mu);
+        }
+    }
+    pthread_mutex_unlock(&g.mu);
+    for (int64_t i = 0; i < n; i++) pthread_join(th[i], NULL);
+    free(th);
+    free(args);
+    pthread_mutex_destroy(&g.mu);
+    pthread_cond_destroy(&g.cv);
+    if (g.job.panicked) pg_panic(g.job.msg, g.job.loc);
+    if (mode == 1) return g.winner;
+    return timed_out ? -1 : 0;
 }

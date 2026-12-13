@@ -111,6 +111,25 @@ impl Checker {
                 let op = if io { Builtin::ParMapIo } else { Builtin::ParMap };
                 return Ok(self.mk(TExprKind::Builtin { op, args: a }, Ty::Array(Box::new(u)), span));
             }
+            "__tasks_all" | "__tasks_race" => {
+                let t = self.fresh();
+                let f = Ty::Fn(vec![Ty::Io], Box::new(t.clone()));
+                let tys = [Ty::Io, Ty::Array(Box::new(f))];
+                let a = self.plain_args(args, &tys, span, name)?;
+                let (op, rt) = if name == "__tasks_all" {
+                    (Builtin::TasksAll, Ty::Array(Box::new(t)))
+                } else {
+                    (Builtin::TasksRace, t)
+                };
+                return Ok(self.mk(TExprKind::Builtin { op, args: a }, rt, span));
+            }
+            "__timeout" => {
+                let t = self.fresh();
+                let tys = [Ty::Io, Ty::Int, Ty::Fn(vec![Ty::Io], Box::new(t.clone()))];
+                let a = self.plain_args(args, &tys, span, name)?;
+                let rt = Ty::Adt("std.Option".into(), vec![t]);
+                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Timeout, args: a }, rt, span));
+            }
             "__par2" => {
                 let a1 = self.fresh();
                 let b1 = self.fresh();
@@ -583,6 +602,7 @@ impl Checker {
             Exit => s(false, vec![Ty::Int], Ty::Never),
             ClockMs => s(false, vec![], Ty::Int),
             RandomInt => s(false, vec![Ty::Int, Ty::Int], Ty::Int),
+            Cancelled => s(false, vec![], Ty::Bool),
             CapFs => s(false, vec![], std_ty("Fs")),
             CapNet => s(false, vec![], std_ty("Net")),
             CapClock => s(false, vec![], std_ty("Clock")),
@@ -653,7 +673,7 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo | ParMap | ParMapIo | Par2 => unreachable!(),
+            Panic | Todo | ParMap | ParMapIo | Par2 | TasksAll | TasksRace | Timeout => unreachable!(),
         }
     }
 }
@@ -675,6 +695,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "exit" => Exit,
             "clock_ms" => ClockMs,
             "random_int" => RandomInt,
+            "cancelled" => Cancelled,
             "fs" => CapFs,
             "net" => CapNet,
             "clock" => CapClock,
@@ -771,7 +792,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
 
 pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
     match rt {
-        Ty::Io => &["print", "println", "eprintln", "read_line", "read_file", "write_file", "args", "exit", "clock_ms", "random_int", "fs", "net", "clock", "rand", "env", "console"],
+        Ty::Io => &["print", "println", "eprintln", "read_line", "read_file", "write_file", "args", "exit", "clock_ms", "random_int", "cancelled", "fs", "net", "clock", "rand", "env", "console"],
         Ty::Adt(n, _) => match n.as_str() {
             "std.Fs" => &["read_file", "write_file", "append_file", "exists", "remove_file", "list_dir"],
             "std.Clock" => &["now_ms", "sleep_ms"],

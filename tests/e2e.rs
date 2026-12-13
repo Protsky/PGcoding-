@@ -140,7 +140,7 @@ fn parallel_programs_are_race_free() {
     }
     let dir = std::env::temp_dir().join(format!("pg-tsan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for f in files("tests/run").into_iter().filter(|f| f.to_string_lossy().contains("parallel")) {
+    for f in files("tests/run").into_iter().filter(|f| ["parallel", "tasks", "dyn"].iter().any(|k| f.to_string_lossy().contains(k))) {
         let c = dir.join("prog.c");
         let exe = dir.join("prog");
         let generated = pg().arg("emit-c").arg(&f).output().unwrap();

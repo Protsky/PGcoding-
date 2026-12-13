@@ -378,6 +378,27 @@ parallel calls run inline when no core is free. The worker count defaults to the
 of CPUs and can be set with the `PG_THREADS` environment variable. Programs that do not
 use parallelism keep non-atomic reference counts.
 
+### Concurrent tasks and cancellation
+
+For work that waits (on sockets, timers, other processes), tasks run on their own threads
+and can be cancelled:
+
+| Function | Meaning |
+|---|---|
+| `concurrently(io, tasks)` | run every `fn(Io) -> T` at once; results in order |
+| `race(io, tasks)` | the result of the first task to finish; the others are cancelled |
+| `with_timeout(io, ms, task)` | `Some(result)`, or `None` if the deadline passed (the task is cancelled) |
+| `io.cancelled()` | whether the current task has been cancelled |
+
+Like the parallel functions, these are structured: they return only after every task has
+stopped, so no task outlives the call that started it. There is no `async` keyword and no
+coloured functions: a task is an ordinary closure. Cancellation is cooperative and
+scoped: cancelling a task also cancels the tasks it started. In a cancelled task,
+`sleep_ms` returns early and `TcpConn.read` / `TcpListener.accept` return
+`Err("cancelled")`; long computations can poll `io.cancelled()`. A panic in
+`concurrently` cancels the siblings and is re-raised; in `race` and `with_timeout`, a
+panic after cancellation (e.g. from unwrapping `Err("cancelled")`) is ignored.
+
 ## 9. Modules and packages
 
 `import a.b` loads `a/b.pg` and binds the module name `b`; `import a.b as x` binds `x`.

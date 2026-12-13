@@ -246,6 +246,10 @@ pub enum Builtin {
     ClockMs,
     RandomInt,
     // finer capabilities (Io -> Fs, Net, ...) and their operations
+    TasksAll,
+    TasksRace,
+    Timeout,
+    Cancelled,
     CapFs,
     CapNet,
     CapClock,

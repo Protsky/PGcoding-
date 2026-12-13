@@ -2528,6 +2528,89 @@ impl<'a> Gen<'a> {
                 self.emit(format!("pg_par_for({}->len, par_body_{m}, &{ctx});", v(xi)));
                 Val { code: out, owned: true }
             }
+            TasksAll | TasksRace | Timeout => {
+                self.uses_threads = true;
+                // (io, tasks) or (io, ms, task)
+                let (ut, n_code, fs_code, one) = match op {
+                    Timeout => {
+                        let ut = match ty {
+                            Ty::Adt(_, a) => a[0].clone(),
+                            _ => unreachable!(),
+                        };
+                        (ut, "1".to_string(), v(2), true)
+                    }
+                    _ => {
+                        let ut = match (op, ty) {
+                            (TasksAll, Ty::Array(e)) => (**e).clone(),
+                            (TasksRace, t) => t.clone(),
+                            _ => unreachable!(),
+                        };
+                        (ut, format!("{}->len", v(1)), v(1), false)
+                    }
+                };
+                let uc = self.cty(&ut);
+                let m = format!("{}{}", mangle(&ut), if one { "_1" } else { "" });
+                if self.par_done.insert(format!("task_{}", m)) {
+                    let get_f = if one { "c->one".to_string() } else { "((PgFn*)c->fs->data)[i]".to_string() };
+                    let _ = writeln!(self.env_defs, "typedef struct {{ PgArr *fs; PgFn one; {uc} *res; char *done; }} TaskCtx_{m};");
+                    let _ = writeln!(self.helper_protos, "static void task_body_{m}(void *c_, int64_t i);");
+                    let _ = writeln!(
+                        self.helpers,
+                        "static void task_body_{m}(void *c_, int64_t i) {{ TaskCtx_{m} *c = c_; PgFn f = {get_f}; {uc} r = (({uc} (*)(PgEnv*, pg_unit))f.fn)(f.env, 0); c->res[i] = r; __atomic_store_n(&c->done[i], 1, __ATOMIC_RELEASE); }}"
+                    );
+                }
+                let ctx = self.fresh();
+                let n = self.fresh();
+                self.emit(format!("int64_t {n} = {n_code};"));
+                if one {
+                    self.emit(format!("TaskCtx_{m} {ctx} = {{ NULL, {fs_code}, NULL, NULL }};"));
+                } else {
+                    self.emit(format!("TaskCtx_{m} {ctx} = {{ {fs_code}, {{0}}, NULL, NULL }};"));
+                }
+                self.emit(format!("{ctx}.res = pg_alloc(sizeof({uc}) * ({n} ? {n} : 1)); {ctx}.done = calloc({n} ? {n} : 1, 1);"));
+                let mode = match op {
+                    TasksAll => 0,
+                    TasksRace => 1,
+                    _ => 2,
+                };
+                let tmo = if one { v(1) } else { "-1".into() };
+                let w = self.fresh();
+                let loc2 = loc.clone();
+                self.emit(format!("int64_t {w} = pg_tasks_run({n}, task_body_{m}, &{ctx}, {mode}, {tmo}, {loc2});"));
+                // release the results that are not returned
+                let rel = |s: &mut Self, keep: &str| {
+                    if let Some(r) = s.release_stmt(format!("{ctx}.res[j_]"), &ut) {
+                        s.emit(format!("for (int64_t j_ = 0; j_ < {n}; j_++) if ({ctx}.done[j_] && j_ != {keep}) {r};"));
+                    }
+                };
+                let result = match op {
+                    TasksAll => {
+                        let ud = self.desc(&ut);
+                        let out = self.fresh();
+                        self.emit(format!("PgArr *{out} = pg_arr_new(&{ud}, {n}); {out}->len = {n}; memcpy({out}->data, {ctx}.res, sizeof({uc}) * {n});"));
+                        Val { code: out, owned: true }
+                    }
+                    TasksRace => {
+                        rel(self, &w);
+                        let r = self.fresh();
+                        self.emit(format!("if ({w} < 0) pg_panic(\"race: no task finished\", {loc});"));
+                        self.emit(format!("{uc} {r} = {ctx}.res[{w}];"));
+                        Val { code: r, owned: true }
+                    }
+                    _ => {
+                        rel(self, &w);
+                        let some = self.mk_option(ty, Some(format!("{ctx}.res[0]")));
+                        let none = self.mk_option(ty, None);
+                        let tc = self.cty(ty);
+                        let r = self.fresh();
+                        self.emit(format!("{tc} {r} = {w} == 0 ? {some} : {none};"));
+                        Val { code: r, owned: true }
+                    }
+                };
+                self.emit(format!("free({ctx}.res); free({ctx}.done);"));
+                result
+            }
+            Cancelled => Val { code: self.materialize("pg_is_cancelled()".into(), &Ty::Bool), owned: false },
             Par2 => {
                 self.uses_threads = true;
                 let (at, bt) = match ty {

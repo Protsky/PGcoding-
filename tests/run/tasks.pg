@@ -1,0 +1,68 @@
+fn slow(io: Io, ms: Int, v: Str) -> Str {
+    let c = io.clock()
+    c.sleep_ms(ms)
+    if io.cancelled() { "{v} cancelled" } else { v }
+}
+
+fn spin(io: Io) -> Int {
+    var n = 0
+    while !io.cancelled() {
+        n += 1
+    }
+    n
+}
+
+fn serve_once(io: Io, l: TcpListener) -> Str {
+    match l.accept() {
+        Ok(c) => {
+            let got = c.read(100).unwrap_or("")
+            let _ = c.write(got.to_upper())
+            c.close()
+            "served {got}"
+        }
+        Err(e) => "server: {e}",
+    }
+}
+
+fn main(io: Io) {
+    let t0 = io.clock_ms()
+    let rs = concurrently(io, [fn(io) { slow(io, 50, "a") }, fn(io) { slow(io, 50, "b") }, fn(io) { slow(io, 50, "c") }])
+    let dt = io.clock_ms() - t0
+    io.println("{rs} concurrent: {dt < 140}")
+
+    let t1 = io.clock_ms()
+    let w = race(io, [fn(io) { slow(io, 2000, "slow") }, fn(io) { slow(io, 20, "fast") }])
+    io.println("race: {w} quick: {io.clock_ms() - t1 < 1000}")
+
+    let ok = with_timeout(io, 1000, fn(io) { slow(io, 10, "done") })
+    let late = with_timeout(io, 30, fn(io) { slow(io, 5000, "never") })
+    io.println("timeout: {ok} {late}")
+
+    let spun = with_timeout(io, 20, fn(io) { spin(io) })
+    io.println("spin stopped: {spun.is_none()}")
+
+    // a server that nobody connects to is cancelled by the deadline
+    let l = io.net().tcp_listen(0).unwrap()
+    let r = with_timeout(io, 50, fn(io) { serve_once(io, l) })
+    io.println("idle server: {r}")
+
+    // a client and a server running concurrently
+    let port = l.port()
+    let both = concurrently(io, [fn(io) { serve_once(io, l) }, fn(io) {
+        match io.net().tcp_connect("127.0.0.1", port) {
+            Ok(c) => {
+                let _ = c.write("hello")
+                let reply = c.read(100).unwrap_or("")
+                c.close()
+                "client got {reply}"
+            }
+            Err(e) => e,
+        }
+    }])
+    l.close()
+    io.println("{both}")
+
+    // nested: the inner tasks are cancelled with the outer one
+    let nested = with_timeout(io, 40, fn(io) { concurrently(io, [fn(io) { slow(io, 3000, "x") }, fn(io) { slow(io, 3000, "y") }]) })
+    io.println("nested: {nested}")
+}
