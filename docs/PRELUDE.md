@@ -360,6 +360,29 @@ struct Fs {
 }
 ```
 
+## struct `Proc`
+
+Running other programs: `run(cmd, args)` and `run_input(cmd, args, stdin)`, each
+`-> Result[ProcOutput, Str]`. No shell is involved. Obtained with `io.proc()`.
+
+```pg
+struct Proc {
+}
+```
+
+## struct `ProcOutput`
+
+What a finished program left behind: its exit code (128 + N if killed by signal N)
+and everything it wrote.
+
+```pg
+struct ProcOutput {
+    code: Int,
+    stdout: Str,
+    stderr: Str,
+}
+```
+
 ## struct `Net`
 
 Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
@@ -853,6 +876,153 @@ The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
 
 ```pg
 fn iter(self) -> Iter[(K, V)]
+```
+
+## struct `Set[T]`
+
+A set of distinct values (a hash set; iterates in insertion order).
+
+```pg
+struct Set[T] {
+    map: HashMap[T, Bool],
+}
+```
+
+## impl `Set[T: Hash]`
+
+### `Set.new`
+
+```pg
+fn new() -> Set[T]
+```
+
+### `Set.from`
+
+A set of the distinct elements of `xs`.
+
+```pg
+fn from(xs: [T]) -> Set[T]
+```
+
+### `Set.insert`
+
+Adds `x`; returns whether it was new.
+
+```pg
+fn insert(inout self, x: T) -> Bool
+```
+
+### `Set.remove`
+
+Removes `x`; returns whether it was present.
+
+```pg
+fn remove(inout self, x: T) -> Bool
+```
+
+### `Set.contains`
+
+```pg
+fn contains(self, x: T) -> Bool
+```
+
+### `Set.len`
+
+```pg
+fn len(self) -> Int
+```
+
+### `Set.is_empty`
+
+```pg
+fn is_empty(self) -> Bool
+```
+
+### `Set.to_array`
+
+```pg
+fn to_array(self) -> [T]
+```
+
+### `Set.iter`
+
+```pg
+fn iter(self) -> Iter[T]
+```
+
+### `Set.union`
+
+```pg
+fn union(self, other: Set[T]) -> Set[T]
+```
+
+### `Set.intersection`
+
+```pg
+fn intersection(self, other: Set[T]) -> Set[T]
+```
+
+### `Set.difference`
+
+```pg
+fn difference(self, other: Set[T]) -> Set[T]
+```
+
+### `Set.is_subset`
+
+```pg
+fn is_subset(self, other: Set[T]) -> Bool
+```
+
+## impl `Eq` for `Set[T: Hash]`
+
+## impl `Show` for `Set[T: Hash + Show]`
+
+## struct `StrBuilder`
+
+Builds a string piece by piece in linear time (`s = s + x` in a loop copies `s`).
+
+```pg
+struct StrBuilder {
+    parts: [Str],
+    size: Int,
+}
+```
+
+## impl `StrBuilder`
+
+### `StrBuilder.new`
+
+```pg
+fn new() -> StrBuilder
+```
+
+### `StrBuilder.push`
+
+```pg
+fn push(inout self, s: Str)
+```
+
+### `StrBuilder.push_line`
+
+Appends `s` and a newline.
+
+```pg
+fn push_line(inout self, s: Str)
+```
+
+### `StrBuilder.len`
+
+Length in bytes so far.
+
+```pg
+fn len(self) -> Int
+```
+
+### `StrBuilder.to_str`
+
+```pg
+fn to_str(self) -> Str
 ```
 
 ## impl `Eq` for `HashMap[K: Hash, V: Eq]`

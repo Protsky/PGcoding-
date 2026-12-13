@@ -479,9 +479,10 @@ fn main(io: Io) {
 | `Io` | `main` | everything below, plus `print println eprintln read_line read_file write_file args exit clock_ms random_int` |
 | `Console` | `io.console()` | `print(s)`, `println(s)`, `eprintln(s)`, `read_line() -> Option[Str]` |
 | `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
-| `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `sleep_ms(ms)` |
+| `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]`, `get(name) -> Option[Str]` |
+| `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr`; no shell is involved, and the call blocks its thread |
 | `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` |
 
 `TcpConn` (`read(max) -> Result[Str, Str]`, empty at end of stream; `write(s)`; `close()`)
@@ -516,8 +517,26 @@ index_of first last is_empty sorted reversed swap sort_by_key zip enumerate flat
 sum_float minimum maximum`, `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
-keys values entries`; `HashMap` iterates in insertion order), and the parallel functions
-below.
+keys values entries iter`; `HashMap` iterates in insertion order), `Set[T: Hash]` (`new from
+insert remove contains len is_empty to_array iter union intersection difference is_subset`),
+`StrBuilder` (`new push push_line len to_str`: appends in amortized constant time), lazy
+iterators (below), and the parallel functions.
+
+### Standard library modules
+
+Modules shipped inside the compiler, imported with `import std.NAME` (no download, no
+manifest entry). They are ordinary PG with `test` blocks; they need no grant, but their
+functions that do I/O take the capability as a parameter like any other code.
+
+| Module | Contents |
+|---|---|
+| `std.json` | `Json` enum (`Null Boolean Number Text Array Object`), `parse(text) -> Result[Json, Str]` (depth-limited, `\u` escapes and surrogate pairs), `stringify`, `pretty`, accessors `get at as_str as_float as_int as_bool as_array as_object is_null with`, constructors `int object` |
+| `std.regex` | `compile(pattern) -> Result[Regex, Str]`; `is_match matches_all find find_at find_all captures replace_all split` (`$1` in replacements), `escape`. A Pike VM: matching is linear in the input for every pattern, so there is no catastrophic backtracking. Classes, `\d \w \s`, anchors, groups `(…)`/`(?:…)`, `* + ? {m,n}` with lazy forms. Byte-oriented |
+| `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`; `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
+| `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
+| `std.path` | `join join_all base_name dir_name extension stem with_extension is_absolute normalize components` (pure string operations, `/` separated) |
+
+In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`.
 
 ### Parallelism
 
@@ -598,7 +617,7 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
   the checksum; `pg update` resolves again (honouring `rev`) and rewrites the lock.
 - **Capability grants.** The main package has every capability. A dependency has none
   unless granted: `allow = ["fs"]` lets its modules use `Fs` (likewise `net` for `Net`,
-  `TcpConn` and `TcpListener`, and `clock`, `rand`, `env`, `console`); `allow = ["io"]`
+  `TcpConn` and `TcpListener`, and `clock`, `rand`, `env`, `console`, `proc` for `Proc`); `allow = ["io"]`
   grants all of these and `Io` itself; using one without the grant is E0600.
   `allow = ["unsafe"]` lets them declare `unsafe extern` functions (otherwise E0601).
   Grants are transitive but can only shrink: a dependency of a dependency gets at most

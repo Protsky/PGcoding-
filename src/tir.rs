@@ -328,6 +328,8 @@ pub enum Builtin {
     Args,
     Exit,
     ClockMs,
+    /// wall-clock time: milliseconds since 1970-01-01 UTC
+    ClockUnixMs,
     RandomInt,
     // finer capabilities (Io -> Fs, Net, ...) and their operations
     TasksAll,
@@ -340,6 +342,9 @@ pub enum Builtin {
     CapRand,
     CapEnv,
     CapConsole,
+    CapProc,
+    ProcRun,
+    ProcRunInput,
     FsAppend,
     FsExists,
     FsRemove,

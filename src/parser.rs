@@ -10,6 +10,8 @@ pub struct Parser {
     tmp_counter: usize,
     /// When false, `Name {` is not parsed as a struct literal (if/while/match/for heads).
     allow_struct: bool,
+    /// spans of binary expressions written in parentheses
+    parens: Vec<crate::ast::Span>,
 }
 
 pub fn parse_module(src: &str, file: u32) -> Result<Module> {
@@ -18,6 +20,7 @@ pub fn parse_module(src: &str, file: u32) -> Result<Module> {
         toks,
         pos: 0,
         tmp_counter: 0,
+        parens: Vec::new(),
         allow_struct: true,
     };
     p.module()
@@ -805,7 +808,7 @@ impl Parser {
             let span = self.bump().span;
             let rhs = self.binary(prec)?;
             // comparisons do not chain: `a < b < c` is an error
-            if prec == 3 || prec == 4 {
+            if (prec == 3 || prec == 4) && !self.parens.contains(&lhs.span) {
                 if let ExprKind::Binary(op2, _, _) = &lhs.kind {
                     if matches!(
                         op2,
@@ -1014,6 +1017,7 @@ impl Parser {
                                 toks,
                                 pos: 0,
                                 tmp_counter: 0,
+                                parens: Vec::new(),
                                 allow_struct: true,
                             };
                             let e = sub.expr()?;
@@ -1057,6 +1061,10 @@ impl Parser {
                     } else {
                         self.expect(&Tok::RParen, "`)`")?;
                         self.allow_struct = saved;
+                        // `(a < b) == c` is not a chain
+                        if matches!(first.kind, ExprKind::Binary(..)) {
+                            self.parens.push(first.span);
+                        }
                         return Ok(first);
                     }
                 }

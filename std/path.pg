@@ -1,0 +1,137 @@
+// std.path: manipulating `/`-separated paths as strings. Nothing here touches the file
+// system; use `Fs` for that.
+
+/// `a` and `b` joined with one `/`; `b` wins if it is absolute.
+pub fn join(a: Str, b: Str) -> Str {
+    if b.starts_with("/") || a == "" {
+        return b
+    }
+    if a.ends_with("/") {
+        return a + b
+    }
+    a + "/" + b
+}
+
+/// All the parts joined: `join_all(["a", "b", "c.txt"]) == "a/b/c.txt"`.
+pub fn join_all(parts: [Str]) -> Str {
+    parts.fold("", fn(acc, p) { join(acc, p) })
+}
+
+/// The last component: `base_name("/a/b.txt") == "b.txt"`.
+pub fn base_name(p: Str) -> Str {
+    let t = trim_slashes(p)
+    match t.find("/") {
+        None => t,
+        Some(_) => {
+            let parts = t.split("/")
+            parts[parts.len() - 1]
+        }
+    }
+}
+
+/// Everything before the last component: `dir_name("/a/b.txt") == "/a"`.
+pub fn dir_name(p: Str) -> Str {
+    let t = trim_slashes(p)
+    var i = t.len() - 1
+    while i >= 0 {
+        if t.byte_at(i) == 47 {
+            return if i == 0 { "/" } else { t.slice(0, i) }
+        }
+        i -= 1
+    }
+    if p.starts_with("/") { "/" } else { "." }
+}
+
+/// The extension without the dot, if any: `extension("x.tar.gz") == Some("gz")`.
+pub fn extension(p: Str) -> Option[Str] {
+    let b = base_name(p)
+    var i = b.len() - 1
+    while i > 0 {
+        if b.byte_at(i) == 46 {
+            return Some(b.slice(i + 1, b.len()))
+        }
+        i -= 1
+    }
+    None
+}
+
+/// The base name without its extension: `stem("/a/b.txt") == "b"`.
+pub fn stem(p: Str) -> Str {
+    let b = base_name(p)
+    match extension(b) {
+        Some(e) => b.slice(0, b.len() - e.len() - 1),
+        None => b,
+    }
+}
+
+/// `p` with its extension replaced (or added).
+pub fn with_extension(p: Str, ext: Str) -> Str {
+    let d = dir_name(p)
+    let name = stem(p) + "." + ext
+    if d == "." && !p.starts_with("./") { name } else { join(d, name) }
+}
+
+pub fn is_absolute(p: Str) -> Bool {
+    p.starts_with("/")
+}
+
+/// Removes `.` components, empty components and `x/..` pairs:
+/// `normalize("a/./b/../c//d") == "a/c/d"`.
+pub fn normalize(p: Str) -> Str {
+    var out: [Str] = []
+    for part in p.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." && out.len() > 0 && out[out.len() - 1] != ".." {
+            out = out.slice(0, out.len() - 1)
+        } else if !(part == ".." && is_absolute(p)) {
+            out.push(part)
+        }
+    }
+    let body = out.join("/")
+    if is_absolute(p) {
+        "/" + body
+    } else if body == "" {
+        "."
+    } else {
+        body
+    }
+}
+
+/// The components of a path, without empty ones: `components("/a/b/") == ["a", "b"]`.
+pub fn components(p: Str) -> [Str] {
+    p.split("/").filter(fn(s) { s != "" && s != "." })
+}
+
+fn trim_slashes(p: Str) -> Str {
+    var e = p.len()
+    while e > 1 && p.byte_at(e - 1) == 47 {
+        e -= 1
+    }
+    p.slice(0, e)
+}
+
+test "path" {
+    assert(join("a", "b") == "a/b")
+    assert(join("a/", "b") == "a/b")
+    assert(join("a", "/b") == "/b")
+    assert(join_all(["a", "b", "c.txt"]) == "a/b/c.txt")
+    assert(base_name("/a/b.txt") == "b.txt")
+    assert(base_name("b.txt") == "b.txt")
+    assert(base_name("/a/b/") == "b")
+    assert(dir_name("/a/b.txt") == "/a")
+    assert(dir_name("/b.txt") == "/")
+    assert(dir_name("b.txt") == ".")
+    assert(extension("x.tar.gz") == Some("gz"))
+    assert(extension(".bashrc") == None)
+    assert(extension("a/b") == None)
+    assert(stem("/a/b.txt") == "b")
+    assert(with_extension("a/b.txt", "md") == "a/b.md")
+    assert(with_extension("b", "md") == "b.md")
+    assert(normalize("a/./b/../c//d") == "a/c/d")
+    assert(normalize("/../a") == "/a")
+    assert(normalize("../a/..") == "..")
+    assert(normalize("") == ".")
+    assert(components("/a/b/") == ["a", "b"])
+}

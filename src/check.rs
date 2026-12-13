@@ -1494,8 +1494,9 @@ impl Checker {
     fn structurally(&self, t: &Ty, bound: &str, seen: &mut Vec<String>) -> bool {
         match t {
             Ty::Fn(..) | Ty::Io => false,
-            Ty::Array(e) => self.satisfies(e, bound),
-            Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
+            // keep `seen` through arrays and tuples: `enum Json { Array([Json]), ... }`
+            Ty::Array(e) => self.structurally(e, bound, seen),
+            Ty::Tuple(ts) => ts.iter().all(|t| self.structurally(t, bound, seen)),
             Ty::Adt(n, args) => {
                 if seen.contains(n)
                     || self.has_impl(t, bound)
@@ -1514,7 +1515,9 @@ impl Checker {
                     s.fields.iter().all(|(_, ft)| {
                         let ft = ft.subst(&sub);
                         match &ft {
-                            Ty::Adt(..) => self.structurally(&ft, bound, seen),
+                            Ty::Adt(..) | Ty::Array(_) | Ty::Tuple(_) => {
+                                self.structurally(&ft, bound, seen)
+                            }
                             _ => self.satisfies(&ft, bound),
                         }
                     })
@@ -1529,7 +1532,9 @@ impl Checker {
                         fs.iter().all(|ft| {
                             let ft = ft.subst(&sub);
                             match &ft {
-                                Ty::Adt(..) => self.structurally(&ft, bound, seen),
+                                Ty::Adt(..) | Ty::Array(_) | Ty::Tuple(_) => {
+                                    self.structurally(&ft, bound, seen)
+                                }
                                 _ => self.satisfies(&ft, bound),
                             }
                         })
@@ -1540,7 +1545,7 @@ impl Checker {
                 seen.pop();
                 ok
             }
-            Ty::Param(_) | Ty::Var(_) => self.satisfies(t, bound),
+            Ty::Param(_) | Ty::Var(_) | Ty::Dyn(_) => self.satisfies(t, bound),
             _ => true,
         }
     }
@@ -3383,8 +3388,9 @@ fn mentions_self(t: &TypeExpr) -> bool {
 }
 
 /// Capability types: authority that may only be passed as parameters.
-pub const CAP_TYPES: [&str; 6] = [
+pub const CAP_TYPES: [&str; 7] = [
     "std.Fs",
+    "std.Proc",
     "std.Net",
     "std.Clock",
     "std.Rand",

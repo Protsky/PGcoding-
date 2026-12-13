@@ -1,0 +1,659 @@
+// std.regex: regular expressions matched in linear time (a Pike VM: no backtracking,
+// so no pattern can blow up on hostile input).
+//
+//     import std.regex
+//     let re = regex.compile("(\\w+)@(\\w+)\\.com")?
+//     re.is_match("mail bob@example.com")         // true
+//     re.captures("bob@example.com")              // Some([Some("bob@example.com"), Some("bob"), Some("example")])
+//     re.replace_all("a1b22", "#")                // with "\\d+": "a#b#"
+//
+// Syntax: literals, `.`, `[abc]`, `[^a-z]`, `\d \w \s \D \W \S`, `^`, `$`, `|`,
+// `(...)` capturing, `(?:...)` grouping, `* + ?` and `{m}`, `{m,}`, `{m,n}`, each
+// lazy with a trailing `?`. Escapes: `\\ \. \n \t` and any punctuation.
+// Matching works on bytes: `.` and classes match one byte, literals of any UTF-8
+// text match as written.
+
+/// A compiled pattern.
+pub struct Regex {
+    source: Str,
+    prog: [Inst],
+    groups: Int,
+}
+
+/// A match: byte offsets into the searched text, and the matched text.
+pub struct Match {
+    start: Int,
+    end: Int,
+    text: Str,
+}
+
+enum Node {
+    Lit(Int),
+    Dot,
+    Cls([(Int, Int)], Bool),
+    Bol,
+    Eol,
+    Group([Node], Int),
+    Cat([Node]),
+    Alt([Node]),
+    Rep([Node], Int, Int, Bool),
+}
+
+enum Inst {
+    Byte(Int),
+    AnyByte,
+    Class([(Int, Int)], Bool),
+    Split(Int, Int),
+    Jump(Int),
+    Save(Int),
+    AtStart,
+    AtEnd,
+    Done,
+}
+
+struct Thread {
+    pc: Int,
+    caps: [Int],
+}
+
+/// Compiles `pattern`; the error names the byte offset of the problem.
+pub fn compile(pattern: Str) -> Result[Regex, Str] {
+    var p = Parser { s: pattern, i: 0, groups: 1 }
+    let node = p.alt(0)?
+    if p.i < p.s.len() {
+        return Err(p.fail("unmatched `)`"))
+    }
+    var prog: [Inst] = [Save(0)]
+    emit(&prog, node)
+    prog.push(Save(1))
+    prog.push(Done)
+    Ok(Regex { source: pattern, prog: prog, groups: p.groups })
+}
+
+/// Escapes every character that has a meaning in a pattern.
+pub fn escape(text: Str) -> Str {
+    var out = StrBuilder.new()
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        if "\\.+*?()|[]\{}^$".contains(chr(b)) {
+            out.push("\\")
+        }
+        out.push(chr(b))
+    }
+    out.to_str()
+}
+
+struct Parser {
+    s: Str,
+    i: Int,
+    groups: Int,
+}
+
+impl Parser {
+    fn fail(self, msg: Str) -> Str {
+        "regex error at byte {self.i}: {msg}"
+    }
+
+    fn peek(self) -> Int {
+        if self.i < self.s.len() { self.s.byte_at(self.i) } else { -1 }
+    }
+
+    fn alt(inout self, depth: Int) -> Result[Node, Str] {
+        if depth > 200 {
+            return Err(self.fail("pattern nested too deeply"))
+        }
+        var arms: [Node] = [self.cat(depth)?]
+        while self.peek() == 124 {
+            self.i += 1
+            arms.push(self.cat(depth)?)
+        }
+        Ok(if arms.len() == 1 { arms[0] } else { Alt(arms) })
+    }
+
+    fn cat(inout self, depth: Int) -> Result[Node, Str] {
+        var items: [Node] = []
+        while self.i < self.s.len() && self.peek() != 124 && self.peek() != 41 {
+            let atom = self.atom(depth)?
+            items.push(self.repeat(atom)?)
+        }
+        Ok(if items.len() == 1 { items[0] } else { Cat(items) })
+    }
+
+    fn repeat(inout self, atom: Node) -> Result[Node, Str] {
+        var node = atom
+        while true {
+            let c = self.peek()
+            var lo = 0
+            var hi = -1
+            if c == 42 {
+                self.i += 1
+            } else if c == 43 {
+                self.i += 1
+                lo = 1
+            } else if c == 63 {
+                self.i += 1
+                hi = 1
+            } else if c == 123 && self.counted() {
+                self.i += 1
+                lo = self.number()?
+                hi = lo
+                if self.peek() == 44 {
+                    self.i += 1
+                    hi = if self.peek() == 125 { -1 } else { self.number()? }
+                }
+                if self.peek() != 125 {
+                    return Err(self.fail("expected `}`"))
+                }
+                self.i += 1
+                if hi != -1 && hi < lo {
+                    return Err(self.fail("repeat range is backwards"))
+                }
+                if lo > 1000 || hi > 1000 {
+                    return Err(self.fail("repeat count above 1000"))
+                }
+            } else {
+                return Ok(node)
+            }
+            match node {
+                Bol | Eol => return Err(self.fail("nothing to repeat")),
+                _ => {}
+            }
+            var greedy = true
+            if self.peek() == 63 {
+                self.i += 1
+                greedy = false
+            }
+            node = Rep([node], lo, hi, greedy)
+        }
+    }
+
+    // `{` starts a counted repeat only if a digit follows; otherwise it is a literal.
+    fn counted(self) -> Bool {
+        self.i + 1 < self.s.len() && is_digit(self.s.byte_at(self.i + 1))
+    }
+
+    fn number(inout self) -> Result[Int, Str] {
+        let start = self.i
+        while self.i < self.s.len() && is_digit(self.peek()) {
+            self.i += 1
+        }
+        if self.i == start || self.i - start > 6 {
+            return Err(self.fail("expected a repeat count"))
+        }
+        Ok(self.s.slice(start, self.i).parse_int().unwrap())
+    }
+
+    fn atom(inout self, depth: Int) -> Result[Node, Str] {
+        let c = self.peek()
+        self.i += 1
+        if c == 46 {
+            Ok(Dot)
+        } else if c == 94 {
+            Ok(Bol)
+        } else if c == 36 {
+            Ok(Eol)
+        } else if c == 40 {
+            var index = -1
+            if self.s.slice(self.i, self.s.len()).starts_with("?:") {
+                self.i += 2
+            } else {
+                index = self.groups
+                self.groups += 1
+            }
+            let inner = self.alt(depth + 1)?
+            if self.peek() != 41 {
+                return Err(self.fail("unclosed `(`"))
+            }
+            self.i += 1
+            Ok(Group([inner], index))
+        } else if c == 91 {
+            self.class()
+        } else if c == 92 {
+            self.escaped(false)
+        } else if c == 42 || c == 43 || c == 63 {
+            self.i -= 1
+            Err(self.fail("nothing to repeat"))
+        } else {
+            Ok(Lit(c))
+        }
+    }
+
+    // After a backslash. Inside a class, `\b` style shorthands still expand to ranges.
+    fn escaped(inout self, in_class: Bool) -> Result[Node, Str] {
+        if self.i >= self.s.len() {
+            return Err(self.fail("trailing backslash"))
+        }
+        let c = self.peek()
+        self.i += 1
+        let digits = [(48, 57)]
+        let word = [(48, 57), (65, 90), (95, 95), (97, 122)]
+        let space = [(9, 13), (32, 32)]
+        match c {
+            100 => Ok(Cls(digits, false)),
+            68 => Ok(Cls(digits, true)),
+            119 => Ok(Cls(word, false)),
+            87 => Ok(Cls(word, true)),
+            115 => Ok(Cls(space, false)),
+            83 => Ok(Cls(space, true)),
+            110 => Ok(Lit(10)),
+            116 => Ok(Lit(9)),
+            114 => Ok(Lit(13)),
+            _ => {
+                if is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+                    self.i -= 1
+                    Err(self.fail("unknown escape `\\{chr(c)}`"))
+                } else {
+                    Ok(Lit(c))
+                }
+            }
+        }
+    }
+
+    fn class(inout self) -> Result[Node, Str] {
+        var negated = false
+        if self.peek() == 94 {
+            negated = true
+            self.i += 1
+        }
+        var ranges: [(Int, Int)] = []
+        var first = true
+        while true {
+            if self.i >= self.s.len() {
+                return Err(self.fail("unclosed `[`"))
+            }
+            let c = self.peek()
+            if c == 93 && !first {
+                self.i += 1
+                return Ok(Cls(ranges, negated))
+            }
+            first = false
+            self.i += 1
+            var lo = c
+            if c == 92 {
+                match self.escaped(true)? {
+                    Lit(b) => lo = b,
+                    Cls(rs, false) => {
+                        ranges = ranges.concat(rs)
+                        continue
+                    }
+                    _ => return Err(self.fail("negated shorthand inside a class")),
+                }
+            }
+            var hi = lo
+            if self.peek() == 45 && self.i + 1 < self.s.len() && self.s.byte_at(self.i + 1) != 93 {
+                self.i += 1
+                hi = self.peek()
+                self.i += 1
+                if hi == 92 {
+                    match self.escaped(true)? {
+                        Lit(b) => hi = b,
+                        _ => return Err(self.fail("class range ends in a shorthand")),
+                    }
+                }
+                if hi < lo {
+                    return Err(self.fail("class range is backwards"))
+                }
+            }
+            ranges.push((lo, hi))
+        }
+    }
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+fn emit(inout prog: [Inst], node: Node) {
+    match node {
+        Lit(b) => prog.push(Byte(b)),
+        Dot => prog.push(AnyByte),
+        Cls(rs, neg) => prog.push(Class(rs, neg)),
+        Bol => prog.push(AtStart),
+        Eol => prog.push(AtEnd),
+        Group(inner, index) => {
+            if index >= 0 {
+                prog.push(Save(2 * index))
+            }
+            emit(&prog, inner[0])
+            if index >= 0 {
+                prog.push(Save(2 * index + 1))
+            }
+        }
+        Cat(items) => {
+            for item in items {
+                emit(&prog, item)
+            }
+        }
+        Alt(arms) => {
+            // split L1, next; L1: arm; jump end; next: split ...
+            var jumps: [Int] = []
+            for k in 0..arms.len() {
+                if k + 1 < arms.len() {
+                    let split = prog.len()
+                    prog.push(Split(0, 0))
+                    emit(&prog, arms[k])
+                    jumps.push(prog.len())
+                    prog.push(Jump(0))
+                    prog[split] = Split(split + 1, prog.len())
+                } else {
+                    emit(&prog, arms[k])
+                }
+            }
+            for j in jumps {
+                prog[j] = Jump(prog.len())
+            }
+        }
+        Rep(inner, lo, hi, greedy) => {
+            for _ in 0..lo {
+                emit(&prog, inner[0])
+            }
+            if hi == -1 {
+                // L: split body, end; body; jump L
+                let top = prog.len()
+                prog.push(Split(0, 0))
+                emit(&prog, inner[0])
+                prog.push(Jump(top))
+                prog[top] = fork(top + 1, prog.len(), greedy)
+            } else {
+                var splits: [Int] = []
+                for _ in lo..hi {
+                    splits.push(prog.len())
+                    prog.push(Split(0, 0))
+                    emit(&prog, inner[0])
+                }
+                for s in splits {
+                    prog[s] = fork(s + 1, prog.len(), greedy)
+                }
+            }
+        }
+    }
+}
+
+fn fork(body: Int, out: Int, greedy: Bool) -> Inst {
+    if greedy { Split(body, out) } else { Split(out, body) }
+}
+
+fn in_class(rs: [(Int, Int)], negated: Bool, b: Int) -> Bool {
+    var hit = false
+    for (lo, hi) in rs {
+        if b >= lo && b <= hi {
+            hit = true
+            break
+        }
+    }
+    hit != negated
+}
+
+struct Vm {
+    prog: [Inst],
+    text: Str,
+    marks: [Int],
+    stamp: Int,
+}
+
+impl Vm {
+    // Adds the thread at `pc` and everything it reaches without consuming input.
+    fn add(inout self, inout list: [Thread], pc: Int, caps: [Int], pos: Int) {
+        if self.marks[pc] == self.stamp {
+            return
+        }
+        self.marks[pc] = self.stamp
+        match self.prog[pc] {
+            Jump(to) => self.add(&list, to, caps, pos),
+            Split(a, b) => {
+                self.add(&list, a, caps, pos)
+                self.add(&list, b, caps, pos)
+            }
+            Save(slot) => {
+                var next = caps
+                next[slot] = pos
+                self.add(&list, pc + 1, next, pos)
+            }
+            AtStart => if pos == 0 {
+                self.add(&list, pc + 1, caps, pos)
+            },
+            AtEnd => if pos == self.text.len() {
+                self.add(&list, pc + 1, caps, pos)
+            },
+            _ => list.push(Thread { pc: pc, caps: caps }),
+        }
+    }
+
+    // The leftmost match starting at or after `from`, as capture offsets.
+    fn run(inout self, from: Int, groups: Int, anchored: Bool) -> Option[[Int]] {
+        let n = self.text.len()
+        let empty = [-1].repeat(2 * groups)
+        var found: Option[[Int]] = None
+        var current: [Thread] = []
+        var pos = from
+        self.stamp += 1
+        while true {
+            if found.is_none() && (!anchored || pos == from) {
+                self.add(&current, 0, empty, pos)
+            }
+            if current.is_empty() || pos > n {
+                break
+            }
+            self.stamp += 1
+            var next: [Thread] = []
+            let b = if pos < n { self.text.byte_at(pos) } else { -1 }
+            for t in current {
+                let step = match self.prog[t.pc] {
+                    Byte(want) => b == want,
+                    AnyByte => b >= 0 && b != 10,
+                    Class(rs, neg) => b >= 0 && in_class(rs, neg, b),
+                    Done => {
+                        found = Some(t.caps)
+                        break
+                    }
+                    _ => false,
+                }
+                if step {
+                    self.add(&next, t.pc + 1, t.caps, pos + 1)
+                }
+            }
+            current = next
+            pos += 1
+        }
+        found
+    }
+}
+
+impl Regex {
+    fn vm(self, text: Str) -> Vm {
+        Vm { prog: self.prog, text: text, marks: [0].repeat(self.prog.len()), stamp: 0 }
+    }
+
+    /// The number of capture groups, counting group 0 (the whole match).
+    pub fn group_count(self) -> Int {
+        self.groups
+    }
+
+    /// Whether the pattern matches anywhere in `text`.
+    pub fn is_match(self, text: Str) -> Bool {
+        var vm = self.vm(text)
+        vm.run(0, self.groups, false).is_some()
+    }
+
+    /// Whether the pattern matches all of `text`.
+    pub fn matches_all(self, text: Str) -> Bool {
+        match compile("(?:{self.source})$") {
+            Ok(re) => {
+                var vm = re.vm(text)
+                vm.run(0, re.groups, true).is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The leftmost match.
+    pub fn find(self, text: Str) -> Option[Match] {
+        self.find_at(text, 0)
+    }
+
+    /// The leftmost match starting at byte `from` or later.
+    pub fn find_at(self, text: Str, from: Int) -> Option[Match] {
+        var vm = self.vm(text)
+        match vm.run(from, self.groups, false) {
+            Some(c) => Some(Match { start: c[0], end: c[1], text: text.slice(c[0], c[1]) }),
+            None => None,
+        }
+    }
+
+    /// Every non-overlapping match, left to right.
+    pub fn find_all(self, text: Str) -> [Match] {
+        var out: [Match] = []
+        var from = 0
+        while from <= text.len() {
+            match self.find_at(text, from) {
+                Some(m) => {
+                    out.push(m)
+                    from = if m.end > m.start { m.end } else { m.end + 1 }
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// The groups of the leftmost match: index 0 is the whole match, then one entry
+    /// per `(...)`, `None` for a group that did not take part.
+    pub fn captures(self, text: Str) -> Option[[Option[Str]]] {
+        var vm = self.vm(text)
+        match vm.run(0, self.groups, false) {
+            Some(c) => {
+                var out: [Option[Str]] = []
+                for g in 0..self.groups {
+                    let a = c[2 * g]
+                    let e = c[2 * g + 1]
+                    out.push(if a >= 0 && e >= a { Some(text.slice(a, e)) } else { None })
+                }
+                Some(out)
+            }
+            None => None,
+        }
+    }
+
+    /// Replaces every match. In `with`, `$0`..`$9` stand for groups and `$$` for `$`.
+    pub fn replace_all(self, text: Str, with: Str) -> Str {
+        var out = StrBuilder.new()
+        var last = 0
+        var from = 0
+        while from <= text.len() {
+            var vm = self.vm(text)
+            match vm.run(from, self.groups, false) {
+                Some(c) => {
+                    out.push(text.slice(last, c[0]))
+                    out.push(expand(with, text, c))
+                    last = c[1]
+                    from = if c[1] > c[0] { c[1] } else { c[1] + 1 }
+                }
+                None => break,
+            }
+        }
+        out.push(text.slice(last, text.len()))
+        out.to_str()
+    }
+
+    /// Splits `text` at every match.
+    pub fn split(self, text: Str) -> [Str] {
+        var out: [Str] = []
+        var last = 0
+        for m in self.find_all(text) {
+            if m.end > m.start {
+                out.push(text.slice(last, m.start))
+                last = m.end
+            }
+        }
+        out.push(text.slice(last, text.len()))
+        out
+    }
+}
+
+fn expand(with: Str, text: Str, caps: [Int]) -> Str {
+    var out = StrBuilder.new()
+    var i = 0
+    while i < with.len() {
+        let b = with.byte_at(i)
+        if b == 36 && i + 1 < with.len() {
+            let d = with.byte_at(i + 1)
+            if d == 36 {
+                out.push("$")
+                i += 2
+                continue
+            }
+            if is_digit(d) && 2 * (d - 48) + 1 < caps.len() {
+                let a = caps[2 * (d - 48)]
+                let e = caps[2 * (d - 48) + 1]
+                if a >= 0 && e >= a {
+                    out.push(text.slice(a, e))
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push(chr(b))
+        i += 1
+    }
+    out.to_str()
+}
+
+impl Show for Regex {
+    fn show(self) -> Str {
+        "regex({self.source})"
+    }
+}
+
+test "literals, classes and anchors" {
+    let re = compile("^a[0-9]+z$").unwrap()
+    assert(re.is_match("a123z"))
+    assert(!re.is_match("a123zz"))
+    assert(!re.is_match("az"))
+    assert(compile("\\d\\s\\w").unwrap().is_match("x 4 q"))
+    assert(compile("[^abc]").unwrap().find("abcd").unwrap().text == "d")
+    assert(compile("colou?r").unwrap().find_all("color colour colr").len() == 2)
+}
+
+test "alternation, groups and counted repeats" {
+    let re = compile("(cat|dog)s?").unwrap()
+    assert(re.find("hot dogs").unwrap().text == "dogs")
+    assert(compile("a\{2,3}").unwrap().find("aaaa").unwrap().text == "aaa")
+    assert(compile("a\{2,}?").unwrap().find("aaaa").unwrap().text == "aa")
+    assert(compile("x\{2}").unwrap().is_match("axxb"))
+    assert(compile("a\{,2}").unwrap().is_match("a\{,2}"))
+}
+
+test "captures and replace" {
+    let re = compile("(\\w+)@(\\w+)\\.com").unwrap()
+    let caps = re.captures("mail bob@example.com now").unwrap()
+    assert(caps[0] == Some("bob@example.com"))
+    assert(caps[1] == Some("bob"))
+    assert(caps[2] == Some("example"))
+    assert(compile("(a)|(b)").unwrap().captures("b").unwrap()[1] == None)
+    assert(compile("\\d+").unwrap().replace_all("a1b22c", "#") == "a#b#c")
+    assert(compile("(\\w+)=(\\w+)").unwrap().replace_all("k=v x=y", "$2=$1") == "v=k y=x")
+    assert(compile(",\\s*").unwrap().split("a, b,c") == ["a", "b", "c"])
+    assert(compile("x*").unwrap().replace_all("abc", "-") == "-a-b-c-")
+}
+
+test "lazy and greedy" {
+    assert(compile("<.+>").unwrap().find("<a><b>").unwrap().text == "<a><b>")
+    assert(compile("<.+?>").unwrap().find("<a><b>").unwrap().text == "<a>")
+    assert(compile("(a|ab)(c|bcd)").unwrap().find("abcd").unwrap().text == "abcd")
+}
+
+test "no catastrophic backtracking" {
+    let re = compile("(a+)+$").unwrap()
+    assert(!re.is_match("a".repeat(5000) + "b"))
+}
+
+test "errors and escaping" {
+    assert(compile("(ab").is_err())
+    assert(compile("ab)").is_err())
+    assert(compile("*a").is_err())
+    assert(compile("[a-").is_err())
+    assert(compile("a\{3,1}").is_err())
+    assert(compile(escape("1+1=2?")).unwrap().is_match("is 1+1=2?"))
+    assert(compile("x").unwrap().matches_all("x"))
+    assert(!compile("x").unwrap().matches_all("xx"))
+}

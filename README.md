@@ -35,6 +35,10 @@ and put it in one coherent, deliberately small design:
 - **Fast to run and to build.** Monomorphized generics and C output put it within a small
   factor of hand-written C. Debug builds go through tcc when it is installed, large
   programs are split into C units compiled in parallel, and builds are cached by content.
+- **Batteries included.** `import std.json`, `std.regex` (linear-time, no catastrophic
+  backtracking), `std.http` (client and server), `std.time` and `std.path` ship inside the
+  compiler; `Set`, `StrBuilder` and lazy iterators are in the prelude; `io.proc()` runs
+  other programs.
 - **Portable.** Native executables, WASI preview 1 modules, WASI preview 2 components and
   wasi-threads modules whose parallel code runs on threads.
 
@@ -332,6 +336,29 @@ io.println("{ages.get_or("ada", 0)} {ages}")   // 36 {"ada": 36, "alan": 41}
 
 `HashMap` keeps insertion order and works for any key type with `Hash` (every `Eq`
 type gets one derived). The ordered `Map[K: Ord, V]` is also available.
+
+### Standard library
+
+```pg
+import std.http
+import std.json
+import std.regex
+
+fn main(io: Io) {
+    let r = http.get(io.net(), "http://127.0.0.1:8080/items").unwrap()
+    let items = json.parse(r.body).unwrap()
+    let id = regex.compile("^item-(\\d+)$").unwrap()
+    for it in items.as_array().unwrap_or([]) {
+        match id.captures(it.as_str().unwrap_or("")) {
+            Some(groups) => io.println("id {groups[1].unwrap()}"),
+            None => {}
+        }
+    }
+}
+```
+
+Modules are listed in the [spec](docs/SPEC.md#standard-library-modules); they are written
+in PG and their tests run with the compiler's.
 
 ### Parallelism
 

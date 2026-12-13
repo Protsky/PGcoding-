@@ -1,0 +1,14 @@
+served 3
+200 {"sum":42} application/json | 200 hello a b | 404 no route /missing
+year 2026, month 12
+13/12/2026 and 02/01/2027
+Sunday 2027-01-02 day 347
+a/c/d.txt gz
+{
+  "tags": [
+    "a",
+    "b"
+  ],
+  "n": 1.5
+}
+sort exited 0: apple fig pear

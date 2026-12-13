@@ -34,6 +34,8 @@ typedef int jmp_buf[1];
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <sys/wait.h>
+#include <signal.h>
 #endif
 
 #ifdef __TINYC__
@@ -891,6 +893,11 @@ static int64_t pg_io_clock_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+static int64_t pg_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 PG_STATE(__thread uint64_t pg_rng_state, = 0x9E3779B97F4A7C15ull);
 static uint64_t pg_rng_next(void) {
     pg_rng_state ^= pg_rng_state << 13;
@@ -1492,6 +1499,100 @@ static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
 }
 static void pg_tcp_close(int64_t fd) {
     if (fd >= 0) close((int)fd);
+}
+#endif
+/* Proc.run: start a program (searched in PATH) with arguments, feed it `input` on stdin,
+ * and collect its exit code, stdout and stderr. No shell is involved. */
+#ifdef PG_WASI
+static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, PgStr **out, PgStr **errs, PgStr **err) {
+    (void)cmd; (void)args; (void)input; (void)code; (void)out; (void)errs;
+    *err = pg_str_new("processes are not available on WASI", 35);
+}
+#else
+static void pg_buf_add(char **b, size_t *n, size_t *cap, const char *src, size_t k) {
+    if (*n + k > *cap) { *cap = (*n + k) * 2 + 256; *b = realloc(*b, *cap); }
+    memcpy(*b + *n, src, k);
+    *n += k;
+}
+static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, PgStr **out, PgStr **errs, PgStr **err) {
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin) || pipe(pout) || pipe(perr)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
+    int64_t argc = args->len;
+    char **argv = pg_alloc(sizeof(char *) * (size_t)(argc + 2));
+    argv[0] = cmd->data;
+    for (int64_t i = 0; i < argc; i++) argv[i + 1] = ((PgStr **)args->data)[i]->data;
+    argv[argc + 1] = NULL;
+    int ready[2];
+    if (pipe(ready)) { *err = pg_errno_err("cannot create pipe", NULL); free(argv); return; }
+    fcntl(ready[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) { *err = pg_errno_err("cannot fork", NULL); free(argv); return; }
+    if (pid == 0) {
+        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        close(ready[0]);
+        execvp(cmd->data, argv);
+        int e = errno;
+        ssize_t w = write(ready[1], &e, sizeof e);
+        (void)w;
+        _exit(127);
+    }
+    free(argv);
+    close(pin[0]); close(pout[1]); close(perr[1]); close(ready[1]);
+    int child_errno = 0;
+    ssize_t got;
+    do { got = read(ready[0], &child_errno, sizeof child_errno); } while (got < 0 && errno == EINTR);
+    close(ready[0]);
+    if (got == (ssize_t)sizeof child_errno) {
+        close(pin[1]); close(pout[0]); close(perr[0]);
+        waitpid(pid, NULL, 0);
+        char msg[512];
+        snprintf(msg, sizeof msg, "cannot run %s: %s", cmd->data, strerror(child_errno));
+        *err = pg_str_new(msg, (int64_t)strlen(msg));
+        return;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL, 0) | O_NONBLOCK);
+    char *ob = NULL, *eb = NULL;
+    size_t on = 0, ocap = 0, en = 0, ecap = 0;
+    int64_t sent = 0;
+    int fin = pin[1], fo = pout[0], fe = perr[0];
+    if (!input || input->len == 0) { close(fin); fin = -1; }
+    char buf[65536];
+    while (fo >= 0 || fe >= 0) {
+        struct pollfd ps[3];
+        int np = 0, io = -1, ie = -1, ii = -1;
+        if (fo >= 0) { ps[np].fd = fo; ps[np].events = POLLIN; io = np++; }
+        if (fe >= 0) { ps[np].fd = fe; ps[np].events = POLLIN; ie = np++; }
+        if (fin >= 0) { ps[np].fd = fin; ps[np].events = POLLOUT; ii = np++; }
+        if (poll(ps, (nfds_t)np, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (ii >= 0 && ps[ii].revents) {
+            ssize_t w = write(fin, input->data + sent, (size_t)(input->len - sent));
+            if (w > 0) sent += w;
+            if (w < 0 && errno != EAGAIN && errno != EINTR) sent = input->len;
+            if (sent >= input->len) { close(fin); fin = -1; }
+        }
+        if (io >= 0 && ps[io].revents) {
+            ssize_t r = read(fo, buf, sizeof buf);
+            if (r > 0) pg_buf_add(&ob, &on, &ocap, buf, (size_t)r);
+            else if (r == 0 || errno != EINTR) { close(fo); fo = -1; }
+        }
+        if (ie >= 0 && ps[ie].revents) {
+            ssize_t r = read(fe, buf, sizeof buf);
+            if (r > 0) pg_buf_add(&eb, &en, &ecap, buf, (size_t)r);
+            else if (r == 0 || errno != EINTR) { close(fe); fe = -1; }
+        }
+    }
+    if (fin >= 0) close(fin);
+    if (fo >= 0) close(fo);
+    if (fe >= 0) close(fe);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    *code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
+    *out = pg_str_new(ob ? ob : "", (int64_t)on);
+    *errs = pg_str_new(eb ? eb : "", (int64_t)en);
+    free(ob);
+    free(eb);
 }
 #endif
 static void pg_init(int argc, char **argv) {

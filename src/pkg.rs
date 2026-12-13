@@ -2,7 +2,7 @@
 //! the `pg.lock` lockfile with content hashes, and capability grants.
 //!
 //! A dependency gets no capabilities unless the manifest grants them:
-//! `allow = ["fs", "net", "clock", "rand", "env", "console"]` each let it use one
+//! `allow = ["fs", "net", "clock", "rand", "env", "console", "proc"]` each let it use one
 //! capability type, `"io"` grants all of them (and `Io` itself), and `"unsafe"`
 //! lets it declare `unsafe extern` functions. Everything else is pure code.
 
@@ -408,11 +408,11 @@ pub struct Manifest {
     pub link: Vec<String>,
 }
 
-pub const CAPABILITIES: [&str; 8] = [
-    "io", "fs", "net", "clock", "rand", "env", "console", "unsafe",
+pub const CAPABILITIES: [&str; 9] = [
+    "io", "fs", "net", "clock", "rand", "env", "console", "proc", "unsafe",
 ];
 /// The capabilities that `io` stands for.
-pub const FINE_CAPS: [&str; 6] = ["fs", "net", "clock", "rand", "env", "console"];
+pub const FINE_CAPS: [&str; 7] = ["fs", "net", "clock", "rand", "env", "console", "proc"];
 
 /// Whether a grant list includes capability `c` (`io` includes every fine capability).
 pub fn holds(allow: &[String], c: &str) -> bool {

@@ -23,6 +23,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const PRELUDE: &str = include_str!("../std/prelude.pg");
+/// The standard library modules, imported with `import std.NAME`.
+pub const STD_MODULES: &[(&str, &str)] = &[
+    ("json", include_str!("../std/json.pg")),
+    ("path", include_str!("../std/path.pg")),
+    ("time", include_str!("../std/time.pg")),
+    ("regex", include_str!("../std/regex.pg")),
+    ("http", include_str!("../std/http.pg")),
+];
 
 thread_local! {
     /// In-memory file contents that shadow the disk (the language server's open documents).
@@ -47,7 +55,7 @@ const USAGE: &str = "PG - a small, safe, fast programming language
 usage:
   pg new NAME [--lib]         create a project (pg.toml, src/main.pg)
   pg add NAME --path DIR      add a dependency (or --git URL [--rev REV]);
-             [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, unsafe (default: none)
+             [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, proc, unsafe (default: none)
   pg fetch                    resolve dependencies and write pg.lock
   pg update                   re-resolve dependencies to their newest revisions
   pg add NAME --version REQ [--registry R] [--key KEY]
@@ -786,7 +794,7 @@ fn load_modules(
     let mid = sm.add(file, src.clone());
     let main_ast = parser::parse_module(&src, mid).map_err(|d| vec![d])?;
     // outside a project: one implicit package rooted at the main file's directory
-    let packages: Vec<pkg::Package> = match project {
+    let mut packages: Vec<pkg::Package> = match project {
         Some(p) => p.packages.clone(),
         None => vec![pkg::Package {
             name: String::new(),
@@ -801,6 +809,18 @@ fn load_modules(
             link: vec![],
         }],
     };
+    // the standard library is a package of its own: trusted, it holds no capability but
+    // the ones its callers pass in
+    let std_pkg = packages.len();
+    packages.push(pkg::Package {
+        name: "std".into(),
+        version: String::new(),
+        src: PathBuf::new(),
+        allow: pkg::CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+        deps: HashMap::new(),
+        is_root: false,
+        link: vec![],
+    });
     let mut mods: Vec<check::ModuleSrc> = Vec::new();
     let mut loaded: HashMap<String, usize> = HashMap::new();
     let mut queue: Vec<(String, ast::Module, usize)> = vec![("main".into(), main_ast, 0)];
@@ -808,6 +828,38 @@ fn load_modules(
         let mut imports = HashMap::new();
         for item in &m.items {
             if let ast::Item::Import(imp) = item {
+                if imp.path[0] == "std" {
+                    let name = imp.path[1..].join("_");
+                    let Some((_, src)) = STD_MODULES.iter().find(|(n, _)| *n == name) else {
+                        let known: Vec<&str> = STD_MODULES.iter().map(|(n, _)| *n).collect();
+                        return Err(vec![diag::err(
+                            imp.span,
+                            "E0002",
+                            format!(
+                                "no module `{}` in the standard library (it has: {})",
+                                imp.path.join("."),
+                                known.join(", ")
+                            ),
+                        )]);
+                    };
+                    let mprefix = format!("std_{}", name);
+                    if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
+                        return Err(vec![diag::err(
+                            imp.span,
+                            "E0002",
+                            format!("`{}` is imported twice", imp.alias),
+                        )]);
+                    }
+                    if !loaded.contains_key(&mprefix)
+                        && !queue.iter().any(|(p, _, _)| p == &mprefix)
+                        && prefix != mprefix
+                    {
+                        let fid = sm.add(&format!("<std/{}.pg>", name), src.to_string());
+                        let ast = parser::parse_module(src, fid).map_err(|d| vec![d])?;
+                        queue.push((mprefix, ast, std_pkg));
+                    }
+                    continue;
+                }
                 let me = &packages[pi];
                 // `import dep` / `import dep.sub` reach a dependency; anything else is local
                 let (target, rel): (usize, Vec<String>) = match me.deps.get(&imp.path[0]) {
@@ -903,6 +955,7 @@ fn check_capabilities(src: &str, fid: u32, p: &pkg::Package) -> Result<(), Vec<d
                 "Rand" => "rand",
                 "Env" => "env",
                 "Console" => "console",
+                "Proc" => "proc",
                 _ => continue,
             },
             lexer::Tok::Unsafe => "unsafe",

@@ -132,7 +132,10 @@ fn compile_errors() {
 
 #[test]
 fn test_blocks() {
-    for f in files("tests/test") {
+    let std_modules = files("std")
+        .into_iter()
+        .filter(|f| !f.ends_with("prelude.pg"));
+    for f in files("tests/test").into_iter().chain(std_modules) {
         let out = pg().arg("test").arg(&f).output().unwrap();
         assert!(
             out.status.success(),
@@ -509,7 +512,7 @@ fn wasm_suite(target: &str, required_env: &str) {
         return;
     }
     // networking and stack switching do not exist on WASI
-    let native_only = ["capabilities", "tasks", "event_loop"];
+    let native_only = ["capabilities", "tasks", "event_loop", "stdlib"];
     let mut failures = Vec::new();
     for f in files("tests/run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();

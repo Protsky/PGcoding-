@@ -3353,6 +3353,10 @@ impl<'a> Gen<'a> {
                 code: self.materialize("pg_io_clock_ms()".into(), &Ty::Int),
                 owned: false,
             },
+            ClockUnixMs => Val {
+                code: self.materialize("pg_unix_ms()".into(), &Ty::Int),
+                owned: false,
+            },
             RandomInt => Val {
                 code: self.materialize(
                     format!("pg_io_random_int({}, {}, {})", v(1), v(2), loc),
@@ -3360,7 +3364,40 @@ impl<'a> Gen<'a> {
                 ),
                 owned: false,
             },
-            CapFs | CapNet | CapClock | CapRand | CapEnv | CapConsole => {
+            ProcRun | ProcRunInput => {
+                let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
+                let m = mangle(ty);
+                let c = self.cty(ty);
+                let ok_t = match ty {
+                    Ty::Adt(_, a) => a[0].clone(),
+                    _ => unreachable!(),
+                };
+                let okc = self.cty(&ok_t);
+                let (errv, code, out, errs) =
+                    (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                let input = if op == ProcRunInput {
+                    v(3)
+                } else {
+                    "NULL".into()
+                };
+                self.emit(format!(
+                    "PgStr *{errv} = NULL, *{out} = NULL, *{errs} = NULL; int64_t {code} = 0;"
+                ));
+                self.emit(format!(
+                    "pg_proc_run({}, {}, {input}, &{code}, &{out}, &{errs}, &{errv});",
+                    v(1),
+                    v(2)
+                ));
+                let r = self.fresh();
+                self.emit(format!(
+                    "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(({okc}){{ {code}, {out}, {errs} }});"
+                ));
+                Val {
+                    code: r,
+                    owned: true,
+                }
+            }
+            CapFs | CapNet | CapClock | CapRand | CapEnv | CapConsole | CapProc => {
                 let c = self.cty(ty);
                 let r = self.fresh();
                 self.emit(format!("{} {} = {{ 0 }};", c, r));

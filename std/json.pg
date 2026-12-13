@@ -1,0 +1,539 @@
+// std.json: parsing and printing JSON (RFC 8259).
+//
+//     import std.json
+//     let v = json.parse("{\"name\": \"pg\", \"tags\": [1, 2]}")?
+//     v.get("name")          // Some(Text("pg"))
+//     v.stringify()          // compact text; v.pretty() indents
+
+/// A JSON value. Objects keep their keys in order.
+pub enum Json {
+    Null,
+    Boolean(Bool),
+    Number(Float),
+    Text(Str),
+    Array([Json]),
+    Object([(Str, Json)]),
+}
+
+/// Parses a JSON document; the error names the byte offset of the problem.
+pub fn parse(text: Str) -> Result[Json, Str] {
+    var p = Parser { s: text, i: 0 }
+    p.ws()
+    let v = p.value(0)?
+    p.ws()
+    if p.i < p.s.len() {
+        return Err(p.fail("trailing characters"))
+    }
+    Ok(v)
+}
+
+/// `Number` from an integer.
+pub fn int(n: Int) -> Json {
+    Number(n.to_float())
+}
+
+/// An object from key/value pairs.
+pub fn object(pairs: [(Str, Json)]) -> Json {
+    Object(pairs)
+}
+
+impl Json {
+    /// The value of `key`, if this is an object that has it.
+    pub fn get(self, key: Str) -> Option[Json] {
+        match self {
+            Object(ps) => {
+                for (k, v) in ps {
+                    if k == key {
+                        return Some(v)
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The element at `i`, if this is an array that long.
+    pub fn at(self, i: Int) -> Option[Json] {
+        match self {
+            Array(xs) => if i >= 0 && i < xs.len() { Some(xs[i]) } else { None },
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> Option[Str] {
+        match self {
+            Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_float(self) -> Option[Float] {
+        match self {
+            Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The number, if it is an integer.
+    pub fn as_int(self) -> Option[Int] {
+        match self {
+            Number(n) => if n.floor() == n && n.abs() < 9007199254740992.0 { Some(n.to_int()) } else { None },
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(self) -> Option[Bool] {
+        match self {
+            Boolean(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(self) -> Option[[Json]] {
+        match self {
+            Array(xs) => Some(xs),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(self) -> Option[[(Str, Json)]] {
+        match self {
+            Object(ps) => Some(ps),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(self) -> Bool {
+        match self {
+            Null => true,
+            _ => false,
+        }
+    }
+
+    /// This object with `key` set to `v` (replaced if present, else appended).
+    pub fn with(self, key: Str, v: Json) -> Json {
+        match self {
+            Object(ps) => {
+                var out: [(Str, Json)] = []
+                var found = false
+                for (k, old) in ps {
+                    if k == key {
+                        out.push((k, v))
+                        found = true
+                    } else {
+                        out.push((k, old))
+                    }
+                }
+                if !found {
+                    out.push((key, v))
+                }
+                Object(out)
+            }
+            _ => Object([(key, v)]),
+        }
+    }
+
+    /// Compact JSON text.
+    pub fn stringify(self) -> Str {
+        var b = StrBuilder.new()
+        write(&b, self, -1, 0)
+        b.to_str()
+    }
+
+    /// JSON text indented with two spaces.
+    pub fn pretty(self) -> Str {
+        var b = StrBuilder.new()
+        write(&b, self, 2, 0)
+        b.to_str()
+    }
+}
+
+impl Show for Json {
+    fn show(self) -> Str {
+        self.stringify()
+    }
+}
+
+fn write(inout b: StrBuilder, v: Json, indent: Int, depth: Int) {
+    match v {
+        Null => b.push("null"),
+        Boolean(x) => b.push(if x { "true" } else { "false" }),
+        Number(n) => b.push(number_text(n)),
+        Text(s) => b.push(quote(s)),
+        Array(xs) => {
+            if xs.len() == 0 {
+                b.push("[]")
+                return
+            }
+            b.push("[")
+            for (i, x) in xs.enumerate() {
+                if i > 0 {
+                    b.push(",")
+                }
+                newline(&b, indent, depth + 1)
+                write(&b, x, indent, depth + 1)
+            }
+            newline(&b, indent, depth)
+            b.push("]")
+        }
+        Object(ps) => {
+            if ps.len() == 0 {
+                b.push("\{}")
+                return
+            }
+            b.push("\{")
+            for (i, kv) in ps.enumerate() {
+                if i > 0 {
+                    b.push(",")
+                }
+                newline(&b, indent, depth + 1)
+                b.push(quote(kv.0))
+                b.push(if indent >= 0 { ": " } else { ":" })
+                write(&b, kv.1, indent, depth + 1)
+            }
+            newline(&b, indent, depth)
+            b.push("}")
+        }
+    }
+}
+
+fn newline(inout b: StrBuilder, indent: Int, depth: Int) {
+    if indent >= 0 {
+        b.push("\n")
+        b.push(" ".repeat(indent * depth))
+    }
+}
+
+fn number_text(n: Float) -> Str {
+    if n.is_nan() || n - n != 0.0 {
+        return "null"
+    }
+    if n.floor() == n && n.abs() < 1000000000000000.0 {
+        return n.to_int().to_str()
+    }
+    n.to_str()
+}
+
+/// `s` as a JSON string literal, with quotes and escapes.
+pub fn quote(s: Str) -> Str {
+    var b = StrBuilder.new()
+    b.push("\"")
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        let esc = if c == 34 {
+            "\\\""
+        } else if c == 92 {
+            "\\\\"
+        } else if c == 10 {
+            "\\n"
+        } else if c == 13 {
+            "\\r"
+        } else if c == 9 {
+            "\\t"
+        } else if c < 32 {
+            "\\u00" + hex2(c)
+        } else {
+            ""
+        }
+        if esc != "" {
+            b.push(s.slice(start, i))
+            b.push(esc)
+            start = i + 1
+        }
+        i += 1
+    }
+    b.push(s.slice(start, s.len()))
+    b.push("\"")
+    b.to_str()
+}
+
+fn hex2(c: Int) -> Str {
+    let d = "0123456789abcdef"
+    d.slice(c / 16, c / 16 + 1) + d.slice(c % 16, c % 16 + 1)
+}
+
+struct Parser {
+    s: Str,
+    i: Int,
+}
+
+impl Parser {
+    fn fail(self, msg: Str) -> Str {
+        "invalid JSON at byte {self.i}: {msg}"
+    }
+
+    fn peek(self) -> Int {
+        if self.i < self.s.len() { self.s.byte_at(self.i) } else { -1 }
+    }
+
+    fn ws(inout self) {
+        while self.i < self.s.len() {
+            let c = self.s.byte_at(self.i)
+            if c == 32 || c == 10 || c == 13 || c == 9 {
+                self.i += 1
+            } else {
+                return
+            }
+        }
+    }
+
+    fn lit(inout self, word: Str, v: Json) -> Result[Json, Str] {
+        if self.i + word.len() <= self.s.len() && self.s.slice(self.i, self.i + word.len()) == word {
+            self.i += word.len()
+            Ok(v)
+        } else {
+            Err(self.fail("unexpected character"))
+        }
+    }
+
+    fn value(inout self, depth: Int) -> Result[Json, Str] {
+        if depth > 500 {
+            return Err(self.fail("nested too deeply"))
+        }
+        let c = self.peek()
+        if c == 123 {
+            self.object(depth)
+        } else if c == 91 {
+            self.array(depth)
+        } else if c == 34 {
+            Ok(Text(self.string()?))
+        } else if c == 116 {
+            self.lit("true", Boolean(true))
+        } else if c == 102 {
+            self.lit("false", Boolean(false))
+        } else if c == 110 {
+            self.lit("null", Null)
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            self.number()
+        } else if c < 0 {
+            Err(self.fail("unexpected end of input"))
+        } else {
+            Err(self.fail("unexpected character"))
+        }
+    }
+
+    fn object(inout self, depth: Int) -> Result[Json, Str] {
+        self.i += 1
+        var ps: [(Str, Json)] = []
+        self.ws()
+        if self.peek() == 125 {
+            self.i += 1
+            return Ok(Object(ps))
+        }
+        while true {
+            self.ws()
+            if self.peek() != 34 {
+                return Err(self.fail("expected a string key"))
+            }
+            let k = self.string()?
+            self.ws()
+            if self.peek() != 58 {
+                return Err(self.fail("expected `:`"))
+            }
+            self.i += 1
+            self.ws()
+            let v = self.value(depth + 1)?
+            ps.push((k, v))
+            self.ws()
+            let c = self.peek()
+            self.i += 1
+            if c == 125 {
+                return Ok(Object(ps))
+            }
+            if c != 44 {
+                self.i -= 1
+                return Err(self.fail("expected `,` or `}`"))
+            }
+        }
+    }
+
+    fn array(inout self, depth: Int) -> Result[Json, Str] {
+        self.i += 1
+        var xs: [Json] = []
+        self.ws()
+        if self.peek() == 93 {
+            self.i += 1
+            return Ok(Array(xs))
+        }
+        while true {
+            self.ws()
+            xs.push(self.value(depth + 1)?)
+            self.ws()
+            let c = self.peek()
+            self.i += 1
+            if c == 93 {
+                return Ok(Array(xs))
+            }
+            if c != 44 {
+                self.i -= 1
+                return Err(self.fail("expected `,` or `]`"))
+            }
+        }
+    }
+
+    fn number(inout self) -> Result[Json, Str] {
+        let start = self.i
+        if self.peek() == 45 {
+            self.i += 1
+        }
+        let digits = fn(p: Parser) -> Int {
+            var j = p.i
+            while j < p.s.len() && p.s.byte_at(j) >= 48 && p.s.byte_at(j) <= 57 {
+                j += 1
+            }
+            j - p.i
+        }
+        let n = digits(self)
+        if n == 0 || (self.peek() == 48 && n > 1) {
+            return Err(self.fail("malformed number"))
+        }
+        self.i += n
+        if self.peek() == 46 {
+            self.i += 1
+            let f = digits(self)
+            if f == 0 {
+                return Err(self.fail("malformed number"))
+            }
+            self.i += f
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            self.i += 1
+            if self.peek() == 43 || self.peek() == 45 {
+                self.i += 1
+            }
+            let e = digits(self)
+            if e == 0 {
+                return Err(self.fail("malformed number"))
+            }
+            self.i += e
+        }
+        match self.s.slice(start, self.i).parse_float() {
+            Some(x) => Ok(Number(x)),
+            None => Err(self.fail("malformed number")),
+        }
+    }
+
+    fn hex4(inout self) -> Result[Int, Str] {
+        if self.i + 4 > self.s.len() {
+            return Err(self.fail("short \\u escape"))
+        }
+        var v = 0
+        for k in 0..4 {
+            let c = self.s.byte_at(self.i + k)
+            let d = if c >= 48 && c <= 57 {
+                c - 48
+            } else if c >= 97 && c <= 102 {
+                c - 87
+            } else if c >= 65 && c <= 70 {
+                c - 55
+            } else {
+                -1
+            }
+            if d < 0 {
+                return Err(self.fail("bad \\u escape"))
+            }
+            v = v * 16 + d
+        }
+        self.i += 4
+        Ok(v)
+    }
+
+    fn string(inout self) -> Result[Str, Str] {
+        self.i += 1
+        var b = StrBuilder.new()
+        var start = self.i
+        while true {
+            if self.i >= self.s.len() {
+                return Err(self.fail("unterminated string"))
+            }
+            let c = self.s.byte_at(self.i)
+            if c == 34 {
+                b.push(self.s.slice(start, self.i))
+                self.i += 1
+                return Ok(b.to_str())
+            }
+            if c < 32 {
+                return Err(self.fail("control character in string"))
+            }
+            if c != 92 {
+                self.i += 1
+                continue
+            }
+            b.push(self.s.slice(start, self.i))
+            self.i += 1
+            let e = self.peek()
+            self.i += 1
+            if e == 110 {
+                b.push("\n")
+            } else if e == 116 {
+                b.push("\t")
+            } else if e == 114 {
+                b.push("\r")
+            } else if e == 98 {
+                b.push(chr(8))
+            } else if e == 102 {
+                b.push(chr(12))
+            } else if e == 34 || e == 92 || e == 47 {
+                b.push(chr(e))
+            } else if e == 117 {
+                var cp = self.hex4()?
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    // a surrogate pair
+                    if self.peek() != 92 {
+                        return Err(self.fail("unpaired surrogate"))
+                    }
+                    self.i += 2
+                    let lo = self.hex4()?
+                    if lo < 0xDC00 || lo > 0xDFFF {
+                        return Err(self.fail("unpaired surrogate"))
+                    }
+                    cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    return Err(self.fail("unpaired surrogate"))
+                }
+                b.push(utf8(cp))
+            } else {
+                self.i -= 1
+                return Err(self.fail("bad escape"))
+            }
+            start = self.i
+        }
+    }
+}
+
+/// The UTF-8 encoding of a code point.
+fn utf8(cp: Int) -> Str {
+    if cp < 0x80 {
+        chr(cp)
+    } else if cp < 0x800 {
+        chr(0xC0 | (cp >> 6)) + chr(0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+        chr(0xE0 | (cp >> 12)) + chr(0x80 | ((cp >> 6) & 0x3F)) + chr(0x80 | (cp & 0x3F))
+    } else {
+        chr(0xF0 | (cp >> 18)) + chr(0x80 | ((cp >> 12) & 0x3F)) + chr(0x80 | ((cp >> 6) & 0x3F)) + chr(0x80 | (cp & 0x3F))
+    }
+}
+
+test "parse and print" {
+    let v = parse("\{\"a\": [1, 2.5, -3e2], \"b\": \{\"c\": null, \"d\": true}, \"e\": \"x\\ny\\u00e9\\ud83d\\ude00\"}").unwrap()
+    assert(v.get("a").unwrap().at(1) == Some(Number(2.5)))
+    assert(v.get("a").unwrap().at(2).unwrap().as_int() == Some(-300))
+    assert(v.get("b").unwrap().get("d") == Some(Boolean(true)))
+    assert(v.get("e").unwrap().as_str() == Some("x\nyé😀"))
+    assert(v.stringify() == "\{\"a\":[1,2.5,-300],\"b\":\{\"c\":null,\"d\":true},\"e\":\"x\\nyé😀\"}")
+    assert(parse(v.pretty()) == Ok(v))
+    assert(object([("k", int(1))]).with("j", Text("s")).stringify() == "\{\"k\":1,\"j\":\"s\"}")
+}
+
+test "errors" {
+    assert(parse("[1, 2").is_err())
+    assert(parse("\{\"a\" 1}").is_err())
+    assert(parse("01").is_err())
+    assert(parse("[1] x").is_err())
+    assert(parse("\"\\x\"").is_err())
+    assert(parse("tru").is_err())
+    assert(parse("") == Err("invalid JSON at byte 0: unexpected end of input"))
+}

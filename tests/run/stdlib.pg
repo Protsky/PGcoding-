@@ -1,0 +1,54 @@
+// The embedded standard library modules, used together.
+import std.http
+import std.json
+import std.path
+import std.regex
+import std.time
+
+fn api(req: http.Request) -> http.Response {
+    match req.route() {
+        "/sum" => {
+            let doc = json.parse(req.body).unwrap_or(json.Json.Null)
+            var total = 0
+            for x in doc.as_array().unwrap_or([]) {
+                total += x.as_int().unwrap_or(0)
+            }
+            http.response(200, json.object([("sum", json.int(total))]).stringify())
+                .with_header("Content-Type", "application/json")
+        }
+        "/hello" => http.response(200, "hello {req.query("name").unwrap_or("?")}"),
+        _ => http.response(404, "no route {req.route()}"),
+    }
+}
+
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let base = "http://127.0.0.1:{l.port()}"
+    let out = concurrently(io, [
+        fn(io) { "served {http.serve(l, api, 3)}" },
+        fn(io) {
+            let a = http.post(io.net(), base + "/sum", "application/json", "[1, 2, 39]").unwrap()
+            let b = http.get(io.net(), base + "/hello?name=a%20b").unwrap()
+            let c = http.get(io.net(), base + "/missing").unwrap()
+            "{a.status} {a.body} {a.header("content-type").unwrap_or("")} | {b.status} {b.body} | {c.status} {c.body}"
+        },
+    ])
+    for line in out {
+        io.println(line)
+    }
+
+    let re = regex.compile("(\\d\{4})-(\\d\{2})-(\\d\{2})").unwrap()
+    let caps = re.captures("released on 2026-12-13.").unwrap()
+    io.println("year {caps[1].unwrap()}, month {caps[2].unwrap()}")
+    io.println(re.replace_all("2026-12-13 and 2027-01-02", "$3/$2/$1"))
+
+    let d = time.parse_iso("2026-12-13T19:03:59Z").unwrap()
+    io.println("{d.weekday_name()} {d.add_days(20).date_iso()} day {d.day_of_year()}")
+
+    io.println(path.normalize("a/b/../c/./d.txt") + " " + path.extension("x/y.tar.gz").unwrap_or(""))
+    let v = json.parse("\{\"tags\": [\"a\", \"b\"], \"n\": 1.5}").unwrap()
+    io.println(v.pretty())
+
+    let sorted = io.proc().run_input("sort", [], "pear\napple\nfig\n").unwrap()
+    io.println("sort exited {sorted.code}: {sorted.stdout.split("\n").join(" ").trim()}")
+}

@@ -396,6 +396,18 @@ pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
 /// `remove_file`, `list_dir`. Obtained with `io.fs()`.
 pub struct Fs {}
 
+/// Running other programs: `run(cmd, args)` and `run_input(cmd, args, stdin)`, each
+/// `-> Result[ProcOutput, Str]`. No shell is involved. Obtained with `io.proc()`.
+pub struct Proc {}
+
+/// What a finished program left behind: its exit code (128 + N if killed by signal N)
+/// and everything it wrote.
+pub struct ProcOutput {
+    code: Int,
+    stdout: Str,
+    stderr: Str,
+}
+
 /// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
 pub struct Net {}
 
@@ -1000,6 +1012,131 @@ impl HashMap[K: Hash, V] {
     /// The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
     pub fn iter(self) -> Iter[(K, V)] {
         range_iter(0, self.keys.len()).map(fn(i) { (self.keys[i], self.vals[i]) })
+    }
+}
+
+/// A set of distinct values (a hash set; iterates in insertion order).
+pub struct Set[T] {
+    map: HashMap[T, Bool],
+}
+
+impl Set[T: Hash] {
+    pub fn new() -> Set[T] {
+        Set { map: HashMap.new() }
+    }
+
+    /// A set of the distinct elements of `xs`.
+    pub fn from(xs: [T]) -> Set[T] {
+        var s = Set.new()
+        for x in xs {
+            s.insert(x)
+        }
+        s
+    }
+
+    /// Adds `x`; returns whether it was new.
+    pub fn insert(inout self, x: T) -> Bool {
+        if self.map.contains(x) {
+            return false
+        }
+        self.map.set(x, true)
+        true
+    }
+
+    /// Removes `x`; returns whether it was present.
+    pub fn remove(inout self, x: T) -> Bool {
+        self.map.remove(x).is_some()
+    }
+
+    pub fn contains(self, x: T) -> Bool {
+        self.map.contains(x)
+    }
+
+    pub fn len(self) -> Int {
+        self.map.len()
+    }
+
+    pub fn is_empty(self) -> Bool {
+        self.map.is_empty()
+    }
+
+    pub fn to_array(self) -> [T] {
+        self.map.keys()
+    }
+
+    pub fn iter(self) -> Iter[T] {
+        self.map.keys().iter()
+    }
+
+    pub fn union(self, other: Set[T]) -> Set[T] {
+        var s = self
+        for x in other.to_array() {
+            s.insert(x)
+        }
+        s
+    }
+
+    pub fn intersection(self, other: Set[T]) -> Set[T] {
+        Set.from(self.to_array().filter(fn(x) { other.contains(x) }))
+    }
+
+    pub fn difference(self, other: Set[T]) -> Set[T] {
+        Set.from(self.to_array().filter(fn(x) { !other.contains(x) }))
+    }
+
+    pub fn is_subset(self, other: Set[T]) -> Bool {
+        self.to_array().all(fn(x) { other.contains(x) })
+    }
+}
+
+impl Eq for Set[T: Hash] {
+    fn eq(self, other: Self) -> Bool {
+        self.len() == other.len() && self.is_subset(other)
+    }
+}
+
+impl Show for Set[T: Hash + Show] {
+    fn show(self) -> Str {
+        let items = self.to_array().map(fn(x) { show_nested(x) })
+        "\{" + items.join(", ") + "}"
+    }
+}
+
+/// Builds a string piece by piece in linear time (`s = s + x` in a loop copies `s`).
+pub struct StrBuilder {
+    parts: [Str],
+    size: Int,
+}
+
+impl StrBuilder {
+    pub fn new() -> StrBuilder {
+        StrBuilder { parts: [], size: 0 }
+    }
+
+    pub fn push(inout self, s: Str) {
+        self.size += s.len()
+        self.parts.push(s)
+        // keep the parts few: merge them once there are many small ones
+        if self.parts.len() >= 64 {
+            let all = self.parts.join("")
+            self.parts.clear()
+            self.parts.push(all)
+        }
+    }
+
+    /// Appends `s` and a newline.
+    pub fn push_line(inout self, s: Str) {
+        self.push(s)
+        self.push("\n")
+    }
+
+    /// Length in bytes so far.
+    pub fn len(self) -> Int {
+        self.size
+    }
+
+    pub fn to_str(self) -> Str {
+        self.parts.join("")
     }
 }
 

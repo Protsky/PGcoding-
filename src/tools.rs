@@ -188,7 +188,7 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
     out
 }
 
-const CAP_NAMES: [&str; 7] = ["Io", "Fs", "Net", "Clock", "Rand", "Env", "Console"];
+const CAP_NAMES: [&str; 8] = ["Io", "Fs", "Net", "Clock", "Rand", "Env", "Console", "Proc"];
 
 /// The capability types a function takes, e.g. `Io` or `Fs, Clock`.
 fn caps_taken(f: &FnDecl) -> Vec<&'static str> {
