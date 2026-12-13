@@ -29,7 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench")
 
 BENCHMARKS = [
-    ("fib", "recursive calls: fib(35)"),
+    ("fib", "recursive calls: fib(35), the argument read at run time"),
     ("sieve", "array writes: primes below 20M"),
     ("nbody", "float arithmetic on structs: 5M steps"),
     ("spectral", "float loops and calls: spectral norm, n = 3000"),
@@ -196,6 +196,19 @@ def main():
             "and no hand-tuned SIMD, threads or custom allocators. PG keeps its safety checks",
             "in release builds; Zig's ReleaseFast removes its own. Timings vary between",
             "machines and runs by a few percent; run the script to reproduce them.",
+            "",
+            "Notes on single rows:",
+            "",
+            "- **fib**: GCC infers that `fib` has no side effects and, after inlining it into",
+            "  itself, merges the repeated calls (`fib(n - 2)` appears twice), which makes the",
+            "  recursion nearly linear. It does this for the shape of C that PG generates (and",
+            "  for C written the same way, with the sum in its own statement), not for the",
+            "  one-line C version here. Read this row as what GCC makes of each program, not as",
+            "  the cost of a call.",
+            "- **spectral**: the PG version states the range of its indices as preconditions",
+            "  (`requires 0 <= i && i < 1000000 ...`). The verifier proves them at every call",
+            "  and then that the index arithmetic cannot overflow, so those overflow checks are",
+            "  not compiled; every other check stays.",
             "",
         ]
         with open(os.path.join(BENCH, "RESULTS.md"), "w") as f:

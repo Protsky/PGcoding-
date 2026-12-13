@@ -545,20 +545,24 @@ output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on
 
 | Benchmark | PG | C | C++ | Rust | Zig | PG / C |
 |---|---|---|---|---|---|---|
-| fib | 0.034 | 0.014 | 0.015 | 0.025 | 0.024 | 2.34x |
-| sieve | 0.131 | 0.082 | 0.089 | 0.080 | 0.100 | 1.60x |
-| nbody | 0.448 | 0.210 | 0.210 | 0.156 | 0.165 | 2.13x |
-| spectral | 0.756 | 0.379 | 0.378 | 0.382 | 0.380 | 1.99x |
-| mandelbrot | 0.928 | 0.858 | 0.855 | 0.893 | 0.896 | 1.08x |
-| fannkuch | 0.283 | 0.184 | 0.184 | 0.178 | 0.202 | 1.54x |
-| binarytrees | 1.289 | 0.955 | 1.327 | 1.117 | 1.117 | 1.35x |
-| hashmap | 0.227 | 0.116 | 0.274 | 0.139 | 0.116 | 1.96x |
-| strings | 0.102 | 0.031 | 0.034 | 0.031 | 0.017 | 3.28x |
-| sort | 0.465 | 0.412 | 0.225 | 0.104 | 0.315 | 1.13x |
+| fib | 0.001 | 0.015 | 0.015 | 0.021 | 0.020 | 0.09x |
+| sieve | 0.151 | 0.081 | 0.081 | 0.079 | 0.081 | 1.86x |
+| nbody | 0.238 | 0.209 | 0.210 | 0.156 | 0.162 | 1.14x |
+| spectral | 0.379 | 0.380 | 0.380 | 0.381 | 0.379 | 1.00x |
+| mandelbrot | 0.923 | 0.855 | 0.856 | 0.897 | 0.883 | 1.08x |
+| fannkuch | 0.243 | 0.184 | 0.182 | 0.178 | 0.205 | 1.32x |
+| binarytrees | 1.287 | 0.980 | 1.340 | 1.135 | 1.056 | 1.31x |
+| hashmap | 0.228 | 0.105 | 0.198 | 0.102 | 0.116 | 2.17x |
+| strings | 0.106 | 0.031 | 0.036 | 0.031 | 0.016 | 3.44x |
+| sort | 0.468 | 0.400 | 0.225 | 0.104 | 0.330 | 1.17x |
 
-PG is between 1.1x and 3.3x slower than C today. It keeps checked arithmetic, bounds
-checks and reference counting in release builds (Zig's ReleaseFast and the C versions
-check nothing); there is no garbage collector and no runtime beyond a small C header.
+Apart from fib, PG ranges from as fast as C (spectral) to 3.4x slower (strings). It
+keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
+ReleaseFast and the C versions check nothing), leaving out only the checks its verifier
+proves can never fail; there is no garbage collector and no runtime beyond a small C
+header. The fib row is GCC merging repeated calls of a pure function in the C that PG
+generates, not faster calls, and the PG spectral states its index ranges as
+preconditions; both are explained in [`bench/RESULTS.md`](bench/RESULTS.md).
 `bench/py/` has Python versions of fib and sieve for scale (0.86 s and 3.5 s).
 Run `python3 bench/run.py --write` to reproduce the table on your machine.
 
