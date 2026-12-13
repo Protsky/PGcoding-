@@ -29,7 +29,7 @@ fn client(net: Net, port: Int) -> Str {
 
 fn main(io: Io) {
     let fs = io.fs()
-    let dir = "/tmp/pg_caps_test"
+    let dir = "target/pg_caps_test"
     let _ = save(fs, "{dir}.txt", 3)
     io.println(fs.read_file("{dir}.txt").unwrap_or(""))
     io.println("{fs.exists("{dir}.txt")} {fs.remove_file("{dir}.txt").is_ok()} {fs.exists("{dir}.txt")}")

@@ -1,0 +1,103 @@
+name: Release
+
+# A tag `vX.Y.Z` builds the compiler for each platform, the compiler as WebAssembly
+# and the website, and publishes them as a GitHub release. A change to this file
+# builds everything without publishing.
+on:
+  push:
+    tags: ["v*"]
+    # path filters do not apply to tags
+    branches: ["**"]
+    paths: [".github/workflows/release.yml", "install.sh", "install.ps1"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: ./target/${{ matrix.target }}/release/pg version && ./target/${{ matrix.target }}/release/pg check examples/calc.pg
+      - name: Package
+        run: |
+          set -eux
+          t=${{ matrix.target }}
+          mkdir -p dist "pg-$t"
+          cp README.md "pg-$t/"
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp "target/$t/release/pg.exe" "pg-$t/"
+            7z a "dist/pg-$t.zip" "pg-$t" > /dev/null
+            f="dist/pg-$t.zip"
+          else
+            cp "target/$t/release/pg" "pg-$t/"
+            tar -czf "dist/pg-$t.tar.gz" "pg-$t"
+            f="dist/pg-$t.tar.gz"
+          fi
+          (cd dist && (sha256sum "$(basename "$f")" 2>/dev/null || shasum -a 256 "$(basename "$f")") > "$(basename "$f").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg-${{ matrix.target }}
+          path: dist/*
+
+  wasm-and-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Build
+        run: |
+          set -eux
+          cargo build --release
+          cargo build --release --target wasm32-wasip1
+          mkdir -p dist
+          cp target/wasm32-wasip1/release/pg.wasm dist/pg.wasm
+          ./target/release/pg site site --wasm dist/pg.wasm
+          tar -czf dist/pg-site.tar.gz site
+          (cd dist && sha256sum pg.wasm > pg.wasm.sha256 && sha256sum pg-site.tar.gz > pg-site.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg-wasm-and-site
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, wasm-and-site]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the tag against Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $v"; exit 1; }
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp install.sh install.ps1 dist/
+          gh release create "$GITHUB_REF_NAME" dist/* --title "PG $GITHUB_REF_NAME" --generate-notes

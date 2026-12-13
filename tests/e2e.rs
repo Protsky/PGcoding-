@@ -1445,3 +1445,35 @@ fn registry_http() {
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn profiler() {
+    if cfg!(windows) {
+        return;
+    }
+    let folded = std::env::temp_dir().join(format!("pg-prof-{}.folded", std::process::id()));
+    let out = pg()
+        .args(["run", "--profile", "tests/trace/hot.pg"])
+        .env("PG_PROFILE_OUT", &folded)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", err);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "832040 25997\n");
+    let row = err
+        .lines()
+        .find(|l| l.ends_with(" main.count_primes"))
+        .unwrap_or_else(|| panic!("no row for count_primes in:\n{}", err));
+    // nearly all of the time is in count_primes
+    let total: f64 = row.split('%').next().unwrap().trim().parse().unwrap();
+    assert!(total > 50.0, "{}", err);
+    let stacks = std::fs::read_to_string(&folded).unwrap();
+    assert!(
+        stacks
+            .lines()
+            .any(|l| l.starts_with("main.main;main.count_primes ")),
+        "{}",
+        stacks
+    );
+    let _ = std::fs::remove_file(&folded);
+}

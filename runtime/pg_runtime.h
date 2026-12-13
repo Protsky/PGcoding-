@@ -182,6 +182,120 @@ static void pg_print_trace(void) {
     }
 }
 
+/* `pg run --profile`: SIGPROF samples the shadow stack of whichever thread is using
+ * the CPU, a thousand times a second; at exit the samples become a table of the
+ * functions that took the time and a file of folded stacks for flame graphs. */
+#if defined(PG_PROFILE) && !defined(PG_WIN) && !defined(PG_WASI)
+#define PG_PROF_ON 1
+#include <sys/time.h>
+#define PG_PROF_DEPTH 32
+#define PG_PROF_MAX (1 << 16)
+typedef struct { const char *fn[PG_PROF_DEPTH]; int n; } PgSample;
+PG_STATE(PgSample *pg_prof_buf, );
+PG_STATE(int pg_prof_n, );
+static void pg_prof_tick(int sig) {
+    (void)sig;
+    int saved = errno;
+    int k = __atomic_fetch_add(&pg_prof_n, 1, __ATOMIC_RELAXED);
+    if (k < PG_PROF_MAX) {
+        PgSample *smp = &pg_prof_buf[k];
+        int n = 0;
+        for (PgFrame *f = pg_top; f && n < PG_PROF_DEPTH; f = f->prev) smp->fn[n++] = f->fn;
+        smp->n = n;
+    }
+    errno = saved;
+}
+typedef struct { const char *fn; int self, total, seen; } PgProfFn;
+static int pg_prof_cmp(const void *a, const void *b) {
+    const PgProfFn *x = a, *y = b;
+    if (x->total != y->total) return y->total - x->total;
+    return y->self - x->self;
+}
+static int pg_prof_strcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void pg_prof_report(void) {
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_PROF, &off, NULL);
+    int n = pg_prof_n < PG_PROF_MAX ? pg_prof_n : PG_PROF_MAX;
+    if (n == 0) { fprintf(stderr, "profile: no samples (the program used less than a millisecond of CPU)\n"); return; }
+    /* functions by name (a hash table); a recursive function counts once per sample in `total` */
+    enum { SLOTS = 1 << 14 };
+    int *slot = malloc(SLOTS * sizeof *slot);
+    for (int j = 0; j < SLOTS; j++) slot[j] = -1;
+    int used = 0;
+    PgProfFn *fs = calloc(SLOTS, sizeof *fs);
+    for (int k = 0; k < n; k++) {
+        PgSample *smp = &pg_prof_buf[k];
+        int m = smp->n ? smp->n : 1;
+        for (int d = 0; d < m; d++) {
+            const char *name = smp->n ? smp->fn[d] : "(runtime)";
+            uint32_t h = 2166136261u;
+            for (const char *c = name; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+            int j;
+            for (uint32_t q = h & (SLOTS - 1);; q = (q + 1) & (SLOTS - 1)) {
+                j = slot[q];
+                if (j >= 0 && strcmp(fs[j].fn, name) == 0) break;
+                if (j < 0) {
+                    if (used == SLOTS - 1) { j = -1; break; } /* full: ignore the rest */
+                    j = slot[q] = used++;
+                    fs[j].fn = name;
+                    fs[j].seen = -1;
+                    break;
+                }
+            }
+            if (j < 0) continue;
+            if (d == 0) fs[j].self++;
+            if (fs[j].seen != k) { fs[j].total++; fs[j].seen = k; }
+        }
+    }
+    free(slot);
+    qsort(fs, (size_t)used, sizeof *fs, pg_prof_cmp);
+    fflush(stdout);
+    fprintf(stderr, "\nprofile: %d samples, %.3f s of CPU%s\n  total%%   self%%  function\n", n, n / 1000.0,
+            pg_prof_n > PG_PROF_MAX ? " (later samples dropped)" : "");
+    for (int j = 0; j < used && j < 25; j++)
+        fprintf(stderr, "  %5.1f%%  %5.1f%%  %s\n", 100.0 * fs[j].total / n, 100.0 * fs[j].self / n, fs[j].fn);
+    free(fs);
+    /* folded stacks: `outer;inner;leaf COUNT`, the input of flamegraph.pl and speedscope */
+    const char *path = getenv("PG_PROFILE_OUT");
+    if (!path) path = "pg-profile.folded";
+    FILE *out = fopen(path, "w");
+    if (!out) { fprintf(stderr, "profile: cannot write %s\n", path); return; }
+    char **lines = malloc((size_t)n * sizeof *lines);
+    for (int k = 0; k < n; k++) {
+        PgSample *smp = &pg_prof_buf[k];
+        size_t len = 16;
+        for (int d = 0; d < smp->n; d++) len += strlen(smp->fn[d]) + 1;
+        char *l = malloc(len), *w = l;
+        if (smp->n == 0) w += sprintf(w, "(runtime)");
+        for (int d = smp->n - 1; d >= 0; d--) w += sprintf(w, "%s%s", smp->fn[d], d ? ";" : "");
+        lines[k] = l;
+    }
+    qsort(lines, (size_t)n, sizeof *lines, pg_prof_strcmp);
+    for (int k = 0; k < n;) {
+        int e = k;
+        while (e < n && strcmp(lines[e], lines[k]) == 0) e++;
+        fprintf(out, "%s %d\n", lines[k], e - k);
+        k = e;
+    }
+    for (int k = 0; k < n; k++) free(lines[k]);
+    free(lines);
+    fclose(out);
+    fprintf(stderr, "folded stacks in %s (open it with speedscope.app or flamegraph.pl)\n", path);
+}
+static void pg_prof_start(void) {
+    pg_prof_buf = calloc(PG_PROF_MAX, sizeof(PgSample));
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = pg_prof_tick;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, NULL);
+    struct itimerval it = {{0, 1000}, {0, 1000}};
+    setitimer(ITIMER_PROF, &it, NULL);
+    atexit(pg_prof_report);
+}
+#endif
+
 PG_STATE(int pg_test_mode, = 0);
 PG_STATE(jmp_buf pg_test_jmp, );
 /* inside __catch_panic: panics unwind to it silently, leaving their text here */
@@ -1747,7 +1861,11 @@ static DWORD WINAPI pg_pipe_writer(LPVOID arg) {
 static void pg_win_quote(char **b, size_t *n, size_t *cap, const char *a) {
     #define PG_PUT(c) do { if (*n + 2 > *cap) { *cap = *cap * 2 + 64; *b = realloc(*b, *cap); } (*b)[(*n)++] = (c); } while (0)
     if (*n) PG_PUT(' ');
-    if (*a && !strpbrk(a, " \t\"")) { while (*a) PG_PUT(*a++); return; }
+    if (*a && !strpbrk(a, " \t\"")) {
+        while (*a) PG_PUT(*a++);
+        (*b)[*n] = 0;
+        return;
+    }
     PG_PUT('"');
     for (;;) {
         size_t slashes = 0;
@@ -1917,6 +2035,9 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
 static void pg_init(int argc, char **argv) {
     pg_argc = argc;
     pg_argv = argv;
+#ifdef PG_PROF_ON
+    pg_prof_start();
+#endif
     pg_rng_state ^= (uint64_t)time(NULL) * 0x2545F4914F6CDD1Dull;
     const char *t = getenv("PG_THREADS");
 #if defined(PG_WASI_THREADS)

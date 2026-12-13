@@ -79,6 +79,9 @@ pub struct Gen<'a> {
     deferred_tys: Vec<Ty>,
     mark_line: (u32, u32),
     local_tys: Vec<Ty>,
+    /// C names of the current function's locals: the PG name and the local's number,
+    /// so that a debugger shows `count_3` rather than `l3`
+    local_names: Vec<String>,
     /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
     bind_assign: bool,
     vt_types: HashSet<String>,
@@ -222,6 +225,7 @@ impl<'a> Gen<'a> {
             deferred_tys: vec![],
             mark_line: (u32::MAX, 0),
             local_tys: vec![],
+            local_names: vec![],
             bind_assign: false,
             vt_types: HashSet::new(),
             vtables: HashSet::new(),
@@ -1385,6 +1389,23 @@ impl<'a> Gen<'a> {
         self.indent = 1;
         self.locals = vec![None; f.locals.len()];
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
+        self.local_names = f
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(id, l)| {
+                let ok = !l.name.is_empty()
+                    && l.name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !l.name.starts_with(|c: char| c.is_ascii_digit());
+                if ok {
+                    format!("{}_{}", l.name, id)
+                } else {
+                    format!("l{}", id)
+                }
+            })
+            .collect();
         self.hidden = f
             .locals
             .iter()
@@ -1694,7 +1715,7 @@ impl<'a> Gen<'a> {
                 }
                 let o = self.own(v, &t);
                 let c = self.cty(&t);
-                let name = format!("l{}", id);
+                let name = self.local_names[*id].clone();
                 self.emit(format!("{} {} = {};", c, name, o));
                 self.locals[*id] = Some(LKind::Owned(name.clone()));
                 if self.managed(&t) {
@@ -1760,7 +1781,7 @@ impl<'a> Gen<'a> {
                 let lt = self.materialize(l.code, &Ty::Int);
                 let h = self.gen_expr(hi);
                 let ht = self.materialize(h.code, &Ty::Int);
-                let v = format!("l{}", var);
+                let v = self.local_names[*var].clone();
                 self.locals[*var] = Some(LKind::Borrowed(v.clone()));
                 if *inclusive {
                     let done = self.fresh();
@@ -1814,7 +1835,7 @@ impl<'a> Gen<'a> {
                     "for (int64_t {k} = 0; {k} < {snap}->len; {k}++) {{"
                 ));
                 self.indent += 1;
-                let v = format!("l{}", var);
+                let v = self.local_names[*var].clone();
                 self.emit(format!("{} {} = (({}*){}->data)[{}];", ec, v, ec, snap, k));
                 self.locals[*var] = Some(LKind::Borrowed(v));
                 self.loop_marks.push((self.scopes.len(), self.live.len()));
@@ -2368,7 +2389,7 @@ impl<'a> Gen<'a> {
                 let ht = self.materialize(h.code, &Ty::Int);
                 let res = self.fresh();
                 self.emit(format!("bool {} = {};", res, all));
-                let v = format!("l{}", var);
+                let v = self.local_names[*var].clone();
                 self.locals[*var] = Some(LKind::Borrowed(v.clone()));
                 if *inclusive {
                     let done = self.fresh();
@@ -2986,13 +3007,13 @@ impl<'a> Gen<'a> {
         }
         self.emit("} else {");
         for (_, id, t) in &direct {
-            if let Some(r) = self.retain_stmt(format!("l{}", id), t) {
+            if let Some(r) = self.retain_stmt(self.local_names[*id].clone(), t) {
                 self.emit(format!("    {};", r));
             }
         }
         self.emit("}");
         for (_, id, t) in direct {
-            let name = format!("l{}", id);
+            let name = self.local_names[id].clone();
             self.locals[id] = Some(LKind::Owned(name.clone()));
             self.scopes.last_mut().unwrap().push((name, t));
         }
@@ -3010,7 +3031,7 @@ impl<'a> Gen<'a> {
                 }
                 let c = self.cty(&t);
                 self.emit(format!("{}._{} = ({}){{0}};", scr, k, c));
-                let name = format!("l{}", id);
+                let name = self.local_names[*id].clone();
                 self.locals[*id] = Some(LKind::Owned(name.clone()));
                 self.scopes.last_mut().unwrap().push((name, t));
             }
@@ -3021,7 +3042,7 @@ impl<'a> Gen<'a> {
         match p {
             TPat::Bind(id) => {
                 let c = self.cty(t);
-                let name = format!("l{}", id);
+                let name = self.local_names[*id].clone();
                 if self.bind_assign {
                     self.emit(format!("{} = {};", name, v));
                 } else {
@@ -3038,7 +3059,8 @@ impl<'a> Gen<'a> {
                 for id in &ids {
                     let lt = self.local_tys[*id].clone();
                     let c = self.cty(&lt);
-                    self.emit(format!("{} l{}; (void)l{};", c, id, id));
+                    let n = self.local_names[*id].clone();
+                    self.emit(format!("{} {}; (void){};", c, n, n));
                 }
                 let saved = self.bind_assign;
                 self.bind_assign = true;
@@ -3078,7 +3100,7 @@ impl<'a> Gen<'a> {
                     self.pat_bind(p, &format!("(({}*)({})->data)[{}]", ec, v, idx), &et);
                 }
                 if let Some(Some(id)) = rest {
-                    let name = format!("l{}", id);
+                    let name = self.local_names[*id].clone();
                     self.emit(format!(
                         "PgArr *{} = pg_arr_slice({}, {}, ({})->len - {}, \"\");",
                         name,

@@ -50,5 +50,5 @@ fn main(io: Io) {
     io.println(v.pretty())
 
     let sorted = io.proc().run_input("sort", [], "pear\napple\nfig\n").unwrap()
-    io.println("sort exited {sorted.code}: {sorted.stdout.split("\n").join(" ").trim()}")
+    io.println("sort exited {sorted.code}: {sorted.stdout.replace("\r", "").split("\n").join(" ").trim()}")
 }

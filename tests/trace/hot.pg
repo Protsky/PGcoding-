@@ -1,0 +1,21 @@
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn count_primes(n: Int) -> Int {
+    var c = 0
+    for i in 2..n {
+        var p = true
+        var d = 2
+        while d * d <= i {
+            if i % d == 0 { p = false }
+            d += 1
+        }
+        if p { c += 1 }
+    }
+    c
+}
+
+fn main(io: Io) {
+    io.println("{fib(30)} {count_primes(300000)}")
+}

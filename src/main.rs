@@ -101,6 +101,9 @@ options:
   --json            machine-readable diagnostics (one JSON object per line)
   --release         optimize (-O2); default is a fast debug build (-O0 -g, with tcc
                     when installed and the program starts no threads; PG_NO_TCC=1 opts out)
+  --profile         run optimized and sample where the time goes: a table of functions
+                    at exit and folded stacks for flame graphs in pg-profile.folded
+                    ($PG_PROFILE_OUT); Linux and macOS
   --no-contracts    do not check `requires`/`ensures` at run time
   --no-moves        always copy references (disable last-use moves and owned parameters)
   --cc CC           C compiler to use (default: $CC or cc)
@@ -126,6 +129,8 @@ struct Opts {
     out: Option<String>,
     check_only: bool,
     html: Option<String>,
+    /// sample the shadow stack while the program runs (`--profile`)
+    profile: bool,
 }
 
 fn main() -> ExitCode {
@@ -147,6 +152,7 @@ fn main() -> ExitCode {
         out: None,
         check_only: false,
         html: None,
+        profile: false,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
@@ -176,6 +182,11 @@ fn main() -> ExitCode {
             match a.as_str() {
                 "--json" => opts.json = true,
                 "--release" => opts.release = true,
+                "--profile" => {
+                    // optimized code with the shadow stack the sampler reads
+                    opts.release = true;
+                    opts.profile = true;
+                }
                 "--no-contracts" => opts.contracts = false,
                 "--no-moves" => opts.moves = false,
                 "--check" => opts.check_only = true,
@@ -386,7 +397,7 @@ fn main() -> ExitCode {
             test_mode: cmd == "test",
             contracts: opts.contracts,
             moves: opts.moves,
-            trace: !opts.release,
+            trace: !opts.release || opts.profile,
         },
     )
     .generate_units(
@@ -518,6 +529,13 @@ fn main() -> ExitCode {
             cflags.push("-pthread".into());
             ldflags.push("-Wl,--import-memory,--export-memory,--max-memory=1073741824".into());
         }
+    }
+    if opts.profile {
+        if wasm || cfg!(windows) {
+            eprintln!("error: --profile is not supported on this target yet (it needs SIGPROF)");
+            return ExitCode::from(1);
+        }
+        cflags.push("-DPG_PROFILE".into());
     }
     if opts.release {
         cflags.push("-O2".into());
