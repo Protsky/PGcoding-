@@ -1,6 +1,8 @@
+// recursive calls: fib(35). The argument comes from the command line's length (35 with
+// no arguments), so no compiler can compute the answer while compiling.
 fn fib(n: Int) -> Int {
     if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 }
 fn main(io: Io) {
-    io.println(fib(35))
+    io.println(fib(35 + io.args().len()))
 }

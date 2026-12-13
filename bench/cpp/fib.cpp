@@ -1,4 +1,5 @@
-#include <stdio.h>
-#include <stdint.h>
+#include <cstdint>
+#include <cstdio>
 static int64_t fib(int64_t n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-int main(void) { printf("%lld\n", (long long)fib(35)); return 0; }
+// 35 with no arguments: an input the compiler cannot see
+int main(int argc, char **) { std::printf("%lld\n", (long long)fib(35 + argc - 1)); return 0; }
