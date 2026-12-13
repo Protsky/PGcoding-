@@ -24,7 +24,8 @@ and put it in one coherent, deliberately small design:
 - **Fast.** Monomorphized generics and C output put it within a small factor of hand-written C.
 
 The design rationale, with sources, is in [`docs/DESIGN.md`](docs/DESIGN.md); the
-language reference is in [`docs/SPEC.md`](docs/SPEC.md); the underlying research notes
+language reference is in [`docs/SPEC.md`](docs/SPEC.md) and the standard prelude in
+[`docs/PRELUDE.md`](docs/PRELUDE.md); the underlying research notes
 are in [`research_notes/`](research_notes/).
 
 ## Quick start

@@ -121,7 +121,7 @@ fn main() -> ExitCode {
             };
             if cmd == "doc" {
                 for m in &mods {
-                    if m.prefix == "std" && !file.ends_with("prelude.pg") {
+                    if m.prefix == "std" {
                         continue;
                     }
                     let title = if m.prefix == "main" { file.clone() } else { format!("module {}", m.prefix) };

@@ -1,4 +1,4 @@
-/// The PG prelude: available in every module without an import.
+// The PG prelude: available in every module without an import.
 
 /// An optional value. PG has no null.
 pub enum Option[T] {

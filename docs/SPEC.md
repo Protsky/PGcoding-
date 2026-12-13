@@ -259,7 +259,7 @@ one-byte string.
 **[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.
 
-**Prelude (written in PG, `std/prelude.pg`):** `map filter fold each any all find position
+**Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position
 index_of first last is_empty sorted reversed sort_by_key zip enumerate flatten range sum
 sum_float minimum maximum`, `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), and `Map[K, V]` (`new get get_or

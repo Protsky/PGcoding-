@@ -1,0 +1,376 @@
+<!-- Generated with: pg doc std/prelude.pg -->
+
+# The PG prelude
+
+Available in every module without an import.
+
+## enum `Option[T]`
+
+An optional value. PG has no null.
+
+```pg
+enum Option[T] {
+    None,
+    Some(T),
+}
+```
+
+## enum `Result[T, E]`
+
+The result of an operation that can fail.
+
+```pg
+enum Result[T, E] {
+    Ok(T),
+    Err(E),
+}
+```
+
+## impl `Option[T]`
+
+### `Option.is_some`
+
+```pg
+fn is_some(self) -> Bool
+```
+
+### `Option.is_none`
+
+```pg
+fn is_none(self) -> Bool
+```
+
+### `Option.unwrap`
+
+Returns the value or panics with a message.
+
+```pg
+fn unwrap(self) -> T
+```
+
+### `Option.expect`
+
+```pg
+fn expect(self, msg: Str) -> T
+```
+
+### `Option.unwrap_or`
+
+```pg
+fn unwrap_or(self, default: T) -> T
+```
+
+### `Option.map`
+
+```pg
+fn map[U](self, f: fn(T) -> U) -> Option[U]
+```
+
+### `Option.and_then`
+
+```pg
+fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U]
+```
+
+### `Option.ok_or`
+
+```pg
+fn ok_or[E](self, err: E) -> Result[T, E]
+```
+
+## impl `Result[T, E]`
+
+### `Result.is_ok`
+
+```pg
+fn is_ok(self) -> Bool
+```
+
+### `Result.is_err`
+
+```pg
+fn is_err(self) -> Bool
+```
+
+### `Result.unwrap`
+
+```pg
+fn unwrap(self) -> T
+```
+
+### `Result.expect`
+
+```pg
+fn expect(self, msg: Str) -> T
+```
+
+### `Result.unwrap_or`
+
+```pg
+fn unwrap_or(self, default: T) -> T
+```
+
+### `Result.map`
+
+```pg
+fn map[U](self, f: fn(T) -> U) -> Result[U, E]
+```
+
+### `Result.map_err`
+
+```pg
+fn map_err[F](self, f: fn(E) -> F) -> Result[T, F]
+```
+
+### `Result.and_then`
+
+```pg
+fn and_then[U](self, f: fn(T) -> Result[U, E]) -> Result[U, E]
+```
+
+### `Result.ok`
+
+```pg
+fn ok(self) -> Option[T]
+```
+
+## fn `map`
+
+```pg
+fn map[T, U](xs: [T], f: fn(T) -> U) -> [U]
+```
+
+## fn `filter`
+
+```pg
+fn filter[T](xs: [T], keep: fn(T) -> Bool) -> [T]
+```
+
+## fn `fold`
+
+```pg
+fn fold[T, A](xs: [T], init: A, f: fn(A, T) -> A) -> A
+```
+
+## fn `each`
+
+```pg
+fn each[T](xs: [T], f: fn(T) -> ())
+```
+
+## fn `any`
+
+```pg
+fn any[T](xs: [T], pred: fn(T) -> Bool) -> Bool
+```
+
+## fn `all`
+
+```pg
+fn all[T](xs: [T], pred: fn(T) -> Bool) -> Bool
+```
+
+## fn `find`
+
+```pg
+fn find[T](xs: [T], pred: fn(T) -> Bool) -> Option[T]
+```
+
+## fn `position`
+
+```pg
+fn position[T](xs: [T], pred: fn(T) -> Bool) -> Option[Int]
+```
+
+## fn `index_of`
+
+```pg
+fn index_of[T: Eq](xs: [T], x: T) -> Option[Int]
+```
+
+## fn `first`
+
+```pg
+fn first[T](xs: [T]) -> Option[T]
+```
+
+## fn `last`
+
+```pg
+fn last[T](xs: [T]) -> Option[T]
+```
+
+## fn `is_empty`
+
+```pg
+fn is_empty[T](xs: [T]) -> Bool
+```
+
+## fn `sorted`
+
+```pg
+fn sorted[T: Ord](xs: [T]) -> [T]
+```
+
+## fn `reversed`
+
+```pg
+fn reversed[T](xs: [T]) -> [T]
+```
+
+## fn `sort_by_key`
+
+Stable sort by a key.
+
+```pg
+fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T]
+```
+
+## fn `zip`
+
+```pg
+fn zip[A, B](xs: [A], ys: [B]) -> [(A, B)]
+```
+
+## fn `enumerate`
+
+```pg
+fn enumerate[T](xs: [T]) -> [(Int, T)]
+```
+
+## fn `flatten`
+
+```pg
+fn flatten[T](xss: [[T]]) -> [T]
+```
+
+## fn `range`
+
+The integers `lo, lo+1, ..., hi-1`.
+
+```pg
+fn range(lo: Int, hi: Int) -> [Int]
+```
+
+## fn `sum`
+
+```pg
+fn sum(xs: [Int]) -> Int
+```
+
+## fn `sum_float`
+
+```pg
+fn sum_float(xs: [Float]) -> Float
+```
+
+## fn `min`
+
+```pg
+fn min[T: Ord](a: T, b: T) -> T
+```
+
+## fn `max`
+
+```pg
+fn max[T: Ord](a: T, b: T) -> T
+```
+
+## fn `clamp`
+
+```pg
+fn clamp[T: Ord](x: T, lo: T, hi: T) -> T
+    requires lo <= hi
+```
+
+## fn `minimum`
+
+```pg
+fn minimum[T: Ord](xs: [T]) -> Option[T]
+```
+
+## fn `maximum`
+
+```pg
+fn maximum[T: Ord](xs: [T]) -> Option[T]
+```
+
+## struct `Map[K, V]`
+
+An ordered map from keys to values (sorted array with binary search).
+
+```pg
+struct Map[K, V] {
+    keys: [K],
+    vals: [V],
+}
+```
+
+## impl `Map[K: Ord, V]`
+
+### `Map.new`
+
+```pg
+fn new() -> Map[K, V]
+```
+
+### `Map.get`
+
+```pg
+fn get(self, k: K) -> Option[V]
+```
+
+### `Map.get_or`
+
+```pg
+fn get_or(self, k: K, default: V) -> V
+```
+
+### `Map.contains`
+
+```pg
+fn contains(self, k: K) -> Bool
+```
+
+### `Map.set`
+
+```pg
+fn set(inout self, k: K, v: V)
+```
+
+### `Map.remove`
+
+```pg
+fn remove(inout self, k: K) -> Option[V]
+```
+
+### `Map.len`
+
+```pg
+fn len(self) -> Int
+```
+
+### `Map.is_empty`
+
+```pg
+fn is_empty(self) -> Bool
+```
+
+### `Map.keys`
+
+```pg
+fn keys(self) -> [K]
+```
+
+### `Map.values`
+
+```pg
+fn values(self) -> [V]
+```
+
+### `Map.entries`
+
+```pg
+fn entries(self) -> [(K, V)]
+```
+
