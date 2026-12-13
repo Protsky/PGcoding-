@@ -133,7 +133,9 @@ how fast it runs:
 - **Reuse.** In a `match` on a unique enum value, the variables bound to its fields take
   over the fields directly. A constructor of the same type in tail position of the arm
   reuses the matched cell instead of allocating, so `Cons(x + 1, inc(rest))` on an
-  unshared list allocates nothing (Perceus-style reuse).
+  unshared list allocates nothing (Perceus-style reuse). The same holds for fields of
+  tuples: `let (a, b) = pair`, a `match` arm `(a, b) => ...` and the `..base` of a struct
+  update take the fields over instead of sharing them, so `a` stays unique.
 
 `--no-moves` turns these off; tests check that programs print the same either way.
 
@@ -561,10 +563,15 @@ csv = { version = "=0.3.1", registry = "../registry", key = "9f2c…" }
   native `link` files and `README.md` into a deterministic archive. It signs
   `name, version, SHA-256(archive)` and adds the release to `index/NAME.toml`. Published
   versions are immutable, and a published package may not depend on local paths.
-  For a git registry, publish into a clone, then commit and push.
+  `--registry` may also be a git URL: `pg publish`, `pg owner add` and `pg yank` keep a
+  clone under `$PG_HOME/registries`, apply the change, commit it and push. A push that
+  loses a race with another publisher is retried on top of the new head.
 - **Owners.** The first publisher's key signs its own owner record. `pg owner add KEY`
   lets another key publish; the grant is signed by an existing owner. `pg yank VERSION`
-  hides a release from new resolutions, while lockfiles that name it keep working.
+  hides a release from new resolutions, while lockfiles that name it keep working. A yank
+  is signed (`pg-yank-v1`, name, version, `yanked` or `restored`) by an owner, and
+  clients ignore yank flags without a valid signature from a key they trust, so a
+  registry host cannot hide releases on its own. `pg yank VERSION --undo` restores one.
 - **Verification.** When it fetches a release, `pg` checks the archive's SHA-256
   against the signed checksum and the lockfile. It checks the Ed25519 signature, and that
   the signing key is trusted. The trusted keys are the one pinned in `pg.lock` (or the

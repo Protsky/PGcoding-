@@ -94,9 +94,8 @@ construction. The package manifest extends this to dependencies: a dependency ge
 capability unless `pg.toml` grants it (`allow = ["io"]`), and grants shrink down the
 tree, so a compromised transitive dependency cannot start doing I/O unnoticed.
 
-**Trade-offs.** The capability is coarse: one `Io` for console, files, clock and
-randomness, and grants are checked by scanning a dependency's source. Splitting it
-(e.g. `Fs`, `Net`, `Clock`) is on the roadmap. Passing `io`
+**Trade-offs.** `Io` splits into `Fs`, `Net`, `Clock`, `Rand`, `Env` and `Console`
+(since 0.3), but grants are still checked by scanning a dependency's source. Passing `io`
 down a deep call stack is verbose. That is deliberate, but it is a cost.
 
 ## 4. Errors: values, `?`, and panics for bugs
@@ -118,13 +117,15 @@ Dafny 82% of the time. Contracts also give agents and reviewers a precise statem
 intent. Full dependent types are not ready to be the default for application code.
 (`type_systems_effects.md` §2; `ai_era_design.md` §2)
 
-**What PG does.** `requires` / `ensures` clauses (with `result`) are checked at run
-time. `test` blocks live next to the code and run with `pg test`. Integer overflow and
+**What PG does.** `requires` / `ensures` clauses (with `result`), loop `invariant`s
+and `forall` / `exists` over index ranges. The compiler proves what it can and keeps run
+time checks for the rest; `pg verify` shows which is which. `test` blocks live next to the code and run with `pg test`. Integer overflow and
 bounds are always checked.
 
-**Trade-offs.** Contracts are runtime checks, not proofs. Their syntax is chosen so a
-static verifier (SMT-based, as in Dafny or Verus) could be added later without changing
-programs.
+**Trade-offs.** A built-in verifier (see the roadmap) proves the common cases and
+removes their checks; the rest stay runtime checks rather than proof obligations, so a
+program never fails to build because a proof is out of reach. The syntax leaves room for
+an SMT-based verifier (as in Dafny or Verus) without changing programs.
 
 ## 6. Toolchain: one binary
 
@@ -135,7 +136,9 @@ that works is a fast debug path that does not run a heavy optimizer on every edi
 
 **What PG does.** A single `pg` binary with `run`, `build`, `check`, `test`, `fmt`,
 `doc`, `audit`, `emit-c`, a package manager (`new`, `add`, `fetch`, `update`, with a
-checksummed lockfile) and a language server (`lsp`). Debug builds use `-O0`; `--release` uses `-O2`. The
+checksummed lockfile, a signed registry) and a language server (`lsp`). Debug builds
+use tcc when it is installed (else `-O0`), are cached by content and split large programs
+into C units compiled in parallel; `--release` uses `-O2`. The
 compiler is plain Rust with no dependencies. Errors carry stable codes and
 `help:` hints.
 
@@ -212,11 +215,35 @@ Done in 0.3:
    and checked against the RFC 8032 vectors), owner chains, key pinning that survives
    `pg update`, immutable versions and yanking.
 
+Done in 0.4:
+
+1. **An event loop.** Tasks are coroutines on a `poll` reactor: a blocked read, accept
+   or sleep parks the task instead of an OS thread, so one process serves thousands of
+   connections. Cancellation and timeouts work as before.
+2. **More verification.** Products of variables are monomials with sign lemmas (so
+   `x * x >= 0` and `w * h >= 0` are proved), division and remainder by constants are
+   bounded, loops take `invariant` clauses (checked on entry and after an iteration,
+   proved when possible), and `forall` / `exists` over index ranges work in contracts,
+   instantiated at the indices the proof uses.
+3. **WASI preview 2 and threads.** `wasm32-wasip2` builds a component (through the
+   preview 1 adapter and `wasm-tools`, or directly with a WASI SDK), and
+   `wasm32-wasi-threads` runs parallel code on wasi-threads. `pg test` works on every
+   target, one process per test.
+4. **Faster builds.** Builds are cached by content, large programs are split into C
+   units compiled in parallel, and debug builds use tcc when it is installed (about 20×
+   faster to compile than `cc -O0`).
+5. **Smaller limits lifted.** C callbacks (`fn` values with scalar signatures cross
+   `extern` through a trampoline), `inout` arrays and scalars for `extern`, Perceus field
+   reuse for tuples and struct update, publishing to git registries (clone, commit,
+   push, retry on a lost race) and signed yanks that registry hosts cannot forge.
+
 Still open:
 
-1. **An event loop for I/O.** Tasks use one OS thread each. That is fine for dozens of
-   connections, not for tens of thousands.
-2. **More verification.** Nonlinear arithmetic, loop invariants and quantified
-   contracts over arrays.
-3. **WASI preview 2 / components**, with threads where the host supports them.
-4. **Incremental compilation** and a faster backend than C for debug builds.
+1. **A native debug backend.** tcc is fast but optional; a built-in backend (or
+   Cranelift) would make fast debug builds the default everywhere.
+2. **Deeper verification.** The verifier is a decision procedure for linear arithmetic
+   with heuristics for products. Contracts about array contents beyond quantifier
+   instantiation, termination, and user lemmas would need an SMT solver.
+3. **WASI 0.3 async.** The event loop maps onto `poll`; preview 3's native async would
+   let components yield to the host instead.
+4. **Ecosystem.** A hosted registry, documentation site and more of the standard library.

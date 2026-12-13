@@ -85,6 +85,16 @@ fn release_msg(name: &str, version: &str, checksum: &str) -> String {
     format!("pg-release-v1\n{}\n{}\n{}\n", name, version, checksum)
 }
 
+/// A yank (or its undo) is signed by an owner, so a registry host cannot hide releases.
+fn yank_msg(name: &str, version: &str, yanked: bool) -> String {
+    format!(
+        "pg-yank-v1\n{}\n{}\n{}\n",
+        name,
+        version,
+        if yanked { "yanked" } else { "restored" }
+    )
+}
+
 fn owner_msg(name: &str, key: &str) -> String {
     format!("pg-owner-v1\n{}\n{}\n", name, key)
 }
@@ -218,6 +228,22 @@ struct Release {
     key: String,
     signature: String,
     yanked: bool,
+    /// the owner key that signed the last yank or restore, and its signature
+    yank_key: String,
+    yank_signature: String,
+}
+
+impl Release {
+    /// Yanked only by a valid signature of a trusted owner; unsigned flags are ignored.
+    fn yanked_by(&self, name: &str, keys: &HashSet<String>) -> bool {
+        self.yanked
+            && keys.contains(&self.yank_key)
+            && verify_hex(
+                &self.yank_key,
+                &yank_msg(name, &self.version, true),
+                &self.yank_signature,
+            )
+    }
 }
 
 #[derive(Default)]
@@ -266,6 +292,8 @@ fn read_index(reg: &Path, name: &str) -> Result<Option<Index>, String> {
                     key: s(r, "key"),
                     signature: s(r, "signature"),
                     yanked: matches!(r.get("yanked"), Some(Value::Bool(true))),
+                    yank_key: s(r, "yank_key"),
+                    yank_signature: s(r, "yank_signature"),
                 });
             }
         }
@@ -295,8 +323,13 @@ fn write_index(reg: &Path, name: &str, idx: &Index) -> Result<(), String> {
             q(&r.key),
             q(&r.signature)
         ));
-        if r.yanked {
-            out.push_str("yanked = true\n");
+        if !r.yank_signature.is_empty() {
+            out.push_str(&format!(
+                "yanked = {}\nyank_key = {}\nyank_signature = {}\n",
+                r.yanked,
+                q(&r.yank_key),
+                q(&r.yank_signature)
+            ));
         }
     }
     let p = index_path(reg, name);
@@ -334,16 +367,57 @@ fn trusted(name: &str, idx: &Index, pinned: &[String]) -> HashSet<String> {
 
 // ------------------------------------------------------------------ publishing
 
-fn local_registry(reg: &str) -> Result<PathBuf, String> {
-    if is_remote(reg) {
-        return Err(format!(
-            "`{}` is a remote registry: publish into a local clone of it, then commit and push",
-            reg
-        ));
+/// Run a change against a registry. A local registry is changed in place. A git
+/// registry is cloned (or updated) under `$PG_HOME/registries`, changed, committed and
+/// pushed; a push that loses a race is rebased onto the new head and pushed again.
+fn with_registry(
+    reg: &str,
+    what: &str,
+    f: impl Fn(&Path) -> Result<String, String>,
+) -> Result<String, String> {
+    if !is_remote(reg) {
+        let p = PathBuf::from(reg);
+        std::fs::create_dir_all(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        return f(&p);
     }
-    let p = PathBuf::from(reg);
-    std::fs::create_dir_all(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
-    Ok(p)
+    let dest = pg_home()
+        .join("registries")
+        .join(&pkg::sha256(reg.as_bytes())[..16]);
+    for attempt in 0..3 {
+        if dest.join(".git").exists() {
+            git(&["fetch", "--quiet", "origin"], Some(&dest))?;
+            // an empty registry has no remote branch yet
+            if git(
+                &["rev-parse", "--verify", "--quiet", "FETCH_HEAD"],
+                Some(&dest),
+            )
+            .is_ok()
+            {
+                git(&["reset", "--quiet", "--hard", "FETCH_HEAD"], Some(&dest))?;
+            }
+            git(&["clean", "--quiet", "-fdx"], Some(&dest))?;
+        } else {
+            std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+            git(&["clone", "--quiet", reg, &dest.to_string_lossy()], None)?;
+        }
+        let msg = f(&dest)?;
+        git(&["add", "-A"], Some(&dest))?;
+        let mut commit = vec![];
+        if git(&["config", "user.name"], Some(&dest)).is_err() {
+            commit.extend(["-c", "user.name=pg"]);
+        }
+        if git(&["config", "user.email"], Some(&dest)).is_err() {
+            commit.extend(["-c", "user.email=pg@localhost"]);
+        }
+        commit.extend(["commit", "--quiet", "-m", what]);
+        git(&commit, Some(&dest))?;
+        match git(&["push", "--quiet", "origin", "HEAD"], Some(&dest)) {
+            Ok(()) => return Ok(format!("{} (pushed to {})", msg, reg)),
+            Err(e) if attempt == 2 => return Err(format!("cannot push to {}: {}", reg, e)),
+            Err(_) => continue,
+        }
+    }
+    unreachable!()
 }
 
 pub fn is_remote(reg: &str) -> bool {
@@ -369,52 +443,56 @@ pub fn publish(root: &Path, reg: &str) -> Result<String, String> {
             ));
         }
     }
-    let regp = local_registry(reg)?;
-    let mut idx = read_index(&regp, &m.name)?.unwrap_or_default();
-    if idx.owners.is_empty() {
-        let sig = ed25519::sign(&seed, owner_msg(&m.name, &me).as_bytes());
-        idx.owners.push(Owner {
-            key: me.clone(),
-            granted_by: String::new(),
-            signature: ed25519::hex(&sig),
-        });
-    } else if !trusted(&m.name, &idx, &[]).contains(&me) {
-        return Err(format!(
-            "your key {} is not an owner of `{}`; an owner can add it with `pg owner add {}`",
-            &me[..16],
-            m.name,
-            me
-        ));
-    }
-    if idx.releases.iter().any(|r| r.version == m.version) {
-        return Err(format!(
-            "`{}` {} is already published; releases are immutable, bump the version",
-            m.name, m.version
-        ));
-    }
     let data = archive(root, &m.link)?;
     let checksum = pkg::sha256(&data);
     let sig = ed25519::sign(
         &seed,
         release_msg(&m.name, &m.version, &checksum).as_bytes(),
     );
-    let ap = archive_path(&regp, &m.name, &m.version);
-    std::fs::create_dir_all(ap.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&ap, &data).map_err(|e| e.to_string())?;
-    idx.releases.push(Release {
-        version: m.version.clone(),
-        checksum: checksum.clone(),
-        key: me,
-        signature: ed25519::hex(&sig),
-        yanked: false,
-    });
-    write_index(&regp, &m.name, &idx)?;
-    Ok(format!(
-        "published {} {} (sha256 {})",
-        m.name,
-        m.version,
-        &checksum[..16]
-    ))
+    let what = format!("publish {} {}", m.name, m.version);
+    with_registry(reg, &what, |regp| {
+        let mut idx = read_index(regp, &m.name)?.unwrap_or_default();
+        if idx.owners.is_empty() {
+            let sig = ed25519::sign(&seed, owner_msg(&m.name, &me).as_bytes());
+            idx.owners.push(Owner {
+                key: me.clone(),
+                granted_by: String::new(),
+                signature: ed25519::hex(&sig),
+            });
+        } else if !trusted(&m.name, &idx, &[]).contains(&me) {
+            return Err(format!(
+                "your key {} is not an owner of `{}`; an owner can add it with `pg owner add {}`",
+                &me[..16],
+                m.name,
+                me
+            ));
+        }
+        if idx.releases.iter().any(|r| r.version == m.version) {
+            return Err(format!(
+                "`{}` {} is already published; releases are immutable, bump the version",
+                m.name, m.version
+            ));
+        }
+        let ap = archive_path(regp, &m.name, &m.version);
+        std::fs::create_dir_all(ap.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&ap, &data).map_err(|e| e.to_string())?;
+        idx.releases.push(Release {
+            version: m.version.clone(),
+            checksum: checksum.clone(),
+            key: me.clone(),
+            signature: ed25519::hex(&sig),
+            yanked: false,
+            yank_key: String::new(),
+            yank_signature: String::new(),
+        });
+        write_index(regp, &m.name, &idx)?;
+        Ok(format!(
+            "published {} {} (sha256 {})",
+            m.name,
+            m.version,
+            &checksum[..16]
+        ))
+    })
 }
 
 /// `pg owner add KEY`: an owner grants another key the right to publish.
@@ -425,48 +503,58 @@ pub fn owner_add(root: &Path, reg: &str, key: &str) -> Result<String, String> {
     }
     let seed = load_seed()?;
     let me = ed25519::hex(&ed25519::public_key(&seed));
-    let regp = local_registry(reg)?;
-    let mut idx = read_index(&regp, &m.name)?
-        .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
-    if !trusted(&m.name, &idx, &[]).contains(&me) {
-        return Err(format!("your key is not an owner of `{}`", m.name));
-    }
-    if idx.owners.iter().any(|o| o.key == key) {
-        return Err("that key is already an owner".into());
-    }
-    let sig = ed25519::sign(&seed, owner_msg(&m.name, key).as_bytes());
-    idx.owners.push(Owner {
-        key: key.into(),
-        granted_by: me,
-        signature: ed25519::hex(&sig),
-    });
-    write_index(&regp, &m.name, &idx)?;
-    Ok(format!("{} can now publish `{}`", &key[..16], m.name))
+    let what = format!("owner add {} {}", m.name, &key[..16]);
+    with_registry(reg, &what, |regp| {
+        let mut idx = read_index(regp, &m.name)?
+            .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
+        if !trusted(&m.name, &idx, &[]).contains(&me) {
+            return Err(format!("your key is not an owner of `{}`", m.name));
+        }
+        if idx.owners.iter().any(|o| o.key == key) {
+            return Err("that key is already an owner".into());
+        }
+        let sig = ed25519::sign(&seed, owner_msg(&m.name, key).as_bytes());
+        idx.owners.push(Owner {
+            key: key.into(),
+            granted_by: me.clone(),
+            signature: ed25519::hex(&sig),
+        });
+        write_index(regp, &m.name, &idx)?;
+        Ok(format!("{} can now publish `{}`", &key[..16], m.name))
+    })
 }
 
 /// `pg yank VERSION`: new resolutions skip the release; existing lockfiles keep working.
+/// The yank is signed, and clients ignore yanks no trusted owner signed.
 pub fn yank(root: &Path, reg: &str, version: &str, undo: bool) -> Result<String, String> {
     let m = pkg::read_manifest(root)?;
-    let me = public_hex()?;
-    let regp = local_registry(reg)?;
-    let mut idx = read_index(&regp, &m.name)?
-        .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
-    if !trusted(&m.name, &idx, &[]).contains(&me) {
-        return Err(format!("your key is not an owner of `{}`", m.name));
-    }
-    let r = idx
-        .releases
-        .iter_mut()
-        .find(|r| r.version == version)
-        .ok_or_else(|| format!("`{}` {} was never published", m.name, version))?;
-    r.yanked = !undo;
-    write_index(&regp, &m.name, &idx)?;
-    Ok(format!(
+    let seed = load_seed()?;
+    let me = ed25519::hex(&ed25519::public_key(&seed));
+    let verb = if undo { "restored" } else { "yanked" };
+    let what = format!(
         "{} {} {}",
-        if undo { "restored" } else { "yanked" },
+        if undo { "restore" } else { "yank" },
         m.name,
         version
-    ))
+    );
+    with_registry(reg, &what, |regp| {
+        let mut idx = read_index(regp, &m.name)?
+            .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
+        if !trusted(&m.name, &idx, &[]).contains(&me) {
+            return Err(format!("your key is not an owner of `{}`", m.name));
+        }
+        let r = idx
+            .releases
+            .iter_mut()
+            .find(|r| r.version == version)
+            .ok_or_else(|| format!("`{}` {} was never published", m.name, version))?;
+        let sig = ed25519::sign(&seed, yank_msg(&m.name, version, !undo).as_bytes());
+        r.yanked = !undo;
+        r.yank_key = me.clone();
+        r.yank_signature = ed25519::hex(&sig);
+        write_index(regp, &m.name, &idx)?;
+        Ok(format!("{} {} {}", verb, m.name, version))
+    })
 }
 
 // ------------------------------------------------------------------ fetching
@@ -544,6 +632,14 @@ pub fn fetch(
         idx = read_index(&regp, name)?;
     }
     let idx = idx.ok_or_else(|| format!("package `{}` is not in registry {}", name, reg))?;
+    // which keys may sign: the manifest's pin, else the lockfile's, else the first owner
+    let mut pins: Vec<String> = vec![];
+    if let Some(k) = manifest_key {
+        pins.push(k.to_string());
+    } else if let Some(k) = pinned_key.filter(|k| !k.is_empty()) {
+        pins.push(k.to_string());
+    }
+    let keys = trusted(name, &idx, &pins);
     let rel = match locked_ok {
         Some((v, _)) => idx.releases.iter().find(|r| r.version == v),
         None => {
@@ -556,7 +652,7 @@ pub fn fetch(
             }
             idx.releases
                 .iter()
-                .filter(|r| !r.yanked)
+                .filter(|r| !r.yanked_by(name, &keys))
                 .filter_map(|r| Some((parse_version(&r.version)?, r)))
                 .filter(|(v, _)| matches(req, *v))
                 .max_by_key(|(v, _)| *v)
@@ -569,14 +665,6 @@ pub fn fetch(
             name, req, reg
         )
     })?;
-    // which keys may sign: the manifest's pin, else the lockfile's, else the first owner
-    let mut pins: Vec<String> = vec![];
-    if let Some(k) = manifest_key {
-        pins.push(k.to_string());
-    } else if let Some(k) = pinned_key.filter(|k| !k.is_empty()) {
-        pins.push(k.to_string());
-    }
-    let keys = trusted(name, &idx, &pins);
     if !keys.contains(&rel.key) {
         return Err(format!(
             "`{}` {} is signed by key {}…, which is not trusted for this package\n  = help: no owner you trust granted that key. If the package really changed hands, check with its owners, then remove its entry from pg.lock (or set `key` in pg.toml) to trust the new owners",

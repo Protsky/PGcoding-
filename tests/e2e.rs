@@ -697,3 +697,147 @@ fn registry() {
     assert!(!ok && out.contains("not trusted"), "{}", out);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A git registry: publish, owner grants and yanks are committed and pushed; only
+/// signed yanks by a trusted owner hide a release.
+#[test]
+fn registry_git() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pg-greg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "--bare", "reg.git"]);
+    let url = format!("file://{}", dir.join("reg.git").display());
+    let run = |cwd: &Path, home: &str, args: &[&str]| {
+        let out = pg()
+            .current_dir(cwd)
+            .env("PG_HOME", dir.join(home))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let write = |p: std::path::PathBuf, s: &str| std::fs::write(p, s).unwrap();
+    let set_version = |p: &Path, from: &str, to: &str| {
+        let t = std::fs::read_to_string(p.join("pg.toml")).unwrap();
+        write(
+            p.join("pg.toml"),
+            &t.replace(
+                &format!("version = \"{}\"", from),
+                &format!("version = \"{}\"", to),
+            ),
+        );
+    };
+    assert!(run(&dir, "alice", &["keygen"]).0);
+    assert!(run(&dir, "bob", &["keygen"]).0);
+    assert!(run(&dir, "alice", &["new", "greet", "--lib"]).0);
+    let greet = dir.join("greet");
+    let reg = ["--registry", url.as_str()];
+    for (v, word) in [("1.0.0", "hi"), ("1.1.0", "hello")] {
+        set_version(&greet, if v == "1.0.0" { "0.1.0" } else { "1.0.0" }, v);
+        write(
+            greet.join("src/lib.pg"),
+            &format!("pub fn hi(n: Str) -> Str {{ \"{word} {{n}}\" }}\n"),
+        );
+        let (ok, out) = run(&greet, "alice", &[&["publish"][..], &reg].concat());
+        assert!(ok && out.contains("pushed"), "{}", out);
+    }
+    // the bare repository received both releases
+    let log = Command::new("git")
+        .current_dir(dir.join("reg.git"))
+        .args(["log", "--format=%s"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).to_string();
+    assert!(
+        log.contains("publish greet 1.1.0") && log.contains("publish greet 1.0.0"),
+        "{}",
+        log
+    );
+
+    assert!(run(&dir, "alice", &["new", "app"]).0);
+    let app = dir.join("app");
+    let (ok, out) = run(
+        &app,
+        "alice",
+        &[&["add", "greet", "--version", "1"][..], &reg].concat(),
+    );
+    assert!(ok, "{}", out);
+    write(
+        app.join("src/main.pg"),
+        "import greet\nfn main(io: Io) { io.println(greet.hi(\"pg\")) }\n",
+    );
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hello pg"), "{}", out);
+
+    // bob may not yank; alice's signed yank makes updates fall back to 1.0.0
+    let (ok, out) = run(&greet, "bob", &[&["yank", "1.1.0"][..], &reg].concat());
+    assert!(!ok && out.contains("not an owner"), "{}", out);
+    let (ok, out) = run(&greet, "alice", &[&["yank", "1.1.0"][..], &reg].concat());
+    assert!(ok && out.contains("yanked greet 1.1.0"), "{}", out);
+    let (ok, out) = run(&app, "alice", &["update"]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hi pg"), "{}", out);
+
+    // restoring is signed too
+    assert!(
+        run(
+            &greet,
+            "alice",
+            &[&["yank", "1.1.0", "--undo"][..], &reg].concat()
+        )
+        .0
+    );
+    assert!(run(&app, "alice", &["update"]).0);
+    let (_, out) = run(&app, "alice", &["run"]);
+    assert!(out.contains("hello pg"), "{}", out);
+
+    // a yank flag the registry host adds without a signature is ignored
+    git(&["clone", "--quiet", &url, "host"]);
+    let idx = dir.join("host/index/greet.toml");
+    let t = std::fs::read_to_string(&idx).unwrap();
+    let t = t.replace("yanked = false", "yanked = true");
+    write(
+        idx,
+        &t.replace("yank_signature = \"", "yank_signature = \"00"),
+    );
+    let hgit = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir.join("host"))
+            .args(["-c", "user.name=h", "-c", "user.email=h@h"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    hgit(&["commit", "--quiet", "-am", "forged yank"]);
+    hgit(&["push", "--quiet", "origin", "HEAD"]);
+    let (ok, out) = run(&app, "alice", &["update"]);
+    assert!(ok, "{}", out);
+    let (_, out) = run(&app, "alice", &["run"]);
+    assert!(out.contains("hello pg"), "{}", out);
+    let _ = std::fs::remove_dir_all(&dir);
+}

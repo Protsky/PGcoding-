@@ -55,10 +55,11 @@ usage:
   pg keygen [--force]         create your Ed25519 signing key (~/.pg/signing.key)
   pg key                      print your public key
   pg publish [--registry R]   sign this package's version and add it to a registry
+                              (a directory, or a git URL: committed and pushed)
   pg owner add KEY [--registry R]
                               let another key publish this package
   pg yank VERSION [--undo] [--registry R]
-                              hide a release from new resolutions
+                              hide a release from new resolutions (signed)
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
@@ -618,10 +619,9 @@ fn wasi_sysroot(triple: &str) -> Option<String> {
             .iter()
             .any(|n| Path::new(root).join("lib").join(n).join("libc.a").exists())
     };
-    if let Ok(r) = std::env::var("WASI_SYSROOT") {
-        if has(&r) || triple == "wasm32-wasi" {
-            return Some(r);
-        }
+    let env = std::env::var("WASI_SYSROOT").ok();
+    if let Some(r) = env.as_ref().filter(|r| has(r)) {
+        return Some(r.clone());
     }
     [
         "/opt/wasi-sdk/share/wasi-sysroot",
@@ -631,6 +631,8 @@ fn wasi_sysroot(triple: &str) -> Option<String> {
     .into_iter()
     .find(|r| has(r))
     .map(|r| r.to_string())
+    // a preview 1 sysroot with another layout: let clang find its way
+    .or(env.filter(|_| triple == "wasm32-wasi"))
 }
 
 /// A command that runs a WASI program: wasmtime if installed; otherwise Node's WASI for

@@ -17,17 +17,25 @@ and put it in one coherent, deliberately small design:
 - **Traits with coherent implementations.** `trait` / `impl Trait for Type`, default
   methods, bounds on generics; `Eq`, `Ord`, `Show` and `Hash` are ordinary traits that are
   derived automatically and can be overridden.
-- **Structured parallelism.** `par_map`, `par` and `par_all` run work on all cores and
-  return only when every task has finished; value semantics means tasks share no mutable
-  state, so there are no data races by construction.
-- **Contracts and tests in the language.** `requires` / `ensures` clauses are checked at
-  run time, and `test "name" { ... }` blocks run with `pg test`.
+- **Structured parallelism and tasks.** `par_map`, `par` and `par_all` run work on all
+  cores and return only when every task has finished; value semantics means tasks share no
+  mutable state, so there are no data races by construction. `concurrently`, `race` and
+  `with_timeout` run I/O tasks as coroutines on an event loop, with cancellation and no
+  function colouring.
+- **Contracts, invariants and tests in the language.** `requires` / `ensures` clauses,
+  loop `invariant`s and `forall` / `exists` over index ranges are proved at compile time
+  when the verifier can, and checked at run time otherwise. `test "name" { ... }` blocks
+  run with `pg test`.
 - **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
   contracts panic with `file:line:col` instead of corrupting memory.
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
   (`pg fmt`), stable error codes with fix hints, and JSON diagnostics (`--json`) for
   editors and AI coding agents.
-- **Fast.** Monomorphized generics and C output put it within a small factor of hand-written C.
+- **Fast to run and to build.** Monomorphized generics and C output put it within a small
+  factor of hand-written C. Debug builds go through tcc when it is installed, large
+  programs are split into C units compiled in parallel, and builds are cached by content.
+- **Portable.** Native executables, WASI preview 1 modules, WASI preview 2 components and
+  wasi-threads modules whose parallel code runs on threads.
 
 The design rationale, with sources, is in [`docs/DESIGN.md`](docs/DESIGN.md); the
 language reference is in [`docs/SPEC.md`](docs/SPEC.md) and the standard prelude in
@@ -68,18 +76,23 @@ doubled = [2, 4, 6], sum = 12
 | `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
 | `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
+| `pg verify [FILE.pg]` | show which contracts and invariants are proved at compile time |
 | `pg emit-c [FILE.pg]` | print the generated C |
 | `pg new NAME [--lib]` | create a package |
 | `pg add NAME --path DIR \| --git URL [--rev REV] [--allow io,unsafe]` | add a dependency |
+| `pg add NAME --version REQ [--registry R]` | add a package from a registry |
 | `pg fetch` / `pg update` | fetch dependencies as locked / re-resolve them and rewrite `pg.lock` |
+| `pg keygen` / `pg publish` / `pg owner add KEY` / `pg yank VERSION [--undo]` | sign and publish releases to a registry (a directory or a git repository), grant owners, yank (signed) |
 | `pg lsp` | run the language server on stdin/stdout |
 
 Inside a package, the file argument can be left out: the manifest's entry file is used,
 and `pg fmt` formats all of `src/`.
 
 Options: `--release` (optimize with `-O2`), `--no-contracts` (drop `requires`/`ensures`
-checks), `--json` (machine-readable diagnostics), `--cc COMPILER`. `PG_THREADS=N` sets
-the number of worker threads used by parallel code.
+checks), `--json` (machine-readable diagnostics), `--cc COMPILER`, `--link FILE` (C code
+for `extern` functions), `--target wasm32-wasi | wasm32-wasip2 | wasm32-wasi-threads`.
+`PG_THREADS=N` sets the number of worker threads used by parallel code; `PG_NO_CACHE=1`
+turns off the build cache and `PG_UNITS=N` sets the number of parallel C units.
 
 ## A short tour
 
@@ -208,6 +221,37 @@ $ pg test isqrt.pg
 test isqrt ... ok
 1 passed, 0 failed
 ```
+
+`pg verify` shows what the compiler proved: proved checks are removed from the
+executable, refuted ones are compile errors, and the rest stay as run-time checks. Loops
+can state invariants, and contracts can quantify over index ranges:
+
+```pg
+fn triangle(n: Int) -> Int
+    requires n >= 0
+    ensures 2 * result == n * (n - 1)
+{
+    var s = 0
+    for i in 0..n invariant 2 * s == i * (i - 1) {
+        s = s + i
+    }
+    s
+}
+
+fn sum_nonneg(xs: [Int]) -> Int
+    requires forall i in 0..xs.len(): xs[i] >= 0
+    ensures result >= 0
+{
+    var s = 0
+    for i in 0..xs.len() invariant s >= 0 {
+        s = s + xs[i]
+    }
+    s
+}
+```
+
+Both functions are proved: their invariants and `ensures` clauses cost nothing at run
+time.
 
 ### Closures and the prelude
 
@@ -346,7 +390,7 @@ reference counting; there is no garbage collector and no runtime beyond a small 
 
 ## Implementation
 
-The compiler is about 18k lines of Rust with no dependencies:
+The compiler is about 20k lines of Rust with no dependencies:
 
 | File | Role |
 |---|---|
@@ -354,6 +398,7 @@ The compiler is about 18k lines of Rust with no dependencies:
 | `src/parser.rs` | recursive descent + precedence climbing |
 | `src/check.rs`, `src/check/` | name resolution, bidirectional type inference, generics, exhaustiveness (Maranget's usefulness algorithm), `inout` / exclusivity rules |
 | `src/codegen.rs` | monomorphization and C generation with reference counting and copy-on-write |
+| `src/build.rs` | the build cache and parallel compilation of C units |
 | `runtime/pg_runtime.h` | the runtime: strings, arrays, panics, checked arithmetic, I/O, the thread pool |
 | `std/prelude.pg` | the standard prelude, written in PG |
 | `src/fmt.rs` | the formatter |
@@ -370,12 +415,15 @@ and checks that all PG sources are formatted. `PG_ASAN=1 cargo test` repeats the
 AddressSanitizer and UndefinedBehaviorSanitizer to catch leaks and memory errors in the
 generated code, and the parallel programs under ThreadSanitizer. Further tests cover
 packages (lockfile, checksums, capability grants), the registry (signatures, tampering,
-untrusted keys), the WebAssembly target and the language server.
+untrusted keys, git registries, signed yanks), the WebAssembly targets (`PG_WASM=1`,
+`PG_WASM_P2=1`, `PG_WASM_THREADS=1`) and the language server.
 
 ## Status
 
-PG 0.3 is a working prototype, not a production language. It has fine-grained
-capabilities, tasks with cancellation, statically verified contracts, last-use moves and
-in-place reuse, C interop with strings and structs, a WebAssembly target, and a registry
-with signed releases. The roadmap is in
+PG 0.4 is a working prototype, not a production language. It has fine-grained
+capabilities, tasks with cancellation on an event loop, statically verified contracts,
+loop invariants and quantifiers, last-use moves and in-place reuse, C interop with
+strings, structs, callbacks and `inout` arrays, WebAssembly targets (WASI preview 1,
+preview 2 components, threads), cached and parallel builds, and a registry with signed
+releases and yanks. The roadmap is in
 [`docs/DESIGN.md`](docs/DESIGN.md#roadmap).
