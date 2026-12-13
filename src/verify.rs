@@ -18,6 +18,7 @@
 
 use crate::ast::Span;
 use crate::ast::{BinOp, UnOp};
+use crate::fiv::{Cmp, Iv};
 use crate::tir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -538,6 +539,8 @@ struct State {
     qfacts: Vec<QFact>,
     /// facts from unfolded function definitions: used only when a goal fails without them
     defs: Vec<F>,
+    /// bounds of `Float` values, by the key of their identity (see `fiv.rs`)
+    fiv: HashMap<String, Iv>,
     dead: bool,
 }
 
@@ -646,6 +649,79 @@ impl<'a> Verifier<'a> {
             Val::Unknown
         } else {
             Val::Obj(l)
+        }
+    }
+
+    /// What is known about a `Float` value.
+    fn fget(&self, v: &Val, st: &State) -> Iv {
+        match v {
+            Val::Obj(l) => st.fiv.get(&l.key()).copied().unwrap_or(Iv::TOP),
+            _ => Iv::TOP,
+        }
+    }
+
+    /// Record bounds of a `Float` value (meeting what was known).
+    fn fset(&self, v: &Val, iv: Iv, st: &mut State) {
+        if let Val::Obj(l) = v {
+            let k = l.key();
+            let m = match st.fiv.get(&k) {
+                Some(old) => old.meet(&iv),
+                None => iv,
+            };
+            if m.no_number() && !m.nan {
+                // no value satisfies what was assumed: this path cannot run
+                st.dead = true;
+            }
+            st.fiv.insert(k, m);
+        }
+    }
+
+    /// A new `Float` value with these bounds.
+    fn fval(&mut self, iv: Iv, st: &mut State) -> Val {
+        let v = Val::Obj(self.fresh());
+        self.fset(&v, iv, st);
+        v
+    }
+
+    /// Narrow the bounds of `Float` values from a condition known to be `holds`.
+    fn refine(&mut self, c: &TExpr, holds: bool, st: &mut State) {
+        match &c.kind {
+            TExprKind::Binary(BinOp::And, a, b) if holds => {
+                self.refine(a, true, st);
+                self.refine(b, true, st);
+            }
+            TExprKind::Binary(BinOp::Or, a, b) if !holds => {
+                self.refine(a, false, st);
+                self.refine(b, false, st);
+            }
+            TExprKind::Unary(UnOp::Not, x) => self.refine(x, !holds, st),
+            TExprKind::Binary(op, l, r) if l.ty == Ty::Float => {
+                let Some(cmp) = cmp_of(*op) else { return };
+                let a = self.eval_quiet(l, st);
+                let b = self.eval_quiet(r, st);
+                let (ia, ib) = (self.fget(&a, st), self.fget(&b, st));
+                self.fset(&a, ia.constrain(cmp, &ib, holds), st);
+                self.fset(&b, ib.constrain(cmp.flip(), &ia, holds), st);
+            }
+            TExprKind::Builtin { op, args }
+                if matches!(
+                    op,
+                    Builtin::FloatIsNan | Builtin::FloatIsFinite | Builtin::FloatIsInf
+                ) && !args.is_empty() =>
+            {
+                let v = self.eval_quiet(&args[0].expr, st);
+                let inf = f64::INFINITY;
+                let iv = match (op, holds) {
+                    (Builtin::FloatIsNan, true) => Iv::range(inf, -inf, true),
+                    (Builtin::FloatIsNan, false) => Iv::range(-inf, inf, false),
+                    (Builtin::FloatIsFinite, true) => Iv::range(-f64::MAX, f64::MAX, false),
+                    (Builtin::FloatIsInf, false) => return,
+                    (Builtin::FloatIsInf, true) => Iv::range(-inf, inf, false),
+                    _ => return,
+                };
+                self.fset(&v, iv, st);
+            }
+            _ => {}
         }
     }
 
@@ -763,6 +839,7 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = self.formula(&v) {
                     st.facts.push(f);
                 }
+                self.refine(c, true, st);
             }
         }
     }
@@ -1002,6 +1079,7 @@ impl<'a> Verifier<'a> {
         }
         match &e.kind {
             TExprKind::Int(i) => Val::Int(Lin::konst(*i as i128)),
+            TExprKind::Float(x) => self.fval(Iv::konst(*x), st),
             TExprKind::Bool(b) => Val::Bool(if *b { F::True } else { F::False }),
             TExprKind::Local(id) => match st.env.get(id) {
                 Some(v) => v.clone(),
@@ -1014,6 +1092,10 @@ impl<'a> Verifier<'a> {
             TExprKind::Binary(op, l, r) => self.binary(*op, l, r, &e.ty, st),
             TExprKind::Unary(UnOp::Neg, x) => match self.eval(x, st) {
                 Val::Int(l) => l.scale(-1).map(Val::Int).unwrap_or(Val::Unknown),
+                v if x.ty == Ty::Float => {
+                    let iv = self.fget(&v, st).neg();
+                    self.fval(iv, st)
+                }
                 _ => Val::Unknown,
             },
             TExprKind::Unary(UnOp::Not, x) => match self.eval(x, st) {
@@ -1097,11 +1179,13 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = &cf {
                     st_t.facts.push(f.clone());
                 }
+                self.refine(c, true, &mut st_t);
                 let tv = self.block(t, &mut st_t);
                 let mut st_e = st.clone();
                 if let Some(f) = cf.as_ref().and_then(|f| f.not()) {
                     st_e.facts.push(f);
                 }
+                self.refine(c, false, &mut st_e);
                 let ev = match el {
                     Some(b) => self.block(b, &mut st_e),
                     None => Val::Unknown,
@@ -1119,6 +1203,7 @@ impl<'a> Verifier<'a> {
                         if let Some(f) = self.formula(&gv) {
                             sa.facts.push(f);
                         }
+                        self.refine(g, true, &mut sa);
                     }
                     let v = self.eval(&a.body, &mut sa);
                     outs.push((sa, v));
@@ -1229,6 +1314,13 @@ impl<'a> Verifier<'a> {
             }
             _ => {}
         }
+        // float bounds: what holds on both sides
+        let merged: HashMap<String, Iv> = t
+            .fiv
+            .iter()
+            .filter_map(|(k, a)| el.fiv.get(k).map(|b| (k.clone(), a.hull(b))))
+            .collect();
+        st.fiv = merged;
         // the facts each branch learned hold under its condition; merged integers are
         // new unknowns equal to the branch's value on each side
         // definitions unfolded in a branch hold when its condition does
@@ -1264,6 +1356,14 @@ impl<'a> Verifier<'a> {
                     }
                     st.env.insert(id, Val::Int(r));
                 }
+                (Some(a @ Val::Obj(_)), Some(b @ Val::Obj(_)))
+                    if t.fiv.contains_key(&self.val_key(a).unwrap_or_default())
+                        && el.fiv.contains_key(&self.val_key(b).unwrap_or_default()) =>
+                {
+                    let iv = self.fget(a, &t).hull(&self.fget(b, &el));
+                    let v = self.fval(iv, st);
+                    st.env.insert(id, v);
+                }
                 (Some(Val::Bool(a)), Some(Val::Bool(b))) => {
                     st.env.insert(
                         id,
@@ -1293,6 +1393,10 @@ impl<'a> Verifier<'a> {
                 F::And(vec![a].into_iter().chain(side_t.clone()).collect()),
                 F::And(vec![b].into_iter().chain(side_e.clone()).collect()),
             ])),
+            (a @ Val::Obj(_), b @ Val::Obj(_)) if *ty == Ty::Float => {
+                let iv = self.fget(&a, &t).hull(&self.fget(&b, &el));
+                self.fval(iv, st)
+            }
             _ => self.fresh_val(ty),
         };
         if side_t.len() + side_e.len() > 0 {
@@ -1363,6 +1467,7 @@ impl<'a> Verifier<'a> {
                     st2.facts.push(f);
                 }
             }
+            self.refine(l, op == BinOp::And, &mut st2);
             let b = self.eval(r, &mut st2);
             return match (self.formula(&a), self.formula(&b)) {
                 (Some(x), Some(y)) => Val::Bool(if op == BinOp::And {
@@ -1375,6 +1480,34 @@ impl<'a> Verifier<'a> {
         }
         let a = self.eval(l, st);
         let b = self.eval(r, st);
+        if l.ty == Ty::Float && r.ty == Ty::Float {
+            let (ia, ib) = (self.fget(&a, st), self.fget(&b, st));
+            if let Some(cmp) = cmp_of(op) {
+                // the same value: equal unless it is NaN
+                let same_val = matches!((&a, &b), (Val::Obj(x), Val::Obj(y)) if x == y);
+                let d = if same_val && !ia.nan {
+                    Some(matches!(cmp, Cmp::Le | Cmp::Ge | Cmp::Eq))
+                } else if same_val && matches!(cmp, Cmp::Lt | Cmp::Gt) {
+                    Some(false)
+                } else {
+                    ia.decide(cmp, &ib)
+                };
+                return match d {
+                    Some(true) => Val::Bool(F::True),
+                    Some(false) => Val::Bool(F::False),
+                    None => Val::Unknown,
+                };
+            }
+            let iv = match op {
+                BinOp::Add => ia.add(&ib),
+                BinOp::Sub => ia.sub(&ib),
+                BinOp::Mul if matches!((&a, &b), (Val::Obj(x), Val::Obj(y)) if x == y) => ia.sqr(),
+                BinOp::Mul => ia.mul(&ib),
+                BinOp::Div => ia.div(&ib),
+                _ => Iv::TOP,
+            };
+            return self.fval(iv, st);
+        }
         let (x, y) = match (&a, &b) {
             (Val::Int(x), Val::Int(y)) => (x.clone(), y.clone()),
             (Val::Bool(x), Val::Bool(y)) if matches!(op, BinOp::Eq | BinOp::Ne) => {
@@ -1572,7 +1705,61 @@ impl<'a> Verifier<'a> {
                 let k = keys
                     .filter(|_| pure)
                     .map(|ks| format!("{}({})", name, ks.join(",")));
-                self.opaque(k, ty)
+                let res = self.opaque(k, ty);
+                let arg = |i: usize| vals.get(i).map(|v| self.fget(v, st)).unwrap_or(Iv::TOP);
+                let (x, y) = (arg(0), arg(1));
+                let pi = std::f64::consts::PI.next_up();
+                let iv = match op {
+                    Builtin::FloatSqrt => Some(x.sqrt()),
+                    Builtin::FloatAbs => Some(x.abs()),
+                    Builtin::FloatFloor => Some(x.monotone(f64::floor)),
+                    Builtin::FloatCeil => Some(x.monotone(f64::ceil)),
+                    Builtin::FloatRound => Some(x.monotone(f64::round)),
+                    Builtin::FloatSin | Builtin::FloatCos => Some(x.bounded(-1.0, 1.0, true)),
+                    Builtin::FloatMath(f) => match f {
+                        "trunc" => Some(x.monotone(f64::trunc)),
+                        "exp" | "cosh" => Some(x.bounded(0.0, f64::INFINITY, false)),
+                        "tanh" => Some(x.bounded(-1.0, 1.0, false)),
+                        "atan" => Some(x.bounded(-pi / 2.0, pi / 2.0, false)),
+                        _ => None,
+                    },
+                    Builtin::FloatMath2("atan2") => Some(Iv::range(-pi, pi, x.nan || y.nan)),
+                    Builtin::FloatMath2("hypot") => Some(Iv::range(0.0, f64::INFINITY, true)),
+                    Builtin::IntToFloat | Builtin::WToFloat => {
+                        let m = 9.223372036854775808e18;
+                        Some(match vals.first() {
+                            Some(Val::Int(l)) if l.as_const().is_some() => {
+                                Iv::konst(l.as_const().unwrap_or(0) as i64 as f64)
+                            }
+                            _ => Iv::range(-m, m, false),
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(iv) = iv {
+                    self.fset(&res, iv, st);
+                }
+                let decided = match op {
+                    Builtin::FloatIsNan if x.no_number() => Some(true),
+                    Builtin::FloatIsNan if !x.nan => Some(false),
+                    Builtin::FloatIsFinite if x.no_number() => Some(false),
+                    Builtin::FloatIsFinite
+                        if !x.nan && x.lo > f64::NEG_INFINITY && x.hi < f64::INFINITY =>
+                    {
+                        Some(true)
+                    }
+                    Builtin::FloatIsInf
+                        if !x.no_number() && x.lo > f64::NEG_INFINITY && x.hi < f64::INFINITY =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                match decided {
+                    Some(true) => Val::Bool(F::True),
+                    Some(false) => Val::Bool(F::False),
+                    None => res,
+                }
             }
         }
     }
@@ -1595,7 +1782,10 @@ impl<'a> Verifier<'a> {
         // the precondition at this call site
         if let Some(f) = callee {
             if !f.requires.is_empty() && !self.quiet {
-                let mut cst = State::default();
+                let mut cst = State {
+                    fiv: st.fiv.clone(),
+                    ..State::default()
+                };
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -1668,7 +1858,10 @@ impl<'a> Verifier<'a> {
         // the callee's postcondition holds for the result
         if let Some(f) = callee {
             if !f.ensures.is_empty() && !has_inout {
-                let mut cst = State::default();
+                let mut cst = State {
+                    fiv: std::mem::take(&mut st.fiv),
+                    ..State::default()
+                };
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -1684,6 +1877,10 @@ impl<'a> Verifier<'a> {
                 self.quiet = saved;
                 st.facts.extend(cst.facts);
                 st.qfacts.extend(cst.qfacts);
+                st.fiv = cst.fiv;
+                if cst.dead {
+                    st.dead = true;
+                }
             }
         }
         res
@@ -1763,6 +1960,7 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = &cf {
                     sb.facts.push(f.clone());
                 }
+                self.refine(cond, true, &mut sb);
                 // `decreases m`: m >= 0 when an iteration starts, smaller when the next starts
                 let measure = match body.stmts.first() {
                     Some(TStmt::Expr(
@@ -1961,11 +2159,13 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = &cf {
                     st_t.facts.push(f.clone());
                 }
+                self.refine(c, true, &mut st_t);
                 self.block_tail(t, &mut st_t, e.span);
                 let mut st_e = st.clone();
                 if let Some(f) = cf.as_ref().and_then(|f| f.not()) {
                     st_e.facts.push(f);
                 }
+                self.refine(c, false, &mut st_e);
                 self.block_tail(el, &mut st_e, e.span);
             }
             TExprKind::If(c, t, None) => {
@@ -1976,11 +2176,13 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = &cf {
                     st_t.facts.push(f.clone());
                 }
+                self.refine(c, true, &mut st_t);
                 self.block_tail(t, &mut st_t, e.span);
                 let mut st_e = st.clone();
                 if let Some(f) = cf.as_ref().and_then(|f| f.not()) {
                     st_e.facts.push(f);
                 }
+                self.refine(c, false, &mut st_e);
                 self.check_ensures(Val::Unknown, e.span, &st_e);
             }
             TExprKind::Block(b) => self.block_tail(b, st, e.span),
@@ -1994,6 +2196,7 @@ impl<'a> Verifier<'a> {
                         if let Some(f) = self.formula(&gv) {
                             sa.facts.push(f);
                         }
+                        self.refine(g, true, &mut sa);
                     }
                     self.tail(&a.body, &mut sa);
                 }
@@ -2442,4 +2645,16 @@ pub fn verify(p: &Program) -> Report {
         }
     }
     rep
+}
+
+fn cmp_of(op: BinOp) -> Option<Cmp> {
+    Some(match op {
+        BinOp::Lt => Cmp::Lt,
+        BinOp::Le => Cmp::Le,
+        BinOp::Gt => Cmp::Gt,
+        BinOp::Ge => Cmp::Ge,
+        BinOp::Eq => Cmp::Eq,
+        BinOp::Ne => Cmp::Ne,
+        _ => return None,
+    })
 }

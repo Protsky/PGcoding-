@@ -261,8 +261,23 @@ Each obligation ends up in one of three states:
 - **violated**: the condition is false on some path. A call that can never satisfy a
   precondition is error E0360. A return value that can never satisfy the postcondition is
   E0361.
-- **unknown**: the run-time check stays. Values read from effects, floats and strings,
-  and facts the procedure cannot derive fall here.
+- **unknown**: the run-time check stays. Values read from effects, strings, and facts
+  the procedure cannot derive fall here.
+
+`Float` values carry bounds: an interval `[lo, hi]` and whether the value may be NaN. They
+come from literals, from conditions (`requires`, `if`, `while`, `match` guards, invariants,
+the `ensures` of a callee: `x >= 0.0`, `x < y`, `x.is_finite()`, `!x.is_nan()`) and from
+`+ - * /`, unary `-`, `x * x`, `sqrt abs floor ceil round trunc`, `sin cos tanh atan
+atan2 exp cosh hypot` and `Int.to_float()`. A comparison is proved when it holds for
+every value in the bounds, NaN included: `x.abs() >= 0.0` is not proved for an
+unconstrained `x`, because `NaN >= 0.0` is false. Each bound contains the exact real
+result as well as the rounded one (the rounding error of every bound is computed
+exactly), so a proof holds whether or not the C compiler fuses `a * b + c` into one
+instruction; this assumes IEEE 754 double arithmetic, which every supported target uses.
+`-0.0` and `0.0` are not told apart. Bounds lose the link between values (`a * (1.0 - t)
++ b * t <= 1.0` is not proved from bounds on `a`, `b` and `t`), except that `x * x` is
+known to be non-negative. `tests/fuzz.rs` checks every proved `Float` postcondition of
+random functions on sampled inputs, in debug and release builds.
 
 Nonlinear integer arithmetic is handled by treating each product of variables as an atom
 of its own: `x * (y + 1)` becomes the monomial `x*y` plus `x`, with the same atom wherever

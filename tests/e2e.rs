@@ -949,6 +949,45 @@ fn property_tests() {
     assert!(off.status.success());
 }
 
+/// Float contracts: proved from interval bounds, never when NaN or infinities break them.
+#[test]
+fn float_contracts() {
+    let out = pg()
+        .args(["verify", "tests/verify/floats.pg"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    for (line, status) in [
+        ("7:7", "proved"),
+        ("14:21", "proved"),
+        ("22:9", "proved"),
+        ("26:9", "proved"),
+        ("34:7", "proved"),
+        ("41:7", "runtime"),
+        ("49:19", "runtime"),
+        ("57:9", "runtime"),
+    ] {
+        assert!(
+            s.lines()
+                .any(|l| l.contains(&format!("floats.pg:{} ", line))
+                    && l.trim_start().starts_with(status)),
+            "{} should be {} in:\n{}",
+            line,
+            status,
+            s
+        );
+    }
+    let run = pg()
+        .args(["run", "tests/verify/floats.pg"])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "9.0 0.5 2.5 1.0 0.55\n"
+    );
+}
+
 /// Refinement types: static errors, run-time checks, and the optional SMT backend.
 #[test]
 fn refinements_and_smt() {

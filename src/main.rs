@@ -10,6 +10,7 @@ mod derive;
 mod diag;
 mod ed25519;
 mod explain;
+mod fiv;
 mod fmt;
 mod json;
 mod lastuse;

@@ -27,7 +27,8 @@ and put it in one coherent, deliberately small design:
 - **Contracts, invariants and tests in the language.** `requires` / `ensures` clauses,
   loop `invariant`s, `decreases` termination measures and `forall` / `exists` over index
   ranges are proved at compile time when the verifier can, and checked at run time
-  otherwise. `lemma`s are proofs (induction included) that cost nothing at run time. `test "name" { ... }` blocks
+  otherwise; `Float` contracts are proved from sound interval bounds that account for NaN,
+  infinities and rounding. `lemma`s are proofs (induction included) that cost nothing at run time. `test "name" { ... }` blocks
   run with `pg test`.
 - **Refinement types.** `type Nat = Int where self >= 0`: parameters, results, bindings
   and fields of a refinement type are checked by the verifier where possible and at run
@@ -562,6 +563,7 @@ The compiler is about 20k lines of Rust with no dependencies:
 | `src/fmt.rs` | the formatter |
 | `src/tools.rs` | `pg doc` and `pg audit` |
 | `src/verify.rs` | static contract verification (symbolic execution + Fourier–Motzkin) |
+| `src/fiv.rs` | interval bounds of `Float` values for the verifier (rounding-exact, NaN-aware) |
 | `src/lastuse.rs` | last-use moves and owned-parameter inference (feeds Perceus-style reuse) |
 | `src/pkg.rs` | manifests, lockfile, dependency resolution, checksums |
 | `src/registry.rs`, `src/ed25519.rs` | the package registry and its signatures (SHA-512, Ed25519) |

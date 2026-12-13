@@ -7,6 +7,10 @@
 //!   debug and release builds; every printed value must match the value computed here.
 //!   This checks the code generator and that the verifier never removes a check that
 //!   could fail.
+//! - `float_proofs_hold`: random `Float` functions with range preconditions and
+//!   postconditions; every postcondition the verifier proves is then evaluated on many
+//!   inputs that meet the precondition (endpoints, neighbours, NaN and infinities where
+//!   allowed), in debug and release builds, and must hold on all of them.
 //!
 //! `PG_FUZZ_N` sets the number of cases, `PG_FUZZ_SEED` the seed.
 
@@ -331,5 +335,225 @@ fn arithmetic_matches_reference() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn lit(x: f64) -> String {
+    if x.is_nan() {
+        "(0.0 / 0.0)".into()
+    } else if x == f64::INFINITY {
+        "(1.0 / 0.0)".into()
+    } else if x == f64::NEG_INFINITY {
+        "(-1.0 / 0.0)".into()
+    } else if x.is_sign_negative() {
+        format!("({:?})", x)
+    } else {
+        format!("{:?}", x)
+    }
+}
+
+fn fexpr(rng: &mut Rng, depth: usize) -> String {
+    const LITS: [f64; 9] = [0.0, 1.0, 0.5, 2.0, -3.0, 0.1, 1e300, 1e-300, 100.0];
+    if depth == 0 || rng.below(4) == 0 {
+        return match rng.below(5) {
+            0 | 1 => "x".into(),
+            2 => "y".into(),
+            _ => lit(LITS[rng.below(LITS.len())]),
+        };
+    }
+    match rng.below(9) {
+        0 => format!("({}).sqrt()", fexpr(rng, depth - 1)),
+        1 => format!("({}).abs()", fexpr(rng, depth - 1)),
+        2 => format!("({}).floor()", fexpr(rng, depth - 1)),
+        3 => "(x * x)".into(),
+        _ => {
+            let op = ["+", "-", "*", "/"][rng.below(4)];
+            format!(
+                "({} {} {})",
+                fexpr(rng, depth - 1),
+                op,
+                fexpr(rng, depth - 1)
+            )
+        }
+    }
+}
+
+#[test]
+fn float_proofs_hold() {
+    const ENDS: [f64; 11] = [
+        -1e300,
+        -100.0,
+        -1.0,
+        -0.5,
+        0.0,
+        0.25,
+        1.0,
+        3.0,
+        100.0,
+        1e300,
+        f64::MAX,
+    ];
+    const LOWS: [f64; 6] = [-1e300, -100.0, -1.0, 0.0, 1.0, -f64::MAX];
+    const HIGHS: [f64; 5] = [0.0, 1.0, 100.0, 1e300, f64::MAX];
+    let mut rng = Rng(seed() ^ 0x5EED_F10A7);
+    let dir = std::env::temp_dir().join(format!("pg-fprove-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut proved_total = 0;
+    for round in 0..cases(240).div_ceil(40) {
+        // (requires per variable: None = unconstrained, else [a, b]), body, ensures bounds
+        let mut fns = Vec::new();
+        let mut src = String::new();
+        for k in 0..40 {
+            let mut range = || -> Option<(f64, f64)> {
+                if rng.below(5) == 0 {
+                    return None;
+                }
+                let (a, b) = (ENDS[rng.below(ENDS.len())], ENDS[rng.below(ENDS.len())]);
+                Some((a.min(b), a.max(b)))
+            };
+            let (rx, ry) = (range(), range());
+            let body = fexpr(&mut rng, 3);
+            let (lo, hi) = (LOWS[rng.below(LOWS.len())], HIGHS[rng.below(HIGHS.len())]);
+            let hi = if hi < lo { lo } else { hi };
+            let mut req: Vec<String> = Vec::new();
+            for (v, r) in [("x", rx), ("y", ry)] {
+                if let Some((a, b)) = r {
+                    req.push(format!("{v} >= {} && {v} <= {}", lit(a), lit(b)));
+                }
+            }
+            let requires = if req.is_empty() {
+                String::new()
+            } else {
+                format!("    requires {}\n", req.join(" && "))
+            };
+            fns.push((rx, ry, body, lo, hi, requires));
+        }
+        // a postcondition the verifier finds false on every path is an error (E0361):
+        // note those, take them out and verify the rest again
+        let mut violated: Vec<usize> = Vec::new();
+        let file = dir.join(format!("contracts{}.pg", round));
+        let report = loop {
+            let mut src = String::new();
+            for (k, (_, _, body, lo, hi, requires)) in fns.iter().enumerate() {
+                if violated.contains(&k) {
+                    continue;
+                }
+                src.push_str(&format!(
+                    "fn f{k}(x: Float, y: Float) -> Float\n{requires}    ensures result >= {} && result <= {}\n{{\n    {body}\n}}\n\n",
+                    lit(*lo),
+                    lit(*hi)
+                ));
+            }
+            src.push_str("fn main(io: Io) {}\n");
+            std::fs::write(&file, &src).unwrap();
+            let out = pg().arg("verify").arg(&file).output().unwrap();
+            if out.status.success() {
+                break String::from_utf8_lossy(&out.stdout).to_string();
+            }
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            let before = violated.len();
+            for part in err.split("error[E0361]: `f").skip(1) {
+                let k: usize = part[..part.find('`').unwrap()].parse().unwrap();
+                violated.push(k);
+            }
+            assert!(violated.len() > before, "{}: {}", file.display(), err);
+        };
+        let proved: Vec<usize> = (0..fns.len())
+            .filter(|k| {
+                report.lines().any(|l| {
+                    l.trim_start().starts_with("proved")
+                        && l.ends_with(&format!("(return from f{})", k))
+                })
+            })
+            .collect();
+        proved_total += proved.len() + violated.len();
+        // evaluate the proved claims on inputs that meet the preconditions
+        let mut chk = String::new();
+        let mut calls = String::new();
+        for (k, holds) in proved
+            .iter()
+            .map(|k| (*k, true))
+            .chain(violated.iter().map(|k| (*k, false)))
+        {
+            let (rx, ry, body, lo, hi, _) = &fns[k];
+            chk.push_str(&format!(
+                "fn g{k}(x: Float, y: Float) -> Float {{\n    {body}\n}}\n\n"
+            ));
+            let mut samples = |r: &Option<(f64, f64)>| -> Vec<f64> {
+                let mut v = match r {
+                    None => vec![
+                        f64::NAN,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        f64::MAX,
+                        1e-300,
+                    ],
+                    Some((a, b)) => {
+                        let mut v = vec![
+                            *a,
+                            *b,
+                            a.next_up(),
+                            b.next_down(),
+                            a / 2.0 + b / 2.0,
+                            0.0,
+                            -0.0,
+                            1.0,
+                            0.5,
+                        ];
+                        for _ in 0..3 {
+                            let t = (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
+                            v.push(a + (b - a) * t);
+                        }
+                        v.retain(|x| *x >= *a && *x <= *b);
+                        v
+                    }
+                };
+                v.truncate(9);
+                v
+            };
+            let (xs, ys) = (samples(rx), samples(ry));
+            for x in &xs {
+                for y in &ys {
+                    calls.push_str(&format!(
+                        "    check(g{k}({}, {}), {}, {}, {holds}, \"f{k}({x:?}, {y:?})\", io)\n",
+                        lit(*x),
+                        lit(*y),
+                        lit(*lo),
+                        lit(*hi)
+                    ));
+                }
+            }
+        }
+        chk.push_str("fn check(r: Float, lo: Float, hi: Float, claim: Bool, what: Str, io: Io) {\n    if (r >= lo && r <= hi) != claim {\n        io.println(\"UNSOUND {what} = {r}, claimed to be always {claim}\")\n    }\n}\n\n");
+        chk.push_str(&format!(
+            "fn main(io: Io) {{\n{}    io.println(\"done\")\n}}\n",
+            calls
+        ));
+        let cfile = dir.join(format!("check{}.pg", round));
+        std::fs::write(&cfile, &chk).unwrap();
+        for mode in [&[][..], &["--release"][..]] {
+            let out = pg().arg("run").args(mode).arg(&cfile).output().unwrap();
+            let got = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                got.ends_with("done\n") && !got.contains("UNSOUND"),
+                "{} {:?} (claims in {}):\n{}{}",
+                cfile.display(),
+                mode,
+                file.display(),
+                got,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    // the generator must exercise the prover, not only its refusals
+    assert!(proved_total > 0, "no postcondition was proved");
+    eprintln!(
+        "float_proofs_hold: {} proved postconditions checked",
+        proved_total
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
