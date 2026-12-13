@@ -165,6 +165,25 @@ fn sources_are_formatted() {
     }
 }
 
+/// The benchmark programs stay formatted and type-correct (bench/run.py times them).
+#[test]
+fn benchmarks_check() {
+    let progs = files("bench/pg");
+    assert!(progs.len() >= 10);
+    for f in progs {
+        for args in [&["fmt", "--check"][..], &["check"][..]] {
+            let out = pg().args(args).arg(&f).output().unwrap();
+            assert!(
+                out.status.success(),
+                "pg {} {}: {}",
+                args.join(" "),
+                f.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
 /// With `PG_ASAN=1`, also run the parallel programs under ThreadSanitizer.
 #[test]
 fn parallel_programs_are_race_free() {

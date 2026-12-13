@@ -1,0 +1,22 @@
+// hashmap: insert, update and look up integer keys
+fn main(io: Io) {
+    let n = 1000000
+    var m: HashMap[Int, Int] = HashMap.new()
+    var seed = 42
+    for i in 0..n {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        m.set(seed % (n * 2), i)
+    }
+    var hits = 0
+    var sum = 0
+    for i in 0..n * 2 {
+        match m.get(i) {
+            Some(v) => {
+                hits += 1
+                sum += v % 1000
+            }
+            None => {}
+        }
+    }
+    io.println("{m.len()} {hits} {sum}")
+}

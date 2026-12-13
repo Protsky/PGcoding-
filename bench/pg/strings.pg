@@ -1,0 +1,18 @@
+// strings: build a large text, split it into lines and fields, parse numbers back
+fn main(io: Io) {
+    let n = 300000
+    var text = ""
+    for i in 0..n {
+        text = text + "item{i},{i * 7 % 1000},name_{i % 97}\n"
+    }
+    var total = 0
+    var long_names = 0
+    for line in text.lines() {
+        let f = line.split(",")
+        total += f[1].parse_int().unwrap_or(0)
+        if f[2].len() > 6 {
+            long_names += 1
+        }
+    }
+    io.println("{text.len()} {total} {long_names}")
+}

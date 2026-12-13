@@ -1,0 +1,28 @@
+// mandelbrot: count the points of a grid inside the Mandelbrot set (50 iterations)
+fn main(io: Io) {
+    let n = 4000
+    var inside = 0
+    for y in 0..n {
+        let ci = 2.0 * y.to_float() / n.to_float() - 1.0
+        for x in 0..n {
+            let cr = 2.0 * x.to_float() / n.to_float() - 1.5
+            var zr = 0.0
+            var zi = 0.0
+            var i = 0
+            var escaped = false
+            while i < 50 && !escaped {
+                let tr = zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = tr
+                if zr * zr + zi * zi > 4.0 {
+                    escaped = true
+                }
+                i += 1
+            }
+            if !escaped {
+                inside += 1
+            }
+        }
+    }
+    io.println(inside)
+}

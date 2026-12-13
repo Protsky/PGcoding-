@@ -537,15 +537,28 @@ accounts; an owner's signing key is the credential.
 
 ## Performance
 
-Release builds on the same machine (lower is better):
+Ten programs, each written in PG, C, C++, Rust and Zig with the same algorithm and
+output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on one machine
+(lower is better; full table, compilers and flags in [`bench/RESULTS.md`](bench/RESULTS.md)):
 
-| Benchmark | PG | C (`-O2`) | Python 3 |
-|---|---|---|---|
-| `fib(35)`, recursive | 0.04 s | 0.015 s | 0.86 s |
-| sieve of Eratosthenes, 20M | 0.17–0.20 s | 0.15 s | 3.5 s |
+| Benchmark | PG | C | C++ | Rust | Zig | PG / C |
+|---|---|---|---|---|---|---|
+| fib | 0.034 | 0.014 | 0.015 | 0.025 | 0.024 | 2.34x |
+| sieve | 0.131 | 0.082 | 0.089 | 0.080 | 0.100 | 1.60x |
+| nbody | 0.448 | 0.210 | 0.210 | 0.156 | 0.165 | 2.13x |
+| spectral | 0.756 | 0.379 | 0.378 | 0.382 | 0.380 | 1.99x |
+| mandelbrot | 0.928 | 0.858 | 0.855 | 0.893 | 0.896 | 1.08x |
+| fannkuch | 0.283 | 0.184 | 0.184 | 0.178 | 0.202 | 1.54x |
+| binarytrees | 1.289 | 0.955 | 1.327 | 1.117 | 1.117 | 1.35x |
+| hashmap | 0.227 | 0.116 | 0.274 | 0.139 | 0.116 | 1.96x |
+| strings | 0.102 | 0.031 | 0.034 | 0.031 | 0.017 | 3.28x |
+| sort | 0.465 | 0.412 | 0.225 | 0.104 | 0.315 | 1.13x |
 
-The sources are in [`bench/`](bench/). PG pays for checked arithmetic, bounds checks and
-reference counting; there is no garbage collector and no runtime beyond a small C header.
+PG is between 1.1x and 3.3x slower than C today. It keeps checked arithmetic, bounds
+checks and reference counting in release builds (Zig's ReleaseFast and the C versions
+check nothing); there is no garbage collector and no runtime beyond a small C header.
+`bench/py/` has Python versions of fib and sieve for scale (0.86 s and 3.5 s).
+Run `python3 bench/run.py --write` to reproduce the table on your machine.
 
 ## Implementation
 

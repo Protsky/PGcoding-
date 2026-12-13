@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Build and time the PG benchmark suite against C, C++, Rust and Zig.
+
+Every program of a benchmark computes the same thing with the same algorithm and prints
+the same output; the runner checks that output against the PG program's before timing
+it. Each binary runs once to warm up and then `--runs` times; the table shows the median
+wall-clock time (and the fastest run in RESULTS.md).
+
+    python3 bench/run.py                 # all benchmarks, all languages found
+    python3 bench/run.py nbody sort      # some benchmarks
+    python3 bench/run.py --runs 10 --write   # also rewrite bench/RESULTS.md
+
+Compilers come from $PG (default: target/release/pg, else `pg`), $CC (gcc), $CXX (g++),
+$RUSTC (rustc) and $ZIG (zig); a language whose compiler is missing is skipped.
+"""
+
+import argparse
+import datetime
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH = os.path.join(ROOT, "bench")
+
+BENCHMARKS = [
+    ("fib", "recursive calls: fib(35)"),
+    ("sieve", "array writes: primes below 20M"),
+    ("nbody", "float arithmetic on structs: 5M steps"),
+    ("spectral", "float loops and calls: spectral norm, n = 3000"),
+    ("mandelbrot", "float loops: 4000x4000 points, 50 iterations"),
+    ("fannkuch", "small integer arrays: fannkuch-redux, n = 10"),
+    ("binarytrees", "allocation: binary trees, depth 18"),
+    ("hashmap", "hash map: 1M inserts, 2M lookups"),
+    ("strings", "string building, splitting, parsing: 300k lines"),
+    ("sort", "sorting 3M integers"),
+]
+
+
+def tool(env, default):
+    return os.environ.get(env, default)
+
+
+def pg_compiler():
+    if "PG" in os.environ:
+        return os.environ["PG"]
+    local = os.path.join(ROOT, "target", "release", "pg")
+    return local if os.path.exists(local) else "pg"
+
+
+LANGS = {
+    # name: (extension, build command (src, out) -> argv, version command)
+    "PG": ("pg", lambda s, o: [pg_compiler(), "build", "--release", s, "-o", o], lambda: [pg_compiler(), "--version"]),
+    "C": ("c", lambda s, o: [tool("CC", "gcc"), "-O2", s, "-o", o, "-lm"], lambda: [tool("CC", "gcc"), "--version"]),
+    "C++": ("cpp", lambda s, o: [tool("CXX", "g++"), "-O2", s, "-o", o], lambda: [tool("CXX", "g++"), "--version"]),
+    "Rust": ("rs", lambda s, o: [tool("RUSTC", "rustc"), "-C", "opt-level=3", s, "-o", o], lambda: [tool("RUSTC", "rustc"), "--version"]),
+    "Zig": (
+        "zig",
+        lambda s, o: [tool("ZIG", "zig"), "build-exe", "-O", "ReleaseFast", "-lc", s, "-femit-bin=" + o],
+        lambda: [tool("ZIG", "zig"), "version"],
+    ),
+}
+DIRS = {"PG": "pg", "C": "c", "C++": "cpp", "Rust": "rust", "Zig": "zig"}
+FLAGS = {
+    "PG": "pg build --release (C11 at -O2; overflow, bounds and contract checks kept)",
+    "C": "gcc -O2",
+    "C++": "g++ -O2",
+    "Rust": "rustc -C opt-level=3 (overflow checks off, bounds checks on)",
+    "Zig": "zig build-exe -O ReleaseFast -lc (safety checks off)",
+}
+
+
+def available(lang):
+    argv = LANGS[lang][2]()
+    return shutil.which(argv[0]) is not None or os.path.exists(argv[0])
+
+
+def version(lang):
+    try:
+        out = subprocess.run(LANGS[lang][2](), capture_output=True, text=True, timeout=60)
+        return (out.stdout or out.stderr).strip().splitlines()[0]
+    except Exception:
+        return "?"
+
+
+def cpu():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+def run_once(exe):
+    t0 = time.perf_counter()
+    p = subprocess.run([exe], capture_output=True, text=True)
+    return time.perf_counter() - t0, p.stdout, p.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("names", nargs="*", help="benchmarks to run (default: all)")
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--langs", default="PG,C,C++,Rust,Zig")
+    ap.add_argument("--write", action="store_true", help="rewrite bench/RESULTS.md")
+    args = ap.parse_args()
+    names = args.names or [b for b, _ in BENCHMARKS]
+    langs = [l for l in args.langs.split(",") if l in LANGS]
+    missing = [l for l in langs if not available(l)]
+    for l in missing:
+        print(f"skipping {l}: {LANGS[l][2]()[0]} not found", file=sys.stderr)
+    langs = [l for l in langs if l not in missing]
+    tmp = tempfile.mkdtemp(prefix="pg-bench-")
+    results = {}  # (bench, lang) -> (median, best) or a string
+    for name in names:
+        reference = None
+        for lang in langs:
+            ext = LANGS[lang][0]
+            src = os.path.join(BENCH, DIRS[lang], f"{name}.{ext}")
+            if not os.path.exists(src):
+                continue
+            exe = os.path.join(tmp, f"{name}-{DIRS[lang]}")
+            b = subprocess.run(LANGS[lang][1](src, exe), capture_output=True, text=True)
+            if b.returncode != 0:
+                results[(name, lang)] = "build failed"
+                print(f"{name} {lang}: build failed\n{b.stderr}", file=sys.stderr)
+                continue
+            _, out, code = run_once(exe)  # warm-up, and the output to compare
+            if code != 0:
+                results[(name, lang)] = f"exit {code}"
+                continue
+            if reference is None:
+                reference = out
+            elif out != reference:
+                results[(name, lang)] = "wrong output"
+                print(f"{name} {lang}: output differs\n{out}\nexpected\n{reference}", file=sys.stderr)
+                continue
+            times = [run_once(exe)[0] for _ in range(args.runs)]
+            results[(name, lang)] = (statistics.median(times), min(times))
+            print(f"{name:12} {lang:5} {statistics.median(times):8.3f} s", file=sys.stderr)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    def cell(name, lang, best=False):
+        r = results.get((name, lang))
+        if r is None:
+            return "–"
+        if isinstance(r, str):
+            return r
+        return f"{r[1 if best else 0]:.3f}"
+
+    head = "| Benchmark | " + " | ".join(langs) + " | PG / C |"
+    rule = "|---" * (len(langs) + 2) + "|"
+    rows = []
+    for name in names:
+        ratio = ""
+        p, c = results.get((name, "PG")), results.get((name, "C"))
+        if isinstance(p, tuple) and isinstance(c, tuple):
+            ratio = f"{p[0] / c[0]:.2f}x"
+        rows.append(f"| {name} | " + " | ".join(cell(name, l) for l in langs) + f" | {ratio} |")
+    table = "\n".join([head, rule] + rows)
+    print(table)
+    if args.write:
+        desc = dict(BENCHMARKS)
+        md = [
+            "# Benchmark results",
+            "",
+            "Generated by `python3 bench/run.py --write` "
+            f"on {datetime.date.today().isoformat()}. Median wall-clock seconds of "
+            f"{args.runs} runs after a warm-up (lower is better); every program's output was "
+            "checked against the PG program's first. The sources are in `bench/<language>/`.",
+            "",
+            table,
+            "",
+            "Fastest run of each:",
+            "",
+            "| Benchmark | " + " | ".join(langs) + " |",
+            "|---" * (len(langs) + 1) + "|",
+        ]
+        md += [f"| {n} | " + " | ".join(cell(n, l, True) for l in langs) + " |" for n in names]
+        md += ["", "## What each benchmark measures", ""]
+        md += [f"- **{n}**: {desc.get(n, '')}" for n in names]
+        md += ["", "## Machine and compilers", "", f"- CPU: {cpu()} ({os.cpu_count()} threads)", f"- OS: {platform.platform()}"]
+        md += [f"- {l}: `{version(l)}`; {FLAGS[l]}" for l in langs]
+        md += [
+            "",
+            "Each language uses its own standard library where it has one (C has no hash map",
+            "or growable string, so its versions are written by hand), its usual release flags,",
+            "and no hand-tuned SIMD, threads or custom allocators. PG keeps its safety checks",
+            "in release builds; Zig's ReleaseFast removes its own. Timings vary between",
+            "machines and runs by a few percent; run the script to reproduce them.",
+            "",
+        ]
+        with open(os.path.join(BENCH, "RESULTS.md"), "w") as f:
+            f.write("\n".join(md))
+
+
+if __name__ == "__main__":
+    main()
