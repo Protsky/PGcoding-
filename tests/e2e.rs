@@ -732,6 +732,108 @@ fn semantic_queries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `pg facts`: a snapshot of what the program promises, and a comparison that flags changes
+/// weakening it (the kind of change that makes checks pass without fixing anything).
+#[test]
+fn facts_compare() {
+    let dir = std::env::temp_dir().join(format!("pg-facts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.pg");
+    let before = "/// Absolute value.\npub fn abs(x: Int) -> Int\n    requires x > -1000000\n    ensures result >= 0\n{\n    if x < 0 { 0 - x } else { x }\n}\n\nfn scale(a: Int, b: Int) -> Int\n    requires 0 <= a && a < 1000 && 0 <= b && b < 1000\n{\n    a * b + 1\n}\n\nfn main(io: Io) {\n    io.println((abs(-3) + scale(2, 3)).show())\n}\n\ntest \"abs\" {\n    assert(abs(-2) == 2)\n}\n";
+    std::fs::write(&f, before).unwrap();
+    let o = pg().arg("facts").arg(&f).output().unwrap();
+    assert!(o.status.success());
+    let snap = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        snap.contains(r#""main.abs":{"capabilities":[],"checks":{"proved":2,"runtime":0,"violated":0},"ensures":["result >= 0"],"overflow_checks_removed":1,"public":true,"requires":["x > -1000000"],"signature":"fn abs(x: Int) -> Int"}"#)
+            && snap.contains(r#""tests":["main: abs"]"#)
+            && !snap.contains("default"),
+        "{}",
+        snap
+    );
+    let old = dir.join("before.json");
+    std::fs::write(&old, &snap).unwrap();
+    // the same program: no changes
+    let o = pg()
+        .arg("facts")
+        .arg(&f)
+        .arg("--compare")
+        .arg(&old)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        r#"{"changes":[],"ok":true,"warnings":0}"#
+    );
+    // drop an ensures, a requires and a test, and take a capability
+    std::fs::write(
+        &f,
+        "/// Absolute value.\npub fn abs(x: Int, n: Net) -> Int\n    requires x > -1000000\n{\n    if x < 0 { 0 - x } else { x }\n}\n\nfn scale(a: Int, b: Int) -> Int {\n    a * b + 1\n}\n\nfn main(io: Io) {\n    let k = io.args().len()\n    io.println((abs(-3, io.net()) + scale(k, 3)).show())\n}\n",
+    )
+    .unwrap();
+    let o = pg()
+        .arg("facts")
+        .arg(&f)
+        .arg("--compare")
+        .arg(&old)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let r = String::from_utf8(o.stdout).unwrap();
+    for (sev, kind, item) in [
+        ("warning", "signature_changed", "main.abs"),
+        ("warning", "capability_added", "main.abs"),
+        ("warning", "ensures_removed", "main.abs"),
+        ("info", "requires_removed", "main.scale"),
+        ("warning", "overflow_proofs_lost", "main.scale"),
+        ("warning", "test_removed", "main: abs"),
+    ] {
+        let want = format!(
+            r#""item":"{}","kind":"{}","severity":"{}""#,
+            item, kind, sev
+        );
+        assert!(r.contains(&want), "{} missing in {}", want, r);
+    }
+    assert!(r.contains(r#""ok":false"#));
+    // a call whose precondition was proved and now is checked at run time
+    std::fs::write(
+        &f,
+        "fn scale(a: Int, b: Int) -> Int\n    requires 0 <= a && a < 1000 && 0 <= b && b < 1000\n{\n    a * b + 1\n}\n\nfn main(io: Io) {\n    let n = io.args().len()\n    io.println(scale(2, 3).show())\n}\n",
+    )
+    .unwrap();
+    let o = pg().arg("facts").arg(&f).output().unwrap();
+    std::fs::write(&old, &o.stdout).unwrap();
+    let t = std::fs::read_to_string(&f)
+        .unwrap()
+        .replace("scale(2, 3)", "scale(n, 3)");
+    std::fs::write(&f, t).unwrap();
+    let o = pg()
+        .arg("facts")
+        .arg(&f)
+        .arg("--compare")
+        .arg(&old)
+        .output()
+        .unwrap();
+    let r = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        r.contains("proved 1 -> 0, left to run time 0 -> 1") && r.contains("checks_weakened"),
+        "{}",
+        r
+    );
+    // not a snapshot
+    let o = pg()
+        .arg("facts")
+        .arg(&f)
+        .arg("--compare")
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]
@@ -1539,6 +1641,7 @@ fn mcp_server() {
         "pg_fix",
         "pg_query",
         "pg_rename",
+        "pg_facts",
     ] {
         assert!(
             replies[1].contains(&format!("\"name\":\"{}\"", tool)),

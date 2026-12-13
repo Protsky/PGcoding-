@@ -1048,8 +1048,9 @@ Two more WASI targets:
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
   stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_run`,
-  `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`. `pg_query` and
-  `pg_rename` are `pg query` (below). `pg_fix` applies the fixes of §13
+  `pg_test`, `pg_fmt`, `pg_verify`, `pg_facts`, `pg_explain`, `pg_doc` and `pg_audit`.
+  `pg_query` and `pg_rename` are `pg query`, `pg_facts` is `pg facts` (below; its
+  `compare` argument takes an earlier result). `pg_fix` applies the fixes of §13
   (in place with `path`; with `source` it returns the fixed source). `pg_run` takes `release` (an optimized build),
   `stdin` and `max_output_bytes` (default 1 MiB per stream; longer output keeps its start
   and its end, cut at line boundaries, and says how much was left out).
@@ -1073,6 +1074,20 @@ Two more WASI targets:
   renaming `x` to `y` next to another `y` can type-check and still change what `x + y`
   means; such renames are refused ("would change what a name refers to"), as are renames
   that break the program. Errors are `{"error": "..."}` with exit status 1.
+
+- `pg facts FILE.pg` prints what the program promises and may do, as JSON: for each
+  function written in it, its signature, whether it is `pub`, the capabilities it takes,
+  its `requires`/`ensures` clauses, how many contract checks arising in it are proved,
+  left to run time or violated, and how many overflow checks were removed; the names of
+  its test blocks; and its `unsafe extern` functions. `pg facts FILE.pg --compare
+  OLD.json` lists what changed since an earlier snapshot. Warnings (exit status 1) are
+  changes that weaken or widen the program and deserve a reviewer's look: a removed or
+  changed `pub` function or a `requires` added to one, a capability a function did not
+  take before (or a new function that takes one), a removed `ensures`, a contract check
+  moved from proved to run time or a violation, fewer overflow checks proved unnecessary,
+  a removed test block, a new `unsafe extern`. Other changes are `info`. A warning is not
+  an error: it says what a change gave up, so that a change made only to get the checks
+  through (by deleting a test or a postcondition) does not go unnoticed.
 
 ## 13. Diagnostics
 

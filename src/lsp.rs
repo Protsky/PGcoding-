@@ -734,7 +734,7 @@ fn show_ty(t: &Ty) -> String {
     t.to_string().replace("main.", "").replace("std.", "")
 }
 
-fn fn_signature(p: &Program, func: &str) -> Option<String> {
+pub(crate) fn fn_signature(p: &Program, func: &str) -> Option<String> {
     let f = p.fns.get(func)?;
     let ps: Vec<String> = f
         .params

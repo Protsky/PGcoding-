@@ -91,6 +91,7 @@ doubled = [2, 4, 6], sum = 12
 | `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
 | `pg fix [FILE.pg]` | apply the compiler's machine-applicable fixes until the file checks |
 | `pg query KIND FILE.pg ...` | symbols, hover, definition, references, checked rename, as JSON |
+| `pg facts [FILE.pg] [--compare OLD.json]` | API, capabilities, contracts, proofs and tests as JSON; flags what a change weakened |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
 | `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
 | `pg verify [FILE.pg]` | show which contracts and invariants are proved at compile time |
@@ -503,14 +504,17 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 ### AI agents
 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
-tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_run`, `pg_test`, `pg_fmt`,
-`pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
+tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_test`,
+`pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
 `release`, `stdin` and `max_output_bytes`). Diagnostics carry exact text edits for
 mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
 language server's quick fixes. `pg query` (and `pg_query`) gives symbols, types,
 definitions and references as JSON; `pg query rename` (and `pg_rename`) renames across
 modules and refuses a rename that would not type-check or would make a name refer to
-something else (shadowing). For example, in Claude Code:
+something else (shadowing). `pg facts` (and `pg_facts`) snapshots each function's
+signature, capabilities, contracts and proof status and the program's tests; compared
+with a snapshot from before a change, it warns about removed tests or `ensures`, checks
+moved to run time, new capabilities and public API breaks. For example, in Claude Code:
 
 ```sh
 claude mcp add pg -- pg mcp
@@ -595,7 +599,9 @@ The compiler is about 20k lines of Rust with no dependencies:
 | `src/uniq.rs` | moves copy-on-write uniqueness checks of array writes out of loops |
 | `src/pkg.rs` | manifests, lockfile, dependency resolution, checksums |
 | `src/registry.rs`, `src/ed25519.rs` | the package registry and its signatures (SHA-512, Ed25519) |
-| `src/lsp.rs`, `src/json.rs` | the language server |
+| `src/lsp.rs`, `src/json.rs` | the language server and `pg query` (checked renames) |
+| `src/mcp.rs` | the MCP server for AI agents |
+| `src/facts.rs` | `pg facts`: program facts and change review |
 
 Tests: `cargo test` runs every program in `tests/run` against its expected output, every
 file in `tests/errors` against its expected error code, the `test` blocks in `tests/test`,

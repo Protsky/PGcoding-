@@ -156,6 +156,20 @@ const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "pg_facts",
+        description: "Snapshot what a program promises and may do, as JSON: each function's signature, visibility, capabilities, requires/ensures, contract checks proved or left to run time, and overflow checks removed; plus test blocks and unsafe externs. Take a snapshot before changing code, then call again with `compare` set to it: the result lists the changes, with warnings for public API changes, new capabilities or unsafe externs, removed `ensures`, checks moved to run time, lost overflow proofs and removed tests.",
+        args: &[
+            PATH,
+            SOURCE,
+            (
+                "compare",
+                "string",
+                "an earlier pg_facts result (the JSON text) to compare with",
+                false,
+            ),
+        ],
+    },
+    Tool {
         name: "pg_audit",
         description: "Report which modules of a PG program use I/O capabilities and `unsafe extern` functions.",
         args: &[PATH, SOURCE],
@@ -435,6 +449,19 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
                 {
                     cmd.arg("--write");
                 }
+            }
+        }
+        "pg_facts" => {
+            cmd.arg("facts").arg(&file);
+            if let Some(old) = args.get("compare").str() {
+                let f = dir.join("facts-before.json");
+                if std::fs::create_dir_all(dir)
+                    .and_then(|_| std::fs::write(&f, old))
+                    .is_err()
+                {
+                    return ("cannot write a scratch file".into(), true);
+                }
+                cmd.arg("--compare").arg(&f);
             }
         }
         "pg_verify" => {

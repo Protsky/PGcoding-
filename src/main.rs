@@ -10,6 +10,7 @@ mod derive;
 mod diag;
 mod ed25519;
 mod explain;
+mod facts;
 mod fiv;
 mod fmt;
 mod json;
@@ -97,6 +98,9 @@ usage:
                               serve the site and run playground programs (sandboxed in wasm)
   pg audit FILE.pg            report which modules use Io and unsafe extern
   pg verify FILE.pg           show which contracts are proved at compile time
+  pg facts FILE.pg [--compare OLD.json]
+                              API, capabilities, contracts, proofs and tests as JSON; with
+                              --compare, what changed since OLD (warnings exit 1)
   pg emit-c FILE.pg           print the generated C
   pg explain E0300            explain an error code (`pg explain --list` lists them)
   pg lsp                      run the language server (stdin/stdout)
@@ -146,6 +150,8 @@ struct Opts {
     html: Option<String>,
     /// sample the shadow stack while the program runs (`--profile`)
     profile: bool,
+    /// `pg facts --compare OLD.json`
+    compare: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -173,6 +179,7 @@ fn main() -> ExitCode {
         check_only: false,
         html: None,
         profile: false,
+        compare: None,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
@@ -224,6 +231,10 @@ fn main() -> ExitCode {
                 "--html" => {
                     i += 1;
                     opts.html = args.get(i).cloned();
+                }
+                "--compare" => {
+                    i += 1;
+                    opts.compare = args.get(i).cloned();
                 }
                 "--link" => {
                     i += 1;
@@ -326,6 +337,7 @@ fn main() -> ExitCode {
         "fmt" => return fmt_cmd(&file, &opts),
         "fix" => return fix_cmd(&file, project),
         "check" | "run" | "build" | "test" | "emit-c" | "verify" => {}
+        "facts" => return facts_cmd(&file, project, &opts),
         "doc" | "audit" => {
             let mut sm = diag::SourceMap::default();
             let mods = match load_modules(&file, &mut sm, project) {
@@ -1458,6 +1470,52 @@ fn fix_cmd(file: &str, project: Option<&pkg::Resolved>) -> ExitCode {
             );
             ExitCode::from(1)
         }
+    }
+}
+
+/// `pg facts`: the program's facts as JSON, or with `--compare` the changes since an earlier
+/// snapshot (exit 1 when any change is a warning, 2 when the snapshot cannot be read).
+fn facts_cmd(file: &str, project: Option<&pkg::Resolved>, opts: &Opts) -> ExitCode {
+    let mut sm = diag::SourceMap::default();
+    let checked = load_modules(file, &mut sm, project).and_then(|mods| {
+        let decls = facts::declarations(&mods);
+        let names: Vec<String> = sm.files.iter().map(|f| f.0.clone()).collect();
+        check::check_program(mods, names).map(|p| (p, decls))
+    });
+    let (prog, decls) = match checked {
+        Ok(x) => x,
+        Err(ds) => {
+            for d in &ds {
+                println!("{}", sm.render_json(d));
+            }
+            return ExitCode::from(1);
+        }
+    };
+    let now = facts::facts(&prog, &decls);
+    let Some(old) = &opts.compare else {
+        println!("{}", now);
+        return ExitCode::SUCCESS;
+    };
+    let old = match std::fs::read_to_string(old)
+        .map_err(|e| e.to_string())
+        .and_then(|t| json::parse(&t))
+    {
+        Ok(j) if !j.get("functions").is_null() => j,
+        Ok(_) => {
+            eprintln!("error: `{}` is not `pg facts` output", old);
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            eprintln!("error: cannot read `{}`: {}", old, e);
+            return ExitCode::from(2);
+        }
+    };
+    let diff = facts::compare(&old, &now);
+    println!("{}", diff);
+    if matches!(diff.get("ok"), json::Json::Bool(true)) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
