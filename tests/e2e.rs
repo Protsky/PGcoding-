@@ -114,3 +114,17 @@ fn test_blocks() {
         );
     }
 }
+
+#[test]
+fn sources_are_formatted() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all = Vec::new();
+    for d in ["tests/run", "tests/test", "examples", "std"] {
+        all.extend(files(d));
+    }
+    all.push(root.join("tests/run/lib/geom.pg"));
+    for f in all {
+        let out = pg().arg("fmt").arg("--check").arg(&f).output().unwrap();
+        assert!(out.status.success(), "{} is not formatted (run `pg fmt`)", f.display());
+    }
+}

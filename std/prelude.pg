@@ -359,3 +359,89 @@ pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
     }
     Some(m)
 }
+
+// ------------------------------------------------------------------ maps
+
+/// An ordered map from keys to values (sorted array with binary search).
+pub struct Map[K, V] {
+    keys: [K],
+    vals: [V],
+}
+
+impl Map[K: Ord, V] {
+    pub fn new() -> Map[K, V] {
+        Map { keys: [], vals: [] }
+    }
+
+    /// Index of `k`, or the index where it would be inserted.
+    fn search(self, k: K) -> (Bool, Int) {
+        var lo = 0
+        var hi = self.keys.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let key = self.keys[mid]
+            if key == k {
+                return (true, mid)
+            }
+            if key < k {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        (false, lo)
+    }
+
+    pub fn get(self, k: K) -> Option[V] {
+        let(found, i) = self.search(k)
+        if found { Some(self.vals[i]) } else { None }
+    }
+
+    pub fn get_or(self, k: K, default: V) -> V {
+        let(found, i) = self.search(k)
+        if found { self.vals[i] } else { default }
+    }
+
+    pub fn contains(self, k: K) -> Bool {
+        self.search(k).0
+    }
+
+    pub fn set(inout self, k: K, v: V) {
+        let(found, i) = self.search(k)
+        if found {
+            self.vals[i] = v
+        } else {
+            self.keys.insert(i, k)
+            self.vals.insert(i, v)
+        }
+    }
+
+    pub fn remove(inout self, k: K) -> Option[V] {
+        let(found, i) = self.search(k)
+        if !found {
+            return None
+        }
+        self.keys.remove(i)
+        Some(self.vals.remove(i))
+    }
+
+    pub fn len(self) -> Int {
+        self.keys.len()
+    }
+
+    pub fn is_empty(self) -> Bool {
+        self.keys.len() == 0
+    }
+
+    pub fn keys(self) -> [K] {
+        self.keys
+    }
+
+    pub fn values(self) -> [V] {
+        self.vals
+    }
+
+    pub fn entries(self) -> [(K, V)] {
+        zip(self.keys, self.vals)
+    }
+}

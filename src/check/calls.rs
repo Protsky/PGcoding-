@@ -385,6 +385,32 @@ impl Checker {
                 return self.call_by_name(&format!("{}.{}", alias, name), args, span, span, expected);
             }
         }
+        // static method: `Type.func(args)`
+        if let ExprKind::Ident(tname) = &recv.kind {
+            if self.lookup_var(tname).is_none() && !self.m().imports.contains_key(tname) {
+                if let Some(tq) = self.resolve_name(tname, &|q| self.typedefs.contains_key(q)) {
+                    if let Some(fq) = self.methods.get(&(tq.clone(), name.to_string())).cloned() {
+                        return self.call_sig(&fq, None, args, span, expected);
+                    }
+                    return Err(err(span, "E0333", format!("type `{}` has no function `{}`", tname, name)));
+                }
+            }
+        }
+        // module-qualified static method: `geo.Vec2.new(...)`
+        if let ExprKind::Field { base, name: tname } = &recv.kind {
+            if let ExprKind::Ident(alias) = &base.kind {
+                if self.lookup_var(alias).is_none() {
+                    if let Some(target) = self.m().imports.get(alias).cloned() {
+                        let tq = format!("{}.{}", target, tname);
+                        if self.typedefs.contains_key(&tq) {
+                            if let Some(fq) = self.methods.get(&(tq, name.to_string())).cloned() {
+                                return self.call_sig(&fq, None, args, span, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let r = self.check_expr(recv, None)?;
         let rt = self.zonk(&r.ty);
         if let Ty::Adt(n, _) = &rt {

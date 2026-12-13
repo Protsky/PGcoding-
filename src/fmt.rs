@@ -1,7 +1,287 @@
-//! `pg fmt`: placeholder, replaced by the token-based formatter.
+//! `pg fmt`: canonical formatting. One style, no options.
+//!
+//! Works on a token stream that keeps comments and line breaks, so it never
+//! drops comments and never reflows lines: it normalizes indentation (4 spaces),
+//! spacing around operators, blank lines and trailing whitespace.
 
-use crate::diag::Result;
+use crate::ast::Span;
+use crate::diag::{err, Result};
 
-pub fn format(src: &str, _file: u32) -> Result<String> {
-    Ok(src.to_string())
+#[derive(Debug, Clone, PartialEq)]
+enum K {
+    Word,
+    Str,
+    Punct,
+    Comment,
+    Newline,
+}
+
+#[derive(Debug, Clone)]
+struct T {
+    k: K,
+    s: String,
+}
+
+fn scan(src: &str, file: u32) -> Result<Vec<T>> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let mut line = 1u32;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            out.push(T { k: K::Newline, s: "\n".into() });
+            line += 1;
+            i += 1;
+        } else if c == b' ' || c == b'\t' || c == b'\r' {
+            i += 1;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            let s = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push(T { k: K::Comment, s: src[s..i].trim_end().to_string() });
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let s = i;
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if b[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            out.push(T { k: K::Comment, s: src[s..i].to_string() });
+        } else if c == b'"' {
+            let s = i;
+            i += 1;
+            let mut depth = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'\\' => i += 1,
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    b'"' if depth == 0 => break,
+                    b'"' => {
+                        // nested string inside interpolation
+                        i += 1;
+                        while i < b.len() && b[i] != b'"' {
+                            if b[i] == b'\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'\n' => {
+                        return Err(err(Span { file, line, col: 1 }, "E0004", "unterminated string literal"));
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push(T { k: K::Str, s: src[s..i.min(b.len())].to_string() });
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            // floats like 1.5 and 1e9
+            if b[s].is_ascii_digit() && i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            out.push(T { k: K::Word, s: src[s..i].to_string() });
+        } else {
+            const OPS: [&str; 22] = [
+                "..=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "..",
+                "+", "-", "*", "/", "%", "=", "<",
+            ];
+            let rest = &src[i..];
+            let op = OPS.iter().find(|o| rest.starts_with(**o));
+            let s = match op {
+                Some(o) => o.to_string(),
+                None => (c as char).to_string(),
+            };
+            if !c.is_ascii() {
+                return Err(err(Span { file, line, col: 1 }, "E0002", "unexpected character"));
+            }
+            i += s.len();
+            out.push(T { k: K::Punct, s });
+        }
+    }
+    Ok(out)
+}
+
+const KEYWORDS_SPACE_PAREN: [&str; 9] = ["if", "while", "for", "match", "return", "in", "else", "requires", "ensures"];
+
+fn is_open(s: &str) -> bool {
+    matches!(s, "(" | "[" | "{")
+}
+fn is_close(s: &str) -> bool {
+    matches!(s, ")" | "]" | "}")
+}
+
+fn binary_op(s: &str) -> bool {
+    matches!(
+        s,
+        "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "->" | "=>" | "|"
+    )
+}
+
+/// Is the token at `prev` such that a following `-`, `!` or `&` is unary?
+fn unary_context(prev: Option<&T>) -> bool {
+    match prev {
+        None => true,
+        Some(p) => match p.k {
+            K::Punct => !is_close(&p.s) && p.s != "?",
+            K::Word => matches!(p.s.as_str(), "return" | "in" | "if" | "while" | "match" | "requires" | "ensures" | "else"),
+            K::Newline | K::Comment => true,
+            K::Str => false,
+        },
+    }
+}
+
+fn space_between(prev: &T, cur: &T, prev2: Option<&T>) -> bool {
+    let (p, c) = (prev.s.as_str(), cur.s.as_str());
+    if cur.k == K::Comment {
+        return true;
+    }
+    if c == "," || c == ";" || c == "?" || c == "." || p == "." || c == ")" || c == "]" {
+        return false;
+    }
+    if p == "(" || p == "[" {
+        return false;
+    }
+    if c == ":" {
+        return false;
+    }
+    if p == ":" || p == "," || p == ";" {
+        return true;
+    }
+    if p == ".." || p == "..=" || c == ".." || c == "..=" {
+        return false;
+    }
+    // unary operators bind to their operand
+    if matches!(p, "-" | "!" | "&") && unary_context(prev2) {
+        return false;
+    }
+    if c == "(" {
+        return match prev.k {
+            K::Word => KEYWORDS_SPACE_PAREN.contains(&p),
+            K::Punct => !is_close(p) && p != "?" && !(p == "&" && unary_context(prev2)),
+            _ => false,
+        };
+    }
+    if c == "[" {
+        return match prev.k {
+            K::Word => KEYWORDS_SPACE_PAREN.contains(&p),
+            K::Punct => !is_close(p) && p != "?",
+            K::Str => false,
+            _ => false,
+        };
+    }
+    if c == "{" {
+        return !(p == "(" || p == "[");
+    }
+    if c == "}" {
+        return p != "{";
+    }
+    if p == "{" {
+        return true;
+    }
+    if binary_op(c) || binary_op(p) {
+        return true;
+    }
+    if matches!(c, "-" | "!" | "&") {
+        return true;
+    }
+    true
+}
+
+pub fn format(src: &str, file: u32) -> Result<String> {
+    let toks = scan(src, file)?;
+    // split into lines
+    let mut lines: Vec<Vec<T>> = vec![vec![]];
+    for t in toks {
+        if t.k == K::Newline {
+            lines.push(vec![]);
+        } else {
+            lines.last_mut().unwrap().push(t);
+        }
+    }
+    let mut out = String::new();
+    let mut stack: Vec<usize> = Vec::new(); // line index where each open bracket was opened
+    let mut blank_pending = false;
+    let mut last_was_open = true; // suppress blank lines at the start of a block
+    for (li, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            blank_pending = true;
+            continue;
+        }
+        // closers at the start of the line dedent the line itself
+        let mut k = 0;
+        let mut tmp = stack.clone();
+        while k < line.len() && line[k].k == K::Punct && is_close(&line[k].s) {
+            tmp.pop();
+            k += 1;
+        }
+        let mut distinct: Vec<usize> = tmp.clone();
+        distinct.dedup();
+        let mut indent = distinct.len();
+        let first = &line[0];
+        if (first.k == K::Word && (first.s == "requires" || first.s == "ensures"))
+            || (first.k == K::Punct && first.s == ".")
+        {
+            indent += 1; // contracts and method-chain continuations
+        }
+        let starts_with_close = k > 0;
+        if blank_pending && !last_was_open && !starts_with_close {
+            out.push('\n');
+        }
+        blank_pending = false;
+        let mut s = "    ".repeat(indent);
+        let mut prev: Option<&T> = None;
+        let mut prev2: Option<&T> = None;
+        for t in line {
+            if let Some(p) = prev {
+                if space_between(p, t, prev2) {
+                    s.push(' ');
+                }
+            }
+            s.push_str(&t.s);
+            if t.k == K::Punct {
+                if is_open(&t.s) {
+                    stack.push(li);
+                } else if is_close(&t.s) {
+                    stack.pop();
+                }
+            }
+            prev2 = prev;
+            prev = Some(t);
+        }
+        out.push_str(s.trim_end());
+        out.push('\n');
+        let last = line.last().unwrap();
+        last_was_open = last.k == K::Punct && is_open(&last.s);
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
 }

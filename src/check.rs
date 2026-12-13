@@ -761,7 +761,11 @@ impl Checker {
             Ty::Param(p) => self
                 .ctxs
                 .last()
-                .map(|c| c.type_params.iter().any(|(n, bs)| n == p && bs.iter().any(|b| b == bound)))
+                .map(|c| {
+                    c.type_params.iter().any(|(n, bs)| {
+                        n == p && bs.iter().any(|b| b == bound || (bound == "Eq" && b == "Ord"))
+                    })
+                })
                 .unwrap_or(false),
             Ty::Var(_) => true, // checked again after zonk
             Ty::Never => true,

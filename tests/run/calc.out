@@ -1,0 +1,11 @@
+1 + 2 * 3 => 7.0
+(1 + 2) * 3 => 9.0
+2 ^ 3 ^ 2 => 512.0
+r = 2 => 2.0
+area = pi * r ^ 2 => 12.566370614359172
+sqrt(area / pi) => 2.0
+-abs(-4) + 10 => 6.0
+1 / 0 => error: division by zero
+x + 1 => error: unknown variable `x`
+2 * (3 => error: expected `)`
+4 $ 4 => error: unexpected character `$` at 2

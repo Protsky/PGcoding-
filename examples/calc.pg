@@ -1,0 +1,246 @@
+/// A small calculator: tokenizer, recursive-descent parser and evaluator.
+/// Shows enums, pattern matching, Result with `?`, maps and value semantics.
+
+enum Token {
+    Num(Float),
+    Ident(Str),
+    Op(Str),
+    LParen,
+    RParen,
+}
+
+enum Expr {
+    Lit(Float),
+    Var(Str),
+    Neg(Expr),
+    Bin(Str, Expr, Expr),
+    Call(Str, Expr),
+}
+
+fn is_digit(c: Str) -> Bool {
+    c >= "0" && c <= "9" || c == "."
+}
+
+fn is_alpha(c: Str) -> Bool {
+    c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c == "_"
+}
+
+fn tokenize(src: Str) -> Result[[Token], Str] {
+    let cs = src.chars()
+    var toks: [Token] = []
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == " " {
+            i += 1
+        } else if is_digit(c) {
+            var j = i
+            while j < cs.len() && is_digit(cs[j]) {
+                j += 1
+            }
+            let text = cs.slice(i, j).join("")
+            match text.parse_float() {
+                Some(v) => toks.push(Num(v)),
+                None => return Err("bad number `{text}`"),
+            }
+            i = j
+        } else if is_alpha(c) {
+            var j = i
+            while j < cs.len() && (is_alpha(cs[j]) || is_digit(cs[j])) {
+                j += 1
+            }
+            toks.push(Ident(cs.slice(i, j).join("")))
+            i = j
+        } else if c == "(" {
+            toks.push(LParen)
+            i += 1
+        } else if c == ")" {
+            toks.push(RParen)
+            i += 1
+        } else if "+-*/^=".contains(c) {
+            toks.push(Op(c))
+            i += 1
+        } else {
+            return Err("unexpected character `{c}` at {i}")
+        }
+    }
+    Ok(toks)
+}
+
+struct Parser {
+    toks: [Token],
+    pos: Int,
+}
+
+impl Parser {
+    fn peek(self) -> Option[Token] {
+        if self.pos < self.toks.len() { Some(self.toks[self.pos]) } else { None }
+    }
+
+    fn advance(inout self) {
+        self.pos += 1
+    }
+
+    fn peek_op(self) -> Str {
+        match self.peek() {
+            Some(Op(o)) => o,
+            _ => "",
+        }
+    }
+
+    // expr := term (('+' | '-') term)*
+    fn expr(inout self) -> Result[Expr, Str] {
+        var left = self.term()?
+        while self.peek_op() == "+" || self.peek_op() == "-" {
+            let op = self.peek_op()
+            self.advance()
+            let right = self.term()?
+            left = Bin(op, left, right)
+        }
+        Ok(left)
+    }
+
+    // term := power (('*' | '/') power)*
+    fn term(inout self) -> Result[Expr, Str] {
+        var left = self.power()?
+        while self.peek_op() == "*" || self.peek_op() == "/" {
+            let op = self.peek_op()
+            self.advance()
+            let right = self.power()?
+            left = Bin(op, left, right)
+        }
+        Ok(left)
+    }
+
+    // power := unary ('^' power)?
+    fn power(inout self) -> Result[Expr, Str] {
+        let base = self.unary()?
+        if self.peek_op() == "^" {
+            self.advance()
+            let exp = self.power()?
+            return Ok(Bin("^", base, exp))
+        }
+        Ok(base)
+    }
+
+    fn unary(inout self) -> Result[Expr, Str] {
+        if self.peek_op() == "-" {
+            self.advance()
+            return Ok(Neg(self.unary()?))
+        }
+        self.atom()
+    }
+
+    fn atom(inout self) -> Result[Expr, Str] {
+        let t = self.peek()
+        self.advance()
+        match t {
+            Some(Num(v)) => Ok(Lit(v)),
+            Some(Ident(name)) => {
+                match self.peek() {
+                    Some(LParen) => {
+                        self.advance()
+                        let arg = self.expr()?
+                        self.expect_rparen()?
+                        Ok(Call(name, arg))
+                    }
+                    _ => Ok(Var(name)),
+                }
+            }
+            Some(LParen) => {
+                let e = self.expr()?
+                self.expect_rparen()?
+                Ok(e)
+            }
+            Some(other) => Err("unexpected token {other}"),
+            None => Err("unexpected end of input"),
+        }
+    }
+
+    fn expect_rparen(inout self) -> Result[(), Str] {
+        match self.peek() {
+            Some(RParen) => {
+                self.advance()
+                Ok(())
+            }
+            _ => Err("expected `)`"),
+        }
+    }
+}
+
+fn eval(e: Expr, env: Map[Str, Float]) -> Result[Float, Str] {
+    match e {
+        Lit(v) => Ok(v),
+        Var(name) => env.get(name).ok_or("unknown variable `{name}`"),
+        Neg(x) => Ok(-eval(x, env)?),
+        Call(f, x) => {
+            let v = eval(x, env)?
+            match f {
+                "sqrt" => Ok(v.sqrt()),
+                "abs" => Ok(v.abs()),
+                _ => Err("unknown function `{f}`"),
+            }
+        }
+        Bin(op, l, r) => {
+            let a = eval(l, env)?
+            let b = eval(r, env)?
+            match op {
+                "+" => Ok(a + b),
+                "-" => Ok(a - b),
+                "*" => Ok(a * b),
+                "/" => if b == 0.0 { Err("division by zero") } else { Ok(a / b) },
+                _ => Ok(a.pow(b)),
+            }
+        }
+    }
+}
+
+/// Runs one line: either `name = expr` or `expr`.
+fn run_line(line: Str, inout env: Map[Str, Float]) -> Result[Float, Str] {
+    let toks = tokenize(line)?
+    var target = ""
+    var start = 0
+    if toks.len() >= 2 {
+        match (toks[0], toks[1]) {
+            (Ident(name), Op("=")) => {
+                target = name
+                start = 2
+            }
+            _ => {}
+        }
+    }
+    var p = Parser { toks: toks.slice(start, toks.len()), pos: 0 }
+    let e = p.expr()?
+    if p.pos != p.toks.len() {
+        return Err("unexpected trailing input")
+    }
+    let v = eval(e, env)?
+    if target != "" {
+        env.set(target, v)
+    }
+    Ok(v)
+}
+
+fn main(io: Io) {
+    var env: Map[Str, Float] = Map.new()
+    env.set("pi", 3.141592653589793)
+    let lines = [
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "2 ^ 3 ^ 2",
+        "r = 2",
+        "area = pi * r ^ 2",
+        "sqrt(area / pi)",
+        "-abs(-4) + 10",
+        "1 / 0",
+        "x + 1",
+        "2 * (3",
+        "4 $ 4",
+    ]
+    for line in lines {
+        match run_line(line, &env) {
+            Ok(v) => io.println("{line} => {v}"),
+            Err(e) => io.println("{line} => error: {e}"),
+        }
+    }
+}
