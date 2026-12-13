@@ -1987,7 +1987,6 @@ impl<'a> Gen<'a> {
                 self.emit(format!("pg_panic(\"not yet implemented (todo)\", {});", loc));
                 Val { code: "0".into(), owned: false }
             }
-            Assert => unreachable!(),
         };
         // pure-expression results that depend on owned args must be computed before releasing them
         let result = if vals.iter().zip(tys.iter()).any(|(v, t)| v.owned && t != &Ty::Unit) && !result.owned && !Self::is_unitlike(ty) && !result.code.starts_with('t') {

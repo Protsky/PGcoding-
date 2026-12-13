@@ -562,7 +562,7 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo | Assert => unreachable!(),
+            Panic | Todo => unreachable!(),
         }
     }
 }

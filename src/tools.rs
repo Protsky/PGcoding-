@@ -1,0 +1,189 @@
+//! `pg doc` (API docs from `///` comments) and `pg audit` (capability report).
+
+use crate::ast::*;
+use crate::check::ModuleSrc;
+
+pub fn type_text(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Name(n, args, _) => {
+            if args.is_empty() {
+                n.clone()
+            } else {
+                format!("{}[{}]", n, args.iter().map(type_text).collect::<Vec<_>>().join(", "))
+            }
+        }
+        TypeExpr::Array(e, _) => format!("[{}]", type_text(e)),
+        TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(type_text).collect::<Vec<_>>().join(", ")),
+        TypeExpr::Fn(ps, r, _) => format!(
+            "fn({}) -> {}",
+            ps.iter().map(type_text).collect::<Vec<_>>().join(", "),
+            type_text(r)
+        ),
+    }
+}
+
+fn tparams_text(tps: &[TypeParam]) -> String {
+    if tps.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = tps
+        .iter()
+        .map(|t| {
+            if t.bounds.is_empty() {
+                t.name.clone()
+            } else {
+                format!("{}: {}", t.name, t.bounds.join(" + "))
+            }
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn sig_text(f: &FnDecl) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let io = if p.inout { "inout " } else { "" };
+            match &p.ty {
+                Some(t) => format!("{}{}: {}", io, p.name, type_text(t)),
+                None => format!("{}{}", io, p.name),
+            }
+        })
+        .collect();
+    let mut s = format!("fn {}{}({})", f.name, tparams_text(&f.type_params), params.join(", "));
+    if let Some(r) = &f.ret {
+        s.push_str(&format!(" -> {}", type_text(r)));
+    }
+    for r in &f.requires {
+        s.push_str(&format!("\n    requires {}", crate::check::expr_source(r)));
+    }
+    for e in &f.ensures {
+        s.push_str(&format!("\n    ensures {}", crate::check::expr_source(e)));
+    }
+    s
+}
+
+fn doc_block(out: &mut String, doc: &str) {
+    if !doc.trim().is_empty() {
+        out.push_str(doc.trim_end());
+        out.push_str("\n\n");
+    }
+}
+
+pub fn doc(m: &ModuleSrc, title: &str) -> String {
+    let mut out = format!("# {}\n\n", title);
+    for item in &m.ast.items {
+        match item {
+            Item::Struct(s) if s.public => {
+                out.push_str(&format!("## struct `{}{}`\n\n", s.name, tparams_text(&s.type_params)));
+                doc_block(&mut out, &s.doc);
+                out.push_str("```pg\n");
+                out.push_str(&format!("struct {}{} {{\n", s.name, tparams_text(&s.type_params)));
+                for (f, t, _) in &s.fields {
+                    out.push_str(&format!("    {}: {},\n", f, type_text(t)));
+                }
+                out.push_str("}\n```\n\n");
+            }
+            Item::Enum(e) if e.public => {
+                out.push_str(&format!("## enum `{}{}`\n\n", e.name, tparams_text(&e.type_params)));
+                doc_block(&mut out, &e.doc);
+                out.push_str("```pg\n");
+                out.push_str(&format!("enum {}{} {{\n", e.name, tparams_text(&e.type_params)));
+                for v in &e.variants {
+                    if v.fields.is_empty() {
+                        out.push_str(&format!("    {},\n", v.name));
+                    } else {
+                        let fs: Vec<String> = v.fields.iter().map(type_text).collect();
+                        out.push_str(&format!("    {}({}),\n", v.name, fs.join(", ")));
+                    }
+                }
+                out.push_str("}\n```\n\n");
+            }
+            Item::Fn(f) if f.public => {
+                out.push_str(&format!("## fn `{}`\n\n", f.name));
+                doc_block(&mut out, &f.doc);
+                out.push_str(&format!("```pg\n{}\n```\n\n", sig_text(f)));
+            }
+            Item::Impl(im) => {
+                let pubs: Vec<&FnDecl> = im.fns.iter().filter(|f| f.public).collect();
+                if pubs.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("## impl `{}{}`\n\n", im.type_name, tparams_text(&im.type_params)));
+                for f in pubs {
+                    out.push_str(&format!("### `{}.{}`\n\n", im.type_name, f.name));
+                    doc_block(&mut out, &f.doc);
+                    out.push_str(&format!("```pg\n{}\n```\n\n", sig_text(f)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn takes_io(f: &FnDecl) -> bool {
+    f.params
+        .iter()
+        .any(|p| matches!(&p.ty, Some(TypeExpr::Name(n, _, _)) if n == "Io"))
+}
+
+/// Capability report: PG has no ambient authority, so a module can only do I/O
+/// through an `Io` value it is given, and only reach C through `unsafe extern`.
+pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
+    let mut out = String::from("PG capability audit\n\n");
+    let mut total_unsafe = 0;
+    for m in mods {
+        if m.prefix == "std" {
+            continue;
+        }
+        let mut io_fns = Vec::new();
+        let mut externs = Vec::new();
+        let mut file = String::new();
+        for item in &m.ast.items {
+            match item {
+                Item::Fn(f) => {
+                    file = names(f.span.file);
+                    if takes_io(f) {
+                        io_fns.push(format!("{} (line {})", f.name, f.span.line));
+                    }
+                }
+                Item::Impl(im) => {
+                    for f in &im.fns {
+                        file = names(f.span.file);
+                        if takes_io(f) {
+                            io_fns.push(format!("{}.{} (line {})", im.type_name, f.name, f.span.line));
+                        }
+                    }
+                }
+                Item::Extern(e) => {
+                    file = names(e.span.file);
+                    externs.push(format!("{} -> C `{}` (line {})", e.name, e.symbol, e.span.line));
+                }
+                _ => {}
+            }
+        }
+        total_unsafe += externs.len();
+        let label = if m.prefix == "main" { "main module".to_string() } else { format!("module `{}`", m.prefix.replace('_', ".")) };
+        out.push_str(&format!("{} ({})\n", label, file));
+        if io_fns.is_empty() {
+            out.push_str("  Io: none (pure: cannot touch files, network, clock or console)\n");
+        } else {
+            out.push_str(&format!("  Io: {}\n", io_fns.join(", ")));
+        }
+        if externs.is_empty() {
+            out.push_str("  unsafe extern: none\n");
+        } else {
+            for e in externs {
+                out.push_str(&format!("  unsafe extern: {}\n", e));
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{} unsafe extern declaration(s). Everything else is memory-safe by construction.\n",
+        total_unsafe
+    ));
+    out
+}

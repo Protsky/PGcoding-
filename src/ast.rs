@@ -113,6 +113,7 @@ pub struct ExternDecl {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum TypeExpr {
     Name(String, Vec<TypeExpr>, Span),
     Array(Box<TypeExpr>, Span),
@@ -120,6 +121,7 @@ pub enum TypeExpr {
     Tuple(Vec<TypeExpr>, Span),
 }
 
+#[allow(dead_code)]
 impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
@@ -225,6 +227,7 @@ pub enum StrPart {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Arm {
     pub pat: Pattern,
     pub guard: Option<Expr>,

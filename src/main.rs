@@ -8,6 +8,7 @@ mod fmt;
 mod lexer;
 mod parser;
 mod tir;
+mod tools;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ usage:
   pg check FILE.pg            type-check only
   pg test FILE.pg             run the `test` blocks
   pg fmt FILE.pg [--check]    format source in place
+  pg doc FILE.pg              print API docs (Markdown) from `///` comments
+  pg audit FILE.pg            report which modules use Io and unsafe extern
   pg emit-c FILE.pg           print the generated C
   pg version
 
@@ -105,6 +108,30 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "fmt" => return fmt_cmd(&file, &opts),
         "check" | "run" | "build" | "test" | "emit-c" => {}
+        "doc" | "audit" => {
+            let mut sm = diag::SourceMap::default();
+            let mods = match load_modules(&file, &mut sm) {
+                Ok(m) => m,
+                Err(ds) => {
+                    for d in &ds {
+                        eprint!("{}", sm.render(d));
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            if cmd == "doc" {
+                for m in &mods {
+                    if m.prefix == "std" && !file.ends_with("prelude.pg") {
+                        continue;
+                    }
+                    let title = if m.prefix == "main" { file.clone() } else { format!("module {}", m.prefix) };
+                    print!("{}", tools::doc(m, &title));
+                }
+            } else {
+                print!("{}", tools::audit(&mods, &|f| sm.path(f).to_string()));
+            }
+            return ExitCode::SUCCESS;
+        }
         _ => {
             eprintln!("unknown command `{}`\n\n{}", cmd, USAGE);
             return ExitCode::from(2);
@@ -204,6 +231,12 @@ fn main() -> ExitCode {
 }
 
 fn load_and_check(file: &str, sm: &mut diag::SourceMap) -> Result<tir::Program, Vec<diag::Diag>> {
+    let mods = load_modules(file, sm)?;
+    let names: Vec<String> = sm.files.iter().map(|f| f.0.clone()).collect();
+    check::check_program(mods, names)
+}
+
+fn load_modules(file: &str, sm: &mut diag::SourceMap) -> Result<Vec<check::ModuleSrc>, Vec<diag::Diag>> {
     let pid = sm.add("<prelude>", PRELUDE.to_string());
     let prelude_ast = parser::parse_module(PRELUDE, pid).map_err(|d| vec![d])?;
     let src = std::fs::read_to_string(file).map_err(|e| {
@@ -257,8 +290,7 @@ fn load_and_check(file: &str, sm: &mut diag::SourceMap) -> Result<tir::Program, 
         ast: prelude_ast,
         imports: HashMap::new(),
     });
-    let names: Vec<String> = sm.files.iter().map(|f| f.0.clone()).collect();
-    check::check_program(mods, names)
+    Ok(mods)
 }
 
 fn fmt_cmd(file: &str, opts: &Opts) -> ExitCode {

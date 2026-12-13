@@ -1984,6 +1984,10 @@ fn short(q: &str) -> &str {
     parts.next().unwrap_or(first)
 }
 
+pub fn expr_source(e: &Expr) -> String {
+    calls::expr_text(e)
+}
+
 pub fn short_name(q: &str) -> String {
     short(q).to_string()
 }

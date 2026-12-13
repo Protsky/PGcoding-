@@ -87,16 +87,6 @@ impl Ty {
         }
     }
 
-    pub fn has_params(&self) -> bool {
-        match self {
-            Ty::Param(_) => true,
-            Ty::Array(t) => t.has_params(),
-            Ty::Tuple(ts) => ts.iter().any(|t| t.has_params()),
-            Ty::Adt(_, a) => a.iter().any(|t| t.has_params()),
-            Ty::Fn(p, r) => p.iter().any(|t| t.has_params()) || r.has_params(),
-            _ => false,
-        }
-    }
 }
 
 pub type LocalId = usize;
@@ -153,6 +143,7 @@ pub struct TPlace {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // spans kept for future diagnostics
 pub enum TStmt {
     Let(LocalId, TExpr),
     Assign(TPlace, TExpr),
@@ -269,7 +260,6 @@ pub enum Builtin {
     Show,
     Panic,
     Todo,
-    Assert,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +322,7 @@ pub struct TExpr {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct StructInfo {
     pub name: String,
     pub type_params: Vec<String>,
@@ -339,6 +330,7 @@ pub struct StructInfo {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct EnumInfo {
     pub name: String,
     pub type_params: Vec<String>,
