@@ -525,19 +525,44 @@ static void pg_show_Int(PgBuf *b, int64_t v) {
 }
 static void pg_show_Float(PgBuf *b, double v) {
     char tmp[64];
+    double a = fabs(v);
     if (isnan(v)) { pg_buf_cstr(b, "NaN"); return; }
     if (isinf(v)) { pg_buf_cstr(b, v > 0 ? "inf" : "-inf"); return; }
-    if (v == floor(v) && fabs(v) < 1e15) {
+    if (v == floor(v) && a < 1e15) {
         snprintf(tmp, sizeof tmp, "%.1f", v);
-    } else {
-        snprintf(tmp, sizeof tmp, "%.17g", v);
-        /* use the shortest representation that round-trips */
-        for (int prec = 1; prec <= 17; prec++) {
-            char t2[64];
-            snprintf(t2, sizeof t2, "%.*g", prec, v);
-            if (strtod(t2, NULL) == v) { strcpy(tmp, t2); break; }
+        pg_buf_cstr(b, tmp);
+        return;
+    }
+    /* The shortest decimal that reads back as `v`, printed like `%.<digits>g`. */
+    if (a >= 1e-4 && a < 1e9) {
+        /* At most six decimals: below 1e9 doubles are closer than 1e-6 apart, so if
+         * r / 10^6 (correctly rounded, as strtod would) gives back `a`, the decimal
+         * r * 10^-6 with its trailing zeros dropped is the shortest one that does. */
+        long long r = llround(a * 1e6);
+        if ((double)r / 1e6 == a) {
+            char *p = tmp;
+            if (v < 0) *p++ = '-';
+            p += snprintf(p, sizeof tmp - 1, "%lld.%06lld", r / 1000000, r % 1000000);
+            while (p[-1] == '0') p--;
+            *p = 0;
+            pg_buf_cstr(b, tmp);
+            return;
         }
     }
+    /* Otherwise search the digit count: if p digits read back, so do p + 1. Most such
+     * doubles need 16 or 17, so try 15 first. */
+    int lo = 1, hi = 15;
+    snprintf(tmp, sizeof tmp, "%.15g", v);
+    if (strtod(tmp, NULL) != v) {
+        snprintf(tmp, sizeof tmp, "%.16g", v);
+        lo = hi = strtod(tmp, NULL) == v ? 16 : 17;
+    }
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        snprintf(tmp, sizeof tmp, "%.*g", mid, v);
+        if (strtod(tmp, NULL) == v) hi = mid; else lo = mid + 1;
+    }
+    snprintf(tmp, sizeof tmp, "%.*g", lo, v);
     pg_buf_cstr(b, tmp);
 }
 static void pg_show_Bool(PgBuf *b, bool v) { pg_buf_cstr(b, v ? "true" : "false"); }
