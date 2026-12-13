@@ -70,6 +70,9 @@ pub struct Gen<'a> {
     tmp: usize,
     subst: HashMap<String, Ty>,
     locals: Vec<Option<LKind>>,
+    /// arrays made unique before the enclosing loop (see `uniq.rs`): element writes skip
+    /// the copy-on-write check
+    uniq: HashSet<LocalId>,
     /// hidden locals of destructuring (`let (a, b) = ...`) and struct update (`..base`):
     /// each of their fields is read once, so the reads move the fields out
     hidden: Vec<bool>,
@@ -221,6 +224,7 @@ impl<'a> Gen<'a> {
             tmp: 0,
             subst: HashMap::new(),
             locals: vec![],
+            uniq: HashSet::new(),
             hidden: vec![],
             in_frame: false,
             ty_depth: 0,
@@ -1404,6 +1408,7 @@ impl<'a> Gen<'a> {
         self.tmp = 0;
         self.indent = 1;
         self.locals = vec![None; f.locals.len()];
+        self.uniq.clear();
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
         self.local_names = f
             .locals
@@ -1852,6 +1857,10 @@ impl<'a> Gen<'a> {
                         self.dec_vars.push((prev, first));
                     }
                 }
+                let hoisted = self.hoist_unique(crate::uniq::Loop {
+                    exprs: vec![c],
+                    body,
+                });
                 self.emit("while (1) {");
                 self.indent += 1;
                 let cv = self.gen_expr(c);
@@ -1861,6 +1870,7 @@ impl<'a> Gen<'a> {
                 self.loop_marks.pop();
                 self.indent -= 1;
                 self.emit("}");
+                self.end_hoist(hoisted);
             }
             TStmt::ForRange {
                 var,
@@ -1870,6 +1880,9 @@ impl<'a> Gen<'a> {
                 inv,
                 body,
             } => {
+                let mut exprs = vec![lo, hi];
+                exprs.extend(inv.iter());
+                let hoisted = self.hoist_unique(crate::uniq::Loop { exprs, body });
                 let l = self.gen_expr(lo);
                 let lt = self.materialize(l.code, &Ty::Int);
                 let h = self.gen_expr(hi);
@@ -1893,6 +1906,7 @@ impl<'a> Gen<'a> {
                 self.loop_marks.pop();
                 self.indent -= 1;
                 self.emit("}");
+                self.end_hoist(hoisted);
                 if !inv.is_empty() && !crate::verify::has_jump(body, false) {
                     // once more after the loop (unless it can be left with `break`),
                     // with the variable at its exit value
@@ -1916,6 +1930,10 @@ impl<'a> Gen<'a> {
                     Ty::Array(e) => (**e).clone(),
                     _ => unreachable!(),
                 };
+                let hoisted = self.hoist_unique(crate::uniq::Loop {
+                    exprs: vec![arr],
+                    body,
+                });
                 let av = self.gen_expr(arr);
                 let a = self.own(av, &at);
                 let snap = self.fresh();
@@ -1938,6 +1956,7 @@ impl<'a> Gen<'a> {
                 self.emit("}");
                 self.scopes.pop();
                 self.emit(format!("pg_arr_release({});", snap));
+                self.end_hoist(hoisted);
             }
             TStmt::Return(e, _) => {
                 let rt = self.ret_ty.clone();
@@ -1980,6 +1999,36 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Make unique, before a loop, the arrays the loop writes element-wise and cannot
+    /// share (`uniq.rs`); returns them, for `end_hoist` after the loop.
+    fn hoist_unique(&mut self, lp: crate::uniq::Loop) -> Vec<LocalId> {
+        if !self.opts.moves {
+            return vec![];
+        }
+        let cands: Vec<LocalId> = (0..self.locals.len())
+            .filter(|&id| !self.uniq.contains(&id))
+            .filter(|&id| matches!(self.local_tys[id], Ty::Array(_)))
+            .filter(|&id| matches!(self.locals[id], Some(LKind::Owned(_) | LKind::Inout(_))))
+            .collect();
+        let ids = crate::uniq::hoistable(&lp, &cands);
+        for &id in &ids {
+            let slot = match self.locals[id].clone() {
+                Some(LKind::Owned(c)) => format!("&{}", c),
+                Some(LKind::Inout(c)) => c,
+                _ => unreachable!(),
+            };
+            self.emit(format!("pg_arr_unique({});", slot));
+            self.uniq.insert(id);
+        }
+        ids
+    }
+
+    fn end_hoist(&mut self, ids: Vec<LocalId>) {
+        for id in ids {
+            self.uniq.remove(&id);
+        }
+    }
+
     /// C expression of type `T*` pointing at the place.
     fn place_ptr(&mut self, p: &TPlace) -> String {
         let mut ptr = match self.locals[p.root].clone().expect("place root") {
@@ -2015,7 +2064,13 @@ impl<'a> Gen<'a> {
                     let it = self.materialize(iv.code, &Ty::Int);
                     let ec = self.cty(&et);
                     let loc = self.loc(ix.span);
-                    ptr = format!("(({}*)pg_arr_mut_at({}, {}, {}))", ec, ptr, it, loc);
+                    let first = std::ptr::eq(el, &p.path[0]);
+                    ptr = if first && self.uniq.contains(&p.root) {
+                        // made unique before the loop: no other reference can exist
+                        format!("(({}*)pg_arr_at(*{}, {}, {}))", ec, ptr, it, loc)
+                    } else {
+                        format!("(({}*)pg_arr_mut_at({}, {}, {}))", ec, ptr, it, loc)
+                    };
                     ty = et;
                 }
             }

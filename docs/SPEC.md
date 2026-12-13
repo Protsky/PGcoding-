@@ -202,6 +202,14 @@ how fast it runs:
   variable, appends to `x`'s buffer in place when no other value holds that string,
   growing it geometrically, so building a string in a loop is linear. A shared string is
   copied first, as before.
+- **Uniqueness checks out of loops.** Every element write `a[i] = v` first makes `a`
+  unique (copying it if it is shared). When a loop writes elements of an array variable
+  or `inout` parameter `a`, and every other use of `a` in the loop (its body, condition,
+  bounds and invariants) is an element read `a[i]`, an element place `a[i]...` (also as an
+  `inout` argument), `a.len()`, `a.push(x)` or `a.pop()`, nothing in the loop can make `a`
+  shared again, so `a` is made unique once before the loop and the writes inside skip
+  the check. Bounds checks stay. Any other use (`let c = a`, `f(a)`, `f(&a)`, `a = b`,
+  `for x in a`, a closure capturing `a`) keeps the check on every write.
 
 `--no-moves` turns these off; tests check that programs print the same either way.
 

@@ -1,0 +1,94 @@
+// Element writes in loops keep value semantics: an array shared before or during
+// the loop is copied before the first write, never changed through another name.
+struct P {
+    x: Int,
+    y: Int,
+}
+
+fn bump(inout a: [Int], n: Int) {
+    for i in 0..n {
+        a[i % a.len()] += 1
+    }
+}
+
+fn bump_p(inout ps: [P]) {
+    var i = 0
+    while i < ps.len() {
+        ps[i].x += ps[i].y
+        i += 1
+    }
+}
+
+fn main(io: Io) {
+    // shared before the loop
+    var a = [1, 2, 3]
+    let saved = a
+    for i in 0..3 {
+        a[i] *= 10
+    }
+    io.println("{a} {saved}")
+
+    // shared inside the loop: every iteration's snapshot stays as it was
+    var b = [0, 0, 0]
+    var snaps: [[Int]] = []
+    for i in 0..3 {
+        snaps.push(b)
+        b[i] = i + 1
+    }
+    io.println("{b} {snaps}")
+
+    // the caller's other reference is untouched by an inout callee
+    var c = [5, 5]
+    let c0 = c
+    bump(&c, 5)
+    io.println("{c} {c0}")
+
+    // iterating over the array being written
+    var d = [1, 2, 3]
+    for v in d {
+        d[0] += v
+    }
+    io.println("{d}")
+
+    // a closure captured the array before the loop
+    var e = [7, 8]
+    let get = fn(k: Int) -> Int { e[k] }
+    for i in 0..2 {
+        e[i] = 0
+        io.println("{get(i)} {e[i]}")
+    }
+
+    // reassigned inside the loop to a shared array
+    var f = [1, 1]
+    let g = [2, 2]
+    for i in 0..2 {
+        f = g
+        f[i] = 9
+    }
+    io.println("{f} {g}")
+
+    // pushes and nested loops
+    var h = [0]
+    let h0 = h
+    for i in 1..4 {
+        h.push(i)
+        for j in 0..h.len() {
+            h[j] += 1
+        }
+    }
+    io.println("{h} {h0}")
+
+    // struct elements through an inout parameter, shared by the caller
+    var ps = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]
+    let ps0 = ps
+    bump_p(&ps)
+    io.println("{ps[0].x} {ps[1].x} {ps0[0].x} {ps0[1].x}")
+
+    // nested arrays: the inner array is shared, the outer one is not
+    let row = [0, 0]
+    var grid = [row, row]
+    for i in 0..2 {
+        grid[i][i] = 1
+    }
+    io.println("{grid} {row}")
+}

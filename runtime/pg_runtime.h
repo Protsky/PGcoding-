@@ -733,13 +733,13 @@ static PgArr *pg_arr_clone(PgArr *a) {
 }
 /* copy-on-write: make *slot uniquely owned before mutation */
 static inline void pg_arr_unique(PgArr **slot) {
-    if (PG_GET((*slot)->rc) != 1) {
+    if (__builtin_expect(PG_GET((*slot)->rc) != 1, 0)) {
         PgArr *c = pg_arr_clone(*slot);
         pg_arr_release(*slot);
         *slot = c;
     }
 }
-static void pg_index_panic(int64_t i, int64_t len, const char *loc) {
+__attribute__((noreturn, cold, noinline)) static void pg_index_panic(int64_t i, int64_t len, const char *loc) {
     char msg[128];
     snprintf(msg, sizeof msg, "index %lld out of bounds for array of length %lld", (long long)i, (long long)len);
     pg_panic(msg, loc);

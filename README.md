@@ -578,6 +578,7 @@ The compiler is about 20k lines of Rust with no dependencies:
 | `src/verify.rs` | static contract verification (symbolic execution + Fourier–Motzkin) |
 | `src/fiv.rs` | interval bounds of `Float` values for the verifier (rounding-exact, NaN-aware) |
 | `src/lastuse.rs` | last-use moves and owned-parameter inference (feeds Perceus-style reuse) |
+| `src/uniq.rs` | moves copy-on-write uniqueness checks of array writes out of loops |
 | `src/pkg.rs` | manifests, lockfile, dependency resolution, checksums |
 | `src/registry.rs`, `src/ed25519.rs` | the package registry and its signatures (SHA-512, Ed25519) |
 | `src/lsp.rs`, `src/json.rs` | the language server |

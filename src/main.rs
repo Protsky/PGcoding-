@@ -26,6 +26,7 @@ mod regserver;
 mod site;
 mod tir;
 mod tools;
+mod uniq;
 mod verify;
 
 use std::collections::HashMap;

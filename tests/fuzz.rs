@@ -11,6 +11,9 @@
 //!   postconditions; every postcondition the verifier proves is then evaluated on many
 //!   inputs that meet the precondition (endpoints, neighbours, NaN and infinities where
 //!   allowed), in debug and release builds, and must hold on all of them.
+//! - `array_value_semantics`: random programs write array elements in loops while the
+//!   arrays are shared (assignment, snapshots, by-value and `inout` calls, `for x in a`);
+//!   their output must match plain copied vectors, in debug and release builds.
 //!
 //! `PG_FUZZ_N` sets the number of cases, `PG_FUZZ_SEED` the seed.
 
@@ -555,5 +558,281 @@ fn float_proofs_hold() {
         "float_proofs_hold: {} proved postconditions checked",
         proved_total
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ value semantics of arrays
+
+/// A statement of a random array program: element writes, whole-array assignments,
+/// pushes, snapshots, calls and loops, over arrays `a0`..`a2`.
+enum AStmt {
+    Set(usize, AIx, AVal),
+    Add(usize, AIx, AVal),
+    Alias(usize, usize),
+    Push(usize, AVal),
+    Snap(usize),
+    /// `snaps.push([g(aX)])`: `g` changes its own copy of the array
+    ByValue(usize),
+    /// `w(&aX, k, v)`: adds `v` to the first `k` elements (cyclically) through `inout`
+    Inout(usize, i64, i64),
+    For(String, i64, Vec<AStmt>),
+    While(String, i64, Vec<AStmt>),
+    ForIn(String, usize, Vec<AStmt>),
+}
+
+/// An index into `aX`: a constant or a loop variable plus an offset, modulo the length.
+enum AIx {
+    Const(i64),
+    Var(String, i64),
+}
+
+enum AVal {
+    Lit(i64),
+    Var(String),
+    Elem(usize, AIx),
+}
+
+struct AGen {
+    fresh: usize,
+}
+
+impl AGen {
+    fn ix(&mut self, rng: &mut Rng, vars: &[String]) -> AIx {
+        if !vars.is_empty() && rng.below(3) > 0 {
+            AIx::Var(vars[rng.below(vars.len())].clone(), rng.below(3) as i64)
+        } else {
+            AIx::Const(rng.below(5) as i64)
+        }
+    }
+    fn val(&mut self, rng: &mut Rng, vars: &[String]) -> AVal {
+        match rng.below(4) {
+            0 if !vars.is_empty() => AVal::Var(vars[rng.below(vars.len())].clone()),
+            1 => AVal::Elem(rng.below(3), self.ix(rng, vars)),
+            _ => AVal::Lit(rng.below(10) as i64),
+        }
+    }
+    fn block(&mut self, rng: &mut Rng, depth: usize, vars: &mut Vec<String>) -> Vec<AStmt> {
+        (0..1 + rng.below(4))
+            .map(|_| self.stmt(rng, depth, vars))
+            .collect()
+    }
+    fn stmt(&mut self, rng: &mut Rng, depth: usize, vars: &mut Vec<String>) -> AStmt {
+        let x = rng.below(3);
+        match rng.below(if depth > 0 { 12 } else { 9 }) {
+            0 | 1 => AStmt::Set(x, self.ix(rng, vars), self.val(rng, vars)),
+            2 | 3 => AStmt::Add(x, self.ix(rng, vars), self.val(rng, vars)),
+            4 => AStmt::Alias(x, (x + 1 + rng.below(2)) % 3),
+            5 => AStmt::Push(x, self.val(rng, vars)),
+            6 => AStmt::Snap(x),
+            7 => AStmt::ByValue(x),
+            8 => AStmt::Inout(x, rng.below(6) as i64, 1 + rng.below(3) as i64),
+            k => {
+                self.fresh += 1;
+                let v = format!("i{}", self.fresh);
+                vars.push(v.clone());
+                let body = self.block(rng, depth - 1, vars);
+                vars.pop();
+                match k {
+                    9 => AStmt::For(v, rng.below(5) as i64, body),
+                    10 => AStmt::While(v, rng.below(4) as i64, body),
+                    _ => AStmt::ForIn(v, x, body),
+                }
+            }
+        }
+    }
+}
+
+fn a_ix(ix: &AIx, x: usize) -> String {
+    match ix {
+        AIx::Const(c) => format!("a{x}[{c} % a{x}.len()]"),
+        AIx::Var(v, o) => format!("a{x}[({v} + {o}) % a{x}.len()]"),
+    }
+}
+
+fn a_val(v: &AVal) -> String {
+    match v {
+        AVal::Lit(c) => c.to_string(),
+        AVal::Var(n) => n.clone(),
+        AVal::Elem(y, ix) => a_ix(ix, *y),
+    }
+}
+
+fn a_render(s: &AStmt, ind: usize, out: &mut String) {
+    let p = "    ".repeat(ind);
+    match s {
+        AStmt::Set(x, ix, v) => out.push_str(&format!("{p}{} = {}\n", a_ix(ix, *x), a_val(v))),
+        AStmt::Add(x, ix, v) => out.push_str(&format!("{p}{} += {}\n", a_ix(ix, *x), a_val(v))),
+        AStmt::Alias(x, y) => out.push_str(&format!("{p}a{x} = a{y}\n")),
+        AStmt::Push(x, v) => out.push_str(&format!("{p}a{x}.push({})\n", a_val(v))),
+        AStmt::Snap(x) => out.push_str(&format!("{p}snaps.push(a{x})\n")),
+        AStmt::ByValue(x) => out.push_str(&format!("{p}snaps.push([g(a{x})])\n")),
+        AStmt::Inout(x, k, v) => out.push_str(&format!("{p}w(&a{x}, {k}, {v})\n")),
+        AStmt::For(v, n, b) => {
+            out.push_str(&format!("{p}for {v} in 0..{n} {{\n"));
+            b.iter().for_each(|s| a_render(s, ind + 1, out));
+            out.push_str(&format!("{p}}}\n"));
+        }
+        AStmt::While(v, n, b) => {
+            out.push_str(&format!("{p}var {v} = 0\n{p}while {v} < {n} {{\n"));
+            b.iter().for_each(|s| a_render(s, ind + 1, out));
+            out.push_str(&format!("{p}    {v} += 1\n{p}}}\n"));
+        }
+        AStmt::ForIn(v, x, b) => {
+            out.push_str(&format!("{p}for {v} in a{x} {{\n"));
+            b.iter().for_each(|s| a_render(s, ind + 1, out));
+            out.push_str(&format!("{p}}}\n"));
+        }
+    }
+}
+
+/// The reference: plain vectors, copied on assignment.
+struct AState {
+    a: [Vec<i64>; 3],
+    snaps: Vec<Vec<i64>>,
+    vars: Vec<(String, i64)>,
+}
+
+impl AState {
+    fn var(&self, n: &str) -> i64 {
+        self.vars.iter().rev().find(|v| v.0 == n).unwrap().1
+    }
+    fn index(&self, ix: &AIx, x: usize) -> usize {
+        let len = self.a[x].len() as i64;
+        (match ix {
+            AIx::Const(c) => c % len,
+            AIx::Var(v, o) => (self.var(v) + o) % len,
+        }) as usize
+    }
+    fn val(&self, v: &AVal) -> i64 {
+        match v {
+            AVal::Lit(c) => *c,
+            AVal::Var(n) => self.var(n),
+            AVal::Elem(y, ix) => self.a[*y][self.index(ix, *y)],
+        }
+    }
+    fn run(&mut self, s: &AStmt) {
+        match s {
+            AStmt::Set(x, ix, v) => {
+                let (i, v) = (self.index(ix, *x), self.val(v));
+                self.a[*x][i] = v;
+            }
+            AStmt::Add(x, ix, v) => {
+                let (i, v) = (self.index(ix, *x), self.val(v));
+                self.a[*x][i] += v;
+            }
+            AStmt::Alias(x, y) => self.a[*x] = self.a[*y].clone(),
+            AStmt::Push(x, v) => {
+                let v = self.val(v);
+                self.a[*x].push(v);
+            }
+            AStmt::Snap(x) => self.snaps.push(self.a[*x].clone()),
+            AStmt::ByValue(x) => self.snaps.push(vec![self.a[*x][0] + 1]),
+            AStmt::Inout(x, k, v) => {
+                for j in 0..*k as usize {
+                    let len = self.a[*x].len();
+                    self.a[*x][j % len] += v;
+                }
+            }
+            AStmt::For(v, n, b) => {
+                for i in 0..*n {
+                    self.vars.push((v.clone(), i));
+                    b.iter().for_each(|s| self.run(s));
+                    self.vars.pop();
+                }
+            }
+            AStmt::While(v, n, b) => {
+                for i in 0..*n {
+                    self.vars.push((v.clone(), i));
+                    b.iter().for_each(|s| self.run(s));
+                    self.vars.pop();
+                }
+            }
+            AStmt::ForIn(v, x, b) => {
+                for e in self.a[*x].clone() {
+                    self.vars.push((v.clone(), e));
+                    b.iter().for_each(|s| self.run(s));
+                    self.vars.pop();
+                }
+            }
+        }
+    }
+}
+
+fn a_show(v: &[i64]) -> String {
+    let items: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Random programs that write array elements in loops while the arrays are shared in
+/// every way the language allows (assignment, snapshots, by-value and `inout` calls,
+/// `for x in a` over the array being written) must print what plain copied vectors
+/// give, in debug and release builds. This guards copy-on-write and the uniqueness
+/// checks that release builds move out of loops.
+#[test]
+fn array_value_semantics() {
+    let mut rng = Rng(seed() ^ 0xC0_FFEE);
+    let dir = std::env::temp_dir().join(format!("pg-cow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    const PER: usize = 20;
+    let mut agen = AGen { fresh: 0 };
+    for round in 0..cases(60).div_ceil(PER) {
+        let mut src = String::from(
+            "fn w(inout a: [Int], k: Int, v: Int) {\n    for j in 0..k {\n        a[j % a.len()] += v\n    }\n}\n\n\
+             fn g(a: [Int]) -> Int {\n    var b = a\n    for j in 0..b.len() {\n        b[j] += 1\n    }\n    b[0]\n}\n\n",
+        );
+        let mut expected = String::new();
+        let mut calls = String::new();
+        for k in 0..PER {
+            let mut st = AState {
+                a: [vec![1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]],
+                snaps: vec![],
+                vars: vec![],
+            };
+            let mut vars = Vec::new();
+            let prog: Vec<AStmt> = (0..3 + rng.below(4))
+                .map(|_| agen.stmt(&mut rng, 2, &mut vars))
+                .collect();
+            src.push_str(&format!(
+                "fn t{k}(io: Io) {{\n    var a0 = [1, 2, 3]\n    var a1 = [4, 5, 6, 7]\n    var a2 = [8, 9]\n    var snaps: [[Int]] = []\n"
+            ));
+            for s in &prog {
+                a_render(s, 1, &mut src);
+                st.run(s);
+            }
+            src.push_str("    io.println(\"{a0} {a1} {a2} {snaps}\")\n}\n\n");
+            calls.push_str(&format!("    t{k}(io)\n"));
+            let snaps: Vec<String> = st.snaps.iter().map(|s| a_show(s)).collect();
+            expected.push_str(&format!(
+                "{} {} {} [{}]\n",
+                a_show(&st.a[0]),
+                a_show(&st.a[1]),
+                a_show(&st.a[2]),
+                snaps.join(", ")
+            ));
+        }
+        src.push_str(&format!("fn main(io: Io) {{\n{}}}\n", calls));
+        let file = dir.join(format!("round{}.pg", round));
+        std::fs::write(&file, &src).unwrap();
+        for mode in [&[][..], &["--release"][..]] {
+            let out = pg().arg("run").args(mode).arg(&file).output().unwrap();
+            let got = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+            if got != expected {
+                let first = got
+                    .lines()
+                    .zip(expected.lines())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(got.lines().count());
+                panic!(
+                    "{} {:?}: t{} prints {:?}, expected {:?}\n{}",
+                    file.display(),
+                    mode,
+                    first,
+                    got.lines().nth(first),
+                    expected.lines().nth(first),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
