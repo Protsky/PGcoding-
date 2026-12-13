@@ -191,6 +191,16 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
         total_unsafe += externs.len();
         let label = if m.prefix == "main" { "main module".to_string() } else { format!("module `{}`", m.prefix.replace('_', ".")) };
         out.push_str(&format!("{} ({})\n", label, file));
+        if !m.package.is_empty() {
+            let caps = if m.allow.len() == crate::pkg::CAPABILITIES.len() {
+                "all (root package)".to_string()
+            } else if m.allow.is_empty() {
+                "none".to_string()
+            } else {
+                m.allow.join(", ")
+            };
+            out.push_str(&format!("  package: {} (granted: {})\n", m.package, caps));
+        }
         if io_fns.is_empty() {
             out.push_str("  Io: none (pure: cannot touch files, network, clock or console)\n");
         } else {

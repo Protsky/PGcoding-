@@ -7,6 +7,7 @@ mod diag;
 mod fmt;
 mod lexer;
 mod parser;
+mod pkg;
 mod tir;
 mod tools;
 
@@ -19,6 +20,11 @@ const PRELUDE: &str = include_str!("../std/prelude.pg");
 const USAGE: &str = "PG - a small, safe, fast programming language
 
 usage:
+  pg new NAME [--lib]         create a project (pg.toml, src/main.pg)
+  pg add NAME --path DIR      add a dependency (or --git URL [--rev REV]);
+             [--allow io,unsafe]  grant it capabilities (default: none)
+  pg fetch                    resolve dependencies and write pg.lock
+  pg update                   re-resolve dependencies to their newest revisions
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
@@ -28,6 +34,8 @@ usage:
   pg audit FILE.pg            report which modules use Io and unsafe extern
   pg emit-c FILE.pg           print the generated C
   pg version
+
+Inside a project, FILE.pg may be omitted: the manifest's entry is used.
 
 options:
   --json            machine-readable diagnostics (one JSON object per line)
@@ -60,11 +68,19 @@ fn main() -> ExitCode {
         out: None,
         check_only: false,
     };
+    match cmd.as_str() {
+        "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
+        _ => {}
+    }
     let mut rest = Vec::new();
     let mut file: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
+        if a == "--" {
+            rest.extend(args[i + 1..].iter().cloned());
+            break;
+        }
         if file.is_some() && cmd == "run" {
             rest.push(a.clone());
         } else {
@@ -101,16 +117,52 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    let Some(file) = file else {
-        eprintln!("missing FILE.pg\n\n{}", USAGE);
-        return ExitCode::from(2);
+    // project: explicit file inside a project, or the manifest's entry
+    let start = match &file {
+        Some(f) => Path::new(f).parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf(),
+        None => PathBuf::from("."),
     };
+    let project_root = pkg::find_root(&start);
+    if cmd == "fmt" && file.is_none() {
+        let Some(root) = &project_root else {
+            eprintln!("missing FILE.pg (or run inside a project)\n\n{}", USAGE);
+            return ExitCode::from(2);
+        };
+        let mut files = vec![];
+        list_pg_files(&root.join("src"), &mut files);
+        let mut code = ExitCode::SUCCESS;
+        for f in files {
+            if fmt_cmd(&f.to_string_lossy(), &opts) != ExitCode::SUCCESS {
+                code = ExitCode::from(1);
+            }
+        }
+        return code;
+    }
+    let project = match &project_root {
+        Some(root) if cmd != "fmt" => match pkg::resolve(root, false, false) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        },
+        _ => None,
+    };
+    let file = match (file, &project) {
+        (Some(f), _) => f,
+        (None, Some(p)) => p.entry.to_string_lossy().to_string(),
+        (None, None) => {
+            eprintln!("missing FILE.pg (or run inside a project with pg.toml)\n\n{}", USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let project = project.as_ref();
     match cmd.as_str() {
         "fmt" => return fmt_cmd(&file, &opts),
         "check" | "run" | "build" | "test" | "emit-c" => {}
         "doc" | "audit" => {
             let mut sm = diag::SourceMap::default();
-            let mods = match load_modules(&file, &mut sm) {
+            let mods = match load_modules(&file, &mut sm, project) {
                 Ok(m) => m,
                 Err(ds) => {
                     for d in &ds {
@@ -138,7 +190,7 @@ fn main() -> ExitCode {
         }
     }
     let mut sm = diag::SourceMap::default();
-    let prog = match load_and_check(&file, &mut sm) {
+    let prog = match load_and_check(&file, &mut sm, project) {
         Ok(p) => p,
         Err(ds) => {
             for d in &ds {
@@ -178,10 +230,13 @@ fn main() -> ExitCode {
         print!("{}", c);
         return ExitCode::SUCCESS;
     }
-    let stem = Path::new(&file)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "a".into());
+    let stem = match project {
+        Some(p) if Path::new(&file) == p.entry => p.packages[0].name.clone(),
+        _ => Path::new(&file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "a".into()),
+    };
     let build_dir = std::env::temp_dir().join(format!("pg-build-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&build_dir);
     let c_path = build_dir.join(format!("{}.c", stem));
@@ -231,13 +286,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_and_check(file: &str, sm: &mut diag::SourceMap) -> Result<tir::Program, Vec<diag::Diag>> {
-    let mods = load_modules(file, sm)?;
+fn load_and_check(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Resolved>) -> Result<tir::Program, Vec<diag::Diag>> {
+    let mods = load_modules(file, sm, project)?;
     let names: Vec<String> = sm.files.iter().map(|f| f.0.clone()).collect();
     check::check_program(mods, names)
 }
 
-fn load_modules(file: &str, sm: &mut diag::SourceMap) -> Result<Vec<check::ModuleSrc>, Vec<diag::Diag>> {
+fn load_modules(file: &str, sm: &mut diag::SourceMap, project: Option<&pkg::Resolved>) -> Result<Vec<check::ModuleSrc>, Vec<diag::Diag>> {
     let pid = sm.add("<prelude>", PRELUDE.to_string());
     let prelude_ast = parser::parse_module(PRELUDE, pid).map_err(|d| vec![d])?;
     let src = std::fs::read_to_string(file).map_err(|e| {
@@ -249,27 +304,54 @@ fn load_modules(file: &str, sm: &mut diag::SourceMap) -> Result<Vec<check::Modul
     })?;
     let mid = sm.add(file, src.clone());
     let main_ast = parser::parse_module(&src, mid).map_err(|d| vec![d])?;
-    let root = Path::new(file).parent().unwrap_or(Path::new(".")).to_path_buf();
+    // outside a project: one implicit package rooted at the main file's directory
+    let packages: Vec<pkg::Package> = match project {
+        Some(p) => p.packages.clone(),
+        None => vec![pkg::Package {
+            name: String::new(),
+            version: String::new(),
+            src: Path::new(file).parent().unwrap_or(Path::new(".")).to_path_buf(),
+            allow: pkg::CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            deps: HashMap::new(),
+            is_root: true,
+        }],
+    };
     let mut mods: Vec<check::ModuleSrc> = Vec::new();
     let mut loaded: HashMap<String, usize> = HashMap::new();
-    let mut queue: Vec<(String, ast::Module)> = vec![("main".into(), main_ast)];
-    while let Some((prefix, m)) = queue.pop() {
+    let mut queue: Vec<(String, ast::Module, usize)> = vec![("main".into(), main_ast, 0)];
+    while let Some((prefix, m, pi)) = queue.pop() {
         let mut imports = HashMap::new();
         for item in &m.items {
             if let ast::Item::Import(imp) = item {
-                let mprefix = imp.path.join("_");
-                if mprefix == "main" || mprefix == "std" {
+                let me = &packages[pi];
+                // `import dep` / `import dep.sub` reach a dependency; anything else is local
+                let (target, rel): (usize, Vec<String>) = match me.deps.get(&imp.path[0]) {
+                    Some(&d) => (d, imp.path[1..].to_vec()),
+                    None => (pi, imp.path.clone()),
+                };
+                let tp = &packages[target];
+                let mut parts: Vec<String> = Vec::new();
+                if !tp.is_root {
+                    parts.push(tp.name.clone());
+                }
+                parts.extend(rel.iter().cloned());
+                let mprefix = parts.join("_");
+                if mprefix == "main" || mprefix == "std" || mprefix.is_empty() && tp.is_root {
                     return Err(vec![diag::err(imp.span, "E0002", "`main` and `std` are reserved module names")]);
                 }
                 if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
                     return Err(vec![diag::err(imp.span, "E0002", format!("`{}` is imported twice", imp.alias))]);
                 }
-                if !loaded.contains_key(&mprefix) && !queue.iter().any(|(p, _)| p == &mprefix) && prefix != mprefix {
-                    let mut path = root.clone();
-                    for seg in &imp.path {
-                        path.push(seg);
+                if !loaded.contains_key(&mprefix) && !queue.iter().any(|(p, _, _)| p == &mprefix) && prefix != mprefix {
+                    let mut path = tp.src.clone();
+                    if rel.is_empty() {
+                        path.push("lib.pg");
+                    } else {
+                        for seg in &rel {
+                            path.push(seg);
+                        }
+                        path.set_extension("pg");
                     }
-                    path.set_extension("pg");
                     let src = std::fs::read_to_string(&path).map_err(|e| {
                         vec![diag::err(
                             imp.span,
@@ -278,20 +360,146 @@ fn load_modules(file: &str, sm: &mut diag::SourceMap) -> Result<Vec<check::Modul
                         )]
                     })?;
                     let fid = sm.add(&path.to_string_lossy(), src.clone());
+                    if !tp.is_root {
+                        check_capabilities(&src, fid, tp)?;
+                    }
                     let ast = parser::parse_module(&src, fid).map_err(|d| vec![d])?;
-                    queue.push((mprefix.clone(), ast));
+                    queue.push((mprefix.clone(), ast, target));
                 }
             }
         }
         loaded.insert(prefix.clone(), mods.len());
-        mods.push(check::ModuleSrc { prefix, ast: m, imports });
+        mods.push(check::ModuleSrc {
+            prefix,
+            ast: m,
+            imports,
+            package: packages[pi].name.clone(),
+            allow: packages[pi].allow.clone(),
+        });
     }
     mods.push(check::ModuleSrc {
         prefix: "std".into(),
         ast: prelude_ast,
         imports: HashMap::new(),
+        package: "std".into(),
+        allow: vec![],
     });
     Ok(mods)
+}
+
+/// A dependency may only use the capabilities its dependent granted in pg.toml.
+fn check_capabilities(src: &str, fid: u32, p: &pkg::Package) -> Result<(), Vec<diag::Diag>> {
+    let toks = lexer::Lexer::new(src, fid).tokenize().map_err(|d| vec![d])?;
+    for t in &toks {
+        let (cap, what) = match &t.tok {
+            lexer::Tok::Ident(n) if n == "Io" => ("io", "uses the `Io` capability"),
+            lexer::Tok::Unsafe => ("unsafe", "declares `unsafe extern` functions"),
+            _ => continue,
+        };
+        if !p.allow.iter().any(|c| c == cap) {
+            return Err(vec![diag::err(
+                t.span,
+                if cap == "io" { "E0600" } else { "E0601" },
+                format!("package `{}` {} but was not granted `{}`", p.name, what, cap),
+            )
+            .help(format!(
+                "if you trust it, grant it in pg.toml: `{} = {{ ..., allow = [\"{}\"] }}`",
+                p.name, cap
+            ))]);
+        }
+    }
+    Ok(())
+}
+
+fn list_pg_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut es: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    es.sort();
+    for p in es {
+        if p.is_dir() {
+            list_pg_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "pg") {
+            out.push(p);
+        }
+    }
+}
+
+fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("error: {}", e);
+        ExitCode::from(1)
+    };
+    match cmd {
+        "new" => {
+            let lib = args.iter().any(|a| a == "--lib");
+            let Some(name) = args.iter().find(|a| !a.starts_with('-')) else {
+                return fail("usage: pg new NAME [--lib]".into());
+            };
+            match pkg::new_project(name, lib) {
+                Ok(()) => {
+                    println!("created {} `{}`", if lib { "library" } else { "application" }, name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "add" => {
+            let Some(root) = pkg::find_root(Path::new(".")) else {
+                return fail("no pg.toml here or in a parent directory".into());
+            };
+            let mut name = None;
+            let mut spec = vec![];
+            let mut allow = vec![];
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    k @ ("--path" | "--git" | "--rev") => {
+                        i += 1;
+                        let Some(v) = args.get(i) else { return fail(format!("{} needs a value", k)) };
+                        spec.push((k[2..].to_string(), v.clone()));
+                    }
+                    "--allow" => {
+                        i += 1;
+                        let Some(v) = args.get(i) else { return fail("--allow needs a value".into()) };
+                        allow.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                    }
+                    a if !a.starts_with('-') && name.is_none() => name = Some(a.to_string()),
+                    a => return fail(format!("unknown option `{}`", a)),
+                }
+                i += 1;
+            }
+            let Some(name) = name else { return fail("usage: pg add NAME --path DIR | --git URL [--rev REV] [--allow io,unsafe]".into()) };
+            if !spec.iter().any(|(k, _)| k == "path" || k == "git") {
+                return fail("give the dependency's location with --path DIR or --git URL".into());
+            }
+            if let Err(e) = pkg::add_dependency(&root, &name, &spec, &allow) {
+                return fail(e);
+            }
+            match pkg::resolve(&root, false, false) {
+                Ok(_) => {
+                    println!("added `{}`{}", name, if allow.is_empty() { String::new() } else { format!(" (allowed: {})", allow.join(", ")) });
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ => {
+            let Some(root) = pkg::find_root(Path::new(".")) else {
+                return fail("no pg.toml here or in a parent directory".into());
+            };
+            match pkg::resolve(&root, cmd == "update", false) {
+                Ok(r) => {
+                    for p in r.packages.iter().skip(1) {
+                        let caps = if p.allow.is_empty() { "pure".to_string() } else { format!("allowed: {}", p.allow.join(", ")) };
+                        println!("  {} {} ({})", p.name, p.version, caps);
+                    }
+                    println!("{} dependencies resolved; {} is up to date", r.packages.len() - 1, pkg::LOCKFILE);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+    }
 }
 
 fn fmt_cmd(file: &str, opts: &Opts) -> ExitCode {

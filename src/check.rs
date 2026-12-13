@@ -10,6 +10,9 @@ pub struct ModuleSrc {
     pub prefix: String,
     pub ast: Module,
     pub imports: HashMap<String, String>,
+    /// the package the module belongs to ("" outside a project) and the capabilities it was granted
+    pub package: String,
+    pub allow: Vec<String>,
 }
 
 #[derive(Clone)]

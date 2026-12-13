@@ -159,3 +159,60 @@ fn parallel_programs_are_race_free() {
         assert!(out.status.success() && !stderr.contains("ThreadSanitizer"), "{}:\n{}", f.display(), stderr);
     }
 }
+
+/// Projects: `pg new`, path and git dependencies, capability grants, the lockfile.
+#[test]
+fn packages() {
+    let dir = std::env::temp_dir().join(format!("pg-pkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = pg().current_dir(cwd).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+    };
+    assert!(run(&dir, &["new", "app"]).0);
+    assert!(run(&dir, &["new", "mathx", "--lib"]).0);
+    assert!(run(&dir, &["new", "talker", "--lib"]).0);
+    std::fs::write(dir.join("mathx/src/lib.pg"), "import util\npub fn twice(x: Int) -> Int { util.add(x, x) }\n").unwrap();
+    std::fs::write(dir.join("mathx/src/util.pg"), "pub fn add(a: Int, b: Int) -> Int { a + b }\n").unwrap();
+    std::fs::write(dir.join("talker/src/lib.pg"), "pub fn hello(io: Io) { io.println(\"hello from talker\") }\n").unwrap();
+    std::fs::write(
+        dir.join("app/src/main.pg"),
+        "import mathx\nimport talker\nfn main(io: Io) {\n    io.println(\"{mathx.twice(21)}\")\n    talker.hello(io)\n}\n",
+    )
+    .unwrap();
+    let app = dir.join("app");
+    assert!(run(&app, &["add", "mathx", "--path", "../mathx"]).0);
+    // a git dependency, when git is available
+    let git_ok = Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+    if git_ok {
+        let t = dir.join("talker");
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], &["tag", "v1"]] {
+            assert!(Command::new("git").current_dir(&t).args(args).status().unwrap().success());
+        }
+        let url = format!("file://{}", t.display());
+        assert!(run(&app, &["add", "talker", "--git", &url, "--rev", "v1"]).0);
+    } else {
+        assert!(run(&app, &["add", "talker", "--path", "../talker"]).0);
+    }
+    // talker uses Io without a grant
+    let (ok, out) = run(&app, &["run"]);
+    assert!(!ok && out.contains("E0600"), "{}", out);
+    let manifest = std::fs::read_to_string(app.join("pg.toml")).unwrap();
+    let granted = manifest.replace("rev = \"v1\" }", "rev = \"v1\", allow = [\"io\"] }").replace("path = \"../talker\" }", "path = \"../talker\", allow = [\"io\"] }");
+    std::fs::write(app.join("pg.toml"), granted).unwrap();
+    let (ok, out) = run(&app, &["run"]);
+    assert!(ok && out.contains("42") && out.contains("hello from talker"), "{}", out);
+    let lock = std::fs::read_to_string(app.join("pg.lock")).unwrap();
+    assert!(lock.contains("name = \"mathx\"") && lock.contains("checksum = "), "{}", lock);
+    if git_ok {
+        assert!(lock.contains("commit = "), "{}", lock);
+        // a modified checkout no longer matches the lockfile
+        let f = app.join(".pg/deps/talker/src/lib.pg");
+        let src = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, src + "// changed\n").unwrap();
+        let (ok, out) = run(&app, &["run"]);
+        assert!(!ok && out.contains("does not match pg.lock"), "{}", out);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
