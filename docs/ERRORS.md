@@ -963,6 +963,48 @@ fn main() {
 }
 ```
 
+## E0365: measure does not decrease
+
+A `decreases` measure must be smaller at every recursive call than it was on entry
+(where it must be non-negative), or, for a `while` loop, non-negative when an iteration
+starts and smaller when the next one starts. The compiler found a call or an iteration
+where that can never happen.
+
+```pg
+fn spin(n: Int) -> Int
+    decreases n
+{
+    spin(n + 1)
+}
+```
+
+## E0366: lemma not proved
+
+A lemma is erased from the program, so nothing in it can be left to a run-time check:
+its `ensures`, its `assert`s and the measures of its recursive calls must be proved,
+every `panic` in it must be unreachable, and every call to it must establish its
+`requires`.
+
+```pg
+lemma wrong(x: Int)
+    ensures x * x > 0
+{
+}
+```
+
+## E0367: invalid lemma
+
+A lemma returns nothing, takes no capability, and must terminate: a recursive lemma needs
+a `decreases` clause, and so does every `while` loop in one.
+
+```pg
+lemma circular(n: Int)
+    ensures n >= 0
+{
+    circular(n - 1)
+}
+```
+
 ## E0370: invalid constant
 
 A `const` initializer uses something the compiler cannot evaluate (a function call, a

@@ -1,0 +1,8 @@
+// error: E0365
+fn spin(n: Int) -> Int
+    decreases n
+{
+    spin(n + 1)
+}
+
+fn main() {}

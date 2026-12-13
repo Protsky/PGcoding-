@@ -670,7 +670,20 @@ fn main() -> ExitCode {
     };
     let _ = std::fs::remove_dir_all(&build_dir);
     match st {
-        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+        Ok(s) => match s.code() {
+            Some(c) => ExitCode::from(c as u8),
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(sig) = s.signal() {
+                        eprintln!("error: the program was killed by signal {}", sig);
+                        return ExitCode::from((128 + sig) as u8);
+                    }
+                }
+                ExitCode::from(1)
+            }
+        },
         Err(e) => {
             eprintln!("error: cannot run program: {}", e);
             ExitCode::from(1)
@@ -895,7 +908,7 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
     let n_inv = prog.invariants_static.len();
     if n_inv > 0 {
         dropped.push(format!(
-            "{} loop invariant{}",
+            "{} invariant, refinement and termination check{}",
             n_inv,
             if n_inv == 1 { "" } else { "s" }
         ));

@@ -149,8 +149,20 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
     Ok(out)
 }
 
-const KEYWORDS_SPACE_PAREN: [&str; 12] = [
-    "if", "while", "for", "match", "return", "in", "else", "requires", "ensures", "let", "var",
+const KEYWORDS_SPACE_PAREN: [&str; 14] = [
+    "if",
+    "while",
+    "for",
+    "match",
+    "return",
+    "in",
+    "else",
+    "requires",
+    "ensures",
+    "decreases",
+    "invariant",
+    "let",
+    "var",
     "as",
 ];
 
@@ -199,7 +211,16 @@ fn unary_context(prev: Option<&T>) -> bool {
             K::Punct => !is_close(&p.s) && p.s != "?",
             K::Word => matches!(
                 p.s.as_str(),
-                "return" | "in" | "if" | "while" | "match" | "requires" | "ensures" | "else"
+                "return"
+                    | "in"
+                    | "if"
+                    | "while"
+                    | "match"
+                    | "requires"
+                    | "ensures"
+                    | "decreases"
+                    | "invariant"
+                    | "else"
             ),
             K::Newline | K::Comment => true,
             K::Str => false,
@@ -295,7 +316,7 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         distinct.dedup();
         let mut indent = distinct.len();
         let first = &line[0];
-        if (first.k == K::Word && (first.s == "requires" || first.s == "ensures"))
+        if (first.k == K::Word && matches!(first.s.as_str(), "requires" | "ensures" | "decreases"))
             || (first.k == K::Punct && first.s == ".")
         {
             indent += 1; // contracts and method-chain continuations

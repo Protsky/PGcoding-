@@ -1,0 +1,7 @@
+// error: E0366
+lemma wrong(x: Int)
+    ensures x * x > 0
+{
+}
+
+fn main() {}

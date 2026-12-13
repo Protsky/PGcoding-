@@ -984,9 +984,9 @@ fn error_index() {
     let dir = std::env::temp_dir().join(format!("pg-errors-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures = Vec::new();
-    const ITEMS: [&str; 14] = [
+    const ITEMS: [&str; 15] = [
         "fn ", "struct ", "enum ", "trait ", "impl ", "type ", "const ", "import ", "@", "extern ",
-        "unsafe ", "pub ", "test ", "/*",
+        "unsafe ", "pub ", "test ", "/*", "lemma ",
     ];
     for entry in index.split("\n## ").skip(1) {
         let code = &entry[..5];

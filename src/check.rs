@@ -72,6 +72,8 @@ struct FnCtx {
     is_lambda: bool,
     name: String,
     lambda_count: usize,
+    /// `decreases` of the function: the measure and the local holding its entry value
+    decreases: Vec<(Expr, LocalId)>,
 }
 
 pub struct Checker {
@@ -100,6 +102,8 @@ pub struct Checker {
     self_alias: Option<Ty>,
     /// `Self` of the next `call_sig`, for a static trait method called as `T.f(...)`.
     force_self: Option<Ty>,
+    /// qualified names of `lemma` functions
+    lemma_fns: HashSet<String>,
     /// declaration site recorded for the next local
     decl_span: Span,
     /// while checking the 2nd+ alternative of an or-pattern: names bound by the first
@@ -166,6 +170,7 @@ pub fn check_program(
         iter_counter: 0,
         self_alias: None,
         force_self: None,
+        lemma_fns: HashSet::new(),
         decl_span: Span::default(),
         or_reuse: None,
         pat_binds: Vec::new(),
@@ -199,6 +204,8 @@ pub fn check_program(
             ret: None,
             requires: vec![],
             ensures: vec![],
+            decreases: vec![],
+            lemma: false,
             body: t.body.clone(),
             span: t.span,
             doc: String::new(),
@@ -239,6 +246,7 @@ pub fn check_program(
         file_names: c.file_names.clone(),
         tests: test_names,
         trait_methods: c.trait_methods.clone(),
+        lemmas: c.lemma_fns.clone(),
         methods: c.methods.clone(),
         trait_impls: c
             .trait_impls
@@ -286,11 +294,29 @@ pub fn check_program(
     // static contract checking: violations are errors, proofs remove run-time checks
     let rep = crate::verify::verify(&prog);
     let mut errs = Vec::new();
+    let in_lemma = |o: &crate::verify::Obligation| {
+        (o.is_requires && prog.lemmas.contains(&o.func)) || prog.lemmas.contains(&o.site)
+    };
     for o in &rep.obligations {
-        if o.status != crate::verify::Status::Violated {
+        if o.status != crate::verify::Status::Violated || in_lemma(o) {
             continue;
         }
-        let (code, msg, help) = if o.invariant == Some("refinement") {
+        let (code, msg, help) = if o.invariant == Some("loop termination") {
+            (
+                "E0365",
+                format!("this loop never decreases its measure: `{}`", o.text),
+                "the measure must be non-negative at the start of every iteration and smaller at the next one",
+            )
+        } else if o.invariant == Some("termination") {
+            (
+                "E0365",
+                format!(
+                    "this recursive call never decreases its measure: `{}`",
+                    o.text
+                ),
+                "the measure must be non-negative and smaller at every recursive call",
+            )
+        } else if o.invariant == Some("refinement") {
             (
                 "E0364",
                 format!("this value can never satisfy its type: {}", o.text),
@@ -332,6 +358,39 @@ pub fn check_program(
             )
         };
         errs.push(err(o.span, code, msg).help(help));
+    }
+    // a lemma is erased, so everything in it, and its preconditions at every call, must be
+    // proved
+    for o in &rep.obligations {
+        if o.status == crate::verify::Status::Proved || !in_lemma(o) {
+            continue;
+        }
+        let at_call = o.is_requires && prog.lemmas.contains(&o.func);
+        let (msg, help) = if at_call {
+            (
+                format!(
+                    "cannot prove the precondition of lemma `{}` here: `{}`",
+                    short(&o.func),
+                    o.text
+                ),
+                "a lemma call is erased, so its precondition cannot be checked at run time; establish it with `if`, `assert` or another lemma first",
+            )
+        } else {
+            (
+                format!(
+                    "lemma `{}` is {}: `{}`",
+                    short(&o.site),
+                    if o.status == crate::verify::Status::Violated {
+                        "false"
+                    } else {
+                        "not proved"
+                    },
+                    o.text
+                ),
+                "add intermediate facts: call other lemmas, split cases with `if`, or recurse with `decreases` for induction",
+            )
+        };
+        errs.push(err(o.span, "E0366", msg).help(help));
     }
     if !errs.is_empty() {
         return Err(errs);
@@ -942,6 +1001,23 @@ impl Checker {
                     Item::Fn(f) => {
                         let q = qual(&m.prefix, &f.name);
                         self.add_sig(&q, f, &[], None, mi, f.public || m.prefix == "std")?;
+                        if f.lemma {
+                            if let Some(r) = &f.ret {
+                                return Err(err(r.span(), "E0367", "a lemma returns nothing")
+                                    .help("state what it proves with `ensures` clauses"));
+                            }
+                            if self.sigs[&q].params.iter().any(|p| mentions_cap(&p.1)) {
+                                return Err(err(
+                                    f.span,
+                                    "E0367",
+                                    "a lemma cannot take a capability",
+                                )
+                                .help(
+                                    "a lemma is erased from the program, so it cannot have effects",
+                                ));
+                            }
+                            self.lemma_fns.insert(q.clone());
+                        }
                         pending.push(Pending {
                             qname: q,
                             decl: f.clone(),
@@ -1933,6 +2009,7 @@ impl Checker {
             is_lambda: false,
             name: p.qname.clone(),
             lambda_count: 0,
+            decreases: vec![],
         });
         let r = self.check_fn_inner(p, &sig, f);
         self.ctxs.pop();
@@ -1957,6 +2034,16 @@ impl Checker {
             let text = format!("requires {}", calls::expr_text(r));
             requires.push(self.mk(TExprKind::Assert(Box::new(e), text), Ty::Unit, r.span));
         }
+        // `decreases m`: the measure's value on entry, compared at every recursive call
+        let mut dec_lets = Vec::new();
+        for d in &f.decreases {
+            let m = self.check_expr(d, Some(&Ty::Int))?;
+            self.expect_ty(&Ty::Int, &m.ty, d.span, "`decreases` measure")?;
+            self.decl_span = d.span;
+            let id = self.new_local("$dec", Ty::Int, false);
+            self.ctx().decreases.push((d.clone(), id));
+            dec_lets.push(TStmt::Let(id, m));
+        }
         // parameters of refinement types: implicit preconditions
         for (i, p) in f.params.iter().enumerate() {
             if let (Some(te), Some(&id)) = (&p.ty, params.get(i)) {
@@ -1972,7 +2059,8 @@ impl Checker {
             .map(|te| self.refinements(te))
             .unwrap_or_default();
         let ret = sig.ret.clone();
-        let body = self.check_block(&f.body, Some(&ret))?;
+        let mut body = self.check_block(&f.body, Some(&ret))?;
+        body.stmts.splice(0..0, dec_lets);
         if ret != Ty::Unit {
             if (body.tail.is_none() && body.ty != Ty::Never) || self.resolve(&body.ty) == Ty::Unit {
                 let sp = f.body.stmts.last().map(stmt_span).unwrap_or(f.body.span);
@@ -2322,6 +2410,7 @@ impl Checker {
         let lp = Stmt::While {
             cond: e(ExprKind::Bool(true)),
             invariants: vec![],
+            decreases: None,
             body: Block {
                 stmts: vec![Stmt::Expr(e(ExprKind::Match {
                     scrut: Box::new(e(ExprKind::Method {
@@ -2493,6 +2582,7 @@ impl Checker {
             Stmt::While {
                 cond,
                 invariants,
+                decreases,
                 body,
                 ..
             } => {
@@ -2518,6 +2608,28 @@ impl Checker {
                 let b = self.check_block(body, None);
                 let has_break = self.ctx().loops.pop().unwrap();
                 let mut b = b?;
+                let in_lemma = self
+                    .ctxs
+                    .last()
+                    .is_some_and(|c| self.lemma_fns.contains(&c.name));
+                if decreases.is_none() && in_lemma {
+                    return Err(err(cond.span, "E0367", "a `while` loop in a lemma needs a `decreases` clause")
+                        .help("a proof must terminate: add `decreases m` with a measure that every iteration makes smaller"));
+                }
+                // `decreases m`: checked at the start of every iteration
+                if let Some(d) = decreases {
+                    let m = self.check_expr(d, Some(&Ty::Int))?;
+                    self.expect_ty(&Ty::Int, &m.ty, d.span, "`decreases` measure")?;
+                    let text = format!("loop decreases {}", calls::expr_text(d));
+                    b.stmts.insert(
+                        0,
+                        TStmt::Expr(self.mk(
+                            TExprKind::Assert(Box::new(m), text),
+                            Ty::Unit,
+                            d.span,
+                        )),
+                    );
+                }
                 // `while true` without break never finishes normally
                 if matches!(c.kind, TExprKind::Bool(true)) && !has_break {
                     b.ty = Ty::Never;
@@ -3548,6 +3660,7 @@ impl Checker {
             is_lambda: true,
             name: lname.clone(),
             lambda_count: 0,
+            decreases: vec![],
         });
         let r = (|| -> Result<(Vec<LocalId>, TBlock)> {
             let mut pids = Vec::new();

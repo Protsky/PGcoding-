@@ -74,6 +74,10 @@ fn sig_text(f: &FnDecl) -> String {
     for e in &f.ensures {
         s.push_str(&format!("\n    ensures {}", crate::check::expr_source(e)));
     }
+    if !f.decreases.is_empty() {
+        let ds: Vec<String> = f.decreases.iter().map(crate::check::expr_source).collect();
+        s.push_str(&format!("\n    decreases {}", ds.join(", ")));
+    }
     s
 }
 

@@ -1,0 +1,8 @@
+// error: E0367
+lemma circular(n: Int)
+    ensures n >= 0
+{
+    circular(n - 1)
+}
+
+fn main() {}

@@ -1,0 +1,10 @@
+// error: E0366
+lemma cheat(x: Int)
+    ensures x == 0
+{
+    if x != 0 {
+        panic("no")
+    }
+}
+
+fn main() {}

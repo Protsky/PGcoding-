@@ -1,0 +1,8 @@
+// error: E0366
+lemma cheat()
+    ensures 1 == 2
+{
+    assert(false)
+}
+
+fn main() {}

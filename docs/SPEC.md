@@ -311,6 +311,66 @@ fn sum_nonneg(xs: [Int]) -> Int
 }
 ```
 
+**Termination.** A `decreases` clause gives a measure: an `Int` expression over the
+parameters that every recursive call must make smaller while the caller's value is
+non-negative. Several expressions are compared lexicographically:
+
+```
+fn ack(m: Int, n: Int) -> Int
+    requires m >= 0 && n >= 0
+    decreases m, n
+{
+    if m == 0 { n + 1 } else if n == 0 { ack(m - 1, 1) } else { ack(m - 1, ack(m, n - 1)) }
+}
+```
+
+A `while` loop takes `decreases m` after its condition: `m` must be non-negative when an
+iteration starts and smaller when the next one starts. Each direct recursive call and
+each loop is an obligation like a contract: proved checks disappear, unknown ones stay
+as run-time checks that panic with `termination check failed`, and a measure that can
+never decrease is error E0365. Functions without `decreases` are not checked.
+
+**Lemmas.** A `lemma` is a function whose body is a proof. It is verified statically and
+erased from the program: a call to a lemma generates no code, it only gives the verifier
+the lemma's `ensures` at that point. Because nothing in a lemma can be left to run time,
+its `ensures`, its `assert`s and its recursive calls' measures must be proved, a `panic`
+in it must be unreachable, and every call to it must establish its `requires` (E0366). A
+lemma returns nothing, takes no capability, and a recursive one needs `decreases`
+(E0367). Recursion with `decreases` is proof by induction:
+
+```
+fn sum_to(n: Int) -> Int
+    requires n >= 0
+    decreases n
+{
+    if n == 0 { 0 } else { n + sum_to(n - 1) }
+}
+
+lemma gauss(n: Int)
+    requires n >= 0
+    ensures 2 * sum_to(n) == n * (n + 1)
+    decreases n
+{
+    if n > 0 {
+        gauss(n - 1)       // the induction hypothesis for n - 1
+    }
+}
+
+fn fast_sum(n: Int) -> Int
+    requires n >= 0
+    ensures result == sum_to(n)  // proved: no call to sum_to at run time
+{
+    gauss(n)
+    n * (n + 1) / 2
+}
+```
+
+The verifier knows what a pure function computes: a call to a function without early
+`return`s is unfolded one level into its body, so `sum_to(n)` is `0` when `n == 0` and
+`n + sum_to(n - 1)` otherwise. Unfolded definitions are used only when a goal fails
+without them. A lemma's body is still verified assuming that its array indexes are in
+bounds and its divisions are by non-zero values, as everywhere else.
+
 **SMT backend.** The built-in procedure (linear integer arithmetic over case splits, with
 lemmas for products) gives up on large case analyses. With `PG_Z3=1`, obligations it leaves
 open are passed to Z3 as QF_LIA queries (`PG_Z3="cvc5 --lang smt2"` names another solver

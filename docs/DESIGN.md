@@ -271,8 +271,9 @@ Still open:
 1. **A native debug backend.** tcc is fast but optional; a built-in backend (or
    Cranelift) would make fast debug builds the default everywhere, and would let the
    playground run programs in the browser without a server.
-2. **Deeper verification.** Termination, user lemmas and contracts over data structures
-   beyond arrays (the SMT backend helps with arithmetic, not with heap shapes).
+2. **Deeper verification.** Termination measures, lemmas and induction work over
+   integers; contracts over data structures beyond arrays (recursive enums, maps) and
+   mutual recursion are not verified yet.
 3. **WASI 0.3 async.** The event loop maps onto `poll`; preview 3's native async would
    let components yield to the host instead.
 4. **User-defined derives.** `@derive` covers `Json` and `Ord` (generic types included);

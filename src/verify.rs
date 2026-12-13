@@ -536,6 +536,8 @@ struct State {
     facts: Vec<F>,
     /// universally quantified facts, instantiated at the index terms seen so far
     qfacts: Vec<QFact>,
+    /// facts from unfolded function definitions: used only when a goal fails without them
+    defs: Vec<F>,
     dead: bool,
 }
 
@@ -596,6 +598,10 @@ struct Verifier<'a> {
     lemmas: Vec<(F, F)>,
     /// monomial atoms: variable -> its factors (sorted)
     mono: HashMap<usize, Vec<usize>>,
+    /// while unfolding a function's definition (one level only)
+    unfolding: bool,
+    /// functions whose body can be unfolded at a call: no `return`, not too large
+    unfoldable: HashMap<String, bool>,
 }
 
 impl<'a> Verifier<'a> {
@@ -810,12 +816,85 @@ impl<'a> Verifier<'a> {
                 match self.formula(&gv) {
                     Some(g) => {
                         let facts = self.context(est, base);
-                        prove(&facts, &g, &self.lemmas.clone())
+                        self.prove_with_defs(facts, &g, est, base)
                     }
                     None => Status::Unknown,
                 }
             }
         }
+    }
+
+    /// Whether a call to `f` may be replaced by its body: a plain function with no early
+    /// `return` and a small body.
+    fn can_unfold(&mut self, name: &str, f: &TFn) -> bool {
+        if let Some(&ok) = self.unfoldable.get(name) {
+            return ok;
+        }
+        let text = format!("{:?}", f.body);
+        let ok = !f.is_lambda
+            && f.captures.is_empty()
+            && !self.p.lemmas.contains(name)
+            && f.type_params.is_empty()
+            && f.body.tail.is_some()
+            && text.len() < 20_000
+            && !text.contains("Return(");
+        self.unfoldable.insert(name.to_string(), ok);
+        ok
+    }
+
+    /// In a lemma, a panic must be unreachable: an erased proof cannot stop the program.
+    fn lemma_unreachable(&mut self, span: Span, st: &State) {
+        if self.quiet || st.dead || !self.p.lemmas.contains(&self.cur) {
+            return;
+        }
+        let status = self.lin_status(F::Ge(Lin::konst(-1)), st);
+        self.out.push(Obligation {
+            span,
+            text: "this panic is unreachable".into(),
+            func: self.cur.clone(),
+            site: self.cur.clone(),
+            is_requires: false,
+            invariant: Some("unreachable"),
+            status,
+        });
+    }
+
+    /// Whether formula `g` holds in state `st`.
+    fn lin_status(&mut self, g: F, st: &State) -> Status {
+        let facts = self.context(st, &State::default());
+        self.prove_with_defs(facts, &g, st, &State::default())
+    }
+
+    /// Prove `g` from `facts`; failing that, also from the unfolded definitions.
+    fn prove_with_defs(&mut self, facts: Vec<F>, g: &F, st: &State, base: &State) -> Status {
+        let lemmas = self.lemmas.clone();
+        let s = prove(&facts, g, &lemmas);
+        if s != Status::Unknown || (st.defs.is_empty() && base.defs.is_empty()) {
+            return s;
+        }
+        let mut all = facts;
+        all.extend(st.defs.iter().cloned());
+        all.extend(base.defs.iter().cloned());
+        prove(&all, g, &lemmas)
+    }
+
+    /// Record a loop-termination obligation for the measure assert `e`.
+    fn termination(&mut self, e: &TExpr, status: Status, what: &str) {
+        let TExprKind::Assert(_, text) = &e.kind else {
+            return;
+        };
+        if self.quiet {
+            return;
+        }
+        self.out.push(Obligation {
+            span: e.span,
+            text: format!("{} ({})", text.trim_start_matches("loop "), what),
+            func: self.cur.clone(),
+            site: self.cur.clone(),
+            is_requires: false,
+            invariant: Some("loop termination"),
+            status,
+        });
     }
 
     /// Record the obligation that the invariant `inv` (an assert) holds in `st`.
@@ -944,7 +1023,12 @@ impl<'a> Verifier<'a> {
             TExprKind::Call { func, targs, args } => {
                 self.call(func, targs, args, &e.ty, e.span, st)
             }
-            TExprKind::Builtin { op, args } => self.builtin(*op, args, &e.ty, st),
+            TExprKind::Builtin { op, args } => {
+                if matches!(op, Builtin::Panic | Builtin::Todo) {
+                    self.lemma_unreachable(e.span, st);
+                }
+                self.builtin(*op, args, &e.ty, st)
+            }
             TExprKind::Field(b, i) => {
                 let bv = self.eval(b, st);
                 let k = self.val_key(&bv).map(|k| format!("({}).f{}", k, i));
@@ -971,7 +1055,22 @@ impl<'a> Verifier<'a> {
             }
             TExprKind::Assert(c, text) => {
                 self.eval(c, st);
-                if let Some(rest) = text.strip_prefix("refine ") {
+                let kind = if text.starts_with("decreases ") {
+                    Some((text.as_str(), "termination"))
+                } else {
+                    text.strip_prefix("refine ").map(|r| (r, "refinement"))
+                };
+                let in_lemma = self.p.lemmas.contains(&self.cur);
+                let plain = !["invariant ", "loop decreases ", "requires ", "ensures "]
+                    .iter()
+                    .any(|p| text.starts_with(p));
+                // in a lemma (erased from the program) an assertion is a proof step
+                let kind = kind.or(if in_lemma && plain {
+                    Some((text.as_str(), "assert"))
+                } else {
+                    None
+                });
+                if let Some((rest, kind)) = kind {
                     if !self.quiet {
                         let base = st.clone();
                         let mut est = st.clone();
@@ -982,7 +1081,7 @@ impl<'a> Verifier<'a> {
                             func: self.cur.clone(),
                             site: self.cur.clone(),
                             is_requires: false,
-                            invariant: Some("refinement"),
+                            invariant: Some(kind),
                             status,
                         });
                     }
@@ -1132,6 +1231,18 @@ impl<'a> Verifier<'a> {
         }
         // the facts each branch learned hold under its condition; merged integers are
         // new unknowns equal to the branch's value on each side
+        // definitions unfolded in a branch hold when its condition does
+        let d0 = st.defs.len();
+        if let Some(c) = &cf {
+            let dt: Vec<F> = t.defs.get(d0..).map(|f| f.to_vec()).unwrap_or_default();
+            let de: Vec<F> = el.defs.get(d0..).map(|f| f.to_vec()).unwrap_or_default();
+            if let (false, Some(nc)) = (dt.is_empty(), c.not()) {
+                st.defs.push(F::Or(vec![nc, F::And(dt)]));
+            }
+            if !de.is_empty() {
+                st.defs.push(F::Or(vec![c.clone(), F::And(de)]));
+            }
+        }
         let n0 = st.facts.len();
         let mut side_t: Vec<F> = t.facts.get(n0..).map(|f| f.to_vec()).unwrap_or_default();
         let mut side_e: Vec<F> = el.facts.get(n0..).map(|f| f.to_vec()).unwrap_or_default();
@@ -1369,6 +1480,27 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
+                // remainder by a positive variable: |r| < y, with the sign of x
+                if new && op == BinOp::Rem && y.as_const().is_none() {
+                    let ypos = F::Ge(y.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0)));
+                    let ym1 = y.add(&Lin::konst(-1));
+                    if let Some(ym1) = ym1 {
+                        if let Some(hi) = ym1.sub(&v) {
+                            self.lemmas.push((
+                                F::And(vec![F::Ge(x.clone()), ypos.clone()]),
+                                F::And(vec![F::Ge(v.clone()), F::Ge(hi)]),
+                            ));
+                        }
+                        if let (Some(lo), Some(xn), Some(vn)) =
+                            (v.add(&ym1), x.scale(-1), v.scale(-1))
+                        {
+                            self.lemmas.push((
+                                F::And(vec![F::Ge(xn), ypos]),
+                                F::And(vec![F::Ge(lo), F::Ge(vn)]),
+                            ));
+                        }
+                    }
+                }
                 Val::Int(v)
             }
         }
@@ -1493,6 +1625,7 @@ impl<'a> Verifier<'a> {
             }
         }
         if *ty == Ty::Never {
+            self.lemma_unreachable(span, st);
             st.dead = true;
             return Val::Unknown;
         }
@@ -1504,6 +1637,34 @@ impl<'a> Verifier<'a> {
                 .map(|ks| format!("{}({})", func, ks.join(","))),
             ty,
         );
+        // a pure call equals the callee's body over the arguments (unfolded one level)
+        if let (Some(f), Val::Int(r), true) = (callee, &res, pure && !self.unfolding) {
+            if self.can_unfold(func, f) {
+                let mut cst = State::default();
+                for (pid, v) in f.params.iter().zip(vals.iter()) {
+                    cst.env.insert(*pid, v.clone());
+                }
+                let saved = std::mem::replace(&mut self.quiet, true);
+                self.unfolding = true;
+                for e in &f.requires {
+                    if let TExprKind::Assert(c, _) = &e.kind {
+                        self.assume(c, &mut cst);
+                    }
+                }
+                let v = self.block(&f.body, &mut cst);
+                self.unfolding = false;
+                self.quiet = saved;
+                if let Some(d) = match &v {
+                    Val::Int(b) => r.sub(b),
+                    _ => None,
+                } {
+                    if !cst.dead {
+                        cst.facts.push(F::Eq(d));
+                        st.defs.extend(cst.facts);
+                    }
+                }
+            }
+        }
         // the callee's postcondition holds for the result
         if let Some(f) = callee {
             if !f.ensures.is_empty() && !has_inout {
@@ -1602,12 +1763,49 @@ impl<'a> Verifier<'a> {
                 if let Some(f) = &cf {
                     sb.facts.push(f.clone());
                 }
+                // `decreases m`: m >= 0 when an iteration starts, smaller when the next starts
+                let measure = match body.stmts.first() {
+                    Some(TStmt::Expr(
+                        e @ TExpr {
+                            kind: TExprKind::Assert(m, text),
+                            ..
+                        },
+                    )) if text.starts_with("loop decreases ") => Some((e.clone(), (**m).clone())),
+                    _ => None,
+                };
+                let m0 = measure.as_ref().map(|(_, m)| self.eval_quiet(m, &mut sb));
+                if let (Some((e, _)), Some(m0)) = (&measure, &m0) {
+                    let status = match m0 {
+                        Val::Int(l) => self.lin_status(F::Ge(l.clone()), &sb),
+                        _ => Status::Unknown,
+                    };
+                    self.termination(e, status, "non-negative");
+                }
                 self.block(body, &mut sb);
                 let cont = has_jump(body, true);
                 if !sb.dead || cont {
                     for inv in &invs {
                         self.inv_goal(inv, &sb, "after an iteration", cont);
                     }
+                }
+                if let (Some((e, m)), Some(m0)) = (&measure, &m0) {
+                    let status = if sb.dead && !cont {
+                        Status::Proved
+                    } else if cont {
+                        Status::Unknown
+                    } else {
+                        let mut s1 = sb.clone();
+                        match (m0, self.eval_quiet(m, &mut s1)) {
+                            (Val::Int(a), Val::Int(b)) => {
+                                match a.sub(&b).and_then(|d| d.add(&Lin::konst(-1))) {
+                                    Some(d) => self.lin_status(F::Ge(d), &s1),
+                                    None => Status::Unknown,
+                                }
+                            }
+                            _ => Status::Unknown,
+                        }
+                    };
+                    self.termination(e, status, "smaller after an iteration");
                 }
                 if has_jump(body, false) {
                     // `break` leaves from the middle of an iteration
@@ -1769,6 +1967,21 @@ impl<'a> Verifier<'a> {
                     st_e.facts.push(f);
                 }
                 self.block_tail(el, &mut st_e, e.span);
+            }
+            TExprKind::If(c, t, None) => {
+                // each path to the end separately: through the branch, or past it
+                let cv = self.eval(c, st);
+                let cf = self.formula(&cv);
+                let mut st_t = st.clone();
+                if let Some(f) = &cf {
+                    st_t.facts.push(f.clone());
+                }
+                self.block_tail(t, &mut st_t, e.span);
+                let mut st_e = st.clone();
+                if let Some(f) = cf.as_ref().and_then(|f| f.not()) {
+                    st_e.facts.push(f);
+                }
+                self.check_ensures(Val::Unknown, e.span, &st_e);
             }
             TExprKind::Block(b) => self.block_tail(b, st, e.span),
             TExprKind::Match(s, arms) => {
@@ -2180,6 +2393,8 @@ pub fn verify(p: &Program) -> Report {
         terms: vec![],
         lemmas: vec![],
         mono: HashMap::new(),
+        unfolding: false,
+        unfoldable: HashMap::new(),
     };
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();

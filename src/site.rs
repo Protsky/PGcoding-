@@ -34,6 +34,7 @@ pub const KEYWORDS: &[&str] = &[
     "requires",
     "ensures",
     "invariant",
+    "decreases",
     "forall",
     "exists",
     "extern",

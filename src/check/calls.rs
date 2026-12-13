@@ -577,12 +577,135 @@ impl Checker {
                 self.require_bound(&sub[n].clone(), b, span)?;
             }
         }
+        if self.lemma_fns.contains(fq)
+            && self
+                .ctxs
+                .last()
+                .is_some_and(|c| c.name == fq && c.decreases.is_empty())
+        {
+            return Err(err(
+                span,
+                "E0367",
+                format!("recursive lemma `{}` needs a `decreases` clause", short(fq)),
+            )
+            .help("without a measure, the recursive call would assume what the lemma is proving"));
+        }
+        if self
+            .ctxs
+            .last()
+            .is_some_and(|c| c.name == fq && !c.decreases.is_empty())
+        {
+            return self.decreasing_call(fq, targs, targ_list, &sig, ret, span);
+        }
         Ok(self.mk(
             TExprKind::Call {
                 func: fq.to_string(),
                 targs,
                 args: targ_list,
             },
+            ret,
+            span,
+        ))
+    }
+
+    /// A recursive call of a function with `decreases m`: the arguments are bound to the
+    /// parameter names, `m` is evaluated over them and must be below its value on entry,
+    /// which must be non-negative (lexicographically for `decreases a, b`).
+    fn decreasing_call(
+        &mut self,
+        fq: &str,
+        targs: Vec<Ty>,
+        args: Vec<TArg>,
+        sig: &FnSig,
+        ret: Ty,
+        span: Span,
+    ) -> Result<TExpr> {
+        let measures = self.ctxs.last().unwrap().decreases.clone();
+        let mut stmts = Vec::new();
+        let mut new_args = Vec::new();
+        self.push_scope();
+        self.decl_span = span;
+        for (i, a) in args.into_iter().enumerate() {
+            let t = a.expr.ty.clone();
+            let id = self.new_local(&sig.params[i].0, t.clone(), false);
+            stmts.push(TStmt::Let(id, a.expr.clone()));
+            if a.inout.is_some() {
+                new_args.push(a);
+            } else {
+                let sp = a.expr.span;
+                new_args.push(TArg {
+                    expr: self.mk(TExprKind::Local(id), t, sp),
+                    inout: None,
+                });
+            }
+        }
+        let mut news = Vec::new();
+        for (d, _) in &measures {
+            match self.check_expr(d, Some(&Ty::Int)) {
+                Ok(m) => news.push(m),
+                Err(e) => {
+                    self.pop_scope();
+                    return Err(e);
+                }
+            }
+        }
+        self.pop_scope();
+        let mut mids = Vec::new();
+        for m in news {
+            let mid = self.new_local("$m", Ty::Int, false);
+            stmts.push(TStmt::Let(mid, m));
+            mids.push(mid);
+        }
+        // lexicographic: some component drops below a non-negative entry value, the earlier
+        // ones staying equal
+        let bin = |c: &mut Self, op, a: TExpr, b: TExpr| {
+            c.mk(
+                TExprKind::Binary(op, Box::new(a), Box::new(b)),
+                Ty::Bool,
+                span,
+            )
+        };
+        let local = |c: &mut Self, id| c.mk(TExprKind::Local(id), Ty::Int, span);
+        let mut cond: Option<TExpr> = None;
+        for (k, (_, dec)) in measures.iter().enumerate().rev() {
+            let zero = self.mk(TExprKind::Int(0), Ty::Int, span);
+            let (e0, m2, e1) = (local(self, *dec), local(self, mids[k]), local(self, *dec));
+            let ge = bin(self, BinOp::Le, zero, e0);
+            let lt = bin(self, BinOp::Lt, m2, e1);
+            let drop = bin(self, BinOp::And, ge, lt);
+            cond = Some(match cond {
+                None => drop,
+                Some(rest) => {
+                    let (m3, e2) = (local(self, mids[k]), local(self, *dec));
+                    let same = bin(self, BinOp::Eq, m3, e2);
+                    let keep = bin(self, BinOp::And, same, rest);
+                    bin(self, BinOp::Or, drop, keep)
+                }
+            });
+        }
+        let cond = cond.unwrap();
+        let texts: Vec<String> = measures.iter().map(|(d, _)| expr_text(d)).collect();
+        let text = format!("decreases {}", texts.join(", "));
+        stmts.push(TStmt::Expr(self.mk(
+            TExprKind::Assert(Box::new(cond), text),
+            Ty::Unit,
+            span,
+        )));
+        let call = self.mk(
+            TExprKind::Call {
+                func: fq.to_string(),
+                targs,
+                args: new_args,
+            },
+            ret.clone(),
+            span,
+        );
+        Ok(self.mk(
+            TExprKind::Block(TBlock {
+                stmts,
+                tail: Some(Box::new(call)),
+                ty: ret.clone(),
+            }),
             ret,
             span,
         ))

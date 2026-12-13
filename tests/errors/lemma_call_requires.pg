@@ -1,0 +1,10 @@
+// error: E0366
+lemma pos(x: Int)
+    requires x > 0
+    ensures x >= 1
+{
+}
+
+fn main(io: Io) {
+    pos(io.args().len())
+}

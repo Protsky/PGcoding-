@@ -2032,6 +2032,34 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     free(eb);
 }
 #endif
+#if !defined(PG_WIN) && !defined(PG_WASI) && !defined(__SANITIZE_ADDRESS__)
+/* A segmentation fault, nearly always a stack overflow from runaway recursion: say so
+ * (on a stack of its own, since the main one is full) instead of dying silently. */
+static void pg_on_segv(int sig) {
+    (void)sig;
+    static const char m[] = "fatal: segmentation fault (most likely a stack overflow from too deep recursion)\n";
+    fflush(stdout);
+    if (write(2, m, sizeof m - 1) < 0) _exit(101);
+    pg_print_trace();
+    _exit(101);
+}
+static void pg_segv_init(void) {
+    static char alt[64 * 1024];
+    stack_t ss;
+    ss.ss_sp = alt;
+    ss.ss_size = sizeof alt;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = pg_on_segv;
+    sa.sa_flags = SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+#endif
+
 static void pg_init(int argc, char **argv) {
     pg_argc = argc;
     pg_argv = argv;
@@ -2057,6 +2085,9 @@ static void pg_init(int argc, char **argv) {
 #else
 #ifdef __APPLE__
     signal(SIGPIPE, SIG_IGN); /* macOS has no MSG_NOSIGNAL: a closed peer gives EPIPE instead */
+#endif
+#if !defined(__SANITIZE_ADDRESS__)
+    if (!getenv("PG_NO_SEGV_HANDLER")) pg_segv_init();
 #endif
     long n = t ? atol(t) : sysconf(_SC_NPROCESSORS_ONLN);
 #endif

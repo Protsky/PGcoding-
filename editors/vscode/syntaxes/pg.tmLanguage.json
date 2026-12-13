@@ -89,7 +89,7 @@
         },
         {
           "name": "keyword.other.contract.pg",
-          "match": "\\b(requires|ensures|invariant|forall|exists|where)\\b"
+          "match": "\\b(requires|ensures|invariant|decreases|forall|exists|where)\\b"
         },
         {
           "name": "storage.type.pg",

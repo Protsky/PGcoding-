@@ -90,6 +90,8 @@ pub struct Gen<'a> {
     /// owned temporaries held while sibling expressions are evaluated
     live: Vec<(String, Ty)>,
     loop_marks: Vec<(usize, usize)>,
+    /// `(previous, first)` C variables of the enclosing `while ... decreases` loops
+    dec_vars: Vec<(String, String)>,
     ret_ty: Ty,
     env_type: String,
     /// last-use reads per function, and the parameters each function takes owned
@@ -232,6 +234,7 @@ impl<'a> Gen<'a> {
             scopes: vec![],
             live: vec![],
             loop_marks: vec![],
+            dec_vars: vec![],
             ret_ty: Ty::Unit,
             env_type: String::new(),
             moves: HashMap::new(),
@@ -1814,6 +1817,17 @@ impl<'a> Gen<'a> {
                 self.drop_val(&v, &t);
             }
             TStmt::While(c, body) => {
+                if let Some(TStmt::Expr(TExpr {
+                    kind: TExprKind::Assert(_, text),
+                    ..
+                })) = body.stmts.first()
+                {
+                    if text.starts_with("loop decreases ") {
+                        let (prev, first) = (self.fresh(), self.fresh());
+                        self.emit(format!("int64_t {prev} = 0; bool {first} = true;"));
+                        self.dec_vars.push((prev, first));
+                    }
+                }
                 self.emit("while (1) {");
                 self.indent += 1;
                 let cv = self.gen_expr(c);
@@ -2065,6 +2079,8 @@ impl<'a> Gen<'a> {
                 }
                 b(self.local_code(*id))
             }
+            // a lemma is a proof: its call has no effect and generates no code
+            TExprKind::Call { func, .. } if self.p.lemmas.contains(func) => b("0".into()),
             TExprKind::Call { func, targs, args } => self.gen_call(func, targs, args, &ty, e.span),
             TExprKind::Builtin { op, args } => self.gen_builtin(*op, args, &ty, e.span),
             TExprKind::CallValue { callee, args } => {
@@ -2469,8 +2485,28 @@ impl<'a> Gen<'a> {
             }
             TExprKind::Assert(c, text) => {
                 let sp = (e.span.file, e.span.line, e.span.col);
-                if text.starts_with("refine ") && self.p.invariants_static.contains(&sp) {
-                    // a refinement the verifier proved
+                if let Some(rest) = text.strip_prefix("loop decreases ") {
+                    let (prev, first) = self.dec_vars.pop().expect("loop measure variables");
+                    if self.p.invariants_static.contains(&sp) {
+                        return b("0".into());
+                    }
+                    let loc = self.loc(e.span);
+                    let v = self.gen_expr(c);
+                    let cur = self.materialize(v.code, &Ty::Int);
+                    self.emit(format!(
+                        "if ({cur} < 0 || (!{first} && {cur} >= {prev})) pg_panic(\"{}\", {loc});",
+                        c_escape(&format!(
+                            "termination check failed: loop measure `{}` is negative or did not decrease",
+                            rest
+                        ))
+                    ));
+                    self.emit(format!("{prev} = {cur}; {first} = false;"));
+                    return b("0".into());
+                }
+                if (text.starts_with("refine ") || text.starts_with("decreases "))
+                    && self.p.invariants_static.contains(&sp)
+                {
+                    // a refinement or termination measure the verifier proved
                     return b("0".into());
                 }
                 let loc = self.loc(e.span);
@@ -2488,9 +2524,15 @@ impl<'a> Gen<'a> {
                     self.drop_val(&vals[1], &lt);
                 } else {
                     let v = self.gen_expr(c);
-                    let msg = match text.strip_prefix("refine ") {
-                        Some(rest) => format!("refinement violated: {}", rest),
-                        None => format!("assertion failed: {}", text),
+                    let msg = if let Some(rest) = text.strip_prefix("refine ") {
+                        format!("refinement violated: {}", rest)
+                    } else if text.starts_with("decreases ") {
+                        format!(
+                            "termination check failed: `{}` did not decrease below a non-negative value",
+                            text
+                        )
+                    } else {
+                        format!("assertion failed: {}", text)
                     };
                     self.emit(format!(
                         "if (!({})) pg_panic(\"{}\", {});",

@@ -540,6 +540,8 @@ pub struct ExternInfo {
 /// The whole checked program.
 #[derive(Debug, Default)]
 pub struct Program {
+    /// `lemma` functions: proved statically, calls to them generate no code
+    pub lemmas: HashSet<String>,
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
     pub fns: HashMap<String, TFn>,

@@ -1,0 +1,6 @@
+// error: E0367
+lemma f(x: Int) -> Int {
+    x
+}
+
+fn main() {}

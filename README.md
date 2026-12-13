@@ -25,8 +25,9 @@ and put it in one coherent, deliberately small design:
   `with_timeout` run I/O tasks as coroutines on an event loop, with cancellation and no
   function colouring.
 - **Contracts, invariants and tests in the language.** `requires` / `ensures` clauses,
-  loop `invariant`s and `forall` / `exists` over index ranges are proved at compile time
-  when the verifier can, and checked at run time otherwise. `test "name" { ... }` blocks
+  loop `invariant`s, `decreases` termination measures and `forall` / `exists` over index
+  ranges are proved at compile time when the verifier can, and checked at run time
+  otherwise. `lemma`s are proofs (induction included) that cost nothing at run time. `test "name" { ... }` blocks
   run with `pg test`.
 - **Refinement types.** `type Nat = Int where self >= 0`: parameters, results, bindings
   and fields of a refinement type are checked by the verifier where possible and at run
@@ -283,6 +284,36 @@ fn sum_nonneg(xs: [Int]) -> Int
 
 Both functions are proved: their invariants and `ensures` clauses cost nothing at run
 time.
+
+`decreases` proves that recursion and loops terminate, and a `lemma` is a proof that is
+checked by the compiler and erased from the program. Recursion in a lemma is induction:
+
+```pg
+fn sum_to(n: Int) -> Int
+    requires n >= 0
+    decreases n
+{
+    if n == 0 { 0 } else { n + sum_to(n - 1) }
+}
+
+lemma gauss(n: Int)
+    requires n >= 0
+    ensures 2 * sum_to(n) == n * (n + 1)
+    decreases n
+{
+    if n > 0 {
+        gauss(n - 1)
+    }
+}
+
+fn fast_sum(n: Int) -> Int
+    requires n >= 0
+    ensures result == sum_to(n)
+{
+    gauss(n)
+    n * (n + 1) / 2
+}
+```
 
 ### Closures and the prelude
 

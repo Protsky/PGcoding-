@@ -1,0 +1,10 @@
+// error: E0365
+fn f(n: Int) -> Int {
+    var x = n
+    while x > 0 decreases x {
+        x = x + 1
+    }
+    x
+}
+
+fn main() {}

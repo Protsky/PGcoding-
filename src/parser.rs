@@ -157,7 +157,7 @@ impl Parser {
             };
         }
         match self.peek() {
-            Tok::Fn => Ok(vec![Item::Fn(self.fn_decl(public, doc, true)?)]),
+            Tok::Fn | Tok::Lemma => Ok(vec![Item::Fn(self.fn_decl(public, doc, true)?)]),
             Tok::Struct => Ok(vec![Item::Struct(self.struct_decl(public, doc)?)]),
             Tok::Enum => Ok(vec![Item::Enum(self.enum_decl(public, doc)?)]),
             Tok::Type => Ok(vec![Item::Alias(self.alias_decl(public, doc)?)]),
@@ -327,7 +327,12 @@ impl Parser {
         allow_self: bool,
         body_optional: bool,
     ) -> Result<(FnDecl, bool)> {
-        let span = self.expect(&Tok::Fn, "`fn`")?;
+        let lemma = self.at(&Tok::Lemma);
+        let span = if lemma {
+            self.bump().span
+        } else {
+            self.expect(&Tok::Fn, "`fn`")?
+        };
         let (name, _) = self.ident("function name")?;
         let type_params = self.type_params()?;
         let params = self.params(allow_self)?;
@@ -338,15 +343,34 @@ impl Parser {
         };
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
+        let mut decreases = Vec::new();
         loop {
             // contracts may be on following lines
-            if self.at(&Tok::Semi) && matches!(self.peek_at(1), Tok::Requires | Tok::Ensures) {
+            if self.at(&Tok::Semi)
+                && matches!(
+                    self.peek_at(1),
+                    Tok::Requires | Tok::Ensures | Tok::Decreases
+                )
+            {
                 self.bump();
             }
             if self.eat(&Tok::Requires) {
                 requires.push(self.expr_no_struct()?);
             } else if self.eat(&Tok::Ensures) {
                 ensures.push(self.expr_no_struct()?);
+            } else if self.at(&Tok::Decreases) {
+                let sp = self.bump().span;
+                if !decreases.is_empty() {
+                    return Err(err(
+                        sp,
+                        "E0101",
+                        "a function has at most one `decreases` clause",
+                    ));
+                }
+                decreases.push(self.expr_no_struct()?);
+                while self.eat(&Tok::Comma) {
+                    decreases.push(self.expr_no_struct()?);
+                }
             } else {
                 break;
             }
@@ -376,6 +400,8 @@ impl Parser {
                 ret,
                 requires,
                 ensures,
+                decreases,
+                lemma,
                 body,
                 span,
                 doc,
@@ -742,11 +768,21 @@ impl Parser {
             Tok::While => {
                 self.bump();
                 let cond = self.expr_no_struct()?;
-                let invariants = self.invariants()?;
+                let mut invariants = self.invariants()?;
+                let mut decreases = None;
+                if self.at(&Tok::Semi) && matches!(self.peek_at(1), Tok::Decreases) {
+                    self.bump();
+                }
+                if self.eat(&Tok::Decreases) {
+                    decreases = Some(self.expr_no_struct()?);
+                    invariants.extend(self.invariants()?);
+                    self.skip_semis();
+                }
                 let body = self.block()?;
                 Ok(Stmt::While {
                     cond,
                     invariants,
+                    decreases,
                     body,
                     span,
                 })

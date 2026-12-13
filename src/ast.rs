@@ -50,6 +50,10 @@ pub struct FnDecl {
     pub ret: Option<TypeExpr>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    /// `decreases m, ...`: a (lexicographic) measure that every recursive call makes smaller
+    pub decreases: Vec<Expr>,
+    /// `lemma name(...)`: a proof, checked statically and erased from the program
+    pub lemma: bool,
     pub body: Block,
     pub span: Span,
     pub doc: String,
@@ -203,6 +207,8 @@ pub enum Stmt {
         cond: Expr,
         /// `invariant` clauses, checked before every evaluation of the condition
         invariants: Vec<Expr>,
+        /// `decreases m`: non-negative and smaller at the start of every iteration
+        decreases: Option<Expr>,
         body: Block,
         span: Span,
     },
