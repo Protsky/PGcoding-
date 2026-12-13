@@ -215,6 +215,17 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         trait_impls: c.trait_impls.keys().cloned().collect(),
         ..Default::default()
     };
+    for (tq, t) in &c.traits {
+        let ms = t
+            .methods
+            .iter()
+            .filter_map(|(f, _)| {
+                let s = c.sigs.get(&format!("{}.{}", tq, f.name))?;
+                Some((f.name.clone(), s.params.iter().skip(1).map(|p| p.1.clone()).collect(), s.ret.clone()))
+            })
+            .collect();
+        prog.trait_sigs.insert(trait_key(tq), ms);
+    }
     for (name, s) in &c.sigs {
         if let SigKind::Extern(sym) = &s.kind {
             prog.externs.insert(
@@ -336,6 +347,26 @@ impl Checker {
 
     fn resolve_ty(&self, te: &TypeExpr, tparams: &[String]) -> Result<Ty> {
         match te {
+            TypeExpr::Dyn(name, span) => {
+                let k = self.resolve_bound(name, *span)?;
+                let tq = trait_qname(&k);
+                if let Some(t) = self.traits.get(&tq) {
+                    for (f, _) in &t.methods {
+                        let bad = f.params.first().is_some_and(|p| p.inout)
+                            || f.params.iter().skip(1).any(|p| p.ty.as_ref().is_some_and(mentions_self))
+                            || f.ret.as_ref().is_some_and(mentions_self);
+                        if bad {
+                            return Err(err(
+                                *span,
+                                "E0220",
+                                format!("trait `{}` cannot be used as `dyn {}`: method `{}` uses `Self` outside the receiver or takes `inout self`", name, name, f.name),
+                            )
+                            .help("a trait object only knows its methods, not the concrete type; use a generic `[T: Trait]` instead"));
+                        }
+                    }
+                }
+                Ok(Ty::Dyn(k))
+            }
             TypeExpr::Array(inner, _) => Ok(Ty::Array(Box::new(self.resolve_ty(inner, tparams)?))),
             TypeExpr::Tuple(elems, _) => {
                 if elems.is_empty() {
@@ -1093,6 +1124,7 @@ impl Checker {
                 .unwrap_or(false),
             Ty::Var(_) => true, // checked again after zonk
             Ty::Never => true,
+            Ty::Dyn(k) => k == bound,
             _ => {
                 if self.has_impl(&t, bound) || (bound == "Eq" && self.has_impl(&t, "Ord")) {
                     return true;
@@ -1477,7 +1509,7 @@ impl Checker {
                     self.zonk_expr(a)?;
                 }
             }
-            TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) => {
+            TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) | TExprKind::ToDyn(b) => {
                 self.zonk_expr(b)?
             }
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
@@ -1837,7 +1869,28 @@ impl Checker {
         TExpr { kind, ty, span }
     }
 
+    /// Checks an expression; a concrete value where a `dyn Trait` is expected is boxed.
     pub fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>) -> Result<TExpr> {
+        let te = self.check_expr_inner(e, expected)?;
+        if let Some(ex) = expected {
+            if let Ty::Dyn(k) = self.resolve(ex) {
+                let t = self.resolve(&te.ty);
+                if !matches!(t, Ty::Dyn(_) | Ty::Var(_) | Ty::Never) {
+                    if !self.satisfies(&t, &k) {
+                        return Err(err(
+                            e.span,
+                            "E0301",
+                            format!("type `{}` does not implement `{}`, so it cannot be used as `dyn {}`", self.zonk(&t), short(&k), short(&k)),
+                        ));
+                    }
+                    return Ok(self.mk(TExprKind::ToDyn(Box::new(te)), Ty::Dyn(k), e.span));
+                }
+            }
+        }
+        Ok(te)
+    }
+
+    fn check_expr_inner(&mut self, e: &Expr, expected: Option<&Ty>) -> Result<TExpr> {
         let span = e.span;
         match &e.kind {
             ExprKind::Int(i) => {
@@ -2422,4 +2475,15 @@ fn edit_distance(a: &str, b: &str) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Whether a type expression mentions `Self` (trait object safety).
+fn mentions_self(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Name(n, args, _) => n == "Self" || args.iter().any(mentions_self),
+        TypeExpr::Array(e, _) => mentions_self(e),
+        TypeExpr::Tuple(ts, _) => ts.iter().any(mentions_self),
+        TypeExpr::Fn(ps, r, _) => ps.iter().any(mentions_self) || mentions_self(r),
+        TypeExpr::Dyn(..) => false,
+    }
 }

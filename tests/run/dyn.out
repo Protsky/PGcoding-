@@ -1,0 +1,15 @@
+total = 121.0
+largest = square big
+circle (12.0)
+square a (9.0)
+square big (100.0)
+[1, two, 3.5, [4, 5], Num(6), Word("seven"), Circle { r: 1.0 }]
+1
+two
+3.5
+[4, 5]
+Num(6)
+Word("seven")
+Circle { r: 1.0 }
+demo: 2 shapes, 103.0
+true

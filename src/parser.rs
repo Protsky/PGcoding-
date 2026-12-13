@@ -465,6 +465,11 @@ impl Parser {
                 };
                 Ok(TypeExpr::Fn(ps, Box::new(ret), span))
             }
+            Tok::Ident(n) if n == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
+                self.bump();
+                let name = self.path_name("trait name")?;
+                Ok(TypeExpr::Dyn(name, span))
+            }
             Tok::Ident(_) => {
                 let (mut name, _) = self.ident("type")?;
                 if self.at(&Tok::Dot) {

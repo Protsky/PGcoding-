@@ -378,6 +378,24 @@ static void pg_index_panic(int64_t i, int64_t len, const char *loc) {
     snprintf(msg, sizeof msg, "index %lld out of bounds for array of length %lld", (long long)i, (long long)len);
     pg_panic(msg, loc);
 }
+/* Trait objects: a reference-counted box holding the value, and a vtable. */
+typedef struct {
+    int64_t rc;
+    void (*drop)(void *);
+} PgBox;
+typedef struct {
+    PgBox *box;
+    const void *vt;
+} PgDyn;
+static inline void *pg_box_val(PgBox *b) { return (char *)b + sizeof(PgBox); }
+static inline void pg_dyn_retain(PgDyn d) { PG_INC(d.box->rc); }
+static inline void pg_dyn_release(PgDyn d) {
+    if (PG_DEC(d.box->rc) == 0) {
+        if (d.box->drop) d.box->drop(pg_box_val(d.box));
+        free(d.box);
+    }
+}
+
 static inline void *pg_arr_at(PgArr *a, int64_t i, const char *loc) {
     if (i < 0 || i >= a->len) pg_index_panic(i, a->len, loc);
     return a->data + (size_t)i * a->desc->size;

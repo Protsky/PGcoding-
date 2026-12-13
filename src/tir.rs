@@ -19,6 +19,8 @@ pub enum Ty {
     Fn(Vec<Ty>, Box<Ty>),
     Param(String),
     Var(u32),
+    /// a trait object; the string is the trait key (`Show`, `main.Shape`)
+    Dyn(String),
 }
 
 impl fmt::Display for Ty {
@@ -68,6 +70,7 @@ impl fmt::Display for Ty {
             }
             Ty::Param(n) => write!(f, "{}", n),
             Ty::Var(_) => write!(f, "_"),
+            Ty::Dyn(k) => write!(f, "dyn {}", k),
         }
     }
 }
@@ -337,6 +340,8 @@ pub enum TExprKind {
     Tuple(Vec<TExpr>),
     Array(Vec<TExpr>),
     Field(Box<TExpr>, usize),
+    /// box a value of a concrete type as a trait object (the expression's type is `Ty::Dyn`)
+    ToDyn(Box<TExpr>),
     TupleField(Box<TExpr>, usize),
     Index(Box<TExpr>, Box<TExpr>),
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
@@ -400,4 +405,6 @@ pub struct Program {
     pub methods: HashMap<(String, String), String>,
     /// (trait key, type key) pairs with a user `impl Trait for Type`
     pub trait_impls: HashSet<(String, String)>,
+    /// trait key -> methods in declaration order: (name, parameter types after `self`, return type)
+    pub trait_sigs: HashMap<String, Vec<(String, Vec<Ty>, Ty)>>,
 }

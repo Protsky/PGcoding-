@@ -448,6 +448,13 @@ impl Checker {
                 return self.call_sig(&fq, Some(r), args, span, expected);
             }
         }
+        // a method of a trait object
+        if let Ty::Dyn(k) = &rt {
+            let fq = format!("{}.{}", trait_qname(k), name);
+            if self.trait_methods.contains(&fq) {
+                return self.call_sig(&fq, Some(r), args, span, expected);
+            }
+        }
         // a method of a trait the type parameter is bounded by
         if let Ty::Param(p) = &rt {
             let bounds: Vec<String> = self

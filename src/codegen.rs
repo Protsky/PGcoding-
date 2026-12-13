@@ -67,6 +67,8 @@ pub struct Gen<'a> {
     local_tys: Vec<Ty>,
     /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
     bind_assign: bool,
+    vt_types: HashSet<String>,
+    vtables: HashSet<String>,
     scopes: Vec<Vec<(String, Ty)>>,
     /// owned temporaries held while sibling expressions are evaluated
     live: Vec<(String, Ty)>,
@@ -97,6 +99,7 @@ pub fn mangle(t: &Ty) -> String {
         }
         Ty::Param(p) => format!("P{}", p),
         Ty::Var(v) => format!("V{}", v),
+        Ty::Dyn(k) => format!("D{}_", k.replace('.', "_")),
     }
 }
 
@@ -149,6 +152,8 @@ impl<'a> Gen<'a> {
             locals: vec![],
             local_tys: vec![],
             bind_assign: false,
+            vt_types: HashSet::new(),
+            vtables: HashSet::new(),
             scopes: vec![],
             live: vec![],
             loop_marks: vec![],
@@ -269,7 +274,7 @@ impl<'a> Gen<'a> {
             return m;
         }
         let m = match t {
-            Ty::Str | Ty::Array(_) | Ty::Fn(..) => true,
+            Ty::Str | Ty::Array(_) | Ty::Fn(..) | Ty::Dyn(_) => true,
             Ty::Adt(n, args) => {
                 if self.p.enums.contains_key(n) {
                     true
@@ -330,6 +335,10 @@ impl<'a> Gen<'a> {
                 }
                 self.cty(&(**r).clone());
                 return "PgFn".into();
+            }
+            Ty::Dyn(k) => {
+                self.vt_type(&k.clone());
+                return "PgDyn".into();
             }
             Ty::Param(p) => panic!("unsubstituted type parameter {}", p),
             Ty::Var(_) => panic!("unresolved type variable"),
@@ -403,6 +412,79 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `Vt_<trait>`: the vtable layout of a trait, one function pointer per method.
+    fn vt_type(&mut self, k: &str) -> String {
+        let name = format!("Vt_{}", k.replace('.', "_"));
+        if !self.vt_types.insert(k.to_string()) {
+            return name;
+        }
+        let ms = self.p.trait_sigs.get(k).cloned().unwrap_or_default();
+        let mut fields = String::new();
+        for (i, (_, ps, r)) in ms.iter().enumerate() {
+            let rc = self.cty(r);
+            let mut pcs = vec!["void *".to_string()];
+            for p in ps {
+                pcs.push(self.cty(p));
+            }
+            let _ = write!(fields, " {} (*m{})({});", rc, i, pcs.join(", "));
+        }
+        if ms.is_empty() {
+            fields.push_str(" int unused;");
+        }
+        let _ = writeln!(self.helper_protos, "typedef struct {{{} }} {};", fields, name);
+        name
+    }
+
+    /// A call through the vtable of the trait object `d` (a C lvalue of type `PgDyn`).
+    fn dyn_call(&mut self, k: &str, m: &str, d: &str, args: &[String]) -> String {
+        let vt = self.vt_type(k);
+        let ms = self.p.trait_sigs.get(k).cloned().unwrap_or_default();
+        let i = ms.iter().position(|(n, _, _)| n == m).unwrap_or_else(|| panic!("no method {} in trait {}", m, k));
+        let mut a = vec![format!("pg_box_val({}.box)", d)];
+        a.extend(args.iter().cloned());
+        format!("(({}*){}.vt)->m{}({})", vt, d, i, a.join(", "))
+    }
+
+    /// The vtable of trait `k` for the concrete type `t`, with a wrapper per method.
+    fn vtable(&mut self, k: &str, t: &Ty) -> String {
+        let vt = self.vt_type(k);
+        let name = format!("vt_{}_{}", k.replace('.', "_"), mangle(t));
+        if !self.vtables.insert(name.clone()) {
+            return name;
+        }
+        let ms = self.p.trait_sigs.get(k).cloned().unwrap_or_default();
+        let tc = self.cty(t);
+        let tq = trait_qname(k);
+        let mut entries = Vec::new();
+        for (i, (m, ps, r)) in ms.iter().enumerate() {
+            let w = format!("{}_m{}", name, i);
+            let rc = self.cty(r);
+            let mut params = vec!["void *self_".to_string()];
+            let mut codes = vec![format!("(*({}*)self_)", tc)];
+            for (j, p) in ps.iter().enumerate() {
+                let pc = self.cty(p);
+                params.push(format!("{} a{}", pc, j));
+                codes.push(format!("a{}", j));
+            }
+            // generate the body in a scratch buffer
+            let saved_lines = std::mem::take(&mut self.lines);
+            let saved_indent = self.indent;
+            self.indent = 1;
+            let call = self.trait_call(&format!("{}.{}", tq, m), std::slice::from_ref(t), &codes);
+            let body = std::mem::replace(&mut self.lines, saved_lines);
+            self.indent = saved_indent;
+            let _ = writeln!(self.helper_protos, "static {} {}({});", rc, w, params.join(", "));
+            let _ = writeln!(self.helpers, "static {} {}({}) {{\n{}\n    return {};\n}}", rc, w, params.join(", "), body.join("\n"), call);
+            entries.push(w);
+        }
+        if entries.is_empty() {
+            entries.push("0".into());
+        }
+        let _ = writeln!(self.helper_protos, "static const {} {};", vt, name);
+        let _ = writeln!(self.helpers, "static const {} {} = {{ {} }};", vt, name, entries.join(", "));
+        name
+    }
+
     fn desc(&mut self, t: &Ty) -> String {
         let name = format!("desc_{}", mangle(t));
         if self.descs.insert(t.clone()) {
@@ -432,6 +514,7 @@ impl<'a> Gen<'a> {
             Ty::Str => format!("pg_str_retain({})", code),
             Ty::Array(_) => format!("pg_arr_retain({})", code),
             Ty::Fn(..) => format!("pg_fn_retain({})", code),
+            Ty::Dyn(_) => format!("pg_dyn_retain({})", code),
             _ => {
                 self.cty(t);
                 format!("rt_{}({})", mangle(t), code)
@@ -447,6 +530,7 @@ impl<'a> Gen<'a> {
             Ty::Str => format!("pg_str_release({})", code),
             Ty::Array(_) => format!("pg_arr_release({})", code),
             Ty::Fn(..) => format!("pg_fn_release({})", code),
+            Ty::Dyn(_) => format!("pg_dyn_release({})", code),
             _ => {
                 self.cty(t);
                 format!("rl_{}({})", mangle(t), code)
@@ -461,6 +545,8 @@ impl<'a> Gen<'a> {
             Ty::Unit | Ty::Never | Ty::Io => "true".into(),
             Ty::Str => format!("pg_str_eq({}, {})", a, b),
             Ty::Fn(..) => "false".into(),
+            // trait objects are not `Eq`; array helpers still need an expression
+            Ty::Dyn(_) => format!("(({}).box == ({}).box)", a, b),
             _ => {
                 if let Some(f) = self.user_impl("Eq", t, "eq") {
                     return format!("{}({}, {})", f, a, b);
@@ -549,6 +635,10 @@ impl<'a> Gen<'a> {
             Ty::Float => "if (v == 0.0) v = 0.0; uint64_t u; memcpy(&u, &v, 8); return pg_hash_mix(u);".to_string(),
             Ty::Unit | Ty::Never | Ty::Io => "(void)v; return 0;".to_string(),
             Ty::Str => "return pg_str_hash(v);".to_string(),
+            Ty::Dyn(k) => {
+                let call = self.dyn_call(k, "hash", "v", &[]);
+                format!("return {};", call)
+            }
             Ty::Array(e) => {
                 let e = (**e).clone();
                 let ec = self.cty(&e);
@@ -617,6 +707,13 @@ impl<'a> Gen<'a> {
                 }
             }
             Ty::Fn(..) => format!("pg_buf_cstr({}, \"<fn>\")", buf),
+            Ty::Dyn(k) => {
+                if k != "Show" {
+                    return format!("pg_buf_cstr({}, \"<dyn {}>\")", buf, k);
+                }
+                let call = self.dyn_call(k, "show", "d_", &[]);
+                format!("do {{ PgDyn d_ = {}; PgStr *s_ = {}; pg_buf_str({}, s_); pg_str_release(s_); }} while (0)", v, call, buf)
+            }
             _ => {
                 if let Some(f) = self.user_impl("Show", t, "show") {
                     return format!("do {{ PgStr *s_ = {}({}); pg_buf_str({}, s_); pg_str_release(s_); }} while (0)", f, v, buf);
@@ -1414,6 +1511,37 @@ impl<'a> Gen<'a> {
                 self.live.pop();
                 Val { code: res, owned: true }
             }
+            TExprKind::ToDyn(inner) => {
+                let it = self.sub(&inner.ty);
+                let k = match &ty {
+                    Ty::Dyn(k) => k.clone(),
+                    _ => unreachable!(),
+                };
+                if let Ty::Dyn(_) = it {
+                    return self.gen_expr(inner);
+                }
+                let iv = self.gen_expr(inner);
+                let o = self.own(iv, &it);
+                let ic = self.cty(&it);
+                let vt = self.vtable(&k, &it);
+                let drop = match self.release_stmt("*(".to_string() + &ic + "*)p", &it) {
+                    Some(rl) => {
+                        let dn = format!("dropbox_{}", mangle(&it));
+                        if self.vtables.insert(dn.clone()) {
+                            let _ = writeln!(self.helper_protos, "static void {}(void *p);", dn);
+                            let _ = writeln!(self.helpers, "static void {}(void *p) {{ {}; }}", dn, rl);
+                        }
+                        dn
+                    }
+                    None => "NULL".into(),
+                };
+                let b = self.fresh();
+                self.emit(format!("PgBox *{} = (PgBox *)pg_alloc(sizeof(PgBox) + sizeof({}));", b, ic));
+                self.emit(format!("{}->rc = 1; {}->drop = {}; *({}*)pg_box_val({}) = {};", b, b, drop, ic, b, o));
+                let r = self.fresh();
+                self.emit(format!("PgDyn {} = {{ {}, &{} }};", r, b, vt));
+                Val { code: r, owned: true }
+            }
             TExprKind::Field(base, i) => {
                 let bt = self.sub(&base.ty);
                 let fname = match &bt {
@@ -1665,6 +1793,11 @@ impl<'a> Gen<'a> {
         let self_t = self.sub(&targs[0]);
         let (tq, m) = func.rsplit_once('.').unwrap();
         let tkey = trait_key(tq);
+        if let Ty::Dyn(k) = &self_t {
+            let d = self.fresh();
+            self.emit(format!("PgDyn {} = {};", d, codes[0]));
+            return self.dyn_call(&k.clone(), m, &d, &codes[1..]);
+        }
         if let Some(c) = self.user_impl(&tkey, &self_t, m) {
             return format!("{}({})", c, codes.join(", "));
         }
@@ -2376,7 +2509,7 @@ fn may_effect(e: &TExpr) -> bool {
         TExprKind::Variant { args, .. } | TExprKind::StructLit(args) | TExprKind::Tuple(args) | TExprKind::Array(args) => {
             args.iter().any(may_effect)
         }
-        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) => may_effect(b),
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::ToDyn(b) => may_effect(b),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => may_effect(a) || may_effect(b),
         TExprKind::Try(_) => true,
         TExprKind::Assert(c, _) => may_effect(c),

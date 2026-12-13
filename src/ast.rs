@@ -133,6 +133,8 @@ pub enum TypeExpr {
     Array(Box<TypeExpr>, Span),
     Fn(Vec<TypeExpr>, Box<TypeExpr>, Span),
     Tuple(Vec<TypeExpr>, Span),
+    /// `dyn Trait`
+    Dyn(String, Span),
 }
 
 #[allow(dead_code)]
@@ -142,7 +144,8 @@ impl TypeExpr {
             TypeExpr::Name(_, _, s)
             | TypeExpr::Array(_, s)
             | TypeExpr::Fn(_, _, s)
-            | TypeExpr::Tuple(_, s) => *s,
+            | TypeExpr::Tuple(_, s)
+            | TypeExpr::Dyn(_, s) => *s,
         }
     }
 }

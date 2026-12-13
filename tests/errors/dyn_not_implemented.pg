@@ -1,0 +1,12 @@
+// error: E0301
+trait Shape {
+    fn area(self) -> Float
+}
+
+struct Dot {
+    x: Int,
+}
+
+fn main() {
+    let s: dyn Shape = Dot { x: 1 }
+}

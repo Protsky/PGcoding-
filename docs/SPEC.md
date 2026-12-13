@@ -211,8 +211,24 @@ fn total[T: Shape](xs: [T]) -> Float { xs.fold(0.0, fn(acc, s) { acc + s.area() 
   trait or of the type (E0207, the orphan rule).
 - Calling a function with a type that lacks a required impl is E0301; an unknown trait in
   a bound is E0212.
-- Traits are a compile-time mechanism only: there are no trait objects. Use an enum or a
-  closure for runtime polymorphism.
+
+### Trait objects
+
+`dyn Trait` is a value of any type that implements `Trait`, chosen at run time:
+
+```pg
+let shapes: [dyn Shape] = [Circle { r: 1.0 }, Square { side: 2.0 }]
+let total = shapes.fold(0.0, fn(acc, s) { acc + s.area() })
+let things: [dyn Show] = [1, "two", [3]]
+```
+
+- A value is converted to `dyn Trait` wherever that type is expected (annotated `let`,
+  arguments, fields, array elements, return values); E0301 if its type lacks the impl.
+- Calls go through a vtable. `dyn Trait` itself satisfies the bound `Trait`, so it can be
+  passed to generic functions such as `fn largest[T: Shape](xs: [T])`.
+- A trait can be used as `dyn` only if no method mentions `Self` outside the receiver
+  and none takes `inout self` (E0220). `Show` and `Hash` qualify; `Eq` and `Ord` do not.
+- Trait objects are immutable, reference-counted boxes; copying one is O(1).
 
 ## 6. Expressions and statements
 

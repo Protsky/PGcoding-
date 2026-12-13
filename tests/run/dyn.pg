@@ -1,0 +1,73 @@
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    fn describe(self) -> Str {
+        "{self.name()} ({self.area()})"
+    }
+}
+
+struct Circle {
+    r: Float,
+}
+
+struct Square {
+    side: Float,
+    label: Str,
+}
+
+impl Shape for Circle {
+    fn area(self) -> Float { 3.0 * self.r * self.r }
+    fn name(self) -> Str { "circle" }
+}
+
+impl Shape for Square {
+    fn area(self) -> Float { self.side * self.side }
+    fn name(self) -> Str { "square {self.label}" }
+}
+
+enum Token {
+    Num(Int),
+    Word(Str),
+}
+
+fn total(shapes: [dyn Shape]) -> Float {
+    shapes.fold(0.0, fn(acc, s) { acc + s.area() })
+}
+
+fn largest[T: Shape](xs: [T]) -> Str {
+    var best = xs[0]
+    for s in xs {
+        if s.area() > best.area() {
+            best = s
+        }
+    }
+    best.name()
+}
+
+fn make(big: Bool) -> dyn Shape {
+    if big { Square { side: 10.0, label: "big" } } else { Circle { r: 1.0 } }
+}
+
+struct Scene {
+    title: Str,
+    items: [dyn Shape],
+}
+
+fn main(io: Io) {
+    let shapes: [dyn Shape] = [Circle { r: 2.0 }, Square { side: 3.0, label: "a" }, make(true)]
+    io.println("total = {total(shapes)}")
+    io.println("largest = {largest(shapes)}")
+    for s in shapes {
+        io.println(s.describe())
+    }
+    let things: [dyn Show] = [1, "two", 3.5, [4, 5], Token.Num(6), Word("seven"), Circle { r: 1.0 }]
+    io.println("{things}")
+    for t in things {
+        io.println(t.show())
+    }
+    let scene = Scene { title: "demo", items: [make(false), make(true)] }
+    let copy = scene
+    io.println("{copy.title}: {copy.items.len()} shapes, {total(scene.items)}")
+    let keys: [dyn Hash] = ["a", "a"]
+    io.println("{keys[0].hash() == keys[1].hash()}")
+}

@@ -464,7 +464,7 @@ fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr)) {
                 walk_expr(a, v);
             }
         }
-        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) => walk_expr(b, v),
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) | TExprKind::ToDyn(b) => walk_expr(b, v),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
             walk_expr(a, v);
             walk_expr(b, v);

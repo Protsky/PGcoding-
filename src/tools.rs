@@ -13,6 +13,7 @@ pub fn type_text(t: &TypeExpr) -> String {
             }
         }
         TypeExpr::Array(e, _) => format!("[{}]", type_text(e)),
+        TypeExpr::Dyn(n, _) => format!("dyn {}", n),
         TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(type_text).collect::<Vec<_>>().join(", ")),
         TypeExpr::Fn(ps, r, _) => format!(
             "fn({}) -> {}",
