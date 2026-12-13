@@ -56,7 +56,10 @@ pub fn n(v: impl Into<f64>) -> Json {
 }
 
 pub fn parse(src: &str) -> Result<Json, String> {
-    let mut p = P { s: src.as_bytes(), i: 0 };
+    let mut p = P {
+        s: src.as_bytes(),
+        i: 0,
+    };
     let v = p.value()?;
     p.ws();
     if p.i != p.s.len() {
@@ -144,7 +147,12 @@ impl P<'_> {
             }
             Some(_) => {
                 let start = self.i;
-                while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                while self.i < self.s.len()
+                    && matches!(
+                        self.s[self.i],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
+                {
                     self.i += 1;
                 }
                 std::str::from_utf8(&self.s[start..self.i])
@@ -180,7 +188,8 @@ impl P<'_> {
                         b't' => out.push(b'\t'),
                         b'u' => {
                             let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.s.get(self.i) == Some(&b'\\') {
+                            if (0xD800..0xDC00).contains(&cp) && self.s.get(self.i) == Some(&b'\\')
+                            {
                                 self.i += 2;
                                 let lo = self.hex4()?;
                                 cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
@@ -197,7 +206,8 @@ impl P<'_> {
         }
     }
     fn hex4(&mut self) -> Result<u32, String> {
-        let h = std::str::from_utf8(self.s.get(self.i..self.i + 4).ok_or("bad \\u")?).map_err(|_| "bad \\u")?;
+        let h = std::str::from_utf8(self.s.get(self.i..self.i + 4).ok_or("bad \\u")?)
+            .map_err(|_| "bad \\u")?;
         self.i += 4;
         u32::from_str_radix(h, 16).map_err(|_| "bad \\u".into())
     }

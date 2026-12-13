@@ -51,7 +51,9 @@ pub fn parse_toml(src: &str) -> Result<BTreeMap<String, Value>, String> {
             array_header = true;
             let (last, parent) = path.split_last().unwrap();
             let t = table_at(&mut root, parent).map_err(|e| at(&e))?;
-            let arr = t.entry(last.clone()).or_insert_with(|| Value::Array(vec![]));
+            let arr = t
+                .entry(last.clone())
+                .or_insert_with(|| Value::Array(vec![]));
             match arr {
                 Value::Array(a) => a.push(Value::Table(BTreeMap::new())),
                 _ => return Err(at("not an array of tables")),
@@ -64,9 +66,14 @@ pub fn parse_toml(src: &str) -> Result<BTreeMap<String, Value>, String> {
             table_at(&mut root, &path).map_err(|e| at(&e))?;
             continue;
         }
-        let (k, v) = line.split_once('=').ok_or_else(|| at("expected `key = value`"))?;
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| at("expected `key = value`"))?;
         let key = unquote_key(k.trim());
-        let mut p = Parser { s: v.trim().as_bytes(), i: 0 };
+        let mut p = Parser {
+            s: v.trim().as_bytes(),
+            i: 0,
+        };
         let val = p.value().map_err(|e| at(&e))?;
         p.ws();
         if p.i != p.s.len() {
@@ -74,7 +81,10 @@ pub fn parse_toml(src: &str) -> Result<BTreeMap<String, Value>, String> {
         }
         let t = if array_header {
             let (last, parent) = path.split_last().unwrap();
-            match table_at(&mut root, parent).map_err(|e| at(&e))?.get_mut(last) {
+            match table_at(&mut root, parent)
+                .map_err(|e| at(&e))?
+                .get_mut(last)
+            {
                 Some(Value::Array(a)) => match a.last_mut() {
                     Some(Value::Table(t)) => t,
                     _ => return Err(at("bad array of tables")),
@@ -107,10 +117,15 @@ fn unquote_key(k: &str) -> String {
     k.trim_matches('"').to_string()
 }
 
-fn table_at<'a>(root: &'a mut BTreeMap<String, Value>, path: &[String]) -> Result<&'a mut BTreeMap<String, Value>, String> {
+fn table_at<'a>(
+    root: &'a mut BTreeMap<String, Value>,
+    path: &[String],
+) -> Result<&'a mut BTreeMap<String, Value>, String> {
     let mut t = root;
     for seg in path {
-        let e = t.entry(seg.clone()).or_insert_with(|| Value::Table(BTreeMap::new()));
+        let e = t
+            .entry(seg.clone())
+            .or_insert_with(|| Value::Table(BTreeMap::new()));
         t = match e {
             Value::Table(x) => x,
             Value::Array(a) => match a.last_mut() {
@@ -162,7 +177,10 @@ impl Parser<'_> {
                             while end < self.s.len() && (self.s[end] & 0xC0) == 0x80 {
                                 end += 1;
                             }
-                            out.push_str(std::str::from_utf8(&self.s[start..end]).map_err(|_| "bad UTF-8")?);
+                            out.push_str(
+                                std::str::from_utf8(&self.s[start..end])
+                                    .map_err(|_| "bad UTF-8")?,
+                            );
                             self.i = end;
                         }
                     }
@@ -200,7 +218,8 @@ impl Parser<'_> {
                     while self.i < self.s.len() && self.s[self.i] != b'=' {
                         self.i += 1;
                     }
-                    let k = unquote_key(std::str::from_utf8(&self.s[start..self.i]).unwrap().trim());
+                    let k =
+                        unquote_key(std::str::from_utf8(&self.s[start..self.i]).unwrap().trim());
                     if self.i >= self.s.len() {
                         return Err("expected `=` in inline table".into());
                     }
@@ -217,14 +236,21 @@ impl Parser<'_> {
             }
             Some(_) => {
                 let start = self.i;
-                while self.i < self.s.len() && !matches!(self.s[self.i], b',' | b']' | b'}') && !(self.s[self.i] as char).is_whitespace() {
+                while self.i < self.s.len()
+                    && !matches!(self.s[self.i], b',' | b']' | b'}')
+                    && !(self.s[self.i] as char).is_whitespace()
+                {
                     self.i += 1;
                 }
                 let w = std::str::from_utf8(&self.s[start..self.i]).unwrap();
                 match w {
                     "true" => Ok(Value::Bool(true)),
                     "false" => Ok(Value::Bool(false)),
-                    _ => w.replace('_', "").parse::<i64>().map(Value::Int).map_err(|_| format!("invalid value `{}`", w)),
+                    _ => w
+                        .replace('_', "")
+                        .parse::<i64>()
+                        .map(Value::Int)
+                        .map_err(|_| format!("invalid value `{}`", w)),
                 }
             }
             None => Err("missing value".into()),
@@ -240,17 +266,20 @@ fn toml_str(s: &str) -> String {
 
 pub fn sha256(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut msg = data.to_vec();
     let bitlen = (data.len() as u64).wrapping_mul(8);
@@ -262,18 +291,30 @@ pub fn sha256(data: &[u8]) -> String {
     for chunk in msg.chunks(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -310,7 +351,9 @@ pub fn tree_hash(dir: &Path) -> String {
 }
 
 fn collect_pg(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
@@ -320,7 +363,12 @@ fn collect_pg(root: &Path, dir: &Path, out: &mut Vec<String>) {
         if p.is_dir() {
             collect_pg(root, &p, out);
         } else if name.ends_with(".pg") || name == MANIFEST {
-            out.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+            out.push(
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
         }
     }
 }
@@ -349,7 +397,9 @@ pub struct Manifest {
     pub deps: Vec<DepSpec>,
 }
 
-pub const CAPABILITIES: [&str; 8] = ["io", "fs", "net", "clock", "rand", "env", "console", "unsafe"];
+pub const CAPABILITIES: [&str; 8] = [
+    "io", "fs", "net", "clock", "rand", "env", "console", "unsafe",
+];
 /// The capabilities that `io` stands for.
 pub const FINE_CAPS: [&str; 6] = ["fs", "net", "clock", "rand", "env", "console"];
 
@@ -383,48 +433,87 @@ pub fn attenuate(req: &[String], parent: &[String]) -> Vec<String> {
 
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join(MANIFEST);
-    let src = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let src = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     let t = parse_toml(&src).map_err(|e| format!("{}: {}", path.display(), e))?;
     let pkg = match t.get("package") {
         Some(Value::Table(p)) => p,
         _ => return Err(format!("{}: missing [package] section", path.display())),
     };
-    let name = pkg.get("name").and_then(|v| v.as_str()).ok_or_else(|| format!("{}: [package] needs `name`", path.display()))?;
+    let name = pkg
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{}: [package] needs `name`", path.display()))?;
     if !valid_name(name) {
-        return Err(format!("{}: package name `{}` must be lowercase letters, digits and `_`", path.display(), name));
+        return Err(format!(
+            "{}: package name `{}` must be lowercase letters, digits and `_`",
+            path.display(),
+            name
+        ));
     }
-    let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.0").to_string();
-    let entry = pkg.get("entry").and_then(|v| v.as_str()).unwrap_or("src/main.pg").to_string();
+    let version = pkg
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.1.0")
+        .to_string();
+    let entry = pkg
+        .get("entry")
+        .and_then(|v| v.as_str())
+        .unwrap_or("src/main.pg")
+        .to_string();
     let mut deps = vec![];
     if let Some(Value::Table(ds)) = t.get("dependencies") {
         for (dname, v) in ds {
             if !valid_name(dname) {
-                return Err(format!("{}: dependency name `{}` must be lowercase letters, digits and `_`", path.display(), dname));
+                return Err(format!(
+                    "{}: dependency name `{}` must be lowercase letters, digits and `_`",
+                    path.display(),
+                    dname
+                ));
             }
             let Value::Table(spec) = v else {
-                return Err(format!("{}: dependency `{}` must be a table like {{ path = \"...\" }}", path.display(), dname));
+                return Err(format!(
+                    "{}: dependency `{}` must be a table like {{ path = \"...\" }}",
+                    path.display(),
+                    dname
+                ));
             };
             let source = if let Some(p) = spec.get("path").and_then(|v| v.as_str()) {
                 Source::Path(dir.join(p))
             } else if let Some(u) = spec.get("git").and_then(|v| v.as_str()) {
                 Source::Git {
                     url: u.to_string(),
-                    rev: spec.get("rev").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    rev: spec
+                        .get("rev")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
                 }
             } else {
-                return Err(format!("{}: dependency `{}` needs `path` or `git`", path.display(), dname));
+                return Err(format!(
+                    "{}: dependency `{}` needs `path` or `git`",
+                    path.display(),
+                    dname
+                ));
             };
             let mut allow = vec![];
             if let Some(Value::Array(a)) = spec.get("allow") {
                 for c in a {
                     let c = c.as_str().unwrap_or("");
                     if !CAPABILITIES.contains(&c) {
-                        return Err(format!("{}: unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)", path.display(), c));
+                        return Err(format!(
+                            "{}: unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)",
+                            path.display(),
+                            c
+                        ));
                     }
                     allow.push(c.to_string());
                 }
             }
-            deps.push(DepSpec { name: dname.clone(), source, allow });
+            deps.push(DepSpec {
+                name: dname.clone(),
+                source,
+                allow,
+            });
         }
     }
     Ok(Manifest {
@@ -437,7 +526,8 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 
 fn valid_name(n: &str) -> bool {
     !n.is_empty()
-        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && !n.starts_with(|c: char| c.is_ascii_digit())
         && n != "main"
         && n != "std"
@@ -488,7 +578,9 @@ struct LockEntry {
 
 fn read_lock(root: &Path) -> BTreeMap<String, LockEntry> {
     let mut out = BTreeMap::new();
-    let Ok(src) = std::fs::read_to_string(root.join(LOCKFILE)) else { return out };
+    let Ok(src) = std::fs::read_to_string(root.join(LOCKFILE)) else {
+        return out;
+    };
     let Ok(t) = parse_toml(&src) else { return out };
     if let Some(Value::Array(ps)) = t.get("package") {
         for p in ps {
@@ -509,9 +601,14 @@ fn read_lock(root: &Path) -> BTreeMap<String, LockEntry> {
 }
 
 fn write_lock(root: &Path, entries: &BTreeMap<String, LockEntry>) -> Result<(), String> {
-    let mut s = String::from("# Generated by `pg fetch`. Commit this file: it pins every dependency.\n");
+    let mut s =
+        String::from("# Generated by `pg fetch`. Commit this file: it pins every dependency.\n");
     for (name, e) in entries {
-        s.push_str(&format!("\n[[package]]\nname = {}\nsource = {}\n", toml_str(name), toml_str(&e.source)));
+        s.push_str(&format!(
+            "\n[[package]]\nname = {}\nsource = {}\n",
+            toml_str(name),
+            toml_str(&e.source)
+        ));
         if !e.commit.is_empty() {
             s.push_str(&format!("commit = {}\n", toml_str(&e.commit)));
         }
@@ -527,8 +624,16 @@ fn relative(from: &Path, to: &Path) -> String {
     let b: Vec<_> = to.components().collect();
     let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
     let mut parts: Vec<String> = vec!["..".into(); a.len() - common];
-    parts.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().to_string()));
-    if parts.is_empty() { ".".into() } else { parts.join("/") }
+    parts.extend(
+        b[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().to_string()),
+    );
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
 }
 
 fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
@@ -536,9 +641,16 @@ fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     if let Some(d) = dir {
         c.arg("-C").arg(d);
     }
-    let out = c.args(args).output().map_err(|e| format!("cannot run git: {}", e))?;
+    let out = c
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git: {}", e))?;
     if !out.status.success() {
-        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -548,7 +660,11 @@ fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
 /// `write`: write `pg.lock` (otherwise a missing or stale lock entry is an error only with `frozen`).
 pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, String> {
     let m = read_manifest(root)?;
-    let lock = if update { BTreeMap::new() } else { read_lock(root) };
+    let lock = if update {
+        BTreeMap::new()
+    } else {
+        read_lock(root)
+    };
     let mut new_lock: BTreeMap<String, LockEntry> = BTreeMap::new();
     let mut packages = vec![Package {
         name: m.name.clone(),
@@ -565,17 +681,29 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
         for d in &man.deps {
             let (pkg_dir, source_id, commit) = match &d.source {
                 Source::Path(p) => {
-                    let p = std::fs::canonicalize(p).map_err(|e| format!("dependency `{}`: {}: {}", d.name, p.display(), e))?;
-                    (p.clone(), format!("path+{}", relative(root, &p)), String::new())
+                    let p = std::fs::canonicalize(p)
+                        .map_err(|e| format!("dependency `{}`: {}: {}", d.name, p.display(), e))?;
+                    (
+                        p.clone(),
+                        format!("path+{}", relative(root, &p)),
+                        String::new(),
+                    )
                 }
                 Source::Git { url, rev } => {
                     let dest = root.join(".pg").join("deps").join(&d.name);
-                    let pinned = lock.get(&d.name).filter(|e| e.source == format!("git+{}", url)).map(|e| e.commit.clone());
+                    let pinned = lock
+                        .get(&d.name)
+                        .filter(|e| e.source == format!("git+{}", url))
+                        .map(|e| e.commit.clone());
                     if frozen && pinned.is_none() {
-                        return Err(format!("dependency `{}` is not in {}; run `pg fetch`", d.name, LOCKFILE));
+                        return Err(format!(
+                            "dependency `{}` is not in {}; run `pg fetch`",
+                            d.name, LOCKFILE
+                        ));
                     }
                     if !dest.join(".git").exists() {
-                        std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+                        std::fs::create_dir_all(dest.parent().unwrap())
+                            .map_err(|e| e.to_string())?;
                         eprintln!("    fetching {} from {}", d.name, url);
                         git(&["clone", "--quiet", url, &dest.to_string_lossy()], None)?;
                     }
@@ -592,8 +720,14 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                     };
                     if git(&["checkout", "--quiet", "--detach", &target], Some(&dest)).is_err() {
                         let _ = git(&["fetch", "--quiet", "--tags", "origin"], Some(&dest));
-                        git(&["checkout", "--quiet", "--detach", &target], Some(&dest))
-                            .map_err(|e| format!("dependency `{}`: cannot check out `{}`: {}", d.name, target, e))?;
+                        git(&["checkout", "--quiet", "--detach", &target], Some(&dest)).map_err(
+                            |e| {
+                                format!(
+                                    "dependency `{}`: cannot check out `{}`: {}",
+                                    d.name, target, e
+                                )
+                            },
+                        )?;
                     }
                     let commit = git(&["rev-parse", "HEAD"], Some(&dest))?;
                     (dest, format!("git+{}", url), commit)
@@ -601,7 +735,10 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
             };
             if let Some((idx, src)) = by_name.get(&d.name) {
                 if *src != source_id {
-                    return Err(format!("two different packages are both named `{}` ({} and {})", d.name, src, source_id));
+                    return Err(format!(
+                        "two different packages are both named `{}` ({} and {})",
+                        d.name, src, source_id
+                    ));
                 }
                 let idx = *idx;
                 packages[pi].deps.insert(d.name.clone(), idx);
@@ -614,17 +751,29 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                 }
                 continue;
             }
-            let dm = read_manifest(&pkg_dir).map_err(|e| format!("dependency `{}`: {}", d.name, e))?;
+            let dm =
+                read_manifest(&pkg_dir).map_err(|e| format!("dependency `{}`: {}", d.name, e))?;
             if dm.name != d.name {
-                return Err(format!("dependency `{}` points at a package named `{}`", d.name, dm.name));
+                return Err(format!(
+                    "dependency `{}` points at a package named `{}`",
+                    d.name, dm.name
+                ));
             }
             let checksum = tree_hash(&pkg_dir);
             if let Some(e) = lock.get(&d.name) {
                 // path dependencies are edited in place; git dependencies must match their pin
-                if e.source == source_id && !commit.is_empty() && e.commit == commit && !e.checksum.is_empty() && e.checksum != checksum {
+                if e.source == source_id
+                    && !commit.is_empty()
+                    && e.commit == commit
+                    && !e.checksum.is_empty()
+                    && e.checksum != checksum
+                {
                     return Err(format!(
                         "dependency `{}` does not match {}: its contents changed (expected checksum {}, found {})\n  = help: if the change is intended, run `pg update`",
-                        d.name, LOCKFILE, &e.checksum[..12.min(e.checksum.len())], &checksum[..12]
+                        d.name,
+                        LOCKFILE,
+                        &e.checksum[..12.min(e.checksum.len())],
+                        &checksum[..12]
                     ));
                 }
             }
@@ -651,8 +800,11 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
             let _ = &dir;
         }
     }
-    let stale = new_lock.iter().any(|(k, v)| lock.get(k).is_none_or(|e| e.checksum != v.checksum || e.commit != v.commit || e.source != v.source))
-        || lock.len() != new_lock.len();
+    let stale = new_lock.iter().any(|(k, v)| {
+        lock.get(k).is_none_or(|e| {
+            e.checksum != v.checksum || e.commit != v.commit || e.source != v.source
+        })
+    }) || lock.len() != new_lock.len();
     if stale {
         if frozen {
             return Err(format!("{} is out of date; run `pg fetch`", LOCKFILE));
@@ -670,9 +822,16 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
 
 pub fn new_project(name: &str, lib: bool) -> Result<(), String> {
     let dir = Path::new(name);
-    let pname = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default().replace('-', "_");
+    let pname = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .replace('-', "_");
     if !valid_name(&pname) {
-        return Err(format!("`{}` is not a valid package name (lowercase letters, digits, `_`)", pname));
+        return Err(format!(
+            "`{}` is not a valid package name (lowercase letters, digits, `_`)",
+            pname
+        ));
     }
     if dir.exists() {
         return Err(format!("`{}` already exists", name));
@@ -699,13 +858,21 @@ pub fn new_project(name: &str, lib: bool) -> Result<(), String> {
 }
 
 /// `pg add NAME (--path P | --git URL [--rev R]) [--allow io,unsafe]`
-pub fn add_dependency(root: &Path, name: &str, spec: &[(String, String)], allow: &[String]) -> Result<(), String> {
+pub fn add_dependency(
+    root: &Path,
+    name: &str,
+    spec: &[(String, String)],
+    allow: &[String],
+) -> Result<(), String> {
     if !valid_name(name) {
         return Err(format!("`{}` is not a valid package name", name));
     }
     for c in allow {
         if !CAPABILITIES.contains(&c.as_str()) {
-            return Err(format!("unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)", c));
+            return Err(format!(
+                "unknown capability `{}` (known: io, fs, net, clock, rand, env, console, unsafe)",
+                c
+            ));
         }
     }
     let path = root.join(MANIFEST);
@@ -714,14 +881,27 @@ pub fn add_dependency(root: &Path, name: &str, spec: &[(String, String)], allow:
     if m.deps.iter().any(|d| d.name == name) {
         return Err(format!("`{}` is already a dependency", name));
     }
-    let mut fields: Vec<String> = spec.iter().map(|(k, v)| format!("{} = {}", k, toml_str(v))).collect();
+    let mut fields: Vec<String> = spec
+        .iter()
+        .map(|(k, v)| format!("{} = {}", k, toml_str(v)))
+        .collect();
     if !allow.is_empty() {
-        fields.push(format!("allow = [{}]", allow.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(", ")));
+        fields.push(format!(
+            "allow = [{}]",
+            allow
+                .iter()
+                .map(|a| toml_str(a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     let line = format!("{} = {{ {} }}\n", name, fields.join(", "));
     let new_src = if let Some(pos) = src.find("[dependencies]") {
         let after = pos + "[dependencies]".len();
-        let insert_at = src[after..].find("\n[").map(|i| after + i + 1).unwrap_or(src.len());
+        let insert_at = src[after..]
+            .find("\n[")
+            .map(|i| after + i + 1)
+            .unwrap_or(src.len());
         let mut s = src.clone();
         if !s[..insert_at].ends_with('\n') {
             s.insert(insert_at, '\n');

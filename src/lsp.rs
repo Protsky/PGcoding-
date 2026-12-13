@@ -6,9 +6,9 @@
 //! fast enough for that, and it keeps the server stateless and simple.
 
 use crate::ast::{Item, Module, Span};
-use crate::json::{self, n, obj, s, Json};
+use crate::json::{self, Json, n, obj, s};
 use crate::lexer::{Lexer, Tok};
-use crate::tir::{Program, TExpr, TExprKind, TBlock, TStmt, TPart, Ty, ty_key};
+use crate::tir::{Program, TBlock, TExpr, TExprKind, TPart, TStmt, Ty, ty_key};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,9 @@ pub fn run() -> std::process::ExitCode {
     let mut docs: HashMap<String, Doc> = HashMap::new();
     let mut shutdown = false;
     loop {
-        let Some(msg) = read_message(&mut input) else { break };
+        let Some(msg) = read_message(&mut input) else {
+            break;
+        };
         let Ok(req) = json::parse(&msg) else { continue };
         let method = req.get("method").str().unwrap_or("").to_string();
         let id = req.get("id").clone();
@@ -49,10 +51,19 @@ pub fn run() -> std::process::ExitCode {
                         ("definitionProvider", Json::Bool(true)),
                         ("documentFormattingProvider", Json::Bool(true)),
                         ("documentSymbolProvider", Json::Bool(true)),
-                        ("completionProvider", obj(vec![("triggerCharacters", Json::Arr(vec![s(".")]))])),
+                        (
+                            "completionProvider",
+                            obj(vec![("triggerCharacters", Json::Arr(vec![s(".")]))]),
+                        ),
                     ]),
                 ),
-                ("serverInfo", obj(vec![("name", s("pg")), ("version", s(env!("CARGO_PKG_VERSION")))])),
+                (
+                    "serverInfo",
+                    obj(vec![
+                        ("name", s("pg")),
+                        ("version", s(env!("CARGO_PKG_VERSION"))),
+                    ]),
+                ),
             ])),
             "shutdown" => {
                 shutdown = true;
@@ -60,34 +71,62 @@ pub fn run() -> std::process::ExitCode {
             }
             "exit" => break,
             "textDocument/didOpen" => {
-                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
-                let text = params.at("textDocument.text").str().unwrap_or("").to_string();
+                let uri = params
+                    .at("textDocument.uri")
+                    .str()
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .at("textDocument.text")
+                    .str()
+                    .unwrap_or("")
+                    .to_string();
                 docs.insert(uri.clone(), Doc { text });
                 publish(&uri, &docs);
                 None
             }
             "textDocument/didChange" => {
-                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                let uri = params
+                    .at("textDocument.uri")
+                    .str()
+                    .unwrap_or("")
+                    .to_string();
                 if let Json::Arr(changes) = params.get("contentChanges") {
                     if let Some(text) = changes.last().and_then(|c| c.get("text").str()) {
-                        docs.insert(uri.clone(), Doc { text: text.to_string() });
+                        docs.insert(
+                            uri.clone(),
+                            Doc {
+                                text: text.to_string(),
+                            },
+                        );
                     }
                 }
                 publish(&uri, &docs);
                 None
             }
             "textDocument/didSave" => {
-                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                let uri = params
+                    .at("textDocument.uri")
+                    .str()
+                    .unwrap_or("")
+                    .to_string();
                 publish(&uri, &docs);
                 None
             }
             "textDocument/didClose" => {
-                let uri = params.at("textDocument.uri").str().unwrap_or("").to_string();
+                let uri = params
+                    .at("textDocument.uri")
+                    .str()
+                    .unwrap_or("")
+                    .to_string();
                 docs.remove(&uri);
                 send(&obj(vec![
                     ("jsonrpc", s("2.0")),
                     ("method", s("textDocument/publishDiagnostics")),
-                    ("params", obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(vec![]))])),
+                    (
+                        "params",
+                        obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(vec![]))]),
+                    ),
                 ]));
                 None
             }
@@ -101,7 +140,10 @@ pub fn run() -> std::process::ExitCode {
                     Some(d) => match crate::fmt::format(&d.text, 0) {
                         Ok(out) if out != d.text => {
                             let lines = d.text.lines().count() + 1;
-                            Json::Arr(vec![obj(vec![("range", range(0, 0, lines as u32, 0)), ("newText", s(out))])])
+                            Json::Arr(vec![obj(vec![
+                                ("range", range(0, 0, lines as u32, 0)),
+                                ("newText", s(out)),
+                            ])])
                         }
                         _ => Json::Arr(vec![]),
                     },
@@ -114,7 +156,13 @@ pub fn run() -> std::process::ExitCode {
                     send(&obj(vec![
                         ("jsonrpc", s("2.0")),
                         ("id", id.clone()),
-                        ("error", obj(vec![("code", n(-32601)), ("message", s(format!("unsupported: {}", method)))])),
+                        (
+                            "error",
+                            obj(vec![
+                                ("code", n(-32601)),
+                                ("message", s(format!("unsupported: {}", method))),
+                            ]),
+                        ),
                     ]));
                 }
                 None
@@ -126,7 +174,11 @@ pub fn run() -> std::process::ExitCode {
             }
         }
     }
-    if shutdown { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(1) }
+    if shutdown {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::from(1)
+    }
 }
 
 // ------------------------------------------------------------------ transport
@@ -180,7 +232,9 @@ pub fn uri_to_path(uri: &str) -> PathBuf {
 }
 
 fn path_to_uri(p: &str) -> String {
-    let abs = std::fs::canonicalize(p).map(|x| x.to_string_lossy().to_string()).unwrap_or(p.to_string());
+    let abs = std::fs::canonicalize(p)
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or(p.to_string());
     let mut o = String::from("file://");
     for c in abs.bytes() {
         if c.is_ascii_alphanumeric() || b"/-_.~".contains(&c) {
@@ -197,11 +251,19 @@ fn analyze(uri: &str, docs: &HashMap<String, Doc>) -> Analysis {
     // open documents shadow the files on disk
     let overlay: HashMap<PathBuf, String> = docs
         .iter()
-        .map(|(u, d)| (std::fs::canonicalize(uri_to_path(u)).unwrap_or(uri_to_path(u)), d.text.clone()))
+        .map(|(u, d)| {
+            (
+                std::fs::canonicalize(uri_to_path(u)).unwrap_or(uri_to_path(u)),
+                d.text.clone(),
+            )
+        })
         .collect();
     crate::set_overlay(overlay);
     let file = path.to_string_lossy().to_string();
-    let project = path.parent().and_then(crate::pkg::find_root).and_then(|r| crate::pkg::resolve(&r, false, false).ok());
+    let project = path
+        .parent()
+        .and_then(crate::pkg::find_root)
+        .and_then(|r| crate::pkg::resolve(&r, false, false).ok());
     let mut sm = crate::diag::SourceMap::default();
     let mut a = Analysis {
         prog: None,
@@ -215,7 +277,13 @@ fn analyze(uri: &str, docs: &HashMap<String, Doc>) -> Analysis {
             a.mods = mods
                 .iter()
                 .map(|m| {
-                    let fid = m.ast.items.first().map(item_span).map(|s| s.file).unwrap_or(u32::MAX);
+                    let fid = m
+                        .ast
+                        .items
+                        .first()
+                        .map(item_span)
+                        .map(|s| s.file)
+                        .unwrap_or(u32::MAX);
                     (m.prefix.clone(), fid, m.ast.clone())
                 })
                 .collect();
@@ -262,7 +330,9 @@ fn span_range(text: &str, sp: Span) -> Json {
 }
 
 fn token_len_at(text: &str, sp: Span) -> u32 {
-    let Ok(toks) = Lexer::new(text, sp.file).tokenize() else { return 1 };
+    let Ok(toks) = Lexer::new(text, sp.file).tokenize() else {
+        return 1;
+    };
     for (i, t) in toks.iter().enumerate() {
         if t.span.line == sp.line && t.span.col == sp.col {
             if let Tok::Ident(name) = &t.tok {
@@ -289,8 +359,15 @@ fn publish(uri: &str, docs: &HashMap<String, Doc>) {
             (span_range(&text, Span { file: 0, ..d.span }), d.msg.clone())
         } else {
             // an error in another file: show it at the top of this one
-            let f = a.files.get(d.span.file as usize).cloned().unwrap_or_default();
-            (range(0, 0, 0, 1), format!("{} ({}:{}:{})", d.msg, f, d.span.line, d.span.col))
+            let f = a
+                .files
+                .get(d.span.file as usize)
+                .cloned()
+                .unwrap_or_default();
+            (
+                range(0, 0, 0, 1),
+                format!("{} ({}:{}:{})", d.msg, f, d.span.line, d.span.col),
+            )
         };
         let mut message = msg;
         if let Some(h) = &d.help {
@@ -307,13 +384,18 @@ fn publish(uri: &str, docs: &HashMap<String, Doc>) {
     send(&obj(vec![
         ("jsonrpc", s("2.0")),
         ("method", s("textDocument/publishDiagnostics")),
-        ("params", obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(out))])),
+        (
+            "params",
+            obj(vec![("uri", s(uri)), ("diagnostics", Json::Arr(out))]),
+        ),
     ]));
 }
 
 fn with_doc(params: &Json, docs: &HashMap<String, Doc>, f: fn(&Ctx) -> Json) -> Json {
     let uri = params.at("textDocument.uri").str().unwrap_or("");
-    let Some(doc) = docs.get(uri) else { return Json::Null };
+    let Some(doc) = docs.get(uri) else {
+        return Json::Null;
+    };
     let line = params.at("position.line").num().unwrap_or(0.0) as u32 + 1;
     let col = params.at("position.character").num().unwrap_or(0.0) as u32 + 1;
     let a = analyze(uri, docs);
@@ -336,7 +418,12 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// The identifier under the cursor and its start column (also inside string interpolation).
     fn ident(&self) -> Option<(String, u32)> {
-        let line: Vec<char> = self.text.lines().nth(self.line as usize - 1)?.chars().collect();
+        let line: Vec<char> = self
+            .text
+            .lines()
+            .nth(self.line as usize - 1)?
+            .chars()
+            .collect();
         let is_id = |c: char| c.is_alphanumeric() || c == '_';
         let mut i = (self.col as usize).saturating_sub(1).min(line.len());
         if i == line.len() || !is_id(line[i]) {
@@ -374,7 +461,9 @@ enum Target {
 
 fn target_name(t: &Target) -> &str {
     match t {
-        Target::Local { name, .. } | Target::Field { name, .. } | Target::Variant { name, .. } => name,
+        Target::Local { name, .. } | Target::Field { name, .. } | Target::Variant { name, .. } => {
+            name
+        }
         Target::Func(f) => f.rsplit('.').next().unwrap_or(f),
     }
 }
@@ -386,22 +475,51 @@ fn references(p: &Program) -> Vec<(Span, Target)> {
         for (i, l) in f.locals.iter().enumerate() {
             if !l.is_capture && l.span.line > 0 {
                 let _ = i;
-                out.push((l.span, Target::Local { name: l.name.clone(), ty: l.ty.clone(), decl: l.span }));
+                out.push((
+                    l.span,
+                    Target::Local {
+                        name: l.name.clone(),
+                        ty: l.ty.clone(),
+                        decl: l.span,
+                    },
+                ));
             }
         }
         let mut v = |e: &TExpr| {
             let t = match &e.kind {
                 TExprKind::Local(id) => {
                     let l = &f.locals[*id];
-                    Some(Target::Local { name: l.name.clone(), ty: l.ty.clone(), decl: l.span })
+                    Some(Target::Local {
+                        name: l.name.clone(),
+                        ty: l.ty.clone(),
+                        decl: l.span,
+                    })
                 }
-                TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } => Some(Target::Func(func.clone())),
+                TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } => {
+                    Some(Target::Func(func.clone()))
+                }
                 TExprKind::Field(b, idx) => match &b.ty {
-                    Ty::Adt(sn, _) => p.structs.get(sn).and_then(|s| s.fields.get(*idx)).map(|(fname, _)| Target::Field { name: fname.clone(), ty: e.ty.clone() }),
+                    Ty::Adt(sn, _) => {
+                        p.structs
+                            .get(sn)
+                            .and_then(|s| s.fields.get(*idx))
+                            .map(|(fname, _)| Target::Field {
+                                name: fname.clone(),
+                                ty: e.ty.clone(),
+                            })
+                    }
                     _ => None,
                 },
                 TExprKind::Variant { index, .. } => match &e.ty {
-                    Ty::Adt(en, _) => p.enums.get(en).and_then(|x| x.variants.get(*index)).map(|(vn, _)| Target::Variant { name: vn.clone(), ty: e.ty.clone() }),
+                    Ty::Adt(en, _) => {
+                        p.enums
+                            .get(en)
+                            .and_then(|x| x.variants.get(*index))
+                            .map(|(vn, _)| Target::Variant {
+                                name: vn.clone(),
+                                ty: e.ty.clone(),
+                            })
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -459,12 +577,20 @@ fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr)) {
                 walk_expr(a, v);
             }
         }
-        TExprKind::Variant { args, .. } | TExprKind::StructLit(args) | TExprKind::Tuple(args) | TExprKind::Array(args) => {
+        TExprKind::Variant { args, .. }
+        | TExprKind::StructLit(args)
+        | TExprKind::Tuple(args)
+        | TExprKind::Array(args) => {
             for a in args {
                 walk_expr(a, v);
             }
         }
-        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) | TExprKind::ToDyn(b) => walk_expr(b, v),
+        TExprKind::Field(b, _)
+        | TExprKind::TupleField(b, _)
+        | TExprKind::Unary(_, b)
+        | TExprKind::Try(b)
+        | TExprKind::Assert(b, _)
+        | TExprKind::ToDyn(b) => walk_expr(b, v),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
             walk_expr(a, v);
             walk_expr(b, v);
@@ -525,12 +651,29 @@ fn fn_signature(p: &Program, func: &str) -> Option<String> {
         .map(|&id| {
             let l = &f.locals[id];
             let io = if l.inout { "inout " } else { "" };
-            if l.name == "self" { format!("{}self", io) } else { format!("{}{}: {}", io, l.name, show_ty(&l.ty)) }
+            if l.name == "self" {
+                format!("{}self", io)
+            } else {
+                format!("{}{}: {}", io, l.name, show_ty(&l.ty))
+            }
         })
         .collect();
-    let tps = if f.type_params.is_empty() { String::new() } else { format!("[{}]", f.type_params.join(", ")) };
-    let name = func.strip_prefix("main.").or_else(|| func.strip_prefix("std.")).unwrap_or(func);
-    Some(format!("fn {}{}({}) -> {}", name, tps, ps.join(", "), show_ty(&f.ret)))
+    let tps = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", f.type_params.join(", "))
+    };
+    let name = func
+        .strip_prefix("main.")
+        .or_else(|| func.strip_prefix("std."))
+        .unwrap_or(func);
+    Some(format!(
+        "fn {}{}({}) -> {}",
+        name,
+        tps,
+        ps.join(", "),
+        show_ty(&f.ret)
+    ))
 }
 
 fn doc_of(a: &Analysis, func: &str) -> String {
@@ -540,7 +683,11 @@ fn doc_of(a: &Analysis, func: &str) -> String {
             match it {
                 Item::Fn(f) if f.name == short => return f.doc.clone(),
                 Item::Impl(im) => {
-                    if let Some(f) = im.fns.iter().find(|f| f.name == short && func.contains(&format!("{}.", im.type_name))) {
+                    if let Some(f) = im
+                        .fns
+                        .iter()
+                        .find(|f| f.name == short && func.contains(&format!("{}.", im.type_name)))
+                    {
                         return f.doc.clone();
                     }
                 }
@@ -552,25 +699,37 @@ fn doc_of(a: &Analysis, func: &str) -> String {
 }
 
 fn hover(c: &Ctx) -> Json {
-    let Some(t) = target_at(c) else { return Json::Null };
+    let Some(t) = target_at(c) else {
+        return Json::Null;
+    };
     let p = c.a.prog.as_ref().unwrap();
     let text = match &t {
         Target::Local { name, ty, .. } => format!("```pg\n{}: {}\n```", name, show_ty(ty)),
         Target::Func(f) => {
             let sig = fn_signature(p, f).unwrap_or_else(|| f.clone());
             let doc = doc_of(c.a, f);
-            if doc.trim().is_empty() { format!("```pg\n{}\n```", sig) } else { format!("```pg\n{}\n```\n\n{}", sig, doc.trim()) }
+            if doc.trim().is_empty() {
+                format!("```pg\n{}\n```", sig)
+            } else {
+                format!("```pg\n{}\n```\n\n{}", sig, doc.trim())
+            }
         }
         Target::Field { name, ty } => format!("```pg\n(field) {}: {}\n```", name, show_ty(ty)),
         Target::Variant { name, ty } => format!("```pg\n{}: {}\n```", name, show_ty(ty)),
     };
-    obj(vec![("contents", obj(vec![("kind", s("markdown")), ("value", s(text))]))])
+    obj(vec![(
+        "contents",
+        obj(vec![("kind", s("markdown")), ("value", s(text))]),
+    )])
 }
 
 fn location(a: &Analysis, sp: Span) -> Json {
     let file = a.files.get(sp.file as usize).cloned().unwrap_or_default();
     let text = crate::read_source(Path::new(&file)).unwrap_or_default();
-    obj(vec![("uri", s(path_to_uri(&file))), ("range", span_range(&text, Span { file: 0, ..sp }))])
+    obj(vec![
+        ("uri", s(path_to_uri(&file))),
+        ("range", span_range(&text, Span { file: 0, ..sp })),
+    ])
 }
 
 fn definition(c: &Ctx) -> Json {
@@ -586,7 +745,9 @@ fn definition(c: &Ctx) -> Json {
         }
     }
     // fall back to declarations by name (works even when the program has type errors)
-    let Some((name, _)) = c.ident() else { return Json::Null };
+    let Some((name, _)) = c.ident() else {
+        return Json::Null;
+    };
     for (_, _, m) in &c.a.mods {
         for it in &m.items {
             let hit = match it {
@@ -596,7 +757,11 @@ fn definition(c: &Ctx) -> Json {
                 Item::Enum(e) if e.name == name => Some(e.span),
                 Item::Enum(e) => e.variants.iter().find(|v| v.name == name).map(|v| v.span),
                 Item::Trait(t) if t.name == name => Some(t.span),
-                Item::Trait(t) => t.methods.iter().find(|(f, _)| f.name == name).map(|(f, _)| f.span),
+                Item::Trait(t) => t
+                    .methods
+                    .iter()
+                    .find(|(f, _)| f.name == name)
+                    .map(|(f, _)| f.span),
                 Item::Impl(im) => im.fns.iter().find(|f| f.name == name).map(|f| f.span),
                 Item::Extern(e) if e.name == name => Some(e.span),
                 _ => None,
@@ -610,8 +775,9 @@ fn definition(c: &Ctx) -> Json {
 }
 
 const KEYWORDS: [&str; 23] = [
-    "fn", "let", "var", "if", "else", "while", "for", "in", "match", "return", "break", "continue", "struct", "enum",
-    "trait", "impl", "test", "import", "pub", "requires", "ensures", "inout", "unsafe",
+    "fn", "let", "var", "if", "else", "while", "for", "in", "match", "return", "break", "continue",
+    "struct", "enum", "trait", "impl", "test", "import", "pub", "requires", "ensures", "inout",
+    "unsafe",
 ];
 
 fn completion(c: &Ctx) -> Json {
@@ -621,9 +787,20 @@ fn completion(c: &Ctx) -> Json {
     let trimmed = before.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
     if let Some(recv) = trimmed.strip_suffix('.') {
         // members of the receiver's type
-        let rname: String = recv.chars().rev().take_while(|ch| ch.is_alphanumeric() || *ch == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let rname: String = recv
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         let ty = c.a.prog.as_ref().and_then(|p| {
-            p.fns.values().flat_map(|f| f.locals.iter()).find(|l| l.name == rname).map(|l| l.ty.clone())
+            p.fns
+                .values()
+                .flat_map(|f| f.locals.iter())
+                .find(|l| l.name == rname)
+                .map(|l| l.ty.clone())
         });
         if let (Some(ty), Some(p)) = (ty, c.a.prog.as_ref()) {
             if let Ty::Adt(n, _) = &ty {
@@ -644,9 +821,16 @@ fn completion(c: &Ctx) -> Json {
                 items.push((m.to_string(), 2, "built-in".into()));
             }
             // prelude functions callable with method syntax
-            for f in p.fns.keys().filter(|f| f.starts_with("std.") && f.matches('.').count() == 1) {
+            for f in p
+                .fns
+                .keys()
+                .filter(|f| f.starts_with("std.") && f.matches('.').count() == 1)
+            {
                 let short = &f[4..];
-                let first = p.fns[f].params.first().map(|&id| p.fns[f].locals[id].ty.clone());
+                let first = p.fns[f]
+                    .params
+                    .first()
+                    .map(|&id| p.fns[f].locals[id].ty.clone());
                 if first.is_some_and(|t| !matches!(t, Ty::Param(_)) && param_accepts(&t, &ty)) {
                     items.push((short.to_string(), 3, fn_signature(p, f).unwrap_or_default()));
                 }
@@ -699,14 +883,20 @@ fn param_accepts(param: &Ty, actual: &Ty) -> bool {
     match (param, actual) {
         (Ty::Param(_), _) => true,
         (Ty::Array(a), Ty::Array(b)) => param_accepts(a, b),
-        (Ty::Adt(x, xa), Ty::Adt(y, ya)) => x == y && xa.iter().zip(ya.iter()).all(|(a, b)| param_accepts(a, b)),
-        (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| param_accepts(a, b)),
+        (Ty::Adt(x, xa), Ty::Adt(y, ya)) => {
+            x == y && xa.iter().zip(ya.iter()).all(|(a, b)| param_accepts(a, b))
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(a, b)| param_accepts(a, b))
+        }
         _ => param == actual,
     }
 }
 
 fn symbols(c: &Ctx) -> Json {
-    let Ok(m) = crate::parser::parse_module(c.text, 0) else { return Json::Arr(vec![]) };
+    let Ok(m) = crate::parser::parse_module(c.text, 0) else {
+        return Json::Arr(vec![]);
+    };
     let sym = |name: &str, kind: u32, sp: Span, children: Vec<Json>| {
         let r = span_range(c.text, sp);
         obj(vec![
@@ -722,19 +912,35 @@ fn symbols(c: &Ctx) -> Json {
         match it {
             Item::Fn(f) => out.push(sym(&f.name, 12, f.span, vec![])),
             Item::Struct(st) => {
-                let ch = st.fields.iter().map(|(f, _, sp)| sym(f, 8, *sp, vec![])).collect();
+                let ch = st
+                    .fields
+                    .iter()
+                    .map(|(f, _, sp)| sym(f, 8, *sp, vec![]))
+                    .collect();
                 out.push(sym(&st.name, 23, st.span, ch));
             }
             Item::Enum(e) => {
-                let ch = e.variants.iter().map(|v| sym(&v.name, 22, v.span, vec![])).collect();
+                let ch = e
+                    .variants
+                    .iter()
+                    .map(|v| sym(&v.name, 22, v.span, vec![]))
+                    .collect();
                 out.push(sym(&e.name, 10, e.span, ch));
             }
             Item::Trait(t) => {
-                let ch = t.methods.iter().map(|(f, _)| sym(&f.name, 6, f.span, vec![])).collect();
+                let ch = t
+                    .methods
+                    .iter()
+                    .map(|(f, _)| sym(&f.name, 6, f.span, vec![]))
+                    .collect();
                 out.push(sym(&t.name, 11, t.span, ch));
             }
             Item::Impl(im) => {
-                let ch = im.fns.iter().map(|f| sym(&f.name, 6, f.span, vec![])).collect();
+                let ch = im
+                    .fns
+                    .iter()
+                    .map(|f| sym(&f.name, 6, f.span, vec![]))
+                    .collect();
                 let label = match &im.trait_name {
                     Some(t) => format!("impl {} for {}", t, im.type_name),
                     None => format!("impl {}", im.type_name),

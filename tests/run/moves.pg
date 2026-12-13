@@ -1,0 +1,123 @@
+// Last-use moves and owned parameters: every case must behave as if values were copied.
+
+struct Pair { a: [Int], b: Str }
+
+enum Shape { Circle(Float), Poly([Int]) }
+
+fn append(xs: [Int], x: Int) -> [Int] {
+    var ys = xs
+    ys.push(x)
+    ys
+}
+
+fn twice(xs: [Int]) -> [Int] {
+    append(append(xs, 1), 2)
+}
+
+fn keep(xs: [Int]) -> Int
+    ensures result == xs.len()
+{
+    let ys = xs
+    ys.len()
+}
+
+fn pick(flag: Bool, s: Str) -> Str {
+    if flag {
+        let t = s
+        t + "!"
+    } else {
+        s + "?"
+    }
+}
+
+fn describe(sh: Shape) -> Str {
+    match sh {
+        Circle(r) if r > 1.0 => "big circle",
+        Circle(_) => "circle",
+        Poly(ps) => "poly {ps.len()}",
+    }
+}
+
+enum List { Nil, Cons(Int, List) }
+
+// a unique list is updated in place: each cell is reused for its successor
+fn inc(l: List) -> List {
+    match l { Nil => Nil, Cons(x, rest) => Cons(x + 1, inc(rest)) }
+}
+
+fn show(l: List) -> Str {
+    match l { Nil => "", Cons(x, rest) => "{x} {show(rest)}" }
+}
+
+fn main(io: Io) {
+    // move in one branch, read in the other
+    io.println(pick(true, "a"))
+    io.println(pick(false, "b"))
+
+    // loop with a reassignment through a consuming call
+    var xs: [Int] = []
+    for i in 0..5 {
+        xs = append(xs, i)
+    }
+    io.println("{xs}")
+
+    // the original must survive when it is still used afterwards
+    let base = [1, 2]
+    let more = append(base, 3)
+    io.println("{base} {more}")
+
+    // nested consuming calls
+    io.println("{twice([0])}")
+
+    // ensures reads the parameter after the body
+    io.println("{keep([4, 5, 6])}")
+
+    // moves into a struct, then out of a field
+    let a = [7, 8]
+    let p = Pair { a: a, b: "pair" }
+    let q = p
+    io.println("{q.a} {q.b}")
+
+    // break and continue keep values alive for later iterations
+    var acc = "s"
+    var n = 0
+    while true {
+        n += 1
+        if n == 2 {
+            continue
+        }
+        let t = acc
+        acc = t + "{n}"
+        if n >= 4 {
+            break
+        }
+    }
+    io.println(acc)
+
+    // a value captured by a closure is not moved away
+    let words = ["x", "y"]
+    let count = fn() { words.len() }
+    let w2 = words
+    io.println("{count()} {w2}")
+
+    // match guard falling through to a later arm that reads the scrutinee
+    io.println(describe(Circle(0.5)))
+    io.println(describe(Circle(2.0)))
+    io.println(describe(Poly([1, 2, 3])))
+
+    // move inside a loop body of a value declared in the body
+    var total = 0
+    for i in 0..3 {
+        let v = [i, i]
+        let w = v
+        total += w.len()
+    }
+    io.println("{total}")
+
+    // reuse when unique, copy when shared
+    var l = Cons(1, Cons(2, Cons(3, Nil)))
+    l = inc(l)
+    let shared = l
+    let l2 = inc(l)
+    io.println("{show(shared)}| {show(l2)}")
+}

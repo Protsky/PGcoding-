@@ -9,12 +9,19 @@ pub fn type_text(t: &TypeExpr) -> String {
             if args.is_empty() {
                 n.clone()
             } else {
-                format!("{}[{}]", n, args.iter().map(type_text).collect::<Vec<_>>().join(", "))
+                format!(
+                    "{}[{}]",
+                    n,
+                    args.iter().map(type_text).collect::<Vec<_>>().join(", ")
+                )
             }
         }
         TypeExpr::Array(e, _) => format!("[{}]", type_text(e)),
         TypeExpr::Dyn(n, _) => format!("dyn {}", n),
-        TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(type_text).collect::<Vec<_>>().join(", ")),
+        TypeExpr::Tuple(ts, _) => format!(
+            "({})",
+            ts.iter().map(type_text).collect::<Vec<_>>().join(", ")
+        ),
         TypeExpr::Fn(ps, r, _) => format!(
             "fn({}) -> {}",
             ps.iter().map(type_text).collect::<Vec<_>>().join(", "),
@@ -52,7 +59,12 @@ fn sig_text(f: &FnDecl) -> String {
             }
         })
         .collect();
-    let mut s = format!("fn {}{}({})", f.name, tparams_text(&f.type_params), params.join(", "));
+    let mut s = format!(
+        "fn {}{}({})",
+        f.name,
+        tparams_text(&f.type_params),
+        params.join(", ")
+    );
     if let Some(r) = &f.ret {
         s.push_str(&format!(" -> {}", type_text(r)));
     }
@@ -77,20 +89,36 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
     for item in &m.ast.items {
         match item {
             Item::Struct(s) if s.public => {
-                out.push_str(&format!("## struct `{}{}`\n\n", s.name, tparams_text(&s.type_params)));
+                out.push_str(&format!(
+                    "## struct `{}{}`\n\n",
+                    s.name,
+                    tparams_text(&s.type_params)
+                ));
                 doc_block(&mut out, &s.doc);
                 out.push_str("```pg\n");
-                out.push_str(&format!("struct {}{} {{\n", s.name, tparams_text(&s.type_params)));
+                out.push_str(&format!(
+                    "struct {}{} {{\n",
+                    s.name,
+                    tparams_text(&s.type_params)
+                ));
                 for (f, t, _) in &s.fields {
                     out.push_str(&format!("    {}: {},\n", f, type_text(t)));
                 }
                 out.push_str("}\n```\n\n");
             }
             Item::Enum(e) if e.public => {
-                out.push_str(&format!("## enum `{}{}`\n\n", e.name, tparams_text(&e.type_params)));
+                out.push_str(&format!(
+                    "## enum `{}{}`\n\n",
+                    e.name,
+                    tparams_text(&e.type_params)
+                ));
                 doc_block(&mut out, &e.doc);
                 out.push_str("```pg\n");
-                out.push_str(&format!("enum {}{} {{\n", e.name, tparams_text(&e.type_params)));
+                out.push_str(&format!(
+                    "enum {}{} {{\n",
+                    e.name,
+                    tparams_text(&e.type_params)
+                ));
                 for v in &e.variants {
                     if v.fields.is_empty() {
                         out.push_str(&format!("    {},\n", v.name));
@@ -112,12 +140,20 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 out.push_str(&format!("```pg\ntrait {} {{\n", t.name));
                 for (f, has_default) in &t.methods {
                     let sig = sig_text(f).replace('\n', "\n    ");
-                    out.push_str(&format!("    {}{}\n", sig, if *has_default { " { ... }" } else { "" }));
+                    out.push_str(&format!(
+                        "    {}{}\n",
+                        sig,
+                        if *has_default { " { ... }" } else { "" }
+                    ));
                 }
                 out.push_str("}\n```\n\n");
                 for (f, _) in &t.methods {
                     if !f.doc.trim().is_empty() {
-                        out.push_str(&format!("- `{}`: {}\n", f.name, f.doc.trim().replace('\n', " ")));
+                        out.push_str(&format!(
+                            "- `{}`: {}\n",
+                            f.name,
+                            f.doc.trim().replace('\n', " ")
+                        ));
                     }
                 }
                 out.push('\n');
@@ -135,7 +171,11 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 if pubs.is_empty() {
                     continue;
                 }
-                out.push_str(&format!("## impl `{}{}`\n\n", im.type_name, tparams_text(&im.type_params)));
+                out.push_str(&format!(
+                    "## impl `{}{}`\n\n",
+                    im.type_name,
+                    tparams_text(&im.type_params)
+                ));
                 for f in pubs {
                     out.push_str(&format!("### `{}.{}`\n\n", im.type_name, f.name));
                     doc_block(&mut out, &f.doc);
@@ -167,7 +207,11 @@ fn caps_taken(f: &FnDecl) -> Vec<&'static str> {
 
 fn takes_io(f: &FnDecl) -> Option<String> {
     let cs = caps_taken(f);
-    if cs.is_empty() { None } else { Some(cs.join(", ")) }
+    if cs.is_empty() {
+        None
+    } else {
+        Some(cs.join(", "))
+    }
 }
 
 /// Capability report: PG has no ambient authority, so a module can only do I/O
@@ -194,19 +238,29 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
                     for f in &im.fns {
                         file = names(f.span.file);
                         if let Some(cs) = takes_io(f) {
-                            io_fns.push(format!("{}.{} [{}] (line {})", im.type_name, f.name, cs, f.span.line));
+                            io_fns.push(format!(
+                                "{}.{} [{}] (line {})",
+                                im.type_name, f.name, cs, f.span.line
+                            ));
                         }
                     }
                 }
                 Item::Extern(e) => {
                     file = names(e.span.file);
-                    externs.push(format!("{} -> C `{}` (line {})", e.name, e.symbol, e.span.line));
+                    externs.push(format!(
+                        "{} -> C `{}` (line {})",
+                        e.name, e.symbol, e.span.line
+                    ));
                 }
                 _ => {}
             }
         }
         total_unsafe += externs.len();
-        let label = if m.prefix == "main" { "main module".to_string() } else { format!("module `{}`", m.prefix.replace('_', ".")) };
+        let label = if m.prefix == "main" {
+            "main module".to_string()
+        } else {
+            format!("module `{}`", m.prefix.replace('_', "."))
+        };
         out.push_str(&format!("{} ({})\n", label, file));
         if !m.package.is_empty() {
             let caps = if m.allow.len() == crate::pkg::CAPABILITIES.len() {
@@ -219,7 +273,9 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
             out.push_str(&format!("  package: {} (granted: {})\n", m.package, caps));
         }
         if io_fns.is_empty() {
-            out.push_str("  capabilities: none (pure: cannot touch files, network, clock or console)\n");
+            out.push_str(
+                "  capabilities: none (pure: cannot touch files, network, clock or console)\n",
+            );
         } else {
             out.push_str(&format!("  capabilities: {}\n", io_fns.join(", ")));
         }

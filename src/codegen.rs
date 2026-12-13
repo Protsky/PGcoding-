@@ -31,6 +31,8 @@ enum LKind {
 pub struct Options {
     pub test_mode: bool,
     pub contracts: bool,
+    /// move values at their last use and pass consumed parameters owned
+    pub moves: bool,
 }
 
 pub struct Gen<'a> {
@@ -75,6 +77,13 @@ pub struct Gen<'a> {
     loop_marks: Vec<(usize, usize)>,
     ret_ty: Ty,
     env_type: String,
+    /// last-use reads per function, and the parameters each function takes owned
+    moves: HashMap<String, HashSet<crate::lastuse::Key>>,
+    owned_params: HashMap<String, Vec<bool>>,
+    cur_moves: HashSet<crate::lastuse::Key>,
+    move_cands: HashSet<String>,
+    /// per enclosing match arm: the scrutinee temp whose cell a tail constructor may reuse
+    reuse: Vec<Option<(String, String, HashSet<(u32, u32, u32)>)>>,
 }
 
 pub fn mangle(t: &Ty) -> String {
@@ -87,8 +96,17 @@ pub fn mangle(t: &Ty) -> String {
         Ty::Never => "N".into(),
         Ty::Io => "O".into(),
         Ty::Array(e) => format!("A{}_", mangle(e)),
-        Ty::Tuple(ts) => format!("T{}{}_", ts.len(), ts.iter().map(mangle).collect::<String>()),
-        Ty::Fn(ps, r) => format!("Fn{}{}{}_", ps.len(), ps.iter().map(mangle).collect::<String>(), mangle(r)),
+        Ty::Tuple(ts) => format!(
+            "T{}{}_",
+            ts.len(),
+            ts.iter().map(mangle).collect::<String>()
+        ),
+        Ty::Fn(ps, r) => format!(
+            "Fn{}{}{}_",
+            ps.len(),
+            ps.iter().map(mangle).collect::<String>(),
+            mangle(r)
+        ),
         Ty::Adt(n, args) => {
             let base = n.replace('.', "_");
             if args.is_empty() {
@@ -107,7 +125,38 @@ fn c_escape(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b' ' | b'_' | b'.' | b',' | b':' | b';' | b'-' | b'+' | b'=' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'/' | b'*' | b'&' | b'|' | b'!' | b'#' | b'%' | b'^' | b'~' | b'@' | b'$' | b'\'' => o.push(b as char),
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b' '
+            | b'_'
+            | b'.'
+            | b','
+            | b':'
+            | b';'
+            | b'-'
+            | b'+'
+            | b'='
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'/'
+            | b'*'
+            | b'&'
+            | b'|'
+            | b'!'
+            | b'#'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'@'
+            | b'$'
+            | b'\'' => o.push(b as char),
             _ => {
                 let _ = write!(o, "\\{:03o}", b);
             }
@@ -159,7 +208,35 @@ impl<'a> Gen<'a> {
             loop_marks: vec![],
             ret_ty: Ty::Unit,
             env_type: String::new(),
+            moves: HashMap::new(),
+            owned_params: HashMap::new(),
+            cur_moves: HashSet::new(),
+            move_cands: HashSet::new(),
+            reuse: vec![],
         }
+        .with_moves()
+    }
+
+    fn with_moves(mut self) -> Self {
+        if self.opts.moves {
+            let esc = crate::verify::escaping_fns(self.p);
+            let (m, o) = crate::lastuse::analyze_program(self.p, &esc);
+            self.moves = m;
+            self.owned_params = o;
+        }
+        self
+    }
+
+    fn is_enum(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Adt(n, _) if self.p.enums.contains_key(n))
+    }
+
+    fn param_owned(&self, f: &str, i: usize) -> bool {
+        self.owned_params
+            .get(f)
+            .and_then(|v| v.get(i))
+            .copied()
+            .unwrap_or(false)
     }
 
     // ================================================================= driver
@@ -208,7 +285,9 @@ impl<'a> Gen<'a> {
                 );
             }
         } else {
-            main_c.push_str("int main(void) { fprintf(stderr, \"no main function\\n\"); return 1; }\n");
+            main_c.push_str(
+                "int main(void) { fprintf(stderr, \"no main function\\n\"); return 1; }\n",
+            );
         }
         while let Some((name, targs, cname)) = self.work.pop_front() {
             self.gen_fn(&name, &targs, &cname);
@@ -250,12 +329,18 @@ impl<'a> Gen<'a> {
             }
         }
         self.fns.insert(key, c.clone());
-        self.work.push_back((name.to_string(), targs.to_vec(), c.clone()));
+        self.work
+            .push_back((name.to_string(), targs.to_vec(), c.clone()));
         c
     }
 
     fn loc(&self, s: Span) -> String {
-        let f = self.p.file_names.get(s.file as usize).cloned().unwrap_or_default();
+        let f = self
+            .p
+            .file_names
+            .get(s.file as usize)
+            .cloned()
+            .unwrap_or_default();
         format!("\"{}:{}:{}\"", c_escape(&f), s.line, s.col)
     }
 
@@ -296,13 +381,26 @@ impl<'a> Gen<'a> {
 
     fn struct_fields(&self, n: &str, args: &[Ty]) -> Vec<(String, Ty)> {
         let s = &self.p.structs[n];
-        let sub: HashMap<String, Ty> = s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
-        s.fields.iter().map(|(f, t)| (f.clone(), t.subst(&sub))).collect()
+        let sub: HashMap<String, Ty> = s
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        s.fields
+            .iter()
+            .map(|(f, t)| (f.clone(), t.subst(&sub)))
+            .collect()
     }
 
     fn enum_variants(&self, n: &str, args: &[Ty]) -> Vec<(String, Vec<Ty>)> {
         let e = &self.p.enums[n];
-        let sub: HashMap<String, Ty> = e.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+        let sub: HashMap<String, Ty> = e
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
         e.variants
             .iter()
             .map(|(v, fs)| (v.clone(), fs.iter().map(|t| t.subst(&sub)).collect()))
@@ -311,7 +409,11 @@ impl<'a> Gen<'a> {
 
     fn variant_index(&self, enum_ty: &Ty, name: &str) -> usize {
         match enum_ty {
-            Ty::Adt(n, _) => self.p.enums[n].variants.iter().position(|v| v.0 == name).unwrap(),
+            Ty::Adt(n, _) => self.p.enums[n]
+                .variants
+                .iter()
+                .position(|v| v.0 == name)
+                .unwrap(),
             _ => panic!("not an enum"),
         }
     }
@@ -431,7 +533,11 @@ impl<'a> Gen<'a> {
         if ms.is_empty() {
             fields.push_str(" int unused;");
         }
-        let _ = writeln!(self.helper_protos, "typedef struct {{{} }} {};", fields, name);
+        let _ = writeln!(
+            self.helper_protos,
+            "typedef struct {{{} }} {};",
+            fields, name
+        );
         name
     }
 
@@ -439,7 +545,10 @@ impl<'a> Gen<'a> {
     fn dyn_call(&mut self, k: &str, m: &str, d: &str, args: &[String]) -> String {
         let vt = self.vt_type(k);
         let ms = self.p.trait_sigs.get(k).cloned().unwrap_or_default();
-        let i = ms.iter().position(|(n, _, _)| n == m).unwrap_or_else(|| panic!("no method {} in trait {}", m, k));
+        let i = ms
+            .iter()
+            .position(|(n, _, _)| n == m)
+            .unwrap_or_else(|| panic!("no method {} in trait {}", m, k));
         let mut a = vec![format!("pg_box_val({}.box)", d)];
         a.extend(args.iter().cloned());
         format!("(({}*){}.vt)->m{}({})", vt, d, i, a.join(", "))
@@ -473,15 +582,35 @@ impl<'a> Gen<'a> {
             let call = self.trait_call(&format!("{}.{}", tq, m), std::slice::from_ref(t), &codes);
             let body = std::mem::replace(&mut self.lines, saved_lines);
             self.indent = saved_indent;
-            let _ = writeln!(self.helper_protos, "static {} {}({});", rc, w, params.join(", "));
-            let _ = writeln!(self.helpers, "static {} {}({}) {{\n{}\n    return {};\n}}", rc, w, params.join(", "), body.join("\n"), call);
+            let _ = writeln!(
+                self.helper_protos,
+                "static {} {}({});",
+                rc,
+                w,
+                params.join(", ")
+            );
+            let _ = writeln!(
+                self.helpers,
+                "static {} {}({}) {{\n{}\n    return {};\n}}",
+                rc,
+                w,
+                params.join(", "),
+                body.join("\n"),
+                call
+            );
             entries.push(w);
         }
         if entries.is_empty() {
             entries.push("0".into());
         }
         let _ = writeln!(self.helper_protos, "static const {} {};", vt, name);
-        let _ = writeln!(self.helpers, "static const {} {} = {{ {} }};", vt, name, entries.join(", "));
+        let _ = writeln!(
+            self.helpers,
+            "static const {} {} = {{ {} }};",
+            vt,
+            name,
+            entries.join(", ")
+        );
         name
     }
 
@@ -500,7 +629,11 @@ impl<'a> Gen<'a> {
                 );
             } else {
                 let _ = writeln!(self.helper_protos, "static const PgTypeDesc {};", name);
-                let _ = writeln!(self.helpers, "static const PgTypeDesc {} = {{ sizeof({}), NULL, NULL }};", name, c);
+                let _ = writeln!(
+                    self.helpers,
+                    "static const PgTypeDesc {} = {{ sizeof({}), NULL, NULL }};",
+                    name, c
+                );
             }
         }
         name
@@ -564,7 +697,11 @@ impl<'a> Gen<'a> {
     /// The C function implementing `impl trait_key for t`, if the program has one.
     fn user_impl(&mut self, trait_key: &str, t: &Ty, method: &str) -> Option<String> {
         let k = ty_key(t)?;
-        if !self.p.trait_impls.contains(&(trait_key.to_string(), k.clone())) {
+        if !self
+            .p
+            .trait_impls
+            .contains(&(trait_key.to_string(), k.clone()))
+        {
             return None;
         }
         let fq = self.p.methods.get(&(k, method.to_string()))?.clone();
@@ -603,7 +740,11 @@ impl<'a> Gen<'a> {
                 let mut b = String::new();
                 for (i, ft) in ts.clone().iter().enumerate() {
                     let cf = self.cmp_fn(ft);
-                    let _ = write!(b, "{{ int c = {}(a._{}, b._{}); if (c) return c; }} ", cf, i, i);
+                    let _ = write!(
+                        b,
+                        "{{ int c = {}(a._{}, b._{}); if (c) return c; }} ",
+                        cf, i, i
+                    );
                 }
                 b.push_str("return 0;");
                 b
@@ -632,7 +773,10 @@ impl<'a> Gen<'a> {
         let body = match t {
             Ty::Int => "return pg_hash_mix((uint64_t)v);".to_string(),
             Ty::Bool => "return pg_hash_mix(v ? 1 : 2);".to_string(),
-            Ty::Float => "if (v == 0.0) v = 0.0; uint64_t u; memcpy(&u, &v, 8); return pg_hash_mix(u);".to_string(),
+            Ty::Float => {
+                "if (v == 0.0) v = 0.0; uint64_t u; memcpy(&u, &v, 8); return pg_hash_mix(u);"
+                    .to_string()
+            }
             Ty::Unit | Ty::Never | Ty::Io => "(void)v; return 0;".to_string(),
             Ty::Str => "return pg_str_hash(v);".to_string(),
             Ty::Dyn(k) => {
@@ -643,7 +787,9 @@ impl<'a> Gen<'a> {
                 let e = (**e).clone();
                 let ec = self.cty(&e);
                 let he = self.hash_fn(&e);
-                format!("uint64_t h = pg_hash_mix((uint64_t)v->len); for (int64_t i = 0; i < v->len; i++) h = pg_hash_combine(h, {he}((({ec}*)v->data)[i])); return (int64_t)h;")
+                format!(
+                    "uint64_t h = pg_hash_mix((uint64_t)v->len); for (int64_t i = 0; i < v->len; i++) h = pg_hash_combine(h, {he}((({ec}*)v->data)[i])); return (int64_t)h;"
+                )
             }
             Ty::Tuple(ts) => {
                 let mut b = String::from("uint64_t h = 7; ");
@@ -668,7 +814,9 @@ impl<'a> Gen<'a> {
                     b
                 } else {
                     let vs = self.enum_variants(n, args);
-                    let mut b = String::from("uint64_t h = pg_hash_mix((uint64_t)v->tag + 13); switch (v->tag) {");
+                    let mut b = String::from(
+                        "uint64_t h = pg_hash_mix((uint64_t)v->tag + 13); switch (v->tag) {",
+                    );
                     for (i, (_, fs)) in vs.iter().enumerate() {
                         if fs.is_empty() {
                             continue;
@@ -676,7 +824,8 @@ impl<'a> Gen<'a> {
                         let _ = write!(b, " case {}:", i);
                         for (k, ft) in fs.iter().enumerate() {
                             let hf = self.hash_fn(ft);
-                            let _ = write!(b, " h = pg_hash_combine(h, {}(v->u.v{}.f{}));", hf, i, k);
+                            let _ =
+                                write!(b, " h = pg_hash_combine(h, {}(v->u.v{}.f{}));", hf, i, k);
                         }
                         b.push_str(" break;");
                     }
@@ -712,11 +861,17 @@ impl<'a> Gen<'a> {
                     return format!("pg_buf_cstr({}, \"<dyn {}>\")", buf, k);
                 }
                 let call = self.dyn_call(k, "show", "d_", &[]);
-                format!("do {{ PgDyn d_ = {}; PgStr *s_ = {}; pg_buf_str({}, s_); pg_str_release(s_); }} while (0)", v, call, buf)
+                format!(
+                    "do {{ PgDyn d_ = {}; PgStr *s_ = {}; pg_buf_str({}, s_); pg_str_release(s_); }} while (0)",
+                    v, call, buf
+                )
             }
             _ => {
                 if let Some(f) = self.user_impl("Show", t, "show") {
-                    return format!("do {{ PgStr *s_ = {}({}); pg_buf_str({}, s_); pg_str_release(s_); }} while (0)", f, v, buf);
+                    return format!(
+                        "do {{ PgStr *s_ = {}({}); pg_buf_str({}, s_); pg_str_release(s_); }} while (0)",
+                        f, v, buf
+                    );
                 }
                 self.cty(t);
                 self.ensure_array_helpers(t);
@@ -735,9 +890,14 @@ impl<'a> Gen<'a> {
             let e = (**e).clone();
             let ec = self.cty(&e);
             let m = mangle(t);
-            let eq = self.eq_expr("((xa*)a->data)[i]", "((xa*)b->data)[i]", &e).replace("xa", &ec);
+            let eq = self
+                .eq_expr("((xa*)a->data)[i]", "((xa*)b->data)[i]", &e)
+                .replace("xa", &ec);
             let sh = self.show_call("b", &format!("(({}*)a->data)[i]", ec), &e, false);
-            let _ = writeln!(self.helper_protos, "static bool eq_{m}(PgArr *a, PgArr *b);\nstatic void sh_{m}(PgBuf *b, PgArr *a);");
+            let _ = writeln!(
+                self.helper_protos,
+                "static bool eq_{m}(PgArr *a, PgArr *b);\nstatic void sh_{m}(PgBuf *b, PgArr *a);"
+            );
             let _ = writeln!(
                 self.helpers,
                 "static bool eq_{m}(PgArr *a, PgArr *b) {{ if (a->len != b->len) return false; for (int64_t i = 0; i < a->len; i++) if (!{eq}) return false; return true; }}\nstatic void sh_{m}(PgBuf *b, PgArr *a) {{ pg_buf_cstr(b, \"[\"); for (int64_t i = 0; i < a->len; i++) {{ if (i) pg_buf_cstr(b, \", \"); {sh}; }} pg_buf_cstr(b, \"]\"); }}"
@@ -748,11 +908,15 @@ impl<'a> Gen<'a> {
     fn gen_helpers(&mut self, t: &Ty, name: &str) {
         let m = mangle(t);
         match t {
-            Ty::Tuple(_) | Ty::Adt(..) if !matches!(t, Ty::Adt(n, _) if self.p.enums.contains_key(n)) => {
+            Ty::Tuple(_) | Ty::Adt(..) if !matches!(t, Ty::Adt(n, _) if self.p.enums.contains_key(n)) =>
+            {
                 // struct or tuple, passed by value
                 let (fields, display, is_tuple): (Vec<(String, Ty)>, String, bool) = match t {
                     Ty::Tuple(ts) => (
-                        ts.iter().enumerate().map(|(i, t)| (format!("_{}", i), t.clone())).collect(),
+                        ts.iter()
+                            .enumerate()
+                            .map(|(i, t)| (format!("_{}", i), t.clone()))
+                            .collect(),
                         String::new(),
                         true,
                     ),
@@ -778,8 +942,14 @@ impl<'a> Gen<'a> {
                             let _ = write!(rl, " {};", s);
                         }
                     }
-                    let _ = writeln!(self.helper_protos, "static void rt_{m}({name} v);\nstatic void rl_{m}({name} v);");
-                    let _ = writeln!(self.helpers, "static void rt_{m}({name} v) {{{rt} }}\nstatic void rl_{m}({name} v) {{{rl} }}");
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static void rt_{m}({name} v);\nstatic void rl_{m}({name} v);"
+                    );
+                    let _ = writeln!(
+                        self.helpers,
+                        "static void rt_{m}({name} v) {{{rt} }}\nstatic void rl_{m}({name} v) {{{rl} }}"
+                    );
                 }
                 let mut eq = String::from("true");
                 for (f, ft) in &fields {
@@ -809,9 +979,16 @@ impl<'a> Gen<'a> {
                             s
                         );
                     }
-                    sh.push_str(if fields.is_empty() { " pg_buf_cstr(b, \"}\");" } else { " pg_buf_cstr(b, \" }\");" });
+                    sh.push_str(if fields.is_empty() {
+                        " pg_buf_cstr(b, \"}\");"
+                    } else {
+                        " pg_buf_cstr(b, \" }\");"
+                    });
                 }
-                let _ = writeln!(self.helper_protos, "static bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);");
+                let _ = writeln!(
+                    self.helper_protos,
+                    "static bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
+                );
                 let _ = writeln!(
                     self.helpers,
                     "static bool eq_{m}({name} a, {name} b) {{ (void)a; (void)b; return {eq}; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ (void)v; {sh} }}"
@@ -833,7 +1010,11 @@ impl<'a> Gen<'a> {
                         if let Some(s) = self.release_stmt(format!("x->u.v{}.f{}", i, k), ft) {
                             let _ = write!(rel, " {};", s);
                         }
-                        let e = self.eq_expr(&format!("a->u.v{}.f{}", i, k), &format!("b->u.v{}.f{}", i, k), ft);
+                        let e = self.eq_expr(
+                            &format!("a->u.v{}.f{}", i, k),
+                            &format!("b->u.v{}.f{}", i, k),
+                            ft,
+                        );
                         eqc = format!("{} && {}", eqc, e);
                         if k > 0 {
                             shc.push_str(" pg_buf_cstr(b, \", \");");
@@ -849,7 +1030,10 @@ impl<'a> Gen<'a> {
                     let _ = write!(sh_cases, " case {}: {} break;", i, shc);
                     // constructor / static instance
                     if fs.is_empty() {
-                        let _ = writeln!(self.globals, "static struct {name}_node inst_{m}_{i} = {{ -1, {i} }};");
+                        let _ = writeln!(
+                            self.globals,
+                            "static struct {name}_node inst_{m}_{i} = {{ -1, {i} }};"
+                        );
                     } else {
                         let mut params = Vec::new();
                         let mut assigns = String::new();
@@ -859,7 +1043,14 @@ impl<'a> Gen<'a> {
                             let _ = write!(assigns, " x->u.v{}.f{} = a{};", i, k, k);
                         }
                         let ps = params.join(", ");
-                        let _ = writeln!(self.helper_protos, "static {name} mk_{m}_{i}({ps});");
+                        let _ = writeln!(
+                            self.helper_protos,
+                            "static {name} mk_{m}_{i}({ps});\nstatic {name} re_{m}_{i}({name} x, {ps});"
+                        );
+                        let _ = writeln!(
+                            self.helpers,
+                            "static {name} re_{m}_{i}({name} x, {ps}) {{ rf_{m}(x); x->tag = {i};{assigns} return x; }}"
+                        );
                         let _ = writeln!(
                             self.helpers,
                             "static {name} mk_{m}_{i}({ps}) {{ {name} x = pg_alloc(sizeof(struct {name}_node)); x->rc = 1; x->tag = {i};{assigns} return x; }}"
@@ -868,11 +1059,11 @@ impl<'a> Gen<'a> {
                 }
                 let _ = writeln!(
                     self.helper_protos,
-                    "static inline void rt_{m}({name} x);\nstatic void rl_{m}({name} x);\nstatic bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
+                    "static inline void rt_{m}({name} x);\nstatic void rl_{m}({name} x);\nstatic void rf_{m}({name} x);\nstatic bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
                 );
                 let _ = writeln!(
                     self.helpers,
-                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rl_{m}({name} x) {{ if (x->rc > 0 && PG_DEC(x->rc) == 0) {{ switch (x->tag) {{{rl_cases} }} free(x); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ if (a == b) return true; if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
+                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); free(x); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ if (a == b) return true; if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
                 );
             }
             _ => {}
@@ -915,6 +1106,14 @@ impl<'a> Gen<'a> {
         }
         let c = self.cty(t);
         let tmp = self.fresh();
+        if self.move_cands.remove(&v.code) {
+            // last use of an owned local: take its reference and leave the local empty
+            self.emit(format!(
+                "{} {} = {}; {} = ({}){{0}};",
+                c, tmp, v.code, v.code, c
+            ));
+            return tmp;
+        }
         self.emit(format!("{} {} = {};", c, tmp, v.code));
         let r = self.retain_stmt(tmp.clone(), t).unwrap();
         self.emit(format!("{};", r));
@@ -981,8 +1180,18 @@ impl<'a> Gen<'a> {
     // ================================================================= functions
 
     fn gen_fn(&mut self, name: &str, targs: &[Ty], cname: &str) {
-        let f = self.p.fns.get(name).unwrap_or_else(|| panic!("missing function {}", name)).clone();
-        self.subst = f.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+        let f = self
+            .p
+            .fns
+            .get(name)
+            .unwrap_or_else(|| panic!("missing function {}", name))
+            .clone();
+        self.subst = f
+            .type_params
+            .iter()
+            .cloned()
+            .zip(targs.iter().cloned())
+            .collect();
         self.lines.clear();
         self.tmp = 0;
         self.indent = 1;
@@ -997,7 +1206,9 @@ impl<'a> Gen<'a> {
         if f.is_lambda {
             params.push("PgEnv *env_".to_string());
         }
-        for &pid in &f.params {
+        self.cur_moves = self.moves.get(name).cloned().unwrap_or_default();
+        self.move_cands.clear();
+        for (k, &pid) in f.params.iter().enumerate() {
             let l = &f.locals[pid];
             let t = self.local_tys[pid].clone();
             let c = self.cty(&t);
@@ -1005,12 +1216,22 @@ impl<'a> Gen<'a> {
             if l.inout {
                 params.push(format!("{} *{}", c, pname));
                 self.locals[pid] = Some(LKind::Inout(pname));
+            } else if self.param_owned(name, k) {
+                params.push(format!("{} {}", c, pname));
+                if self.managed(&t) {
+                    self.scopes[0].push((pname.clone(), t.clone()));
+                }
+                self.locals[pid] = Some(LKind::Owned(pname));
             } else {
                 params.push(format!("{} {}", c, pname));
                 self.locals[pid] = Some(LKind::Borrowed(pname));
             }
         }
-        let params_s = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        let params_s = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
         // contracts proved at compile time need no run-time check
         let mut f = f;
         if self.p.requires_static.contains(name) {
@@ -1019,8 +1240,13 @@ impl<'a> Gen<'a> {
         if self.p.ensures_static.contains(name) {
             f.ensures.clear();
         }
-        let has_contracts = self.opts.contracts && (!f.requires.is_empty() || !f.ensures.is_empty());
-        let body_name = if has_contracts { format!("{}__impl", cname) } else { cname.to_string() };
+        let has_contracts =
+            self.opts.contracts && (!f.requires.is_empty() || !f.ensures.is_empty());
+        let body_name = if has_contracts {
+            format!("{}__impl", cname)
+        } else {
+            cname.to_string()
+        };
         if f.is_lambda {
             // env struct and capture access
             let env_t = format!("Env_{}", cname);
@@ -1044,7 +1270,11 @@ impl<'a> Gen<'a> {
                 "static void drop_{env_t}(PgEnv *pe) {{ {env_t} *e = ({env_t}*)pe; (void)e;{drop} free(pe); }}"
             );
         }
-        let _ = writeln!(self.fn_protos, "static {} {}({});", ret_c, body_name, params_s);
+        let _ = writeln!(
+            self.fn_protos,
+            "static {} {}({});",
+            ret_c, body_name, params_s
+        );
         // body
         let body = f.body.clone();
         let rt = self.ret_ty.clone();
@@ -1121,7 +1351,12 @@ impl<'a> Gen<'a> {
         let v = self.gen_expr(&cond);
         let msg = format!("{} violated: {}", kind, text);
         let loc = self.loc(e.span);
-        self.emit(format!("if (!({})) pg_panic(\"{}\", {});", v.code, c_escape(&msg), loc));
+        self.emit(format!(
+            "if (!({})) pg_panic(\"{}\", {});",
+            v.code,
+            c_escape(&msg),
+            loc
+        ));
     }
 
     // ================================================================= blocks and statements
@@ -1228,7 +1463,13 @@ impl<'a> Gen<'a> {
                 self.indent -= 1;
                 self.emit("}");
             }
-            TStmt::ForRange { var, lo, hi, inclusive, body } => {
+            TStmt::ForRange {
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
                 let l = self.gen_expr(lo);
                 let lt = self.materialize(l.code, &Ty::Int);
                 let h = self.gen_expr(hi);
@@ -1264,7 +1505,9 @@ impl<'a> Gen<'a> {
                 self.scopes.push(vec![(snap.clone(), at.clone())]);
                 let k = self.fresh();
                 let ec = self.cty(&et);
-                self.emit(format!("for (int64_t {k} = 0; {k} < {snap}->len; {k}++) {{"));
+                self.emit(format!(
+                    "for (int64_t {k} = 0; {k} < {snap}->len; {k}++) {{"
+                ));
                 self.indent += 1;
                 let v = format!("l{}", var);
                 self.emit(format!("{} {} = (({}*){}->data)[{}];", ec, v, ec, snap, k));
@@ -1309,7 +1552,11 @@ impl<'a> Gen<'a> {
                 let (mark, live_mark) = *self.loop_marks.last().unwrap();
                 self.release_live_from(live_mark);
                 self.release_scopes_from(mark);
-                self.emit(if matches!(s, TStmt::Break) { "break;" } else { "continue;" });
+                self.emit(if matches!(s, TStmt::Break) {
+                    "break;"
+                } else {
+                    "continue;"
+                });
             }
         }
     }
@@ -1408,7 +1655,14 @@ impl<'a> Gen<'a> {
             }
             TExprKind::Float(f) => {
                 let s = format!("{:?}", f);
-                b(if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") { s } else { format!("{}.0", s) })
+                b(
+                    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN")
+                    {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    },
+                )
             }
             TExprKind::Bool(v) => b(v.to_string()),
             TExprKind::Unit => b("0".into()),
@@ -1416,7 +1670,17 @@ impl<'a> Gen<'a> {
                 let l = self.lit(s);
                 b(l)
             }
-            TExprKind::Local(id) => b(self.local_code(*id)),
+            TExprKind::Local(id) => {
+                if let Some(LKind::Owned(c)) = &self.locals[*id] {
+                    let c = c.clone();
+                    if self.cur_moves.contains(&crate::lastuse::key(e, *id)) {
+                        self.move_cands.insert(c);
+                    } else {
+                        self.move_cands.remove(&c);
+                    }
+                }
+                b(self.local_code(*id))
+            }
             TExprKind::Call { func, targs, args } => self.gen_call(func, targs, args, &ty, e.span),
             TExprKind::Builtin { op, args } => self.gen_builtin(*op, args, &ty, e.span),
             TExprKind::CallValue { callee, args } => {
@@ -1436,20 +1700,37 @@ impl<'a> Gen<'a> {
                 let argv: Vec<String> = vals[1..].iter().map(|v| v.code.clone()).collect();
                 let mut call_args = vec![format!("{}.env", f)];
                 call_args.extend(argv);
-                let call = format!("(({} (*)({})){}.fn)({})", rc, pcs.join(", "), f, call_args.join(", "));
+                let call = format!(
+                    "(({} (*)({})){}.fn)({})",
+                    rc,
+                    pcs.join(", "),
+                    f,
+                    call_args.join(", ")
+                );
                 let res = self.materialize(call, &r);
                 for (i, v) in vals.iter().enumerate() {
-                    let t = if i == 0 { self.sub(&callee.ty) } else { ps[i - 1].clone() };
+                    let t = if i == 0 {
+                        self.sub(&callee.ty)
+                    } else {
+                        ps[i - 1].clone()
+                    };
                     self.drop_val(v, &t);
                 }
-                Val { code: res, owned: true }
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::FnRef { func, targs } => {
                 let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
                 let w = self.fn_wrapper(func, &targs);
                 b(format!("((PgFn){{ (void*){}, NULL }})", w))
             }
-            TExprKind::Lambda { func, targs, captures } => {
+            TExprKind::Lambda {
+                func,
+                targs,
+                captures,
+            } => {
                 let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
                 let cname = self.request_fn(func, &targs);
                 if captures.is_empty() {
@@ -1466,8 +1747,13 @@ impl<'a> Gen<'a> {
                     self.emit(format!("{envv}->c{k} = {o};"));
                 }
                 let res = self.fresh();
-                self.emit(format!("PgFn {res} = {{ (void*){cname}, (PgEnv*){envv} }};"));
-                Val { code: res, owned: true }
+                self.emit(format!(
+                    "PgFn {res} = {{ (void*){cname}, (PgEnv*){envv} }};"
+                ));
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::Variant { index, args } => {
                 let m = mangle(&ty);
@@ -1482,8 +1768,36 @@ impl<'a> Gen<'a> {
                     let at = self.sub(&a.ty);
                     owned.push(self.own(v, &at));
                 }
-                let res = self.materialize(format!("mk_{}_{}({})", m, index, owned.join(", ")), &ty);
-                Val { code: res, owned: true }
+                let sk = (e.span.file, e.span.line, e.span.col);
+                let slot = match self.reuse.last() {
+                    Some(Some((scr, sm, tails))) if *sm == m && tails.contains(&sk) => {
+                        Some(scr.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(scr) = slot {
+                    // Perceus-style reuse: a unique scrutinee cell becomes the new node
+                    let mut args_c = Vec::new();
+                    for (o, a) in owned.iter().zip(args.iter()) {
+                        let at = self.sub(&a.ty);
+                        args_c.push(self.materialize(o.clone(), &at));
+                    }
+                    let a = args_c.join(", ");
+                    let r = self.fresh();
+                    self.emit(format!(
+                        "{ct} {r} = PG_GET({scr}->rc) == 1 ? re_{m}_{index}({scr}, {a}) : mk_{m}_{index}({a}); if ({r} == {scr}) {scr} = NULL;"
+                    ));
+                    return Val {
+                        code: r,
+                        owned: true,
+                    };
+                }
+                let res =
+                    self.materialize(format!("mk_{}_{}({})", m, index, owned.join(", ")), &ty);
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::StructLit(args) | TExprKind::Tuple(args) => {
                 let ct = self.cty(&ty);
@@ -1494,10 +1808,17 @@ impl<'a> Gen<'a> {
                     let at = self.sub(&a.ty);
                     owned.push(self.own(v, &at));
                 }
-                let init = if owned.is_empty() { "0".to_string() } else { owned.join(", ") };
+                let init = if owned.is_empty() {
+                    "0".to_string()
+                } else {
+                    owned.join(", ")
+                };
                 let res = self.fresh();
                 self.emit(format!("{} {} = {{ {} }};", ct, res, init));
-                Val { code: res, owned: true }
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::Array(elems) => {
                 let et = match &ty {
@@ -1506,7 +1827,12 @@ impl<'a> Gen<'a> {
                 };
                 let d = self.desc(&et);
                 let res = self.fresh();
-                self.emit(format!("PgArr *{} = pg_arr_new(&{}, {});", res, d, elems.len()));
+                self.emit(format!(
+                    "PgArr *{} = pg_arr_new(&{}, {});",
+                    res,
+                    d,
+                    elems.len()
+                ));
                 let ec = self.cty(&et);
                 self.live.push((res.clone(), ty.clone()));
                 for x in elems {
@@ -1517,7 +1843,10 @@ impl<'a> Gen<'a> {
                     self.emit(format!("pg_arr_push(&{}, &{});", res, tmp));
                 }
                 self.live.pop();
-                Val { code: res, owned: true }
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::ToDyn(inner) => {
                 let it = self.sub(&inner.ty);
@@ -1537,18 +1866,28 @@ impl<'a> Gen<'a> {
                         let dn = format!("dropbox_{}", mangle(&it));
                         if self.vtables.insert(dn.clone()) {
                             let _ = writeln!(self.helper_protos, "static void {}(void *p);", dn);
-                            let _ = writeln!(self.helpers, "static void {}(void *p) {{ {}; }}", dn, rl);
+                            let _ =
+                                writeln!(self.helpers, "static void {}(void *p) {{ {}; }}", dn, rl);
                         }
                         dn
                     }
                     None => "NULL".into(),
                 };
                 let b = self.fresh();
-                self.emit(format!("PgBox *{} = (PgBox *)pg_alloc(sizeof(PgBox) + sizeof({}));", b, ic));
-                self.emit(format!("{}->rc = 1; {}->drop = {}; *({}*)pg_box_val({}) = {};", b, b, drop, ic, b, o));
+                self.emit(format!(
+                    "PgBox *{} = (PgBox *)pg_alloc(sizeof(PgBox) + sizeof({}));",
+                    b, ic
+                ));
+                self.emit(format!(
+                    "{}->rc = 1; {}->drop = {}; *({}*)pg_box_val({}) = {};",
+                    b, b, drop, ic, b, o
+                ));
                 let r = self.fresh();
                 self.emit(format!("PgDyn {} = {{ {}, &{} }};", r, b, vt));
-                Val { code: r, owned: true }
+                Val {
+                    code: r,
+                    owned: true,
+                }
             }
             TExprKind::Field(base, i) => {
                 let bt = self.sub(&base.ty);
@@ -1569,7 +1908,10 @@ impl<'a> Gen<'a> {
                 let vals = self.gen_seq(&[base, idx], false);
                 let ec = self.cty(&ty);
                 let loc = self.loc(e.span);
-                let code = format!("(*({}*)pg_arr_at({}, {}, {}))", ec, vals[0].code, vals[1].code, loc);
+                let code = format!(
+                    "(*({}*)pg_arr_at({}, {}, {}))",
+                    ec, vals[0].code, vals[1].code, loc
+                );
                 if vals[0].owned {
                     let tmp = self.fresh();
                     self.emit(format!("{} {} = {};", ec, tmp, code));
@@ -1577,7 +1919,10 @@ impl<'a> Gen<'a> {
                         self.emit(format!("{};", r));
                     }
                     self.drop_val(&vals[0], &bt);
-                    Val { code: tmp, owned: self.managed(&ty) }
+                    Val {
+                        code: tmp,
+                        owned: self.managed(&ty),
+                    }
                 } else {
                     if !self.managed(&ty) {
                         // read eagerly so the bounds check happens here
@@ -1614,7 +1959,10 @@ impl<'a> Gen<'a> {
                     self.gen_block_scoped(el, dest.as_deref());
                 }
                 match dest {
-                    Some(r) => Val { code: r, owned: true },
+                    Some(r) => Val {
+                        code: r,
+                        owned: true,
+                    },
                     None => b("0".into()),
                 }
             }
@@ -1630,7 +1978,10 @@ impl<'a> Gen<'a> {
                 };
                 self.gen_block_scoped(blk, dest.as_deref());
                 match dest {
-                    Some(r) => Val { code: r, owned: true },
+                    Some(r) => Val {
+                        code: r,
+                        owned: true,
+                    },
                     None => b("0".into()),
                 }
             }
@@ -1649,7 +2000,12 @@ impl<'a> Gen<'a> {
                 for p in parts {
                     match p {
                         TPart::Lit(s) => {
-                            self.emit(format!("pg_buf_bytes(&{}, \"{}\", {});", buf, c_escape(s), s.len()));
+                            self.emit(format!(
+                                "pg_buf_bytes(&{}, \"{}\", {});",
+                                buf,
+                                c_escape(s),
+                                s.len()
+                            ));
                         }
                         TPart::Expr(x) => {
                             let xt = self.sub(&x.ty);
@@ -1665,7 +2021,10 @@ impl<'a> Gen<'a> {
                 }
                 let res = self.fresh();
                 self.emit(format!("PgStr *{} = pg_buf_finish(&{});", res, buf));
-                Val { code: res, owned: true }
+                Val {
+                    code: res,
+                    owned: true,
+                }
             }
             TExprKind::Try(inner) => self.gen_try(inner, &ty),
             TExprKind::Assert(c, text) => {
@@ -1707,7 +2066,10 @@ impl<'a> Gen<'a> {
                 self.emit(format!("{};", r));
             }
             self.drop_val(&bv, bt);
-            Val { code: tmp, owned: self.managed(ft) }
+            Val {
+                code: tmp,
+                owned: self.managed(ft),
+            }
         } else {
             Val { code, owned: false }
         }
@@ -1718,9 +2080,18 @@ impl<'a> Gen<'a> {
         let w = format!("w_{}", cname);
         if self.wrappers.insert(w.clone()) {
             let f = &self.p.fns[func];
-            let sub: HashMap<String, Ty> = f.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+            let sub: HashMap<String, Ty> = f
+                .type_params
+                .iter()
+                .cloned()
+                .zip(targs.iter().cloned())
+                .collect();
             let rt = f.ret.subst(&sub);
-            let pts: Vec<Ty> = f.params.iter().map(|&p| f.locals[p].ty.subst(&sub)).collect();
+            let pts: Vec<Ty> = f
+                .params
+                .iter()
+                .map(|&p| f.locals[p].ty.subst(&sub))
+                .collect();
             let rc = self.cty(&rt);
             let mut ps = vec!["PgEnv *env".to_string()];
             let mut args = Vec::new();
@@ -1729,7 +2100,13 @@ impl<'a> Gen<'a> {
                 ps.push(format!("{} a{}", c, i));
                 args.push(format!("a{}", i));
             }
-            let _ = writeln!(self.helper_protos, "static {} {}({});", rc, w, ps.join(", "));
+            let _ = writeln!(
+                self.helper_protos,
+                "static {} {}({});",
+                rc,
+                w,
+                ps.join(", ")
+            );
             let _ = writeln!(
                 self.helpers,
                 "static {} {}({}) {{ (void)env; return {}({}); }}",
@@ -1746,7 +2123,11 @@ impl<'a> Gen<'a> {
     fn gen_call(&mut self, func: &str, targs: &[Ty], args: &[TArg], ty: &Ty, span: Span) -> Val {
         let has_inout = args.iter().any(|a| a.inout.is_some());
         // evaluate non-inout arguments (pinned if there is an inout argument)
-        let plain: Vec<&TExpr> = args.iter().filter(|a| a.inout.is_none()).map(|a| &a.expr).collect();
+        let plain: Vec<&TExpr> = args
+            .iter()
+            .filter(|a| a.inout.is_none())
+            .map(|a| &a.expr)
+            .collect();
         let vals = self.gen_seq(&plain, has_inout);
         let mut codes = Vec::new();
         let mut k = 0;
@@ -1759,14 +2140,52 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // consumed parameters are passed owned: the callee releases them
+        let direct = !self.p.externs.contains_key(func) && !self.p.trait_methods.contains(func);
+        let mut vals = vals;
+        let mut handed: Vec<bool> = vec![false; vals.len()];
+        if direct {
+            let mut k = 0;
+            for (i, a) in args.iter().enumerate() {
+                if a.inout.is_some() {
+                    continue;
+                }
+                if self.param_owned(func, i) {
+                    let at = self.sub(&a.expr.ty);
+                    let v = std::mem::replace(
+                        &mut vals[k],
+                        Val {
+                            code: String::new(),
+                            owned: false,
+                        },
+                    );
+                    let o = self.own(v, &at);
+                    codes[i] = o.clone();
+                    vals[k] = Val {
+                        code: o,
+                        owned: true,
+                    };
+                    handed[k] = true;
+                }
+                k += 1;
+            }
+        }
         let call = if let Some(ext) = self.p.externs.get(func) {
             let rc = self.cty(&ext.ret.clone());
             let pcs: Vec<String> = ext.params.clone().iter().map(|t| self.cty(t)).collect();
             let decl = format!(
                 "extern {} {}({});\n",
-                if ext.ret == Ty::Unit { "void".into() } else { rc },
+                if ext.ret == Ty::Unit {
+                    "void".into()
+                } else {
+                    rc
+                },
                 ext.symbol,
-                if pcs.is_empty() { "void".into() } else { pcs.join(", ") }
+                if pcs.is_empty() {
+                    "void".into()
+                } else {
+                    pcs.join(", ")
+                }
             );
             if !self.fn_protos.contains(&decl) {
                 self.fn_protos.push_str(&decl);
@@ -1785,10 +2204,16 @@ impl<'a> Gen<'a> {
             format!("{}({})", c, codes.join(", "))
         };
         let _ = span;
-        let res = if call == "0" { call } else { self.materialize(call, ty) };
-        for (v, a) in vals.iter().zip(plain.iter()) {
-            let at = self.sub(&a.ty);
-            self.drop_val(v, &at);
+        let res = if call == "0" {
+            call
+        } else {
+            self.materialize(call, ty)
+        };
+        for ((v, a), h) in vals.iter().zip(plain.iter()).zip(handed) {
+            if !h {
+                let at = self.sub(&a.ty);
+                self.drop_val(v, &at);
+            }
         }
         Val {
             code: res,
@@ -1812,7 +2237,11 @@ impl<'a> Gen<'a> {
         if let Some(k) = ty_key(&self_t) {
             // default method or a user trait implemented for this type
             if let Some(fq) = self.p.methods.get(&(k, m.to_string())).cloned() {
-                if self.p.trait_impls.contains(&(tkey.clone(), ty_key(&self_t).unwrap())) {
+                if self
+                    .p
+                    .trait_impls
+                    .contains(&(tkey.clone(), ty_key(&self_t).unwrap()))
+                {
                     let ta = match &self_t {
                         Ty::Adt(_, a) => a.clone(),
                         _ => vec![],
@@ -1855,12 +2284,19 @@ impl<'a> Gen<'a> {
             let rv = self.gen_expr(r);
             self.indent -= 1;
             let rlines = self.lines.split_off(start);
-            let cond = if op == BinOp::And { res.clone() } else { format!("!{}", res) };
+            let cond = if op == BinOp::And {
+                res.clone()
+            } else {
+                format!("!{}", res)
+            };
             self.emit(format!("if ({}) {{", cond));
             self.lines.extend(rlines);
             self.emit(format!("    {} = {};", res, rv.code));
             self.emit("}");
-            return Val { code: res, owned: false };
+            return Val {
+                code: res,
+                owned: false,
+            };
         }
         let vals = self.gen_seq(&[l, r], false);
         let (a, b) = (vals[0].code.clone(), vals[1].code.clone());
@@ -1878,23 +2314,35 @@ impl<'a> Gen<'a> {
                 let res = self.materialize(format!("pg_str_concat({}, {})", a, b), ty);
                 self.drop_val(&vals[0], &lt);
                 self.drop_val(&vals[1], &lt);
-                return Val { code: res, owned: true };
+                return Val {
+                    code: res,
+                    owned: true,
+                };
             }
             (BinOp::Add, Ty::Array(_)) => {
                 let res = self.materialize(format!("pg_arr_concat({}, {})", a, b), ty);
                 self.drop_val(&vals[0], &lt);
                 self.drop_val(&vals[1], &lt);
-                return Val { code: res, owned: true };
+                return Val {
+                    code: res,
+                    owned: true,
+                };
             }
             (BinOp::Eq, _) | (BinOp::Ne, _) => {
                 let eq = self.eq_expr(&a, &b, &lt);
-                if op == BinOp::Ne { format!("(!{})", eq) } else { eq }
+                if op == BinOp::Ne {
+                    format!("(!{})", eq)
+                } else {
+                    eq
+                }
             }
             (_, Ty::Str) => {
                 let sym = op.symbol();
                 format!("(pg_str_cmp({}, {}) {} 0)", a, b, sym)
             }
-            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, t) if !matches!(t, Ty::Int | Ty::Float | Ty::Bool) => {
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, t)
+                if !matches!(t, Ty::Int | Ty::Float | Ty::Bool) =>
+            {
                 let f = self.cmp_fn(&lt);
                 format!("({}({}, {}) {} 0)", f, a, b, op.symbol())
             }
@@ -1905,7 +2353,10 @@ impl<'a> Gen<'a> {
             let res = self.materialize(code, ty);
             self.drop_val(&vals[0], &lt);
             self.drop_val(&vals[1], &lt);
-            return Val { code: res, owned: false };
+            return Val {
+                code: res,
+                owned: false,
+            };
         }
         Val { code, owned: false }
     }
@@ -1931,7 +2382,11 @@ impl<'a> Gen<'a> {
                         conds.push(c);
                     }
                 }
-                if conds.is_empty() { "1".into() } else { conds.join(" && ") }
+                if conds.is_empty() {
+                    "1".into()
+                } else {
+                    conds.join(" && ")
+                }
             }
             TPat::Variant(idx, ps) => {
                 let fts = match t {
@@ -1949,7 +2404,11 @@ impl<'a> Gen<'a> {
             }
             TPat::Or(alts) => {
                 let cs: Vec<String> = alts.iter().map(|a| self.pat_test(a, v, t)).collect();
-                if cs.iter().any(|c| c == "1") { "1".into() } else { format!("({})", cs.join(" || ")) }
+                if cs.iter().any(|c| c == "1") {
+                    "1".into()
+                } else {
+                    format!("({})", cs.join(" || "))
+                }
             }
             TPat::Slice(pre, rest, suf) => {
                 let et = match t {
@@ -1987,12 +2446,50 @@ impl<'a> Gen<'a> {
             TPat::Tuple(ps) | TPat::Variant(_, ps) => ps.iter().for_each(|p| Self::pat_ids(p, out)),
             TPat::Or(alts) => Self::pat_ids(&alts[0], out),
             TPat::Slice(pre, rest, suf) => {
-                pre.iter().chain(suf.iter()).for_each(|p| Self::pat_ids(p, out));
+                pre.iter()
+                    .chain(suf.iter())
+                    .for_each(|p| Self::pat_ids(p, out));
                 if let Some(Some(id)) = rest {
                     out.push(*id);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Drop specialization: when the scrutinee cell is unique, the variables bound directly
+    /// to its fields take over the field references (the fields are cleared); otherwise they
+    /// retain them. Either way the variables become owned and can be moved further.
+    fn take_fields(&mut self, p: &TPat, scr: &str) {
+        let TPat::Variant(i, subs) = p else { return };
+        let mut direct = vec![];
+        for (k, sp) in subs.iter().enumerate() {
+            if let TPat::Bind(id) = sp {
+                let t = self.local_tys[*id].clone();
+                if self.managed(&t) {
+                    direct.push((k, *id, t));
+                }
+            }
+        }
+        if direct.is_empty() {
+            return;
+        }
+        self.emit(format!("if (PG_GET({}->rc) == 1) {{", scr));
+        for (k, _, t) in &direct {
+            let c = self.cty(t);
+            self.emit(format!("    {}->u.v{}.f{} = ({}){{0}};", scr, i, k, c));
+        }
+        self.emit("} else {");
+        for (_, id, t) in &direct {
+            if let Some(r) = self.retain_stmt(format!("l{}", id), t) {
+                self.emit(format!("    {};", r));
+            }
+        }
+        self.emit("}");
+        for (_, id, t) in direct {
+            let name = format!("l{}", id);
+            self.locals[id] = Some(LKind::Owned(name.clone()));
+            self.scopes.last_mut().unwrap().push((name, t));
         }
     }
 
@@ -2024,9 +2521,17 @@ impl<'a> Gen<'a> {
                 for (i, a) in alts.iter().enumerate() {
                     let test = self.pat_test(a, v, t);
                     if i + 1 == alts.len() {
-                        self.emit(if i == 0 { "{".to_string() } else { "else {".to_string() });
+                        self.emit(if i == 0 {
+                            "{".to_string()
+                        } else {
+                            "else {".to_string()
+                        });
                     } else {
-                        self.emit(format!("{}if ({}) {{", if i == 0 { "" } else { "else " }, test));
+                        self.emit(format!(
+                            "{}if ({}) {{",
+                            if i == 0 { "" } else { "else " },
+                            test
+                        ));
                     }
                     self.indent += 1;
                     self.pat_bind(a, v, t);
@@ -2104,7 +2609,10 @@ impl<'a> Gen<'a> {
         // the scrutinee temp must be released on every exit path out of the match
         self.scopes.push(vec![]);
         if self.managed(&st) {
-            self.scopes.last_mut().unwrap().push((scr.clone(), st.clone()));
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .push((scr.clone(), st.clone()));
         }
         for arm in arms {
             let test = self.pat_test(&arm.pat, &scr, &st);
@@ -2112,6 +2620,21 @@ impl<'a> Gen<'a> {
             self.indent += 1;
             self.scopes.push(vec![]);
             self.pat_bind(&arm.pat, &scr, &st);
+            let slot = if self.opts.moves
+                && matches!(st, Ty::Adt(..))
+                && self.managed(&st)
+                && self.is_enum(&st)
+            {
+                let mut tails = HashSet::new();
+                tail_variants(&arm.body, &mut tails);
+                Some((scr.clone(), mangle(&st), tails))
+            } else {
+                None
+            };
+            if slot.is_some() && arm.guard.is_none() {
+                self.take_fields(&arm.pat, &scr);
+            }
+            self.reuse.push(slot);
             let body_block = TBlock {
                 stmts: vec![],
                 ty: arm.body.ty.clone(),
@@ -2131,18 +2654,28 @@ impl<'a> Gen<'a> {
             }
             let n = self.scopes.len() - 1;
             self.release_scopes_from(n);
+            self.reuse.pop();
             self.scopes.pop();
             self.indent -= 1;
             self.emit("}");
         }
         let loc = self.loc(span);
-        self.emit(format!("if (!{}) pg_panic(\"unreachable: no match arm\", {});", done, loc));
+        self.emit(format!(
+            "if (!{}) pg_panic(\"unreachable: no match arm\", {});",
+            done, loc
+        ));
         let n = self.scopes.len() - 1;
         self.release_scopes_from(n);
         self.scopes.pop();
         match dest {
-            Some(r) => Val { code: r, owned: true },
-            None => Val { code: "0".into(), owned: false },
+            Some(r) => Val {
+                code: r,
+                owned: true,
+            },
+            None => Val {
+                code: "0".into(),
+                owned: false,
+            },
         }
     }
 
@@ -2155,9 +2688,15 @@ impl<'a> Gen<'a> {
         self.emit(format!("{} {} = {};", ic, t, io));
         let is_option = matches!(&it, Ty::Adt(n, _) if n == "std.Option");
         let (ok_idx, fail_idx) = if is_option {
-            (self.variant_index(&it, "Some"), self.variant_index(&it, "None"))
+            (
+                self.variant_index(&it, "Some"),
+                self.variant_index(&it, "None"),
+            )
         } else {
-            (self.variant_index(&it, "Ok"), self.variant_index(&it, "Err"))
+            (
+                self.variant_index(&it, "Ok"),
+                self.variant_index(&it, "Err"),
+            )
         };
         let rt = self.ret_ty.clone();
         let rc = self.cty(&rt);
@@ -2189,7 +2728,10 @@ impl<'a> Gen<'a> {
         if Self::is_unitlike(ty) {
             let rel = self.release_stmt(t, &it).unwrap();
             self.emit(format!("{};", rel));
-            return Val { code: "0".into(), owned: false };
+            return Val {
+                code: "0".into(),
+                owned: false,
+            };
         }
         let vc = self.cty(ty);
         let v = self.fresh();
@@ -2199,7 +2741,10 @@ impl<'a> Gen<'a> {
         }
         let rel = self.release_stmt(t, &it).unwrap();
         self.emit(format!("{};", rel));
-        Val { code: v, owned: self.managed(ty) }
+        Val {
+            code: v,
+            owned: self.managed(ty),
+        }
     }
 
     fn mk_option(&mut self, opt_ty: &Ty, some: Option<String>) -> String {
@@ -2220,11 +2765,18 @@ impl<'a> Gen<'a> {
     fn gen_builtin(&mut self, op: Builtin, args: &[TArg], ty: &Ty, span: Span) -> Val {
         use Builtin::*;
         let loc = self.loc(span);
-        let plain: Vec<&TExpr> = args.iter().filter(|a| a.inout.is_none()).map(|a| &a.expr).collect();
+        let plain: Vec<&TExpr> = args
+            .iter()
+            .filter(|a| a.inout.is_none())
+            .map(|a| &a.expr)
+            .collect();
         let has_inout = args.iter().any(|a| a.inout.is_some());
         let vals = self.gen_seq(&plain, has_inout);
         let tys: Vec<Ty> = plain.iter().map(|e| self.sub(&e.ty)).collect();
-        let slot = args.iter().find_map(|a| a.inout.as_ref()).map(|p| p.clone());
+        let slot = args
+            .iter()
+            .find_map(|a| a.inout.as_ref())
+            .map(|p| p.clone());
         let slot_code = slot.as_ref().map(|p| self.place_ptr(p));
         let slot_elem = slot.as_ref().map(|p| match self.sub(&p.ty) {
             Ty::Array(e) => *e,
@@ -2233,7 +2785,10 @@ impl<'a> Gen<'a> {
         let v = |i: usize| vals[i].code.clone();
         let owned_result = |s: &mut Self, code: String| -> Val {
             let r = s.materialize(code, ty);
-            Val { code: r, owned: true }
+            Val {
+                code: r,
+                owned: true,
+            }
         };
         let result = match op {
             Print | Println | Eprintln => {
@@ -2251,7 +2806,10 @@ impl<'a> Gen<'a> {
                         buf, nl, stream
                     ));
                 }
-                Val { code: "0".into(), owned: false }
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
             ReadLine => {
                 let s = self.fresh();
@@ -2269,31 +2827,58 @@ impl<'a> Gen<'a> {
                 if op == ReadFile {
                     self.emit(format!("PgStr *{} = NULL;", errv));
                     let content = self.fresh();
-                    self.emit(format!("PgStr *{} = pg_io_read_file({}, &{});", content, v(1), errv));
+                    self.emit(format!(
+                        "PgStr *{} = pg_io_read_file({}, &{});",
+                        content,
+                        v(1),
+                        errv
+                    ));
                     self.emit(format!(
                         "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}({content});"
                     ));
                 } else {
-                    self.emit(format!("PgStr *{} = pg_io_write_file({}, {});", errv, v(1), v(2)));
-                    self.emit(format!("{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"));
+                    self.emit(format!(
+                        "PgStr *{} = pg_io_write_file({}, {});",
+                        errv,
+                        v(1),
+                        v(2)
+                    ));
+                    self.emit(format!(
+                        "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"
+                    ));
                 }
-                Val { code: r, owned: true }
+                Val {
+                    code: r,
+                    owned: true,
+                }
             }
             Args => owned_result(self, "pg_io_args()".into()),
             Exit => {
                 self.emit(format!("fflush(stdout); exit((int){});", v(1)));
-                Val { code: "0".into(), owned: false }
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
-            ClockMs => Val { code: self.materialize("pg_io_clock_ms()".into(), &Ty::Int), owned: false },
+            ClockMs => Val {
+                code: self.materialize("pg_io_clock_ms()".into(), &Ty::Int),
+                owned: false,
+            },
             RandomInt => Val {
-                code: self.materialize(format!("pg_io_random_int({}, {}, {})", v(1), v(2), loc), &Ty::Int),
+                code: self.materialize(
+                    format!("pg_io_random_int({}, {}, {})", v(1), v(2), loc),
+                    &Ty::Int,
+                ),
                 owned: false,
             },
             CapFs | CapNet | CapClock | CapRand | CapEnv | CapConsole => {
                 let c = self.cty(ty);
                 let r = self.fresh();
                 self.emit(format!("{} {} = {{ 0 }};", c, r));
-                Val { code: r, owned: false }
+                Val {
+                    code: r,
+                    owned: false,
+                }
             }
             FsAppend | FsRemove | TcpWrite => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
@@ -2307,10 +2892,18 @@ impl<'a> Gen<'a> {
                 };
                 self.emit(format!("PgStr *{} = {};", errv, call));
                 let r = self.fresh();
-                self.emit(format!("{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"));
-                Val { code: r, owned: true }
+                self.emit(format!(
+                    "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(0);"
+                ));
+                Val {
+                    code: r,
+                    owned: true,
+                }
             }
-            FsExists => Val { code: self.materialize(format!("pg_fs_exists({})", v(1)), &Ty::Bool), owned: false },
+            FsExists => Val {
+                code: self.materialize(format!("pg_fs_exists({})", v(1)), &Ty::Bool),
+                owned: false,
+            },
             FsListDir | TcpRead | TcpConnect | TcpListen | TcpAccept => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
@@ -2336,14 +2929,25 @@ impl<'a> Gen<'a> {
                     self.emit(format!("{okc} {okv} = {call};"));
                 }
                 let r = self.fresh();
-                self.emit(format!("{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}({okv});"));
-                Val { code: r, owned: true }
+                self.emit(format!(
+                    "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}({okv});"
+                ));
+                Val {
+                    code: r,
+                    owned: true,
+                }
             }
             ClockSleep => {
                 self.emit(format!("pg_clock_sleep_ms({});", v(1)));
-                Val { code: "0".into(), owned: false }
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
-            RandFloat => Val { code: self.materialize("pg_rand_float()".into(), &Ty::Float), owned: false },
+            RandFloat => Val {
+                code: self.materialize("pg_rand_float()".into(), &Ty::Float),
+                owned: false,
+            },
             EnvVar => {
                 let sv = self.fresh();
                 self.emit(format!("PgStr *{} = pg_env_var({});", sv, v(1)));
@@ -2351,20 +2955,36 @@ impl<'a> Gen<'a> {
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("{} ? {} : {}", sv, some, none))
             }
-            TcpPort => Val { code: self.materialize(format!("pg_tcp_port(({}).f_fd)", v(0)), &Ty::Int), owned: false },
+            TcpPort => Val {
+                code: self.materialize(format!("pg_tcp_port(({}).f_fd)", v(0)), &Ty::Int),
+                owned: false,
+            },
             TcpClose => {
                 self.emit(format!("pg_tcp_close(({}).f_fd);", v(0)));
-                Val { code: "0".into(), owned: false }
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
-            ArrLen => Val { code: format!("({})->len", v(0)), owned: false },
+            ArrLen => Val {
+                code: format!("({})->len", v(0)),
+                owned: false,
+            },
             ArrPush => {
                 let et = slot_elem.clone().unwrap();
                 let o = self.own(vals[0].clone(), &et);
                 let ec = self.cty(&et);
                 let tmp = self.fresh();
                 self.emit(format!("{} {} = {};", ec, tmp, o));
-                self.emit(format!("pg_arr_push({}, &{});", slot_code.clone().unwrap(), tmp));
-                return Val { code: "0".into(), owned: false };
+                self.emit(format!(
+                    "pg_arr_push({}, &{});",
+                    slot_code.clone().unwrap(),
+                    tmp
+                ));
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
             }
             ArrPop => {
                 let et = slot_elem.clone().unwrap();
@@ -2384,7 +3004,10 @@ impl<'a> Gen<'a> {
                     some,
                     none
                 ));
-                return Val { code: r, owned: true };
+                return Val {
+                    code: r,
+                    owned: true,
+                };
             }
             ArrInsert => {
                 let et = slot_elem.clone().unwrap();
@@ -2392,24 +3015,48 @@ impl<'a> Gen<'a> {
                 let ec = self.cty(&et);
                 let tmp = self.fresh();
                 self.emit(format!("{} {} = {};", ec, tmp, o));
-                self.emit(format!("pg_arr_insert({}, {}, &{}, {});", slot_code.clone().unwrap(), v(0), tmp, loc));
-                return Val { code: "0".into(), owned: false };
+                self.emit(format!(
+                    "pg_arr_insert({}, {}, &{}, {});",
+                    slot_code.clone().unwrap(),
+                    v(0),
+                    tmp,
+                    loc
+                ));
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
             }
             ArrRemove => {
                 let et = slot_elem.clone().unwrap();
                 let ec = self.cty(&et);
                 let tmp = self.fresh();
                 self.emit(format!("{} {};", ec, tmp));
-                self.emit(format!("pg_arr_remove({}, {}, &{}, {});", slot_code.clone().unwrap(), v(0), tmp, loc));
-                return Val { code: tmp, owned: self.managed(&et) };
+                self.emit(format!(
+                    "pg_arr_remove({}, {}, &{}, {});",
+                    slot_code.clone().unwrap(),
+                    v(0),
+                    tmp,
+                    loc
+                ));
+                return Val {
+                    code: tmp,
+                    owned: self.managed(&et),
+                };
             }
             ArrClear => {
                 self.emit(format!("pg_arr_clear({});", slot_code.clone().unwrap()));
-                return Val { code: "0".into(), owned: false };
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
             }
             ArrReverse => {
                 self.emit(format!("pg_arr_reverse({});", slot_code.clone().unwrap()));
-                return Val { code: "0".into(), owned: false };
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
             }
             ArrSort => {
                 let et = slot_elem.clone().unwrap();
@@ -2423,10 +3070,20 @@ impl<'a> Gen<'a> {
                         format!("cmpv_{}", mangle(&et))
                     }
                 };
-                self.emit(format!("pg_arr_sort({}, {});", slot_code.clone().unwrap(), cmp));
-                return Val { code: "0".into(), owned: false };
+                self.emit(format!(
+                    "pg_arr_sort({}, {});",
+                    slot_code.clone().unwrap(),
+                    cmp
+                ));
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
             }
-            ArrSlice => owned_result(self, format!("pg_arr_slice({}, {}, {}, {})", v(0), v(1), v(2), loc)),
+            ArrSlice => owned_result(
+                self,
+                format!("pg_arr_slice({}, {}, {}, {})", v(0), v(1), v(2), loc),
+            ),
             ArrConcat => owned_result(self, format!("pg_arr_concat({}, {})", v(0), v(1))),
             ArrRepeat => owned_result(self, format!("pg_arr_repeat({}, {}, {})", v(0), v(1), loc)),
             ArrJoin => owned_result(self, format!("pg_arr_join({}, {})", v(0), v(1))),
@@ -2444,17 +3101,36 @@ impl<'a> Gen<'a> {
                     "for (int64_t {k} = 0; {k} < ({})->len; {k}++) if ({eq}) {{ {r} = true; break; }}",
                     v(0)
                 ));
-                Val { code: r, owned: false }
+                Val {
+                    code: r,
+                    owned: false,
+                }
             }
-            StrLen => Val { code: format!("({})->len", v(0)), owned: false },
-            StrSlice => owned_result(self, format!("pg_str_slice({}, {}, {}, {})", v(0), v(1), v(2), loc)),
+            StrLen => Val {
+                code: format!("({})->len", v(0)),
+                owned: false,
+            },
+            StrSlice => owned_result(
+                self,
+                format!("pg_str_slice({}, {}, {}, {})", v(0), v(1), v(2), loc),
+            ),
             StrSplit => owned_result(self, format!("pg_str_split({}, {})", v(0), v(1))),
             StrTrim => owned_result(self, format!("pg_str_trim({})", v(0))),
             StrUpper => owned_result(self, format!("pg_str_case({}, 1)", v(0))),
             StrLower => owned_result(self, format!("pg_str_case({}, 0)", v(0))),
-            StrContains => Val { code: self.materialize(format!("pg_str_contains({}, {})", v(0), v(1)), &Ty::Bool), owned: false },
-            StrStartsWith => Val { code: self.materialize(format!("pg_str_starts_with({}, {})", v(0), v(1)), &Ty::Bool), owned: false },
-            StrEndsWith => Val { code: self.materialize(format!("pg_str_ends_with({}, {})", v(0), v(1)), &Ty::Bool), owned: false },
+            StrContains => Val {
+                code: self.materialize(format!("pg_str_contains({}, {})", v(0), v(1)), &Ty::Bool),
+                owned: false,
+            },
+            StrStartsWith => Val {
+                code: self
+                    .materialize(format!("pg_str_starts_with({}, {})", v(0), v(1)), &Ty::Bool),
+                owned: false,
+            },
+            StrEndsWith => Val {
+                code: self.materialize(format!("pg_str_ends_with({}, {})", v(0), v(1)), &Ty::Bool),
+                owned: false,
+            },
             StrFind => {
                 let i = self.materialize(format!("pg_str_find({}, {})", v(0), v(1)), &Ty::Int);
                 let some = self.mk_option(ty, Some(i.clone()));
@@ -2464,31 +3140,83 @@ impl<'a> Gen<'a> {
             StrParseInt | StrParseFloat => {
                 let ok = self.fresh();
                 self.emit(format!("bool {};", ok));
-                let (f, t) = if op == StrParseInt { ("pg_str_parse_int", Ty::Int) } else { ("pg_str_parse_float", Ty::Float) };
+                let (f, t) = if op == StrParseInt {
+                    ("pg_str_parse_int", Ty::Int)
+                } else {
+                    ("pg_str_parse_float", Ty::Float)
+                };
                 let x = self.materialize(format!("{}({}, &{})", f, v(0), ok), &t);
                 let some = self.mk_option(ty, Some(x));
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("{} ? {} : {}", ok, some, none))
             }
-            StrByteAt => Val { code: self.materialize(format!("pg_str_byte_at({}, {}, {})", v(0), v(1), loc), &Ty::Int), owned: false },
+            StrByteAt => Val {
+                code: self.materialize(
+                    format!("pg_str_byte_at({}, {}, {})", v(0), v(1), loc),
+                    &Ty::Int,
+                ),
+                owned: false,
+            },
             StrChars => owned_result(self, format!("pg_str_chars({})", v(0))),
             StrLines => owned_result(self, format!("pg_str_lines({})", v(0))),
-            StrReplace => owned_result(self, format!("pg_str_replace({}, {}, {})", v(0), v(1), v(2))),
+            StrReplace => owned_result(
+                self,
+                format!("pg_str_replace({}, {}, {})", v(0), v(1), v(2)),
+            ),
             StrRepeat => owned_result(self, format!("pg_str_repeat({}, {}, {})", v(0), v(1), loc)),
             StrFromByte => owned_result(self, format!("pg_str_from_byte({}, {})", v(0), loc)),
-            IntToFloat => Val { code: format!("((double){})", v(0)), owned: false },
-            IntAbs => Val { code: format!("pg_abs_i({}, {})", v(0), loc), owned: false },
-            FloatToInt => Val { code: format!("pg_f2i({}, {})", v(0), loc), owned: false },
-            FloatSqrt => Val { code: format!("sqrt({})", v(0)), owned: false },
-            FloatFloor => Val { code: format!("floor({})", v(0)), owned: false },
-            FloatCeil => Val { code: format!("ceil({})", v(0)), owned: false },
-            FloatRound => Val { code: format!("round({})", v(0)), owned: false },
-            FloatSin => Val { code: format!("sin({})", v(0)), owned: false },
-            FloatCos => Val { code: format!("cos({})", v(0)), owned: false },
-            FloatLn => Val { code: format!("log({})", v(0)), owned: false },
-            FloatAbs => Val { code: format!("fabs({})", v(0)), owned: false },
-            FloatPow => Val { code: format!("pow({}, {})", v(0), v(1)), owned: false },
-            FloatIsNan => Val { code: format!("(bool)isnan({})", v(0)), owned: false },
+            IntToFloat => Val {
+                code: format!("((double){})", v(0)),
+                owned: false,
+            },
+            IntAbs => Val {
+                code: format!("pg_abs_i({}, {})", v(0), loc),
+                owned: false,
+            },
+            FloatToInt => Val {
+                code: format!("pg_f2i({}, {})", v(0), loc),
+                owned: false,
+            },
+            FloatSqrt => Val {
+                code: format!("sqrt({})", v(0)),
+                owned: false,
+            },
+            FloatFloor => Val {
+                code: format!("floor({})", v(0)),
+                owned: false,
+            },
+            FloatCeil => Val {
+                code: format!("ceil({})", v(0)),
+                owned: false,
+            },
+            FloatRound => Val {
+                code: format!("round({})", v(0)),
+                owned: false,
+            },
+            FloatSin => Val {
+                code: format!("sin({})", v(0)),
+                owned: false,
+            },
+            FloatCos => Val {
+                code: format!("cos({})", v(0)),
+                owned: false,
+            },
+            FloatLn => Val {
+                code: format!("log({})", v(0)),
+                owned: false,
+            },
+            FloatAbs => Val {
+                code: format!("fabs({})", v(0)),
+                owned: false,
+            },
+            FloatPow => Val {
+                code: format!("pow({}, {})", v(0), v(1)),
+                owned: false,
+            },
+            FloatIsNan => Val {
+                code: format!("(bool)isnan({})", v(0)),
+                owned: false,
+            },
             Show => {
                 let buf = self.fresh();
                 self.emit(format!("PgBuf {}; pg_buf_init(&{});", buf, buf));
@@ -2498,11 +3226,20 @@ impl<'a> Gen<'a> {
             }
             Panic => {
                 self.emit(format!("pg_panic(({})->data, {});", v(0), loc));
-                Val { code: "0".into(), owned: false }
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
             Todo => {
-                self.emit(format!("pg_panic(\"not yet implemented (todo)\", {});", loc));
-                Val { code: "0".into(), owned: false }
+                self.emit(format!(
+                    "pg_panic(\"not yet implemented (todo)\", {});",
+                    loc
+                ));
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
             }
             ParMap | ParMapIo => {
                 self.uses_threads = true;
@@ -2521,9 +3258,19 @@ impl<'a> Gen<'a> {
                 let ud = self.desc(&ut);
                 let m = format!("{}{}", mangle(&tys[fi]), if io { "_io" } else { "" });
                 if self.par_done.insert(format!("map_{}", m)) {
-                    let (fsig, farg) = if io { (format!("PgEnv*, pg_unit, {}", ec), "c->f.env, 0, x") } else { (format!("PgEnv*, {}", ec), "c->f.env, x") };
-                    let _ = writeln!(self.env_defs, "typedef struct {{ PgArr *xs; PgArr *out; PgFn f; }} ParCtx_{m};");
-                    let _ = writeln!(self.helper_protos, "static void par_body_{m}(void *c_, int64_t i);");
+                    let (fsig, farg) = if io {
+                        (format!("PgEnv*, pg_unit, {}", ec), "c->f.env, 0, x")
+                    } else {
+                        (format!("PgEnv*, {}", ec), "c->f.env, x")
+                    };
+                    let _ = writeln!(
+                        self.env_defs,
+                        "typedef struct {{ PgArr *xs; PgArr *out; PgFn f; }} ParCtx_{m};"
+                    );
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static void par_body_{m}(void *c_, int64_t i);"
+                    );
                     let _ = writeln!(
                         self.helpers,
                         "static void par_body_{m}(void *c_, int64_t i) {{ ParCtx_{m} *c = c_; {ec} x = (({ec}*)c->xs->data)[i]; (({uc}*)c->out->data)[i] = (({uc} (*)({fsig}))c->f.fn)({farg}); }}"
@@ -2531,10 +3278,20 @@ impl<'a> Gen<'a> {
                 }
                 let out = self.fresh();
                 let ctx = self.fresh();
-                self.emit(format!("PgArr *{out} = pg_arr_new(&{ud}, {xs}->len); {out}->len = {xs}->len;", xs = v(xi)));
-                self.emit(format!("ParCtx_{m} {ctx} = {{ {}, {out}, {} }};", v(xi), v(fi)));
+                self.emit(format!(
+                    "PgArr *{out} = pg_arr_new(&{ud}, {xs}->len); {out}->len = {xs}->len;",
+                    xs = v(xi)
+                ));
+                self.emit(format!(
+                    "ParCtx_{m} {ctx} = {{ {}, {out}, {} }};",
+                    v(xi),
+                    v(fi)
+                ));
                 self.emit(format!("pg_par_for({}->len, par_body_{m}, &{ctx});", v(xi)));
-                Val { code: out, owned: true }
+                Val {
+                    code: out,
+                    owned: true,
+                }
             }
             TasksAll | TasksRace | Timeout => {
                 self.uses_threads = true;
@@ -2559,9 +3316,19 @@ impl<'a> Gen<'a> {
                 let uc = self.cty(&ut);
                 let m = format!("{}{}", mangle(&ut), if one { "_1" } else { "" });
                 if self.par_done.insert(format!("task_{}", m)) {
-                    let get_f = if one { "c->one".to_string() } else { "((PgFn*)c->fs->data)[i]".to_string() };
-                    let _ = writeln!(self.env_defs, "typedef struct {{ PgArr *fs; PgFn one; {uc} *res; char *done; }} TaskCtx_{m};");
-                    let _ = writeln!(self.helper_protos, "static void task_body_{m}(void *c_, int64_t i);");
+                    let get_f = if one {
+                        "c->one".to_string()
+                    } else {
+                        "((PgFn*)c->fs->data)[i]".to_string()
+                    };
+                    let _ = writeln!(
+                        self.env_defs,
+                        "typedef struct {{ PgArr *fs; PgFn one; {uc} *res; char *done; }} TaskCtx_{m};"
+                    );
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static void task_body_{m}(void *c_, int64_t i);"
+                    );
                     let _ = writeln!(
                         self.helpers,
                         "static void task_body_{m}(void *c_, int64_t i) {{ TaskCtx_{m} *c = c_; PgFn f = {get_f}; {uc} r = (({uc} (*)(PgEnv*, pg_unit))f.fn)(f.env, 0); c->res[i] = r; __atomic_store_n(&c->done[i], 1, __ATOMIC_RELEASE); }}"
@@ -2571,9 +3338,13 @@ impl<'a> Gen<'a> {
                 let n = self.fresh();
                 self.emit(format!("int64_t {n} = {n_code};"));
                 if one {
-                    self.emit(format!("TaskCtx_{m} {ctx} = {{ NULL, {fs_code}, NULL, NULL }};"));
+                    self.emit(format!(
+                        "TaskCtx_{m} {ctx} = {{ NULL, {fs_code}, NULL, NULL }};"
+                    ));
                 } else {
-                    self.emit(format!("TaskCtx_{m} {ctx} = {{ {fs_code}, {{0}}, NULL, NULL }};"));
+                    self.emit(format!(
+                        "TaskCtx_{m} {ctx} = {{ {fs_code}, {{0}}, NULL, NULL }};"
+                    ));
                 }
                 self.emit(format!("{ctx}.res = pg_alloc(sizeof({uc}) * ({n} ? {n} : 1)); {ctx}.done = calloc({n} ? {n} : 1, 1);"));
                 let mode = match op {
@@ -2584,7 +3355,9 @@ impl<'a> Gen<'a> {
                 let tmo = if one { v(1) } else { "-1".into() };
                 let w = self.fresh();
                 let loc2 = loc.clone();
-                self.emit(format!("int64_t {w} = pg_tasks_run({n}, task_body_{m}, &{ctx}, {mode}, {tmo}, {loc2});"));
+                self.emit(format!(
+                    "int64_t {w} = pg_tasks_run({n}, task_body_{m}, &{ctx}, {mode}, {tmo}, {loc2});"
+                ));
                 // release the results that are not returned
                 let rel = |s: &mut Self, keep: &str| {
                     if let Some(r) = s.release_stmt(format!("{ctx}.res[j_]"), &ut) {
@@ -2596,14 +3369,22 @@ impl<'a> Gen<'a> {
                         let ud = self.desc(&ut);
                         let out = self.fresh();
                         self.emit(format!("PgArr *{out} = pg_arr_new(&{ud}, {n}); {out}->len = {n}; memcpy({out}->data, {ctx}.res, sizeof({uc}) * {n});"));
-                        Val { code: out, owned: true }
+                        Val {
+                            code: out,
+                            owned: true,
+                        }
                     }
                     TasksRace => {
                         rel(self, &w);
                         let r = self.fresh();
-                        self.emit(format!("if ({w} < 0) pg_panic(\"race: no task finished\", {loc});"));
+                        self.emit(format!(
+                            "if ({w} < 0) pg_panic(\"race: no task finished\", {loc});"
+                        ));
                         self.emit(format!("{uc} {r} = {ctx}.res[{w}];"));
-                        Val { code: r, owned: true }
+                        Val {
+                            code: r,
+                            owned: true,
+                        }
                     }
                     _ => {
                         rel(self, &w);
@@ -2612,13 +3393,19 @@ impl<'a> Gen<'a> {
                         let tc = self.cty(ty);
                         let r = self.fresh();
                         self.emit(format!("{tc} {r} = {w} == 0 ? {some} : {none};"));
-                        Val { code: r, owned: true }
+                        Val {
+                            code: r,
+                            owned: true,
+                        }
                     }
                 };
                 self.emit(format!("free({ctx}.res); free({ctx}.done);"));
                 result
             }
-            Cancelled => Val { code: self.materialize("pg_is_cancelled()".into(), &Ty::Bool), owned: false },
+            Cancelled => Val {
+                code: self.materialize("pg_is_cancelled()".into(), &Ty::Bool),
+                owned: false,
+            },
             Par2 => {
                 self.uses_threads = true;
                 let (at, bt) = match ty {
@@ -2630,23 +3417,43 @@ impl<'a> Gen<'a> {
                 let tc = self.cty(ty);
                 let m = mangle(ty);
                 if self.par_done.insert(format!("par2_{}", m)) {
-                    let _ = writeln!(self.env_defs, "typedef struct {{ PgFn f, g; {ac} a; {bc} b; }} Par2_{m};");
-                    let _ = writeln!(self.helper_protos, "static void par2_body_{m}(void *c_, int64_t i);");
+                    let _ = writeln!(
+                        self.env_defs,
+                        "typedef struct {{ PgFn f, g; {ac} a; {bc} b; }} Par2_{m};"
+                    );
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static void par2_body_{m}(void *c_, int64_t i);"
+                    );
                     let _ = writeln!(
                         self.helpers,
                         "static void par2_body_{m}(void *c_, int64_t i) {{ Par2_{m} *c = c_; if (i == 0) c->a = (({ac} (*)(PgEnv*))c->f.fn)(c->f.env); else c->b = (({bc} (*)(PgEnv*))c->g.fn)(c->g.env); }}"
                     );
                 }
                 let ctx = self.fresh();
-                self.emit(format!("Par2_{m} {ctx}; {ctx}.f = {}; {ctx}.g = {};", v(0), v(1)));
+                self.emit(format!(
+                    "Par2_{m} {ctx}; {ctx}.f = {}; {ctx}.g = {};",
+                    v(0),
+                    v(1)
+                ));
                 self.emit(format!("pg_par_for(2, par2_body_{m}, &{ctx});"));
                 owned_result(self, format!("(({tc}){{ {ctx}.a, {ctx}.b }})"))
             }
         };
         // pure-expression results that depend on owned args must be computed before releasing them
-        let result = if vals.iter().zip(tys.iter()).any(|(v, t)| v.owned && t != &Ty::Unit) && !result.owned && !Self::is_unitlike(ty) && !result.code.starts_with('t') {
+        let result = if vals
+            .iter()
+            .zip(tys.iter())
+            .any(|(v, t)| v.owned && t != &Ty::Unit)
+            && !result.owned
+            && !Self::is_unitlike(ty)
+            && !result.code.starts_with('t')
+        {
             let r = self.materialize(result.code, ty);
-            Val { code: r, owned: false }
+            Val {
+                code: r,
+                owned: false,
+            }
         } else {
             result
         };
@@ -2660,23 +3467,37 @@ impl<'a> Gen<'a> {
 /// Can evaluating `e` modify a local variable or leave the expression early?
 /// (Calls without `inout` arguments cannot: PG has no references and no globals.)
 fn may_effect(e: &TExpr) -> bool {
-    let args_effect = |args: &[TArg]| args.iter().any(|a| a.inout.is_some() || may_effect(&a.expr));
+    let args_effect = |args: &[TArg]| {
+        args.iter()
+            .any(|a| a.inout.is_some() || may_effect(&a.expr))
+    };
     match &e.kind {
         TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args_effect(args),
         TExprKind::CallValue { callee, args } => may_effect(callee) || args.iter().any(may_effect),
-        TExprKind::Variant { args, .. } | TExprKind::StructLit(args) | TExprKind::Tuple(args) | TExprKind::Array(args) => {
-            args.iter().any(may_effect)
-        }
-        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::ToDyn(b) => may_effect(b),
+        TExprKind::Variant { args, .. }
+        | TExprKind::StructLit(args)
+        | TExprKind::Tuple(args)
+        | TExprKind::Array(args) => args.iter().any(may_effect),
+        TExprKind::Field(b, _)
+        | TExprKind::TupleField(b, _)
+        | TExprKind::Unary(_, b)
+        | TExprKind::ToDyn(b) => may_effect(b),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => may_effect(a) || may_effect(b),
         TExprKind::Try(_) => true,
         TExprKind::Assert(c, _) => may_effect(c),
-        TExprKind::If(c, t, el) => may_effect(c) || block_effect(t) || el.as_ref().is_some_and(block_effect),
+        TExprKind::If(c, t, el) => {
+            may_effect(c) || block_effect(t) || el.as_ref().is_some_and(block_effect)
+        }
         TExprKind::Match(s, arms) => {
-            may_effect(s) || arms.iter().any(|a| may_effect(&a.body) || a.guard.as_ref().is_some_and(may_effect))
+            may_effect(s)
+                || arms
+                    .iter()
+                    .any(|a| may_effect(&a.body) || a.guard.as_ref().is_some_and(may_effect))
         }
         TExprKind::Block(b) => block_effect(b),
-        TExprKind::Interp(parts) => parts.iter().any(|p| matches!(p, TPart::Expr(e) if may_effect(e))),
+        TExprKind::Interp(parts) => parts
+            .iter()
+            .any(|p| matches!(p, TPart::Expr(e) if may_effect(e))),
         _ => false,
     }
 }
@@ -2686,4 +3507,32 @@ fn block_effect(b: &TBlock) -> bool {
         TStmt::Let(_, e) | TStmt::Expr(e) => may_effect(e),
         _ => true,
     }) || b.tail.as_ref().is_some_and(|t| may_effect(t))
+}
+
+/// Constructor expressions in tail position of a match arm (where the scrutinee is dead).
+fn tail_variants(e: &TExpr, out: &mut HashSet<(u32, u32, u32)>) {
+    match &e.kind {
+        TExprKind::Variant { args, .. } if !args.is_empty() => {
+            out.insert((e.span.file, e.span.line, e.span.col));
+        }
+        TExprKind::If(_, t, Some(el)) => {
+            if let Some(x) = &t.tail {
+                tail_variants(x, out);
+            }
+            if let Some(x) = &el.tail {
+                tail_variants(x, out);
+            }
+        }
+        TExprKind::Block(b) => {
+            if let Some(x) = &b.tail {
+                tail_variants(x, out);
+            }
+        }
+        TExprKind::Match(_, arms) => {
+            for a in arms {
+                tail_variants(&a.body, out);
+            }
+        }
+        _ => {}
+    }
 }

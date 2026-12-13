@@ -36,10 +36,20 @@ fn run_programs() {
             let c = dir.join("prog.c");
             let exe = dir.join("prog");
             let generated = pg().arg("emit-c").arg(&f).output().unwrap();
-            assert!(generated.status.success(), "emit-c failed for {}", f.display());
+            assert!(
+                generated.status.success(),
+                "emit-c failed for {}",
+                f.display()
+            );
             std::fs::write(&c, generated.stdout).unwrap();
             let st = Command::new("cc")
-                .args(["-std=gnu11", "-w", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"])
+                .args([
+                    "-std=gnu11",
+                    "-w",
+                    "-g",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                ])
                 .arg(&c)
                 .arg("-o")
                 .arg(&exe)
@@ -50,7 +60,11 @@ fn run_programs() {
             assert!(st.success());
             let mut cmd = Command::new(&exe);
             // a panic stops the program on purpose; what it leaves allocated is not a leak
-            let leaks = if expected.contains("#panic") { "0" } else { "1" };
+            let leaks = if expected.contains("#panic") {
+                "0"
+            } else {
+                "1"
+            };
             cmd.env("ASAN_OPTIONS", format!("detect_leaks={}", leaks));
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
@@ -98,7 +112,12 @@ fn compile_errors() {
         let out = pg().arg("check").arg("--json").arg(&f).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         if out.status.success() || !stdout.contains(&format!("\"code\":\"{}\"", code)) {
-            failures.push(format!("{}: expected {}, got:\n{}", f.display(), code, stdout));
+            failures.push(format!(
+                "{}: expected {}, got:\n{}",
+                f.display(),
+                code,
+                stdout
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
@@ -128,7 +147,11 @@ fn sources_are_formatted() {
     all.push(root.join("tests/run/lib/geom.pg"));
     for f in all {
         let out = pg().arg("fmt").arg("--check").arg(&f).output().unwrap();
-        assert!(out.status.success(), "{} is not formatted (run `pg fmt`)", f.display());
+        assert!(
+            out.status.success(),
+            "{} is not formatted (run `pg fmt`)",
+            f.display()
+        );
     }
 }
 
@@ -140,7 +163,11 @@ fn parallel_programs_are_race_free() {
     }
     let dir = std::env::temp_dir().join(format!("pg-tsan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for f in files("tests/run").into_iter().filter(|f| ["parallel", "tasks", "dyn"].iter().any(|k| f.to_string_lossy().contains(k))) {
+    for f in files("tests/run").into_iter().filter(|f| {
+        ["parallel", "tasks", "dyn"]
+            .iter()
+            .any(|k| f.to_string_lossy().contains(k))
+    }) {
         let c = dir.join("prog.c");
         let exe = dir.join("prog");
         let generated = pg().arg("emit-c").arg(&f).output().unwrap();
@@ -156,7 +183,12 @@ fn parallel_programs_are_race_free() {
         assert!(st.success());
         let out = Command::new(&exe).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && !stderr.contains("ThreadSanitizer"), "{}:\n{}", f.display(), stderr);
+        assert!(
+            out.status.success() && !stderr.contains("ThreadSanitizer"),
+            "{}:\n{}",
+            f.display(),
+            stderr
+        );
     }
 }
 
@@ -168,14 +200,30 @@ fn packages() {
     std::fs::create_dir_all(&dir).unwrap();
     let run = |cwd: &Path, args: &[&str]| {
         let out = pg().current_dir(cwd).args(args).output().unwrap();
-        (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
     };
     assert!(run(&dir, &["new", "app"]).0);
     assert!(run(&dir, &["new", "mathx", "--lib"]).0);
     assert!(run(&dir, &["new", "talker", "--lib"]).0);
-    std::fs::write(dir.join("mathx/src/lib.pg"), "import util\npub fn twice(x: Int) -> Int { util.add(x, x) }\n").unwrap();
-    std::fs::write(dir.join("mathx/src/util.pg"), "pub fn add(a: Int, b: Int) -> Int { a + b }\n").unwrap();
-    std::fs::write(dir.join("talker/src/lib.pg"), "pub fn hello(io: Io) { io.println(\"hello from talker\") }\n").unwrap();
+    std::fs::write(
+        dir.join("mathx/src/lib.pg"),
+        "import util\npub fn twice(x: Int) -> Int { util.add(x, x) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mathx/src/util.pg"),
+        "pub fn add(a: Int, b: Int) -> Int { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("talker/src/lib.pg"),
+        "pub fn hello(io: Io) { io.println(\"hello from talker\") }\n",
+    )
+    .unwrap();
     std::fs::write(
         dir.join("app/src/main.pg"),
         "import mathx\nimport talker\nfn main(io: Io) {\n    io.println(\"{mathx.twice(21)}\")\n    talker.hello(io)\n}\n",
@@ -184,11 +232,34 @@ fn packages() {
     let app = dir.join("app");
     assert!(run(&app, &["add", "mathx", "--path", "../mathx"]).0);
     // a git dependency, when git is available
-    let git_ok = Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+    let git_ok = Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
     if git_ok {
         let t = dir.join("talker");
-        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], &["tag", "v1"]] {
-            assert!(Command::new("git").current_dir(&t).args(args).status().unwrap().success());
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            &["tag", "v1"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&t)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let url = format!("file://{}", t.display());
         assert!(run(&app, &["add", "talker", "--git", &url, "--rev", "v1"]).0);
@@ -199,14 +270,33 @@ fn packages() {
     let (ok, out) = run(&app, &["run"]);
     assert!(!ok && out.contains("E0600"), "{}", out);
     let manifest = std::fs::read_to_string(app.join("pg.toml")).unwrap();
-    let granted = manifest.replace("rev = \"v1\" }", "rev = \"v1\", allow = [\"io\"] }").replace("path = \"../talker\" }", "path = \"../talker\", allow = [\"io\"] }");
+    let granted = manifest
+        .replace("rev = \"v1\" }", "rev = \"v1\", allow = [\"io\"] }")
+        .replace(
+            "path = \"../talker\" }",
+            "path = \"../talker\", allow = [\"io\"] }",
+        );
     std::fs::write(app.join("pg.toml"), granted).unwrap();
     let (ok, out) = run(&app, &["run"]);
-    assert!(ok && out.contains("42") && out.contains("hello from talker"), "{}", out);
+    assert!(
+        ok && out.contains("42") && out.contains("hello from talker"),
+        "{}",
+        out
+    );
     // fine-grained grants: `clock` allows `Clock` but not `Io`
     assert!(run(&dir, &["new", "timer", "--lib"]).0);
-    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n").unwrap();
-    assert!(run(&app, &["add", "timer", "--path", "../timer", "--allow", "clock"]).0);
+    std::fs::write(
+        dir.join("timer/src/lib.pg"),
+        "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n",
+    )
+    .unwrap();
+    assert!(
+        run(
+            &app,
+            &["add", "timer", "--path", "../timer", "--allow", "clock"]
+        )
+        .0
+    );
     std::fs::write(
         app.join("src/main.pg"),
         "import mathx\nimport talker\nimport timer\nfn main(io: Io) {\n    io.println(\"{mathx.twice(21)} {timer.ok(io.clock())}\")\n    talker.hello(io)\n}\n",
@@ -214,12 +304,28 @@ fn packages() {
     .unwrap();
     let (ok, out) = run(&app, &["run"]);
     assert!(ok && out.contains("42 true"), "{}", out);
-    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(io: Io) -> Bool { true }\n").unwrap();
+    std::fs::write(
+        dir.join("timer/src/lib.pg"),
+        "pub fn ok(io: Io) -> Bool { true }\n",
+    )
+    .unwrap();
     let (ok, out) = run(&app, &["check"]);
-    assert!(!ok && out.contains("E0600") && out.contains("`io`"), "{}", out);
-    std::fs::write(dir.join("timer/src/lib.pg"), "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n").unwrap();
+    assert!(
+        !ok && out.contains("E0600") && out.contains("`io`"),
+        "{}",
+        out
+    );
+    std::fs::write(
+        dir.join("timer/src/lib.pg"),
+        "pub fn ok(c: Clock) -> Bool { c.now_ms() >= 0 }\n",
+    )
+    .unwrap();
     let lock = std::fs::read_to_string(app.join("pg.lock")).unwrap();
-    assert!(lock.contains("name = \"mathx\"") && lock.contains("checksum = "), "{}", lock);
+    assert!(
+        lock.contains("name = \"mathx\"") && lock.contains("checksum = "),
+        "{}",
+        lock
+    );
     if git_ok {
         assert!(lock.contains("commit = "), "{}", lock);
         // a modified checkout no longer matches the lockfile
@@ -274,17 +380,40 @@ fn language_server() {
     send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into());
     assert!(recv().contains("hoverProvider"));
     let bad = "fn main() {\\n    let x: Int = \\\"s\\\"\\n}\\n";
-    send(format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","text":"{}"}}}}}}"#, uri, bad));
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","text":"{}"}}}}}}"#,
+        uri, bad
+    ));
     let d = recv();
-    assert!(d.contains("publishDiagnostics") && d.contains("E0300"), "{}", d);
-    let good_json = good.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-    send(format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}"}},"contentChanges":[{{"text":"{}"}}]}}}}"#, uri, good_json));
+    assert!(
+        d.contains("publishDiagnostics") && d.contains("E0300"),
+        "{}",
+        d
+    );
+    let good_json = good
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    send(format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}"}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        uri, good_json
+    ));
     let d = recv();
     assert!(d.contains("\"diagnostics\":[]"), "{}", d);
-    send(format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#, uri));
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#,
+        uri
+    ));
     let h = recv();
-    assert!(h.contains("fn inc(n: Int) -> Int") && h.contains("Add one."), "{}", h);
-    send(format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#, uri));
+    assert!(
+        h.contains("fn inc(n: Int) -> Int") && h.contains("Add one."),
+        "{}",
+        h
+    );
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#,
+        uri
+    ));
     let d = recv();
     assert!(d.contains("\"line\":1"), "{}", d);
     send(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#.into());

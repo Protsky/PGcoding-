@@ -1,7 +1,7 @@
 //! Recursive-descent parser with Pratt expression parsing.
 
 use crate::ast::*;
-use crate::diag::{err, Diag, Result};
+use crate::diag::{Diag, Result, err};
 use crate::lexer::{Lexer, RawPart, Tok, Token};
 
 pub struct Parser {
@@ -176,8 +176,13 @@ impl Parser {
                 "E0102",
                 "foreign functions must be declared `unsafe extern fn`",
             )
-            .help("calling C can break every guarantee PG gives; the `unsafe` marks the audit point")),
-            _ => Err(self.unexpected("item (`fn`, `struct`, `enum`, `trait`, `impl`, `test`, `import`)")),
+            .help(
+                "calling C can break every guarantee PG gives; the `unsafe` marks the audit point",
+            )),
+            _ => {
+                Err(self
+                    .unexpected("item (`fn`, `struct`, `enum`, `trait`, `impl`, `test`, `import`)"))
+            }
         }
     }
 
@@ -224,7 +229,9 @@ impl Parser {
             let span = self.span();
             let inout = self.eat(&Tok::Inout);
             let (name, _) = self.ident("parameter name")?;
-            let ty = if (name == "self" && allow_self && ps.is_empty() || untyped) && !self.at(&Tok::Colon) {
+            let ty = if (name == "self" && allow_self && ps.is_empty() || untyped)
+                && !self.at(&Tok::Colon)
+            {
                 None
             } else {
                 self.expect(&Tok::Colon, "`:` and parameter type")?;
@@ -249,7 +256,13 @@ impl Parser {
     }
 
     /// With `body_optional`, a signature followed by a newline has no body (trait methods).
-    fn fn_decl_ex(&mut self, public: bool, doc: String, allow_self: bool, body_optional: bool) -> Result<(FnDecl, bool)> {
+    fn fn_decl_ex(
+        &mut self,
+        public: bool,
+        doc: String,
+        allow_self: bool,
+        body_optional: bool,
+    ) -> Result<(FnDecl, bool)> {
         let span = self.expect(&Tok::Fn, "`fn`")?;
         let (name, _) = self.ident("function name")?;
         let type_params = self.type_params()?;
@@ -263,9 +276,7 @@ impl Parser {
         let mut ensures = Vec::new();
         loop {
             // contracts may be on following lines
-            if self.at(&Tok::Semi)
-                && matches!(self.peek_at(1), Tok::Requires | Tok::Ensures)
-            {
+            if self.at(&Tok::Semi) && matches!(self.peek_at(1), Tok::Requires | Tok::Ensures) {
                 self.bump();
             }
             if self.eat(&Tok::Requires) {
@@ -287,7 +298,10 @@ impl Parser {
             self.skip_semis();
             self.block()?
         } else {
-            Block { stmts: vec![], span }
+            Block {
+                stmts: vec![],
+                span,
+            }
         };
         Ok((
             FnDecl {
@@ -549,7 +563,10 @@ impl Parser {
                 value: Expr {
                     span: *sp,
                     kind: ExprKind::TupleField {
-                        base: Box::new(Expr { span: *sp, kind: ExprKind::Ident(tmp.to_string()) }),
+                        base: Box::new(Expr {
+                            span: *sp,
+                            kind: ExprKind::Ident(tmp.to_string()),
+                        }),
                         index: i,
                     },
                 },
@@ -567,7 +584,13 @@ impl Parser {
             let value = self.expr()?;
             let tmp = format!("$t{}", self.tmp_counter);
             self.tmp_counter += 1;
-            let mut out = vec![Stmt::Let { name: tmp.clone(), mutable: false, ty: None, value, span }];
+            let mut out = vec![Stmt::Let {
+                name: tmp.clone(),
+                mutable: false,
+                ty: None,
+                value,
+                span,
+            }];
             out.extend(self.destructure(&tmp, &names, mutable));
             return Ok(out);
         }
@@ -585,7 +608,12 @@ impl Parser {
             let mut stmts = self.destructure(&tmp, &names, false);
             stmts.extend(body.stmts);
             body.stmts = stmts;
-            return Ok(vec![Stmt::For { var: tmp, iter, body, span }]);
+            return Ok(vec![Stmt::For {
+                var: tmp,
+                iter,
+                body,
+                span,
+            }]);
         }
         Ok(vec![self.stmt()?])
     }
@@ -1065,7 +1093,13 @@ impl Parser {
     fn arm_body(&mut self) -> Result<Expr> {
         let span = self.span();
         match self.peek() {
-            Tok::Return | Tok::Break | Tok::Continue | Tok::Let | Tok::Var | Tok::While | Tok::For => {
+            Tok::Return
+            | Tok::Break
+            | Tok::Continue
+            | Tok::Let
+            | Tok::Var
+            | Tok::While
+            | Tok::For => {
                 let s = self.stmt()?;
                 Ok(Expr {
                     span,
@@ -1079,7 +1113,10 @@ impl Parser {
                 Stmt::Expr(e) => Ok(e),
                 s => Ok(Expr {
                     span,
-                    kind: ExprKind::Block(Block { stmts: vec![s], span }),
+                    kind: ExprKind::Block(Block {
+                        stmts: vec![s],
+                        span,
+                    }),
                 }),
             },
         }
@@ -1221,7 +1258,11 @@ impl Parser {
                     if self.at(&Tok::DotDot) {
                         let sp = self.bump().span;
                         if rest.is_some() {
-                            return Err(err(sp, "E0105", "only one `..` is allowed in a slice pattern"));
+                            return Err(err(
+                                sp,
+                                "E0105",
+                                "only one `..` is allowed in a slice pattern",
+                            ));
                         }
                         let name = match self.peek().clone() {
                             Tok::Ident(n) => {
@@ -1257,7 +1298,10 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.eat(&Tok::LParen) {
                         while !self.at(&Tok::RParen) {
-                            if args.is_empty() && self.at(&Tok::DotDot) && self.peek_at(1) == &Tok::RParen {
+                            if args.is_empty()
+                                && self.at(&Tok::DotDot)
+                                && self.peek_at(1) == &Tok::RParen
+                            {
                                 // `Variant(..)`: any fields
                                 let sp = self.bump().span;
                                 args.push(Pattern::Bind("..".into(), sp));

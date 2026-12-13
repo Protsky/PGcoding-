@@ -5,7 +5,7 @@
 //! spacing around operators, blank lines and trailing whitespace.
 
 use crate::ast::Span;
-use crate::diag::{err, Result};
+use crate::diag::{Result, err};
 
 #[derive(Debug, Clone, PartialEq)]
 enum K {
@@ -30,7 +30,10 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
     while i < b.len() {
         let c = b[i];
         if c == b'\n' {
-            out.push(T { k: K::Newline, s: "\n".into() });
+            out.push(T {
+                k: K::Newline,
+                s: "\n".into(),
+            });
             line += 1;
             i += 1;
         } else if c == b' ' || c == b'\t' || c == b'\r' {
@@ -40,7 +43,10 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-            out.push(T { k: K::Comment, s: src[s..i].trim_end().to_string() });
+            out.push(T {
+                k: K::Comment,
+                s: src[s..i].trim_end().to_string(),
+            });
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
             let s = i;
             let mut depth = 0;
@@ -61,7 +67,10 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                     i += 1;
                 }
             }
-            out.push(T { k: K::Comment, s: src[s..i].to_string() });
+            out.push(T {
+                k: K::Comment,
+                s: src[s..i].to_string(),
+            });
         } else if c == b'"' {
             let s = i;
             i += 1;
@@ -83,31 +92,42 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                         }
                     }
                     b'\n' => {
-                        return Err(err(Span { file, line, col: 1 }, "E0004", "unterminated string literal"));
+                        return Err(err(
+                            Span { file, line, col: 1 },
+                            "E0004",
+                            "unterminated string literal",
+                        ));
                     }
                     _ => {}
                 }
                 i += 1;
             }
             i += 1;
-            out.push(T { k: K::Str, s: src[s..i.min(b.len())].to_string() });
+            out.push(T {
+                k: K::Str,
+                s: src[s..i.min(b.len())].to_string(),
+            });
         } else if c.is_ascii_alphanumeric() || c == b'_' {
             let s = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
             // floats like 1.5 and 1e9
-            if b[s].is_ascii_digit() && i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+            if b[s].is_ascii_digit() && i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit()
+            {
                 i += 1;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
             }
-            out.push(T { k: K::Word, s: src[s..i].to_string() });
+            out.push(T {
+                k: K::Word,
+                s: src[s..i].to_string(),
+            });
         } else {
             const OPS: [&str; 22] = [
-                "..=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "..",
-                "+", "-", "*", "/", "%", "=", "<",
+                "..=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
+                "%=", "..", "+", "-", "*", "/", "%", "=", "<",
             ];
             let rest = &src[i..];
             let op = OPS.iter().find(|o| rest.starts_with(**o));
@@ -116,7 +136,11 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                 None => (c as char).to_string(),
             };
             if !c.is_ascii() {
-                return Err(err(Span { file, line, col: 1 }, "E0002", "unexpected character"));
+                return Err(err(
+                    Span { file, line, col: 1 },
+                    "E0002",
+                    "unexpected character",
+                ));
             }
             i += s.len();
             out.push(T { k: K::Punct, s });
@@ -125,7 +149,10 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
     Ok(out)
 }
 
-const KEYWORDS_SPACE_PAREN: [&str; 12] = ["if", "while", "for", "match", "return", "in", "else", "requires", "ensures", "let", "var", "as"];
+const KEYWORDS_SPACE_PAREN: [&str; 12] = [
+    "if", "while", "for", "match", "return", "in", "else", "requires", "ensures", "let", "var",
+    "as",
+];
 
 fn is_open(s: &str) -> bool {
     matches!(s, "(" | "[" | "{")
@@ -137,7 +164,27 @@ fn is_close(s: &str) -> bool {
 fn binary_op(s: &str) -> bool {
     matches!(
         s,
-        "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "->" | "=>" | "|"
+        "+" | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "=="
+            | "!="
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "&&"
+            | "||"
+            | "="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "->"
+            | "=>"
+            | "|"
     )
 }
 
@@ -147,7 +194,10 @@ fn unary_context(prev: Option<&T>) -> bool {
         None => true,
         Some(p) => match p.k {
             K::Punct => !is_close(&p.s) && p.s != "?",
-            K::Word => matches!(p.s.as_str(), "return" | "in" | "if" | "while" | "match" | "requires" | "ensures" | "else"),
+            K::Word => matches!(
+                p.s.as_str(),
+                "return" | "in" | "if" | "while" | "match" | "requires" | "ensures" | "else"
+            ),
             K::Newline | K::Comment => true,
             K::Str => false,
         },

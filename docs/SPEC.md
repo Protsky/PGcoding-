@@ -119,6 +119,23 @@ after `var b = a`, mutating `b` never changes `a`. Arrays and enum payloads shar
 under the hood and are copied lazily when one side is mutated (copy-on-write). There are
 no references, pointers, or global variables.
 
+The compiler avoids most of this copying. It never changes what a program computes, only
+how fast it runs:
+
+- **Last-use moves.** When a variable is read for the last time on every path, its value
+  is moved instead of shared, so no reference count changes. A unique array that is moved
+  stays unique, so `var ys = xs; ys.push(x)` updates it in place when `xs` is dead.
+- **Owned parameters.** A function that consumes a parameter (stores it, returns it,
+  matches on it, or passes it on to another consuming call) takes it owned. The caller
+  hands its reference over, moving it when the argument is a last use, so
+  `xs = append(xs, x)` runs in place in a loop.
+- **Reuse.** In a `match` on a unique enum value, the variables bound to its fields take
+  over the fields directly. A constructor of the same type in tail position of the arm
+  reuses the matched cell instead of allocating, so `Cons(x + 1, inc(rest))` on an
+  unshared list allocates nothing (Perceus-style reuse).
+
+`--no-moves` turns these off; tests check that programs print the same either way.
+
 ### `inout` parameters
 
 A parameter marked `inout` lets the callee mutate the caller's variable. The caller must

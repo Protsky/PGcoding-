@@ -5,7 +5,7 @@
 //! inside `(...)` or `[...]`. A line that starts with `.` continues the previous one.
 
 use crate::ast::Span;
-use crate::diag::{err, Result};
+use crate::diag::{Result, err};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawPart {
@@ -525,9 +525,9 @@ impl<'a> Lexer<'a> {
                 .map(Tok::Float)
                 .map_err(|_| err(span, "E0003", "invalid float literal"))
         } else {
-            txt.parse::<i64>().map(Tok::Int).map_err(|_| {
-                err(span, "E0003", "integer literal does not fit in 64 bits")
-            })
+            txt.parse::<i64>()
+                .map(Tok::Int)
+                .map_err(|_| err(span, "E0003", "integer literal does not fit in 64 bits"))
         }
     }
 
@@ -593,7 +593,11 @@ impl<'a> Lexer<'a> {
                                 loop {
                                     match self.peek() {
                                         0 | b'\n' => {
-                                            return Err(err(span, "E0004", "unterminated string in interpolation"));
+                                            return Err(err(
+                                                span,
+                                                "E0004",
+                                                "unterminated string in interpolation",
+                                            ));
                                         }
                                         b'\\' => {
                                             self.bump();

@@ -141,7 +141,7 @@ static inline void pg_str_retain(PgStr *s) {
     if (s->rc >= 0) PG_INC(s->rc);
 }
 static inline void pg_str_release(PgStr *s) {
-    if (s->rc > 0 && PG_DEC(s->rc) == 0) free(s);
+    if (s && s->rc > 0 && PG_DEC(s->rc) == 0) free(s);
 }
 
 static PgStr *pg_str_new(const char *data, int64_t len) {
@@ -373,7 +373,7 @@ static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
 }
 static inline void pg_arr_retain(PgArr *a) { PG_INC(a->rc); }
 static void pg_arr_release(PgArr *a) {
-    if (PG_DEC(a->rc) == 0) {
+    if (a && PG_DEC(a->rc) == 0) {
         if (a->desc->release)
             for (int64_t i = 0; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
         free(a->data);
@@ -413,7 +413,7 @@ typedef struct {
 static inline void *pg_box_val(PgBox *b) { return (char *)b + sizeof(PgBox); }
 static inline void pg_dyn_retain(PgDyn d) { PG_INC(d.box->rc); }
 static inline void pg_dyn_release(PgDyn d) {
-    if (PG_DEC(d.box->rc) == 0) {
+    if (d.box && PG_DEC(d.box->rc) == 0) {
         if (d.box->drop) d.box->drop(pg_box_val(d.box));
         free(d.box);
     }

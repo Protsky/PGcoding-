@@ -100,7 +100,11 @@ pub fn trait_key(q: &str) -> String {
 
 /// Inverse of `trait_key`.
 pub fn trait_qname(key: &str) -> String {
-    if BUILTIN_TRAITS.contains(&key) { format!("std.{}", key) } else { key.to_string() }
+    if BUILTIN_TRAITS.contains(&key) {
+        format!("std.{}", key)
+    } else {
+        key.to_string()
+    }
 }
 
 impl Ty {
@@ -117,7 +121,6 @@ impl Ty {
             _ => self.clone(),
         }
     }
-
 }
 
 pub type LocalId = usize;

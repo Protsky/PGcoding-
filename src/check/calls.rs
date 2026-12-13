@@ -25,7 +25,13 @@ impl Checker {
         if let ExprKind::Field { base, name } = &callee.kind {
             if let ExprKind::Ident(alias) = &base.kind {
                 if self.lookup_var(alias).is_none() && self.m().imports.contains_key(alias) {
-                    return self.call_by_name(&format!("{}.{}", alias, name), args, span, callee.span, expected);
+                    return self.call_by_name(
+                        &format!("{}.{}", alias, name),
+                        args,
+                        span,
+                        callee.span,
+                        expected,
+                    );
                 }
             }
         }
@@ -44,20 +50,32 @@ impl Checker {
                 (ps, r)
             }
             t => {
-                return Err(err(callee.span, "E0330", format!("`{}` is not a function", self.zonk(&t))));
+                return Err(err(
+                    callee.span,
+                    "E0330",
+                    format!("`{}` is not a function", self.zonk(&t)),
+                ));
             }
         };
         if ps.len() != args.len() {
             return Err(err(
                 span,
                 "E0331",
-                format!("this function takes {} argument(s), {} given", ps.len(), args.len()),
+                format!(
+                    "this function takes {} argument(s), {} given",
+                    ps.len(),
+                    args.len()
+                ),
             ));
         }
         let mut targs = Vec::new();
         for (a, p) in args.iter().zip(ps.iter()) {
             if a.inout {
-                return Err(err(a.expr.span, "E0332", "function values cannot take `inout` arguments"));
+                return Err(err(
+                    a.expr.span,
+                    "E0332",
+                    "function values cannot take `inout` arguments",
+                ));
             }
             let te = self.check_expr(&a.expr, Some(p))?;
             self.expect_ty(p, &te.ty, a.expr.span, "argument")?;
@@ -85,15 +103,36 @@ impl Checker {
         match name {
             "panic" => {
                 let a = self.plain_args(args, &[Ty::Str], span, "panic")?;
-                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Panic, args: a }, Ty::Never, span));
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::Panic,
+                        args: a,
+                    },
+                    Ty::Never,
+                    span,
+                ));
             }
             "todo" => {
                 let a = self.plain_args(args, &[], span, "todo")?;
-                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Todo, args: a }, Ty::Never, span));
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::Todo,
+                        args: a,
+                    },
+                    Ty::Never,
+                    span,
+                ));
             }
             "chr" => {
                 let a = self.plain_args(args, &[Ty::Int], span, "chr")?;
-                return Ok(self.mk(TExprKind::Builtin { op: Builtin::StrFromByte, args: a }, Ty::Str, span));
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::StrFromByte,
+                        args: a,
+                    },
+                    Ty::Str,
+                    span,
+                ));
             }
             "__par_map" | "__par_map_io" => {
                 let io = name == "__par_map_io";
@@ -108,8 +147,16 @@ impl Checker {
                     tys.insert(0, Ty::Io);
                 }
                 let a = self.plain_args(args, &tys, span, "par_map")?;
-                let op = if io { Builtin::ParMapIo } else { Builtin::ParMap };
-                return Ok(self.mk(TExprKind::Builtin { op, args: a }, Ty::Array(Box::new(u)), span));
+                let op = if io {
+                    Builtin::ParMapIo
+                } else {
+                    Builtin::ParMap
+                };
+                return Ok(self.mk(
+                    TExprKind::Builtin { op, args: a },
+                    Ty::Array(Box::new(u)),
+                    span,
+                ));
             }
             "__tasks_all" | "__tasks_race" => {
                 let t = self.fresh();
@@ -128,14 +175,31 @@ impl Checker {
                 let tys = [Ty::Io, Ty::Int, Ty::Fn(vec![Ty::Io], Box::new(t.clone()))];
                 let a = self.plain_args(args, &tys, span, name)?;
                 let rt = Ty::Adt("std.Option".into(), vec![t]);
-                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Timeout, args: a }, rt, span));
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::Timeout,
+                        args: a,
+                    },
+                    rt,
+                    span,
+                ));
             }
             "__par2" => {
                 let a1 = self.fresh();
                 let b1 = self.fresh();
-                let tys = [Ty::Fn(vec![], Box::new(a1.clone())), Ty::Fn(vec![], Box::new(b1.clone()))];
+                let tys = [
+                    Ty::Fn(vec![], Box::new(a1.clone())),
+                    Ty::Fn(vec![], Box::new(b1.clone())),
+                ];
                 let a = self.plain_args(args, &tys, span, "par")?;
-                return Ok(self.mk(TExprKind::Builtin { op: Builtin::Par2, args: a }, Ty::Tuple(vec![a1, b1]), span));
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::Par2,
+                        args: a,
+                    },
+                    Ty::Tuple(vec![a1, b1]),
+                    span,
+                ));
             }
             "assert" => {
                 if args.len() != 1 || args[0].inout {
@@ -157,31 +221,59 @@ impl Checker {
         // fall back to the generic unknown-name diagnostic
         match self.check_ident(name, callee_span, None) {
             Err(d) => Err(d),
-            Ok(_) => Err(err(callee_span, "E0330", format!("`{}` cannot be called", name))),
+            Ok(_) => Err(err(
+                callee_span,
+                "E0330",
+                format!("`{}` cannot be called", name),
+            )),
         }
     }
 
-    fn plain_args(&mut self, args: &[Arg], tys: &[Ty], span: Span, what: &str) -> Result<Vec<TArg>> {
+    fn plain_args(
+        &mut self,
+        args: &[Arg],
+        tys: &[Ty],
+        span: Span,
+        what: &str,
+    ) -> Result<Vec<TArg>> {
         if args.len() != tys.len() {
             return Err(err(
                 span,
                 "E0331",
-                format!("`{}` takes {} argument(s), {} given", what, tys.len(), args.len()),
+                format!(
+                    "`{}` takes {} argument(s), {} given",
+                    what,
+                    tys.len(),
+                    args.len()
+                ),
             ));
         }
         let mut out = Vec::new();
         for (a, t) in args.iter().zip(tys.iter()) {
             if a.inout {
-                return Err(err(a.expr.span, "E0332", format!("`{}` does not take `inout` arguments", what)));
+                return Err(err(
+                    a.expr.span,
+                    "E0332",
+                    format!("`{}` does not take `inout` arguments", what),
+                ));
             }
             let te = self.check_expr(&a.expr, Some(t))?;
             self.expect_ty(t, &te.ty, a.expr.span, "argument")?;
-            out.push(TArg { expr: te, inout: None });
+            out.push(TArg {
+                expr: te,
+                inout: None,
+            });
         }
         Ok(out)
     }
 
-    fn construct_variant(&mut self, vq: &str, args: &[Arg], span: Span, expected: Option<&Ty>) -> Result<TExpr> {
+    fn construct_variant(
+        &mut self,
+        vq: &str,
+        args: &[Arg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Result<TExpr> {
         let (eq, idx) = self.variants[vq].clone();
         let info = self.enums[&eq].clone();
         let fields = &info.variants[idx].1;
@@ -206,14 +298,25 @@ impl Checker {
         let mut out = Vec::new();
         for (a, ft) in args.iter().zip(fields.iter()) {
             if a.inout {
-                return Err(err(a.expr.span, "E0332", "constructors do not take `inout` arguments"));
+                return Err(err(
+                    a.expr.span,
+                    "E0332",
+                    "constructors do not take `inout` arguments",
+                ));
             }
             let ft = ft.subst(&sub);
             let te = self.check_expr(&a.expr, Some(&ft))?;
             self.expect_ty(&ft, &te.ty, a.expr.span, "constructor argument")?;
             out.push(te);
         }
-        Ok(self.mk(TExprKind::Variant { index: idx, args: out }, ty, span))
+        Ok(self.mk(
+            TExprKind::Variant {
+                index: idx,
+                args: out,
+            },
+            ty,
+            span,
+        ))
     }
 
     /// Rebuild a read expression from a place.
@@ -227,8 +330,12 @@ impl Checker {
                     let ft = match &bt {
                         Ty::Adt(n, args) => {
                             let s = self.structs[n].clone();
-                            let sub: HashMap<String, Ty> =
-                                s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                            let sub: HashMap<String, Ty> = s
+                                .type_params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect();
                             s.fields[*i].1.subst(&sub)
                         }
                         _ => unreachable!(),
@@ -247,7 +354,11 @@ impl Checker {
                         Ty::Array(t) => (**t).clone(),
                         _ => unreachable!(),
                     };
-                    self.mk(TExprKind::Index(Box::new(e), Box::new(ix.clone())), t, p.span)
+                    self.mk(
+                        TExprKind::Index(Box::new(e), Box::new(ix.clone())),
+                        t,
+                        p.span,
+                    )
                 }
             };
         }
@@ -260,7 +371,11 @@ impl Checker {
             TExprKind::Local(id) => {
                 let l = self.ctx().locals[*id].clone();
                 if !l.mutable {
-                    let mut d = err(e.span, "E0310", format!("cannot call a mutating method on `{}`", l.name));
+                    let mut d = err(
+                        e.span,
+                        "E0310",
+                        format!("cannot call a mutating method on `{}`", l.name),
+                    );
                     d = if l.is_param {
                         d.help("declare the parameter `inout` to modify the caller's value")
                     } else if l.is_capture {
@@ -332,8 +447,12 @@ impl Checker {
     ) -> Result<TExpr> {
         let sig = self.sigs[fq].clone();
         if !self.visible(fq, sig.public, &sig.module) {
-            return Err(err(span, "E0201", format!("function `{}` is private to its module", short(fq)))
-                .help("mark it `pub` in its module"));
+            return Err(err(
+                span,
+                "E0201",
+                format!("function `{}` is private to its module", short(fq)),
+            )
+            .help("mark it `pub` in its module"));
         }
         let nrecv = recv.is_some() as usize;
         if sig.params.len() != args.len() + nrecv {
@@ -348,8 +467,16 @@ impl Checker {
                 ),
             ));
         }
-        let sub: HashMap<String, Ty> = sig.type_params.iter().map(|(n, _)| (n.clone(), self.fresh())).collect();
-        let targs: Vec<Ty> = sig.type_params.iter().map(|(n, _)| sub[n].clone()).collect();
+        let sub: HashMap<String, Ty> = sig
+            .type_params
+            .iter()
+            .map(|(n, _)| (n.clone(), self.fresh()))
+            .collect();
+        let targs: Vec<Ty> = sig
+            .type_params
+            .iter()
+            .map(|(n, _)| sub[n].clone())
+            .collect();
         let ret = sig.ret.subst(&sub);
         if let Some(ex) = expected {
             let snapshot = self.vars.clone();
@@ -364,13 +491,23 @@ impl Checker {
             if !self.unify(&pt, &r.ty) {
                 let e = self.zonk(&pt);
                 let a = self.zonk(&r.ty);
-                return Err(err(r.span, "E0300", format!("method receiver: expected `{}`, found `{}`", e, a)));
+                return Err(err(
+                    r.span,
+                    "E0300",
+                    format!("method receiver: expected `{}`, found `{}`", e, a),
+                ));
             }
             if *inout {
                 let p = self.expr_to_place(&r)?;
-                targ_list.push(TArg { expr: r, inout: Some(p) });
+                targ_list.push(TArg {
+                    expr: r,
+                    inout: Some(p),
+                });
             } else {
-                targ_list.push(TArg { expr: r, inout: None });
+                targ_list.push(TArg {
+                    expr: r,
+                    inout: None,
+                });
             }
         }
         for (a, (pname, pt, inout)) in args.iter().zip(sig.params.iter().skip(nrecv)) {
@@ -379,22 +516,41 @@ impl Checker {
                 return Err(err(
                     a.expr.span,
                     "E0324",
-                    format!("parameter `{}` is `inout`: pass `&{}`", pname, expr_text(&a.expr)),
+                    format!(
+                        "parameter `{}` is `inout`: pass `&{}`",
+                        pname,
+                        expr_text(&a.expr)
+                    ),
                 )
                 .help("mutation is always visible at the call site"));
             }
             if !*inout && a.inout {
-                return Err(err(a.expr.span, "E0324", format!("parameter `{}` is not `inout`; remove the `&`", pname)));
+                return Err(err(
+                    a.expr.span,
+                    "E0324",
+                    format!("parameter `{}` is not `inout`; remove the `&`", pname),
+                ));
             }
             if *inout {
                 let p = self.check_place(&a.expr, true)?;
-                self.expect_ty(&pt, &p.ty.clone(), a.expr.span, &format!("argument `{}`", pname))?;
+                self.expect_ty(
+                    &pt,
+                    &p.ty.clone(),
+                    a.expr.span,
+                    &format!("argument `{}`", pname),
+                )?;
                 let e = self.place_expr(&p);
-                targ_list.push(TArg { expr: e, inout: Some(p) });
+                targ_list.push(TArg {
+                    expr: e,
+                    inout: Some(p),
+                });
             } else {
                 let te = self.check_expr(&a.expr, Some(&pt))?;
                 self.expect_ty(&pt, &te.ty, a.expr.span, &format!("argument `{}`", pname))?;
-                targ_list.push(TArg { expr: te, inout: None });
+                targ_list.push(TArg {
+                    expr: te,
+                    inout: None,
+                });
             }
         }
         self.check_exclusive(&targ_list)?;
@@ -424,7 +580,13 @@ impl Checker {
     ) -> Result<TExpr> {
         if let ExprKind::Ident(alias) = &recv.kind {
             if self.lookup_var(alias).is_none() && self.m().imports.contains_key(alias) {
-                return self.call_by_name(&format!("{}.{}", alias, name), args, span, span, expected);
+                return self.call_by_name(
+                    &format!("{}.{}", alias, name),
+                    args,
+                    span,
+                    span,
+                    expected,
+                );
             }
         }
         // type-qualified variant constructor: `Tree.Node(l, v, r)`
@@ -441,7 +603,11 @@ impl Checker {
                     if let Some(fq) = self.methods.get(&(tq.clone(), name.to_string())).cloned() {
                         return self.call_sig(&fq, None, args, span, expected);
                     }
-                    return Err(err(span, "E0333", format!("type `{}` has no function `{}`", tname, name)));
+                    return Err(err(
+                        span,
+                        "E0333",
+                        format!("type `{}` has no function `{}`", tname, name),
+                    ));
                 }
             }
         }
@@ -479,7 +645,12 @@ impl Checker {
             let bounds: Vec<String> = self
                 .ctxs
                 .last()
-                .and_then(|c| c.type_params.iter().find(|(n, _)| n == p).map(|(_, bs)| bs.clone()))
+                .and_then(|c| {
+                    c.type_params
+                        .iter()
+                        .find(|(n, _)| n == p)
+                        .map(|(_, bs)| bs.clone())
+                })
                 .unwrap_or_default();
             let mut keys = bounds.clone();
             if bounds.iter().any(|b| b == "Ord" || b == "Hash") {
@@ -530,10 +701,19 @@ impl Checker {
                 return self.call_sig(&fq, Some(r), args, span, expected);
             }
         }
-        let mut d = err(span, "E0333", format!("no method `{}` on type `{}`", name, self.zonk(&rt)));
+        let mut d = err(
+            span,
+            "E0333",
+            format!("no method `{}` on type `{}`", name, self.zonk(&rt)),
+        );
         let mut cands: Vec<String> = builtin_names(&rt).iter().map(|s| s.to_string()).collect();
         if let Some(k) = ty_key(&rt) {
-            cands.extend(self.methods.keys().filter(|(t, _)| *t == k).map(|(_, m)| m.clone()));
+            cands.extend(
+                self.methods
+                    .keys()
+                    .filter(|(t, _)| *t == k)
+                    .map(|(_, m)| m.clone()),
+            );
         }
         if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));
@@ -543,29 +723,53 @@ impl Checker {
         Err(d)
     }
 
-    fn check_builtin(&mut self, op: Builtin, r: TExpr, rt: &Ty, args: &[Arg], span: Span) -> Result<TExpr> {
+    fn check_builtin(
+        &mut self,
+        op: Builtin,
+        r: TExpr,
+        rt: &Ty,
+        args: &[Arg],
+        span: Span,
+    ) -> Result<TExpr> {
         let sig = self.builtin_sig(op, rt);
         if sig.params.len() != args.len() {
             return Err(err(
                 span,
                 "E0331",
-                format!("this method takes {} argument(s), {} given", sig.params.len(), args.len()),
+                format!(
+                    "this method takes {} argument(s), {} given",
+                    sig.params.len(),
+                    args.len()
+                ),
             ));
         }
         let mut out = Vec::new();
         if sig.recv_inout {
             let p = self.expr_to_place(&r)?;
-            out.push(TArg { expr: r, inout: Some(p) });
+            out.push(TArg {
+                expr: r,
+                inout: Some(p),
+            });
         } else {
-            out.push(TArg { expr: r, inout: None });
+            out.push(TArg {
+                expr: r,
+                inout: None,
+            });
         }
         for (a, pt) in args.iter().zip(sig.params.iter()) {
             if a.inout {
-                return Err(err(a.expr.span, "E0332", "this argument is not `inout`; remove the `&`"));
+                return Err(err(
+                    a.expr.span,
+                    "E0332",
+                    "this argument is not `inout`; remove the `&`",
+                ));
             }
             let te = self.check_expr(&a.expr, Some(pt))?;
             self.expect_ty(pt, &te.ty, a.expr.span, "argument")?;
-            out.push(TArg { expr: te, inout: None });
+            out.push(TArg {
+                expr: te,
+                inout: None,
+            });
         }
         for (t, b) in &sig.bounds {
             self.require_bound(t, b, span)?;
@@ -612,11 +816,19 @@ impl Checker {
             FsAppend => s(false, vec![Ty::Str, Ty::Str], res_ty(Ty::Unit, Ty::Str)),
             FsExists => s(false, vec![Ty::Str], Ty::Bool),
             FsRemove => s(false, vec![Ty::Str], res_ty(Ty::Unit, Ty::Str)),
-            FsListDir => s(false, vec![Ty::Str], res_ty(Ty::Array(Box::new(Ty::Str)), Ty::Str)),
+            FsListDir => s(
+                false,
+                vec![Ty::Str],
+                res_ty(Ty::Array(Box::new(Ty::Str)), Ty::Str),
+            ),
             ClockSleep => s(false, vec![Ty::Int], Ty::Unit),
             RandFloat => s(false, vec![], Ty::Float),
             EnvVar => s(false, vec![Ty::Str], opt_ty(Ty::Str)),
-            TcpConnect => s(false, vec![Ty::Str, Ty::Int], res_ty(std_ty("TcpConn"), Ty::Str)),
+            TcpConnect => s(
+                false,
+                vec![Ty::Str, Ty::Int],
+                res_ty(std_ty("TcpConn"), Ty::Str),
+            ),
             TcpListen => s(false, vec![Ty::Int], res_ty(std_ty("TcpListener"), Ty::Str)),
             TcpAccept => s(false, vec![], res_ty(std_ty("TcpConn"), Ty::Str)),
             TcpPort => s(false, vec![], Ty::Int),
@@ -662,9 +874,8 @@ impl Checker {
             IntToFloat => s(false, vec![], Ty::Float),
             IntAbs => s(false, vec![], Ty::Int),
             FloatToInt => s(false, vec![], Ty::Int),
-            FloatSqrt | FloatFloor | FloatCeil | FloatRound | FloatSin | FloatCos | FloatLn | FloatAbs => {
-                s(false, vec![], Ty::Float)
-            }
+            FloatSqrt | FloatFloor | FloatCeil | FloatRound | FloatSin | FloatCos | FloatLn
+            | FloatAbs => s(false, vec![], Ty::Float),
             FloatPow => s(false, vec![Ty::Float], Ty::Float),
             FloatIsNan => s(false, vec![], Ty::Bool),
             Show => BSig {
@@ -673,7 +884,9 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo | ParMap | ParMapIo | Par2 | TasksAll | TasksRace | Timeout => unreachable!(),
+            Panic | Todo | ParMap | ParMapIo | Par2 | TasksAll | TasksRace | Timeout => {
+                unreachable!()
+            }
         }
     }
 }
@@ -792,9 +1005,34 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
 
 pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
     match rt {
-        Ty::Io => &["print", "println", "eprintln", "read_line", "read_file", "write_file", "args", "exit", "clock_ms", "random_int", "cancelled", "fs", "net", "clock", "rand", "env", "console"],
+        Ty::Io => &[
+            "print",
+            "println",
+            "eprintln",
+            "read_line",
+            "read_file",
+            "write_file",
+            "args",
+            "exit",
+            "clock_ms",
+            "random_int",
+            "cancelled",
+            "fs",
+            "net",
+            "clock",
+            "rand",
+            "env",
+            "console",
+        ],
         Ty::Adt(n, _) => match n.as_str() {
-            "std.Fs" => &["read_file", "write_file", "append_file", "exists", "remove_file", "list_dir"],
+            "std.Fs" => &[
+                "read_file",
+                "write_file",
+                "append_file",
+                "exists",
+                "remove_file",
+                "list_dir",
+            ],
             "std.Clock" => &["now_ms", "sleep_ms"],
             "std.Rand" => &["int", "float"],
             "std.Env" => &["args", "get"],
@@ -804,10 +1042,34 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "std.TcpConn" => &["read", "write", "close"],
             _ => &["to_str"],
         },
-        Ty::Array(_) => &["len", "push", "pop", "insert", "remove", "clear", "slice", "concat", "contains", "reverse", "sort", "repeat", "join"],
-        Ty::Str => &["len", "slice", "split", "trim", "contains", "starts_with", "ends_with", "find", "to_upper", "to_lower", "parse_int", "parse_float", "byte_at", "chars", "replace", "repeat", "lines"],
+        Ty::Array(_) => &[
+            "len", "push", "pop", "insert", "remove", "clear", "slice", "concat", "contains",
+            "reverse", "sort", "repeat", "join",
+        ],
+        Ty::Str => &[
+            "len",
+            "slice",
+            "split",
+            "trim",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "find",
+            "to_upper",
+            "to_lower",
+            "parse_int",
+            "parse_float",
+            "byte_at",
+            "chars",
+            "replace",
+            "repeat",
+            "lines",
+        ],
         Ty::Int => &["to_float", "abs", "to_str"],
-        Ty::Float => &["to_int", "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "ln", "is_nan", "abs", "to_str"],
+        Ty::Float => &[
+            "to_int", "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "ln", "is_nan", "abs",
+            "to_str",
+        ],
         _ => &["to_str"],
     }
 }
@@ -823,7 +1085,13 @@ pub fn expr_text(e: &Expr) -> String {
             let mut s = String::from("\"");
             for p in parts {
                 match p {
-                    StrPart::Lit(l) => s.push_str(&l.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('{', "\\{").replace('}', "\\}")),
+                    StrPart::Lit(l) => s.push_str(
+                        &l.replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('\n', "\\n")
+                            .replace('{', "\\{")
+                            .replace('}', "\\}"),
+                    ),
                     StrPart::Expr(e) => {
                         s.push('{');
                         s.push_str(&expr_text(e));
@@ -836,15 +1104,23 @@ pub fn expr_text(e: &Expr) -> String {
         }
         ExprKind::Ident(n) => n.clone(),
         ExprKind::Call { callee, args } => format!("{}({})", expr_text(callee), args_text(args)),
-        ExprKind::Method { recv, name, args } => format!("{}.{}({})", expr_text(recv), name, args_text(args)),
+        ExprKind::Method { recv, name, args } => {
+            format!("{}.{}({})", expr_text(recv), name, args_text(args))
+        }
         ExprKind::Field { base, name } => format!("{}.{}", expr_text(base), name),
         ExprKind::TupleField { base, index } => format!("{}.{}", expr_text(base), index),
         ExprKind::Index { base, index } => format!("{}[{}]", expr_text(base), expr_text(index)),
         ExprKind::Binary(op, l, r) => format!("{} {} {}", expr_text(l), op.symbol(), expr_text(r)),
         ExprKind::Unary(UnOp::Neg, x) => format!("-{}", expr_text(x)),
         ExprKind::Unary(UnOp::Not, x) => format!("!{}", expr_text(x)),
-        ExprKind::Array(xs) => format!("[{}]", xs.iter().map(expr_text).collect::<Vec<_>>().join(", ")),
-        ExprKind::Tuple(xs) => format!("({})", xs.iter().map(expr_text).collect::<Vec<_>>().join(", ")),
+        ExprKind::Array(xs) => format!(
+            "[{}]",
+            xs.iter().map(expr_text).collect::<Vec<_>>().join(", ")
+        ),
+        ExprKind::Tuple(xs) => format!(
+            "({})",
+            xs.iter().map(expr_text).collect::<Vec<_>>().join(", ")
+        ),
         ExprKind::Try(x) => format!("{}?", expr_text(x)),
         _ => "...".into(),
     }

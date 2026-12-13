@@ -16,8 +16,8 @@
 //! arithmetic) becomes an opaque unknown, so the analysis only loses precision, never
 //! soundness. Contracts that are proved everywhere lose their run-time checks.
 
-use crate::ast::{BinOp, UnOp};
 use crate::ast::Span;
+use crate::ast::{BinOp, UnOp};
 use crate::tir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -34,7 +34,10 @@ const BIG: i128 = 1 << 60;
 
 impl Lin {
     fn konst(k: i128) -> Lin {
-        Lin { c: BTreeMap::new(), k }
+        Lin {
+            c: BTreeMap::new(),
+            k,
+        }
     }
     fn var(v: usize) -> Lin {
         let mut c = BTreeMap::new();
@@ -68,10 +71,18 @@ impl Lin {
         self.add(&o.scale(-1)?)
     }
     fn ok(self) -> Option<Lin> {
-        if self.k.abs() > BIG || self.c.values().any(|a| a.abs() > BIG) { None } else { Some(self) }
+        if self.k.abs() > BIG || self.c.values().any(|a| a.abs() > BIG) {
+            None
+        } else {
+            Some(self)
+        }
     }
     fn as_const(&self) -> Option<i128> {
-        if self.c.is_empty() { Some(self.k) } else { None }
+        if self.c.is_empty() {
+            Some(self.k)
+        } else {
+            None
+        }
     }
     fn key(&self) -> String {
         let mut s = String::new();
@@ -112,7 +123,10 @@ impl F {
             F::True => F::False,
             F::False => F::True,
             F::Ge(l) => F::Ge(l.scale(-1)?.add(&Lin::konst(-1))?),
-            F::Eq(l) => F::Or(vec![F::Ge(l.add(&Lin::konst(-1))?), F::Ge(l.scale(-1)?.add(&Lin::konst(-1))?)]),
+            F::Eq(l) => F::Or(vec![
+                F::Ge(l.add(&Lin::konst(-1))?),
+                F::Ge(l.scale(-1)?.add(&Lin::konst(-1))?),
+            ]),
             F::And(fs) => F::Or(fs.iter().map(|f| f.not()).collect::<Option<_>>()?),
             F::Or(fs) => F::And(fs.iter().map(|f| f.not()).collect::<Option<_>>()?),
         })
@@ -192,7 +206,10 @@ fn unsat(atoms: &[Atom]) -> Option<bool> {
         if e.k % g != 0 {
             return Some(true); // no integer solution
         }
-        let e = Lin { c: e.c.iter().map(|(v, a)| (*v, a / g)).collect(), k: e.k / g };
+        let e = Lin {
+            c: e.c.iter().map(|(v, a)| (*v, a / g)).collect(),
+            k: e.k / g,
+        };
         if let Some((&v, &a)) = e.c.iter().find(|(_, a)| a.abs() == 1) {
             // x_v = -(e - a x_v) / a
             let mut rest = e.clone();
@@ -238,14 +255,21 @@ fn unsat(atoms: &[Atom]) -> Option<bool> {
         let best = vars
             .iter()
             .map(|&v| {
-                let p = cons.iter().filter(|l| l.c.get(&v).is_some_and(|a| *a > 0)).count();
-                let n = cons.iter().filter(|l| l.c.get(&v).is_some_and(|a| *a < 0)).count();
+                let p = cons
+                    .iter()
+                    .filter(|l| l.c.get(&v).is_some_and(|a| *a > 0))
+                    .count();
+                let n = cons
+                    .iter()
+                    .filter(|l| l.c.get(&v).is_some_and(|a| *a < 0))
+                    .count();
                 (p * n, v)
             })
             .min()
             .unwrap()
             .1;
-        let (with, mut next): (Vec<Lin>, Vec<Lin>) = cons.into_iter().partition(|l| l.c.contains_key(&best));
+        let (with, mut next): (Vec<Lin>, Vec<Lin>) =
+            cons.into_iter().partition(|l| l.c.contains_key(&best));
         let pos: Vec<&Lin> = with.iter().filter(|l| l.c[&best] > 0).collect();
         let neg: Vec<&Lin> = with.iter().filter(|l| l.c[&best] < 0).collect();
         for p in &pos {
@@ -276,13 +300,20 @@ enum Norm {
 /// Divide by the gcd of the coefficients and round the constant down (integer tightening).
 fn norm(l: Lin) -> Norm {
     if l.c.is_empty() {
-        return if l.k < 0 { Norm::Contradiction } else { Norm::Trivial };
+        return if l.k < 0 {
+            Norm::Contradiction
+        } else {
+            Norm::Trivial
+        };
     }
     let g = l.c.values().fold(0, |g, a| gcd(g, *a));
     if g <= 1 {
         return Norm::C(l);
     }
-    Norm::C(Lin { c: l.c.iter().map(|(v, a)| (*v, a / g)).collect(), k: l.k.div_euclid(g) })
+    Norm::C(Lin {
+        c: l.c.iter().map(|(v, a)| (*v, a / g)).collect(),
+        k: l.k.div_euclid(g),
+    })
 }
 
 /// Is `facts` (a conjunction) unsatisfiable? `None` if unknown.
@@ -306,7 +337,9 @@ pub enum Status {
 fn prove(facts: &[F], goal: &F) -> Status {
     // drop facts whose normal form is too large: weaker assumptions are still sound
     let facts: Vec<F> = facts.iter().filter(|f| dnf(f).is_some()).cloned().collect();
-    let Some(ng) = goal.not() else { return Status::Unknown };
+    let Some(ng) = goal.not() else {
+        return Status::Unknown;
+    };
     let mut a = facts.clone();
     a.push(ng);
     if unsat_all(&a) == Some(true) {
@@ -398,7 +431,11 @@ impl<'a> Verifier<'a> {
 
     fn fresh_val(&mut self, t: &Ty) -> Val {
         let l = self.fresh();
-        if *t == Ty::Int { Val::Int(l) } else { Val::Obj(l) }
+        if *t == Ty::Int {
+            Val::Int(l)
+        } else {
+            Val::Obj(l)
+        }
     }
 
     fn opaque(&mut self, key: Option<String>, t: &Ty) -> Val {
@@ -406,7 +443,13 @@ impl<'a> Verifier<'a> {
             Some(k) => self.atom(k).0,
             None => self.fresh(),
         };
-        if *t == Ty::Int { Val::Int(l) } else if *t == Ty::Bool { Val::Unknown } else { Val::Obj(l) }
+        if *t == Ty::Int {
+            Val::Int(l)
+        } else if *t == Ty::Bool {
+            Val::Unknown
+        } else {
+            Val::Obj(l)
+        }
     }
 
     fn formula(&self, v: &Val) -> Option<F> {
@@ -440,7 +483,9 @@ impl<'a> Verifier<'a> {
                 Val::Bool(f) => f.not().map(Val::Bool).unwrap_or(Val::Unknown),
                 _ => Val::Unknown,
             },
-            TExprKind::Call { func, targs, args } => self.call(func, targs, args, &e.ty, e.span, st),
+            TExprKind::Call { func, targs, args } => {
+                self.call(func, targs, args, &e.ty, e.span, st)
+            }
             TExprKind::Builtin { op, args } => self.builtin(*op, args, &e.ty, st),
             TExprKind::Field(b, i) => {
                 let bv = self.eval(b, st);
@@ -512,9 +557,17 @@ impl<'a> Verifier<'a> {
                     st.dead = true;
                 }
                 // the value: if every live arm produced the same integer, keep it
-                let live: Vec<&Val> = outs.iter().filter(|(s, _)| !s.dead).map(|(_, v)| v).collect();
+                let live: Vec<&Val> = outs
+                    .iter()
+                    .filter(|(s, _)| !s.dead)
+                    .map(|(_, v)| v)
+                    .collect();
                 match live.first() {
-                    Some(Val::Int(l)) if live.iter().all(|v| matches!(v, Val::Int(m) if m == l)) => Val::Int(l.clone()),
+                    Some(Val::Int(l))
+                        if live.iter().all(|v| matches!(v, Val::Int(m) if m == l)) =>
+                    {
+                        Val::Int(l.clone())
+                    }
                     _ => self.fresh_val(&e.ty),
                 }
             }
@@ -524,7 +577,10 @@ impl<'a> Verifier<'a> {
                 self.ensures_failed = true;
                 self.fresh_val(&e.ty)
             }
-            TExprKind::StructLit(xs) | TExprKind::Tuple(xs) | TExprKind::Array(xs) | TExprKind::Variant { args: xs, .. } => {
+            TExprKind::StructLit(xs)
+            | TExprKind::Tuple(xs)
+            | TExprKind::Array(xs)
+            | TExprKind::Variant { args: xs, .. } => {
                 for x in xs {
                     self.eval(x, st);
                 }
@@ -555,7 +611,16 @@ impl<'a> Verifier<'a> {
 
     /// Merge the states after an `if`.
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, st: &mut State, t: State, el: State, tv: Val, ev: Val, cf: Option<F>, ty: &Ty) -> Val {
+    fn join(
+        &mut self,
+        st: &mut State,
+        t: State,
+        el: State,
+        tv: Val,
+        ev: Val,
+        cf: Option<F>,
+        ty: &Ty,
+    ) -> Val {
         let mut assigned = HashSet::new();
         for (id, v) in &t.env {
             if !matches!(st.env.get(id), Some(o) if same(o, v)) {
@@ -607,7 +672,13 @@ impl<'a> Verifier<'a> {
                     st.env.insert(id, Val::Int(r));
                 }
                 (Some(Val::Bool(a)), Some(Val::Bool(b))) => {
-                    st.env.insert(id, Val::Bool(F::Or(vec![F::And(vec![a.clone()].into_iter().chain(side_t.clone()).collect()), F::And(vec![b.clone()].into_iter().chain(side_e.clone()).collect())])));
+                    st.env.insert(
+                        id,
+                        Val::Bool(F::Or(vec![
+                            F::And(vec![a.clone()].into_iter().chain(side_t.clone()).collect()),
+                            F::And(vec![b.clone()].into_iter().chain(side_e.clone()).collect()),
+                        ])),
+                    );
                 }
                 _ => {
                     let mut one = HashSet::new();
@@ -701,7 +772,11 @@ impl<'a> Verifier<'a> {
             }
             let b = self.eval(r, &mut st2);
             return match (self.formula(&a), self.formula(&b)) {
-                (Some(x), Some(y)) => Val::Bool(if op == BinOp::And { F::And(vec![x, y]) } else { F::Or(vec![x, y]) }),
+                (Some(x), Some(y)) => Val::Bool(if op == BinOp::And {
+                    F::And(vec![x, y])
+                } else {
+                    F::Or(vec![x, y])
+                }),
                 _ => Val::Unknown,
             };
         }
@@ -711,12 +786,22 @@ impl<'a> Verifier<'a> {
             (Val::Int(x), Val::Int(y)) => (x.clone(), y.clone()),
             (Val::Bool(x), Val::Bool(y)) if matches!(op, BinOp::Eq | BinOp::Ne) => {
                 let (x, y) = (x.clone(), y.clone());
-                let (Some(nx), Some(ny)) = (x.not(), y.not()) else { return Val::Unknown };
+                let (Some(nx), Some(ny)) = (x.not(), y.not()) else {
+                    return Val::Unknown;
+                };
                 let eq = F::Or(vec![F::And(vec![x, y]), F::And(vec![nx, ny])]);
-                return if op == BinOp::Eq { Val::Bool(eq) } else { eq.not().map(Val::Bool).unwrap_or(Val::Unknown) };
+                return if op == BinOp::Eq {
+                    Val::Bool(eq)
+                } else {
+                    eq.not().map(Val::Bool).unwrap_or(Val::Unknown)
+                };
             }
             _ => {
-                return if *ty == Ty::Bool { Val::Unknown } else { self.fresh_val(ty) };
+                return if *ty == Ty::Bool {
+                    Val::Unknown
+                } else {
+                    self.fresh_val(ty)
+                };
             }
         };
         let r = (|| -> Option<Val> {
@@ -729,7 +814,9 @@ impl<'a> Verifier<'a> {
                     _ => return None,
                 },
                 BinOp::Div | BinOp::Rem => match (x.as_const(), y.as_const()) {
-                    (Some(a), Some(b)) if b != 0 => Val::Int(Lin::konst(if op == BinOp::Div { a / b } else { a % b })),
+                    (Some(a), Some(b)) if b != 0 => {
+                        Val::Int(Lin::konst(if op == BinOp::Div { a / b } else { a % b }))
+                    }
                     _ => return None,
                 },
                 BinOp::Eq => Val::Bool(F::Eq(x.sub(&y)?)),
@@ -752,7 +839,15 @@ impl<'a> Verifier<'a> {
                     if let (Val::Int(rv), Some(kk)) = (&v, y.as_const()) {
                         if kk > 0 {
                             if let Some(up) = Lin::konst(kk - 1).sub(rv) {
-                                self.axioms.push(F::Or(vec![F::Ge(x.scale(-1).unwrap_or(Lin::konst(0)).add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))), F::And(vec![F::Ge(rv.clone()), F::Ge(up)])]));
+                                self.axioms.push(F::Or(vec![
+                                    F::Ge(
+                                        x.scale(-1)
+                                            .unwrap_or(Lin::konst(0))
+                                            .add(&Lin::konst(-1))
+                                            .unwrap_or(Lin::konst(0)),
+                                    ),
+                                    F::And(vec![F::Ge(rv.clone()), F::Ge(up)]),
+                                ]));
                             }
                         }
                     }
@@ -778,7 +873,10 @@ impl<'a> Verifier<'a> {
                 Val::Unknown
             }
             Builtin::ArrLen | Builtin::StrLen => {
-                let k = vals.first().and_then(|v| self.val_key(v)).map(|k| format!("len({})", k));
+                let k = vals
+                    .first()
+                    .and_then(|v| self.val_key(v))
+                    .map(|k| format!("len({})", k));
                 let (l, new) = match k {
                     Some(k) => self.atom(k),
                     None => (self.fresh(), true),
@@ -789,7 +887,10 @@ impl<'a> Verifier<'a> {
                 Val::Int(l)
             }
             Builtin::IntAbs => {
-                let k = vals.first().and_then(|v| self.val_key(v)).map(|k| format!("abs({})", k));
+                let k = vals
+                    .first()
+                    .and_then(|v| self.val_key(v))
+                    .map(|k| format!("abs({})", k));
                 let (l, new) = match k {
                     Some(k) => self.atom(k),
                     None => (self.fresh(), true),
@@ -798,7 +899,10 @@ impl<'a> Verifier<'a> {
                     if let Some(Val::Int(x)) = vals.first() {
                         if let (Some(a), Some(b)) = (l.sub(x), l.add(x)) {
                             self.axioms.push(F::Ge(l.clone()));
-                            self.axioms.push(F::Or(vec![F::And(vec![F::Eq(a), F::Ge(x.clone())]), F::And(vec![F::Eq(b), F::Ge(x.scale(-1).unwrap_or(Lin::konst(0)))])]));
+                            self.axioms.push(F::Or(vec![
+                                F::And(vec![F::Eq(a), F::Ge(x.clone())]),
+                                F::And(vec![F::Eq(b), F::Ge(x.scale(-1).unwrap_or(Lin::konst(0)))]),
+                            ]));
                         }
                     }
                 }
@@ -808,15 +912,31 @@ impl<'a> Verifier<'a> {
                 let keys: Option<Vec<String>> = vals.iter().map(|v| self.val_key(v)).collect();
                 // only operations on plain values are functions of their arguments
                 let name = format!("{:?}", op);
-                let pure_op = ["Arr", "Str", "Int", "Float"].iter().any(|p| name.starts_with(p)) || op == Builtin::Show;
-                let pure = pure_op && !args.iter().any(|a| a.inout.is_some() || is_effectful(&a.expr.ty));
-                let k = keys.filter(|_| pure).map(|ks| format!("{}({})", name, ks.join(",")));
+                let pure_op = ["Arr", "Str", "Int", "Float"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+                    || op == Builtin::Show;
+                let pure = pure_op
+                    && !args
+                        .iter()
+                        .any(|a| a.inout.is_some() || is_effectful(&a.expr.ty));
+                let k = keys
+                    .filter(|_| pure)
+                    .map(|ks| format!("{}({})", name, ks.join(",")));
                 self.opaque(k, ty)
             }
         }
     }
 
-    fn call(&mut self, func: &str, _targs: &[Ty], args: &[TArg], ty: &Ty, span: Span, st: &mut State) -> Val {
+    fn call(
+        &mut self,
+        func: &str,
+        _targs: &[Ty],
+        args: &[TArg],
+        ty: &Ty,
+        span: Span,
+        st: &mut State,
+    ) -> Val {
         let vals: Vec<Val> = args.iter().map(|a| self.eval(&a.expr, st)).collect();
         if st.dead {
             return Val::Unknown;
@@ -826,7 +946,11 @@ impl<'a> Verifier<'a> {
         // the precondition at this call site
         if let Some(f) = callee {
             if !f.requires.is_empty() && !self.quiet {
-                let mut cst = State { env: HashMap::new(), facts: vec![], dead: false };
+                let mut cst = State {
+                    env: HashMap::new(),
+                    facts: vec![],
+                    dead: false,
+                };
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -872,11 +996,19 @@ impl<'a> Verifier<'a> {
         // the result: a pure call is a function of its arguments
         let keys: Option<Vec<String>> = vals.iter().map(|v| self.val_key(v)).collect();
         let pure = !has_inout && !args.iter().any(|a| is_effectful(&a.expr.ty));
-        let res = self.opaque(keys.filter(|_| pure).map(|ks| format!("{}({})", func, ks.join(","))), ty);
+        let res = self.opaque(
+            keys.filter(|_| pure)
+                .map(|ks| format!("{}({})", func, ks.join(","))),
+            ty,
+        );
         // the callee's postcondition holds for the result
         if let Some(f) = callee {
             if !f.ensures.is_empty() && !has_inout {
-                let mut cst = State { env: HashMap::new(), facts: vec![], dead: false };
+                let mut cst = State {
+                    env: HashMap::new(),
+                    facts: vec![],
+                    dead: false,
+                };
                 for (pid, v) in f.params.iter().zip(vals.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
@@ -958,7 +1090,13 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            TStmt::ForRange { var, lo, hi, inclusive, body } => {
+            TStmt::ForRange {
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => {
                 let lv = self.eval(lo, st);
                 let hv = self.eval(hi, st);
                 let mut assigned = HashSet::new();
@@ -969,7 +1107,11 @@ impl<'a> Verifier<'a> {
                 if let (Val::Int(l), Val::Int(h)) = (&lv, &hv) {
                     if let (Some(a), Some(b)) = (i.sub(l), h.sub(&i)) {
                         sb.facts.push(F::Ge(a));
-                        sb.facts.push(F::Ge(if *inclusive { b } else { b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0)) }));
+                        sb.facts.push(F::Ge(if *inclusive {
+                            b
+                        } else {
+                            b.add(&Lin::konst(-1)).unwrap_or(Lin::konst(0))
+                        }));
                     }
                 }
                 sb.env.insert(*var, Val::Int(i));
@@ -1066,7 +1208,9 @@ impl<'a> Verifier<'a> {
         if st.dead {
             return;
         }
-        let Some(f) = self.p.fns.get(&self.cur) else { return };
+        let Some(f) = self.p.fns.get(&self.cur) else {
+            return;
+        };
         if f.ensures.is_empty() {
             return;
         }
@@ -1095,7 +1239,11 @@ impl<'a> Verifier<'a> {
                 }
                 None => Status::Unknown,
             };
-            let span = if span == Span::default() { e.span } else { span };
+            let span = if span == Span::default() {
+                e.span
+            } else {
+                span
+            };
             self.out.push(Obligation {
                 span,
                 text,
@@ -1112,7 +1260,11 @@ impl<'a> Verifier<'a> {
         self.atoms.clear();
         self.axioms.clear();
         self.ensures_failed = false;
-        let mut st = State { env: HashMap::new(), facts: vec![], dead: false };
+        let mut st = State {
+            env: HashMap::new(),
+            facts: vec![],
+            dead: false,
+        };
         for (id, l) in f.locals.iter().enumerate() {
             if l.is_param || l.is_capture {
                 let v = self.fresh_val(&l.ty);
@@ -1154,7 +1306,11 @@ fn same(a: &Val, b: &Val) -> bool {
 fn is_effectful(t: &Ty) -> bool {
     match t {
         Ty::Fn(..) | Ty::Dyn(_) => true,
-        Ty::Adt(n, a) => crate::check::is_cap(t) || crate::check::RESOURCE_TYPES.contains(&n.as_str()) || a.iter().any(is_effectful),
+        Ty::Adt(n, a) => {
+            crate::check::is_cap(t)
+                || crate::check::RESOURCE_TYPES.contains(&n.as_str())
+                || a.iter().any(is_effectful)
+        }
         Ty::Array(e) => is_effectful(e),
         Ty::Tuple(ts) => ts.iter().any(is_effectful),
         _ => crate::check::is_cap(t),
@@ -1272,12 +1428,16 @@ fn assigned_expr(e: &TExpr, out: &mut HashSet<LocalId>) {
             assigned_expr(a, out);
             assigned_expr(b, out);
         }
-        TExprKind::Unary(_, a) | TExprKind::Field(a, _) | TExprKind::TupleField(a, _) | TExprKind::Try(a) | TExprKind::Assert(a, _) | TExprKind::ToDyn(a) => {
-            assigned_expr(a, out)
-        }
-        TExprKind::StructLit(xs) | TExprKind::Tuple(xs) | TExprKind::Array(xs) | TExprKind::Variant { args: xs, .. } => {
-            xs.iter().for_each(|x| assigned_expr(x, out))
-        }
+        TExprKind::Unary(_, a)
+        | TExprKind::Field(a, _)
+        | TExprKind::TupleField(a, _)
+        | TExprKind::Try(a)
+        | TExprKind::Assert(a, _)
+        | TExprKind::ToDyn(a) => assigned_expr(a, out),
+        TExprKind::StructLit(xs)
+        | TExprKind::Tuple(xs)
+        | TExprKind::Array(xs)
+        | TExprKind::Variant { args: xs, .. } => xs.iter().for_each(|x| assigned_expr(x, out)),
         TExprKind::CallValue { callee, args } => {
             assigned_expr(callee, out);
             args.iter().for_each(|x| assigned_expr(x, out));
@@ -1295,7 +1455,7 @@ fn assigned_expr(e: &TExpr, out: &mut HashSet<LocalId>) {
 
 /// Functions referenced other than by direct calls (as values, or as trait methods
 /// dispatched by type): their callers are not all visible, so keep their run-time checks.
-fn escaping_fns(p: &Program) -> HashSet<String> {
+pub fn escaping_fns(p: &Program) -> HashSet<String> {
     fn walk_e(e: &TExpr, out: &mut HashSet<String>) {
         match &e.kind {
             TExprKind::FnRef { func, .. } | TExprKind::Lambda { func, .. } => {
@@ -1305,7 +1465,9 @@ fn escaping_fns(p: &Program) -> HashSet<String> {
         }
         let mut sub = |x: &TExpr| walk_e(x, out);
         match &e.kind {
-            TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args.iter().for_each(|a| sub(&a.expr)),
+            TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                args.iter().for_each(|a| sub(&a.expr))
+            }
             TExprKind::If(c, t, el) => {
                 sub(c);
                 walk_b(t, out);
@@ -1327,10 +1489,16 @@ fn escaping_fns(p: &Program) -> HashSet<String> {
                 walk_e(a, out);
                 walk_e(b, out);
             }
-            TExprKind::Unary(_, a) | TExprKind::Field(a, _) | TExprKind::TupleField(a, _) | TExprKind::Try(a) | TExprKind::Assert(a, _) | TExprKind::ToDyn(a) => walk_e(a, out),
-            TExprKind::StructLit(xs) | TExprKind::Tuple(xs) | TExprKind::Array(xs) | TExprKind::Variant { args: xs, .. } => {
-                xs.iter().for_each(|x| walk_e(x, out))
-            }
+            TExprKind::Unary(_, a)
+            | TExprKind::Field(a, _)
+            | TExprKind::TupleField(a, _)
+            | TExprKind::Try(a)
+            | TExprKind::Assert(a, _)
+            | TExprKind::ToDyn(a) => walk_e(a, out),
+            TExprKind::StructLit(xs)
+            | TExprKind::Tuple(xs)
+            | TExprKind::Array(xs)
+            | TExprKind::Variant { args: xs, .. } => xs.iter().for_each(|x| walk_e(x, out)),
             TExprKind::CallValue { callee, args } => {
                 walk_e(callee, out);
                 args.iter().for_each(|x| walk_e(x, out));
@@ -1348,7 +1516,10 @@ fn escaping_fns(p: &Program) -> HashSet<String> {
     fn walk_b(b: &TBlock, out: &mut HashSet<String>) {
         for s in &b.stmts {
             match s {
-                TStmt::Let(_, e) | TStmt::Assign(_, e) | TStmt::Expr(e) | TStmt::Return(Some(e), _) => walk_e(e, out),
+                TStmt::Let(_, e)
+                | TStmt::Assign(_, e)
+                | TStmt::Expr(e)
+                | TStmt::Return(Some(e), _) => walk_e(e, out),
                 TStmt::While(c, body) => {
                     walk_e(c, out);
                     walk_b(body, out);
@@ -1374,7 +1545,11 @@ fn escaping_fns(p: &Program) -> HashSet<String> {
         walk_b(&f.body, &mut out);
     }
     // methods that may be reached through a trait
-    let trait_method_names: HashSet<&str> = p.trait_methods.iter().filter_map(|q| q.rsplit('.').next()).collect();
+    let trait_method_names: HashSet<&str> = p
+        .trait_methods
+        .iter()
+        .filter_map(|q| q.rsplit('.').next())
+        .collect();
     for ((_, m), fq) in &p.methods {
         if trait_method_names.contains(m.as_str()) {
             out.insert(fq.clone());
@@ -1403,12 +1578,19 @@ pub fn verify(p: &Program) -> Report {
         let f = &p.fns[name];
         v.function(name, f);
     }
-    let mut rep = Report { obligations: v.out, ..Default::default() };
+    let mut rep = Report {
+        obligations: v.out,
+        ..Default::default()
+    };
     let escaping = escaping_fns(p);
     let mut req_ok: HashMap<String, bool> = HashMap::new();
     let mut ens_ok: HashMap<String, bool> = HashMap::new();
     for o in &rep.obligations {
-        let m = if o.is_requires { &mut req_ok } else { &mut ens_ok };
+        let m = if o.is_requires {
+            &mut req_ok
+        } else {
+            &mut ens_ok
+        };
         let e = m.entry(o.func.clone()).or_insert(true);
         *e &= o.status == Status::Proved;
     }

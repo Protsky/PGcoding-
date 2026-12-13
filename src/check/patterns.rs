@@ -67,9 +67,11 @@ impl Checker {
         for (arm, ta) in arms.iter().zip(tarms.iter()) {
             // each alternative of a top-level or-pattern is checked on its own
             let alts: Vec<(Vec<P>, Span)> = match (&ta.pat, &arm.pat) {
-                (TPat::Or(tps), Pattern::Or(ps, _)) => {
-                    tps.iter().zip(ps.iter()).map(|(t, p)| (to_ps(t), p.span())).collect()
-                }
+                (TPat::Or(tps), Pattern::Or(ps, _)) => tps
+                    .iter()
+                    .zip(ps.iter())
+                    .map(|(t, p)| (to_ps(t), p.span()))
+                    .collect(),
                 _ => vec![(to_ps(&ta.pat), arm.pat.span())],
             };
             let n_alts = alts.len();
@@ -78,7 +80,10 @@ impl Checker {
                 let mut useful_any = false;
                 for p in ps {
                     let row = vec![p];
-                    if self.useful(&rows, &row, std::slice::from_ref(&st_z)).is_some() {
+                    if self
+                        .useful(&rows, &row, std::slice::from_ref(&st_z))
+                        .is_some()
+                    {
                         useful_any = true;
                         if ta.guard.is_none() {
                             rows.push(row);
@@ -88,19 +93,31 @@ impl Checker {
                 if !useful_any {
                     dead += 1;
                     if n_alts > 1 && dead < n_alts {
-                        return Err(err(asp, "E0341", "this alternative is unreachable: earlier patterns already cover it")
-                            .help("remove this alternative"));
+                        return Err(err(
+                            asp,
+                            "E0341",
+                            "this alternative is unreachable: earlier patterns already cover it",
+                        )
+                        .help("remove this alternative"));
                     }
                 }
             }
             if dead == n_alts {
-                return Err(err(arm.pat.span(), "E0341", "this pattern is unreachable: earlier arms already cover it")
-                    .help("remove the arm or move it before the arms that cover it"));
+                return Err(err(
+                    arm.pat.span(),
+                    "E0341",
+                    "this pattern is unreachable: earlier arms already cover it",
+                )
+                .help("remove the arm or move it before the arms that cover it"));
             }
         }
         if let Some(w) = self.useful(&rows, &[P::Wild], std::slice::from_ref(&st_z)) {
             let missing = self.show_p(&w[0], &st_z);
-            let mut d = err(span, "E0342", format!("`match` is not exhaustive: `{}` is not covered", missing));
+            let mut d = err(
+                span,
+                "E0342",
+                format!("`match` is not exhaustive: `{}` is not covered", missing),
+            );
             d = d.help(if tarms.iter().any(|a| a.guard.is_some()) {
                 "arms with `if` guards do not count toward exhaustiveness; add an arm without a guard".to_string()
             } else {
@@ -116,12 +133,20 @@ impl Checker {
             Pattern::Wild(_) => Ok(TPat::Wild),
             Pattern::Bind(name, span) => {
                 if self.pat_binds.iter().any(|(n, _)| n == name) {
-                    return Err(err(*span, "E0346", format!("`{}` is bound more than once in this pattern", name)));
+                    return Err(err(
+                        *span,
+                        "E0346",
+                        format!("`{}` is bound more than once in this pattern", name),
+                    ));
                 }
                 if let Some(m) = &self.or_reuse {
                     let Some(&id) = m.get(name) else {
-                        return Err(err(*span, "E0345", format!("`{}` is not bound in every alternative", name))
-                            .help("each alternative of an or-pattern must bind the same names"));
+                        return Err(err(
+                            *span,
+                            "E0345",
+                            format!("`{}` is not bound in every alternative", name),
+                        )
+                        .help("each alternative of an or-pattern must bind the same names"));
                     };
                     let lt = self.ctx().locals[id].ty.clone();
                     self.expect_ty(&lt, ty, *span, &format!("`{}` in this alternative", name))?;
@@ -149,10 +174,16 @@ impl Checker {
                             return Err(e);
                         }
                     };
-                    if let Some((n, _)) = names.iter().find(|(n, _)| !got.iter().any(|(g, _)| g == n)) {
+                    if let Some((n, _)) =
+                        names.iter().find(|(n, _)| !got.iter().any(|(g, _)| g == n))
+                    {
                         self.or_reuse = saved;
-                        return Err(err(a.span(), "E0345", format!("`{}` is not bound in every alternative", n))
-                            .help("each alternative of an or-pattern must bind the same names"));
+                        return Err(err(
+                            a.span(),
+                            "E0345",
+                            format!("`{}` is not bound in every alternative", n),
+                        )
+                        .help("each alternative of an or-pattern must bind the same names"));
                     }
                     out.push(tp);
                 }
@@ -170,7 +201,11 @@ impl Checker {
                         e
                     }
                     t => {
-                        return Err(err(*sp, "E0343", format!("slice pattern cannot match `{}`", self.zonk(&t))));
+                        return Err(err(
+                            *sp,
+                            "E0343",
+                            format!("slice pattern cannot match `{}`", self.zonk(&t)),
+                        ));
                     }
                 };
                 let mut tpre = Vec::new();
@@ -182,10 +217,18 @@ impl Checker {
                     Some(None) => Some(None),
                     Some(Some(name)) => {
                         if self.or_reuse.is_some() {
-                            return Err(err(*sp, "E0347", "a `..rest` binding cannot appear inside an or-pattern"));
+                            return Err(err(
+                                *sp,
+                                "E0347",
+                                "a `..rest` binding cannot appear inside an or-pattern",
+                            ));
                         }
                         if self.pat_binds.iter().any(|(n, _)| n == name) {
-                            return Err(err(*sp, "E0346", format!("`{}` is bound more than once in this pattern", name)));
+                            return Err(err(
+                                *sp,
+                                "E0346",
+                                format!("`{}` is bound more than once in this pattern", name),
+                            ));
                         }
                         self.decl_span = *sp;
                         let id = self.new_local(name, ty.clone(), false);
@@ -223,7 +266,11 @@ impl Checker {
                         return Err(err(
                             *sp,
                             "E0343",
-                            format!("tuple pattern with {} elements cannot match `{}`", ps.len(), self.zonk(&t)),
+                            format!(
+                                "tuple pattern with {} elements cannot match `{}`",
+                                ps.len(),
+                                self.zonk(&t)
+                            ),
                         ));
                     }
                 };
@@ -238,8 +285,13 @@ impl Checker {
                     let mut d = err(*sp, "E0344", format!("unknown variant `{}`", name));
                     if let Ty::Adt(n, _) = self.resolve(ty) {
                         if let Some(e) = self.enums.get(&n) {
-                            let names: Vec<String> = e.variants.iter().map(|v| v.0.clone()).collect();
-                            d = d.help(format!("`{}` has variants: {}", short(&n), names.join(", ")));
+                            let names: Vec<String> =
+                                e.variants.iter().map(|v| v.0.clone()).collect();
+                            d = d.help(format!(
+                                "`{}` has variants: {}",
+                                short(&n),
+                                names.join(", ")
+                            ));
                         }
                     }
                     d
@@ -252,7 +304,12 @@ impl Checker {
                     return Err(err(
                         *sp,
                         "E0300",
-                        format!("variant `{}` of `{}` cannot match a value of type `{}`", name, short(&eq), self.zonk(ty)),
+                        format!(
+                            "variant `{}` of `{}` cannot match a value of type `{}`",
+                            name,
+                            short(&eq),
+                            self.zonk(ty)
+                        ),
                     ));
                 }
                 let fields = info.variants[idx].1.clone();
@@ -267,10 +324,16 @@ impl Checker {
                     return Err(err(
                         *sp,
                         "E0317",
-                        format!("variant `{}` has {} field(s), pattern gives {}", name, fields.len(), args.len()),
+                        format!(
+                            "variant `{}` has {} field(s), pattern gives {}",
+                            name,
+                            fields.len(),
+                            args.len()
+                        ),
                     ));
                 }
-                let sub: HashMap<String, Ty> = info.type_params.iter().cloned().zip(targs).collect();
+                let sub: HashMap<String, Ty> =
+                    info.type_params.iter().cloned().zip(targs).collect();
                 let mut out = Vec::new();
                 for (p, ft) in args.iter().zip(fields.iter()) {
                     out.push(self.check_pattern(p, &ft.subst(&sub))?);
@@ -288,12 +351,19 @@ impl Checker {
             Ty::Tuple(ts) => Some(vec![(Ctor::Tuple, ts.clone())]),
             Ty::Adt(n, args) => {
                 let e = self.enums.get(n)?;
-                let sub: HashMap<String, Ty> = e.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                let sub: HashMap<String, Ty> = e
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
                 Some(
                     e.variants
                         .iter()
                         .enumerate()
-                        .map(|(i, (_, fs))| (Ctor::Variant(i), fs.iter().map(|f| f.subst(&sub)).collect()))
+                        .map(|(i, (_, fs))| {
+                            (Ctor::Variant(i), fs.iter().map(|f| f.subst(&sub)).collect())
+                        })
                         .collect(),
                 )
             }
@@ -416,7 +486,9 @@ impl Checker {
         let mut cands: Vec<(usize, bool)> = (0..l).map(|n| (n, false)).collect();
         cands.push((l, true));
         for (n, min) in cands {
-            let Some(head) = spec_arr(&v[0], n, min) else { continue };
+            let Some(head) = spec_arr(&v[0], n, min) else {
+                continue;
+            };
             let srows: Vec<Vec<P>> = rows
                 .iter()
                 .filter_map(|r| {
@@ -432,7 +504,11 @@ impl Checker {
             if let Some(w) = self.useful(&srows, &nv, &ntys) {
                 // a "length >= L" witness is shown as a length-L array, or `[_, .., _]` if all wild
                 let all_wild = w[..n].iter().all(|p| matches!(p, P::Wild));
-                let head = if min && all_wild { P::Slice(w[..n].to_vec(), Some(vec![])) } else { P::Slice(w[..n].to_vec(), None) };
+                let head = if min && all_wild {
+                    P::Slice(w[..n].to_vec(), Some(vec![]))
+                } else {
+                    P::Slice(w[..n].to_vec(), None)
+                };
                 let mut out = vec![head];
                 out.extend_from_slice(&w[n..]);
                 return Some(out);
@@ -470,7 +546,11 @@ impl Checker {
             }
             P::Ctor(c @ Ctor::Variant(i), ps) => {
                 let name = match ty {
-                    Ty::Adt(n, _) => self.enums.get(n).map(|e| e.variants[*i].0.clone()).unwrap_or_default(),
+                    Ty::Adt(n, _) => self
+                        .enums
+                        .get(n)
+                        .map(|e| e.variants[*i].0.clone())
+                        .unwrap_or_default(),
                     _ => "?".into(),
                 };
                 if ps.is_empty() {
@@ -536,11 +616,17 @@ fn to_ps(p: &TPat) -> Vec<P> {
         TPat::Or(alts) => alts.iter().flat_map(to_ps).collect(),
         TPat::Variant(i, ps) => {
             let parts: Vec<Vec<P>> = ps.iter().map(to_ps).collect();
-            product(&parts).into_iter().map(|v| P::Ctor(Ctor::Variant(*i), v)).collect()
+            product(&parts)
+                .into_iter()
+                .map(|v| P::Ctor(Ctor::Variant(*i), v))
+                .collect()
         }
         TPat::Tuple(ps) => {
             let parts: Vec<Vec<P>> = ps.iter().map(to_ps).collect();
-            product(&parts).into_iter().map(|v| P::Ctor(Ctor::Tuple, v)).collect()
+            product(&parts)
+                .into_iter()
+                .map(|v| P::Ctor(Ctor::Tuple, v))
+                .collect()
         }
         TPat::Slice(pre, rest, suf) => {
             let mut parts: Vec<Vec<P>> = pre.iter().map(to_ps).collect();

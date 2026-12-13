@@ -2,7 +2,7 @@
 //! mutability and exclusivity rules, exhaustiveness, contracts, lambda lifting.
 
 use crate::ast::*;
-use crate::diag::{err, Diag, Result};
+use crate::diag::{Diag, Result, err};
 use crate::tir::*;
 use std::collections::{HashMap, HashSet};
 
@@ -114,7 +114,10 @@ pub fn res_ty(t: Ty, e: Ty) -> Ty {
     Ty::Adt("std.Result".into(), vec![t, e])
 }
 
-pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::result::Result<Program, Vec<Diag>> {
+pub fn check_program(
+    mods: Vec<ModuleSrc>,
+    file_names: Vec<String>,
+) -> std::result::Result<Program, Vec<Diag>> {
     let mut c = Checker {
         mods: mods
             .iter()
@@ -221,7 +224,11 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
             .iter()
             .filter_map(|(f, _)| {
                 let s = c.sigs.get(&format!("{}.{}", tq, f.name))?;
-                Some((f.name.clone(), s.params.iter().skip(1).map(|p| p.1.clone()).collect(), s.ret.clone()))
+                Some((
+                    f.name.clone(),
+                    s.params.iter().skip(1).map(|p| p.1.clone()).collect(),
+                    s.ret.clone(),
+                ))
             })
             .collect();
         prog.trait_sigs.insert(trait_key(tq), ms);
@@ -256,13 +263,21 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         let (code, msg, help) = if o.is_requires {
             (
                 "E0360",
-                format!("this call violates the precondition of `{}`: `{}`", short(&o.func), o.text),
+                format!(
+                    "this call violates the precondition of `{}`: `{}`",
+                    short(&o.func),
+                    o.text
+                ),
                 "the arguments here can never satisfy it; check the values or the contract",
             )
         } else {
             (
                 "E0361",
-                format!("`{}` breaks its postcondition here: `{}`", short(&o.func), o.text),
+                format!(
+                    "`{}` breaks its postcondition here: `{}`",
+                    short(&o.func),
+                    o.text
+                ),
                 "the value returned here can never satisfy it",
             )
         };
@@ -318,8 +333,12 @@ impl Checker {
             })?;
         let td = &self.typedefs[&q];
         if !self.visible(&q, td.public, &td.module) {
-            return Err(err(span, "E0201", format!("type `{}` is private to its module", name))
-                .help("mark it `pub` in its module"));
+            return Err(err(
+                span,
+                "E0201",
+                format!("type `{}` is private to its module", name),
+            )
+            .help("mark it `pub` in its module"));
         }
         Ok(q)
     }
@@ -327,15 +346,24 @@ impl Checker {
     /// `Type` or `module.Type` written as an expression, when it names no variable.
     pub(crate) fn type_path(&mut self, e: &Expr) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(t) if t.starts_with(|c: char| c.is_ascii_uppercase()) && self.lookup_var(t).is_none() => {
+            ExprKind::Ident(t)
+                if t.starts_with(|c: char| c.is_ascii_uppercase())
+                    && self.lookup_var(t).is_none() =>
+            {
                 Some(t.clone())
             }
-            ExprKind::Field { base, name } if name.starts_with(|c: char| c.is_ascii_uppercase()) => match &base.kind {
-                ExprKind::Ident(a) if self.lookup_var(a).is_none() && self.m().imports.contains_key(a) => {
-                    Some(format!("{}.{}", a, name))
+            ExprKind::Field { base, name }
+                if name.starts_with(|c: char| c.is_ascii_uppercase()) =>
+            {
+                match &base.kind {
+                    ExprKind::Ident(a)
+                        if self.lookup_var(a).is_none() && self.m().imports.contains_key(a) =>
+                    {
+                        Some(format!("{}.{}", a, name))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             _ => None,
         }
     }
@@ -381,7 +409,10 @@ impl Checker {
                 if let Some(t) = self.traits.get(&tq) {
                     for (f, _) in &t.methods {
                         let bad = f.params.first().is_some_and(|p| p.inout)
-                            || f.params.iter().skip(1).any(|p| p.ty.as_ref().is_some_and(mentions_self))
+                            || f.params
+                                .iter()
+                                .skip(1)
+                                .any(|p| p.ty.as_ref().is_some_and(mentions_self))
                             || f.ret.as_ref().is_some_and(mentions_self);
                         if bad {
                             return Err(err(
@@ -426,7 +457,11 @@ impl Checker {
                 };
                 if let Some(p) = prim {
                     if !args.is_empty() {
-                        return Err(err(*span, "E0202", format!("`{}` takes no type arguments", name)));
+                        return Err(err(
+                            *span,
+                            "E0202",
+                            format!("`{}` takes no type arguments", name),
+                        ));
                     }
                     return Ok(p);
                 }
@@ -440,7 +475,11 @@ impl Checker {
                         }
                         return Ok(t.clone());
                     }
-                    return Err(err(*span, "E0200", "`Self` is only available inside `trait` and `impl` blocks"));
+                    return Err(err(
+                        *span,
+                        "E0200",
+                        "`Self` is only available inside `trait` and `impl` blocks",
+                    ));
                 }
                 let q = self.resolve_type_name(name, *span)?;
                 let arity = if let Some(s) = self.structs.get(&q) {
@@ -454,7 +493,12 @@ impl Checker {
                     return Err(err(
                         *span,
                         "E0202",
-                        format!("`{}` expects {} type argument(s), got {}", name, arity, args.len()),
+                        format!(
+                            "`{}` expects {} type argument(s), got {}",
+                            name,
+                            arity,
+                            args.len()
+                        ),
                     ));
                 }
                 Ok(Ty::Adt(
@@ -485,7 +529,11 @@ impl Checker {
                 };
                 let q = qual(&m.prefix, name);
                 if self.typedefs.contains_key(&q) {
-                    return Err(err(span, "E0203", format!("type `{}` is defined twice", name)));
+                    return Err(err(
+                        span,
+                        "E0203",
+                        format!("type `{}` is defined twice", name),
+                    ));
                 }
                 self.typedefs.insert(
                     q.clone(),
@@ -524,19 +572,35 @@ impl Checker {
                 if let Item::Trait(t) = item {
                     let q = qual(&m.prefix, &t.name);
                     if self.traits.contains_key(&q) || self.typedefs.contains_key(&q) {
-                        return Err(err(t.span, "E0203", format!("`{}` is defined twice", t.name)));
+                        return Err(err(
+                            t.span,
+                            "E0203",
+                            format!("`{}` is defined twice", t.name),
+                        ));
                     }
                     let mut seen = HashSet::new();
                     for (f, _) in &t.methods {
                         if !seen.insert(f.name.clone()) {
-                            return Err(err(f.span, "E0208", format!("method `{}` defined twice", f.name)));
+                            return Err(err(
+                                f.span,
+                                "E0208",
+                                format!("method `{}` defined twice", f.name),
+                            ));
                         }
                         if !f.type_params.is_empty() {
-                            return Err(err(f.span, "E0215", "trait methods cannot have their own type parameters in this version"));
+                            return Err(err(
+                                f.span,
+                                "E0215",
+                                "trait methods cannot have their own type parameters in this version",
+                            ));
                         }
                         if f.params.first().is_none_or(|p| p.name != "self") {
-                            return Err(err(f.span, "E0215", "trait methods must take `self` as their first parameter")
-                                .help("a function without `self` belongs in a module, not a trait"));
+                            return Err(err(
+                                f.span,
+                                "E0215",
+                                "trait methods must take `self` as their first parameter",
+                            )
+                            .help("a function without `self` belongs in a module, not a trait"));
                         }
                     }
                     self.traits.insert(
@@ -557,12 +621,17 @@ impl Checker {
                 match item {
                     Item::Struct(s) => {
                         let q = qual(&m.prefix, &s.name);
-                        let tpn: Vec<String> = s.type_params.iter().map(|t| t.name.clone()).collect();
+                        let tpn: Vec<String> =
+                            s.type_params.iter().map(|t| t.name.clone()).collect();
                         let mut fields = Vec::new();
                         let mut seen = HashSet::new();
                         for (fname, te, fspan) in &s.fields {
                             if !seen.insert(fname.clone()) {
-                                return Err(err(*fspan, "E0204", format!("duplicate field `{}`", fname)));
+                                return Err(err(
+                                    *fspan,
+                                    "E0204",
+                                    format!("duplicate field `{}`", fname),
+                                ));
                             }
                             let ft = self.resolve_ty(te, &tpn)?;
                             if mentions_cap(&ft) && m.prefix != "std" {
@@ -575,7 +644,8 @@ impl Checker {
                     }
                     Item::Enum(e) => {
                         let q = qual(&m.prefix, &e.name);
-                        let tpn: Vec<String> = e.type_params.iter().map(|t| t.name.clone()).collect();
+                        let tpn: Vec<String> =
+                            e.type_params.iter().map(|t| t.name.clone()).collect();
                         let mut vs = Vec::new();
                         for (i, v) in e.variants.iter().enumerate() {
                             let vq = qual(&m.prefix, &v.name);
@@ -583,7 +653,10 @@ impl Checker {
                                 return Err(err(
                                     v.span,
                                     "E0205",
-                                    format!("variant `{}` is already defined in this module", v.name),
+                                    format!(
+                                        "variant `{}` is already defined in this module",
+                                        v.name
+                                    ),
                                 )
                                 .help("variant names are module-level names; rename one of them"));
                             }
@@ -613,9 +686,14 @@ impl Checker {
                 return Err(err(
                     td.span,
                     "E0206",
-                    format!("struct `{}` contains itself and would have infinite size", short(&q)),
+                    format!(
+                        "struct `{}` contains itself and would have infinite size",
+                        short(&q)
+                    ),
                 )
-                .help("use an enum (enums are heap-allocated) or an array to make the type recursive"));
+                .help(
+                    "use an enum (enums are heap-allocated) or an array to make the type recursive",
+                ));
             }
         }
         // 3b. trait method signatures (before impls, which are checked against them)
@@ -623,19 +701,26 @@ impl Checker {
             self.cur_mod = mi;
             for item in &m.ast.items {
                 if let Item::Trait(t) = item {
-                        let tq = qual(&m.prefix, &t.name);
-                        let self_tp = TypeParam {
-                            name: "Self".into(),
-                            bounds: vec![tq.clone()],
-                            span: t.span,
-                        };
-                        let public = t.public || m.prefix == "std";
-                        for (f, _) in &t.methods {
-                            let q = format!("{}.{}", tq, f.name);
-                            self.add_sig(&q, f, std::slice::from_ref(&self_tp), Some(&Ty::Param("Self".into())), mi, public)?;
-                            self.trait_methods.insert(q);
-                        }
+                    let tq = qual(&m.prefix, &t.name);
+                    let self_tp = TypeParam {
+                        name: "Self".into(),
+                        bounds: vec![tq.clone()],
+                        span: t.span,
+                    };
+                    let public = t.public || m.prefix == "std";
+                    for (f, _) in &t.methods {
+                        let q = format!("{}.{}", tq, f.name);
+                        self.add_sig(
+                            &q,
+                            f,
+                            std::slice::from_ref(&self_tp),
+                            Some(&Ty::Param("Self".into())),
+                            mi,
+                            public,
+                        )?;
+                        self.trait_methods.insert(q);
                     }
+                }
             }
         }
         // 4. function signatures
@@ -675,21 +760,38 @@ impl Checker {
                             return Err(err(
                                 im.span,
                                 "E0202",
-                                format!("`impl {}` must name its {} type parameter(s)", im.type_name, arity),
+                                format!(
+                                    "`impl {}` must name its {} type parameter(s)",
+                                    im.type_name, arity
+                                ),
                             ));
                         }
                         let self_ty = Ty::Adt(
                             tq.clone(),
-                            im.type_params.iter().map(|t| Ty::Param(t.name.clone())).collect(),
+                            im.type_params
+                                .iter()
+                                .map(|t| Ty::Param(t.name.clone()))
+                                .collect(),
                         );
                         let im_tps = self.resolve_tparam_bounds(&im.type_params)?;
                         self.self_alias = Some(self_ty.clone());
                         for f in &im.fns {
                             let q = format!("{}.{}", tq, f.name);
                             if self.sigs.contains_key(&q) {
-                                return Err(err(f.span, "E0208", format!("method `{}` defined twice", f.name)));
+                                return Err(err(
+                                    f.span,
+                                    "E0208",
+                                    format!("method `{}` defined twice", f.name),
+                                ));
                             }
-                            self.add_sig(&q, f, &im_tps, Some(&self_ty), mi, f.public || m.prefix == "std")?;
+                            self.add_sig(
+                                &q,
+                                f,
+                                &im_tps,
+                                Some(&self_ty),
+                                mi,
+                                f.public || m.prefix == "std",
+                            )?;
                             self.methods.insert((tq.clone(), f.name.clone()), q.clone());
                             let mut decl = f.clone();
                             let mut tps = im_tps.clone();
@@ -723,7 +825,11 @@ impl Checker {
                             None => Ty::Unit,
                         };
                         if !matches!(ret, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit) {
-                            return Err(err(e.span, "E0209", "extern functions may only return Int, Float, Bool or ()"));
+                            return Err(err(
+                                e.span,
+                                "E0209",
+                                "extern functions may only return Int, Float, Bool or ()",
+                            ));
                         }
                         self.sigs.insert(
                             q,
@@ -760,7 +866,11 @@ impl Checker {
                         _ => None,
                     })
                     .unwrap_or_default();
-                return Err(err(span, "E0210", "`main` must be `fn main()` or `fn main(io: Io)`, returning () or Result[(), E]"));
+                return Err(err(
+                    span,
+                    "E0210",
+                    "`main` must be `fn main()` or `fn main(io: Io)`, returning () or Result[(), E]",
+                ));
             }
         }
         Ok(())
@@ -787,7 +897,9 @@ impl Checker {
     fn ty_contains_struct_by_value(&self, t: &Ty, stack: &mut Vec<String>) -> bool {
         match t {
             Ty::Adt(n, _) if self.structs.contains_key(n) => self.struct_cycle(n, stack),
-            Ty::Tuple(ts) => ts.iter().any(|t| self.ty_contains_struct_by_value(t, stack)),
+            Ty::Tuple(ts) => ts
+                .iter()
+                .any(|t| self.ty_contains_struct_by_value(t, stack)),
             _ => false,
         }
     }
@@ -802,18 +914,34 @@ impl Checker {
         public: bool,
     ) -> Result<()> {
         if self.sigs.contains_key(q) {
-            return Err(err(f.span, "E0208", format!("function `{}` is defined twice", f.name)));
+            return Err(err(
+                f.span,
+                "E0208",
+                format!("function `{}` is defined twice", f.name),
+            ));
         }
         let mut tps: Vec<(String, Vec<String>)> = Vec::new();
         for t in impl_tps {
-            let bs = t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<Vec<_>>>()?;
+            let bs = t
+                .bounds
+                .iter()
+                .map(|b| self.resolve_bound(b, t.span))
+                .collect::<Result<Vec<_>>>()?;
             tps.push((t.name.clone(), bs));
         }
         for t in &f.type_params {
             if tps.iter().any(|(n, _)| n == &t.name) {
-                return Err(err(t.span, "E0211", format!("type parameter `{}` shadows an outer one", t.name)));
+                return Err(err(
+                    t.span,
+                    "E0211",
+                    format!("type parameter `{}` shadows an outer one", t.name),
+                ));
             }
-            let bs = t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<Vec<_>>>()?;
+            let bs = t
+                .bounds
+                .iter()
+                .map(|b| self.resolve_bound(b, t.span))
+                .collect::<Result<Vec<_>>>()?;
             tps.push((t.name.clone(), bs));
         }
         let names: Vec<String> = tps.iter().map(|t| t.0.clone()).collect();
@@ -821,13 +949,23 @@ impl Checker {
         let mut seen = HashSet::new();
         for (i, p) in f.params.iter().enumerate() {
             if !seen.insert(p.name.clone()) {
-                return Err(err(p.span, "E0213", format!("duplicate parameter `{}`", p.name)));
+                return Err(err(
+                    p.span,
+                    "E0213",
+                    format!("duplicate parameter `{}`", p.name),
+                ));
             }
             let t = match &p.ty {
                 Some(t) => self.resolve_ty(t, &names)?,
                 None => match self_ty {
                     Some(s) if i == 0 => s.clone(),
-                    _ => return Err(err(p.span, "E0214", "`self` without a type is only allowed in `impl` blocks")),
+                    _ => {
+                        return Err(err(
+                            p.span,
+                            "E0214",
+                            "`self` without a type is only allowed in `impl` blocks",
+                        ));
+                    }
                 },
             };
             params.push((p.name.clone(), t, p.inout));
@@ -850,7 +988,6 @@ impl Checker {
         Ok(())
     }
 
-
     /// Resolve a bound written in source (`Ord`, `Shape`, `geo.Shape`) to its key.
     fn resolve_bound(&self, b: &str, span: Span) -> Result<String> {
         if BUILTIN_TRAITS.contains(&b) {
@@ -863,7 +1000,11 @@ impl Checker {
             Some(q) => {
                 let t = &self.traits[&q];
                 if !self.visible(&q, t.public, &self.mods[t.module].prefix) {
-                    return Err(err(span, "E0201", format!("trait `{}` is private to its module", b)));
+                    return Err(err(
+                        span,
+                        "E0201",
+                        format!("trait `{}` is private to its module", b),
+                    ));
                 }
                 Ok(trait_key(&q))
             }
@@ -872,7 +1013,9 @@ impl Checker {
                 if let Some(s) = self.suggest(b, self.traits.keys()) {
                     d = d.help(format!("did you mean `{}`?", s));
                 } else {
-                    d = d.help("built-in traits: Eq, Ord, Show, Hash; others are declared with `trait`");
+                    d = d.help(
+                        "built-in traits: Eq, Ord, Show, Hash; others are declared with `trait`",
+                    );
                 }
                 Err(d)
             }
@@ -884,7 +1027,11 @@ impl Checker {
             .map(|t| {
                 Ok(TypeParam {
                     name: t.name.clone(),
-                    bounds: t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<_>>()?,
+                    bounds: t
+                        .bounds
+                        .iter()
+                        .map(|b| self.resolve_bound(b, t.span))
+                        .collect::<Result<_>>()?,
                     span: t.span,
                 })
             })
@@ -892,7 +1039,12 @@ impl Checker {
     }
 
     /// `impl Trait for Type[params] { ... }`
-    fn collect_trait_impl(&mut self, im: &ImplDecl, mi: usize, pending: &mut Vec<Pending>) -> Result<()> {
+    fn collect_trait_impl(
+        &mut self,
+        im: &ImplDecl,
+        mi: usize,
+        pending: &mut Vec<Pending>,
+    ) -> Result<()> {
         let tname = im.trait_name.clone().unwrap();
         let tkey = self.resolve_bound(&tname, im.span)?;
         let trait_q = trait_qname(&tkey);
@@ -909,7 +1061,11 @@ impl Checker {
         let self_ty = match prim.clone() {
             Some(t) => {
                 if !im.type_params.is_empty() {
-                    return Err(err(im.span, "E0202", format!("`{}` takes no type parameters", im.type_name)));
+                    return Err(err(
+                        im.span,
+                        "E0202",
+                        format!("`{}` takes no type parameters", im.type_name),
+                    ));
                 }
                 t
             }
@@ -925,29 +1081,56 @@ impl Checker {
                     return Err(err(
                         im.span,
                         "E0202",
-                        format!("`impl {} for {}` must name its {} type parameter(s)", tname, im.type_name, arity),
+                        format!(
+                            "`impl {} for {}` must name its {} type parameter(s)",
+                            tname, im.type_name, arity
+                        ),
                     ));
                 }
                 if self.typedefs[&tq].module != here && self.mods[tinfo.module].prefix != here {
-                    return Err(err(im.span, "E0207", "a trait can only be implemented in the module of the trait or of the type")
-                        .help("this rule keeps implementations unique across the program"));
+                    return Err(err(
+                        im.span,
+                        "E0207",
+                        "a trait can only be implemented in the module of the trait or of the type",
+                    )
+                    .help("this rule keeps implementations unique across the program"));
                 }
-                Ty::Adt(tq, im.type_params.iter().map(|t| Ty::Param(t.name.clone())).collect())
+                Ty::Adt(
+                    tq,
+                    im.type_params
+                        .iter()
+                        .map(|t| Ty::Param(t.name.clone()))
+                        .collect(),
+                )
             }
         };
         if prim.is_some() && self.mods[tinfo.module].prefix != here {
-            return Err(err(im.span, "E0207", "a trait can only be implemented for a built-in type in the trait's module"));
+            return Err(err(
+                im.span,
+                "E0207",
+                "a trait can only be implemented for a built-in type in the trait's module",
+            ));
         }
         let tykey = ty_key(&self_ty).unwrap();
-        if self.trait_impls.contains_key(&(tkey.clone(), tykey.clone())) {
-            return Err(err(im.span, "E0218", format!("`{}` is already implemented for `{}`", tname, im.type_name)));
+        if self
+            .trait_impls
+            .contains_key(&(tkey.clone(), tykey.clone()))
+        {
+            return Err(err(
+                im.span,
+                "E0218",
+                format!("`{}` is already implemented for `{}`", tname, im.type_name),
+            ));
         }
         if tkey == "Hash" && !self.trait_impls.contains_key(&("Eq".into(), tykey.clone())) {
             // fine: structural or derived equality is used
         }
         self.trait_impls.insert(
             (tkey.clone(), tykey.clone()),
-            im_tps.iter().map(|t| (t.name.clone(), t.bounds.clone())).collect(),
+            im_tps
+                .iter()
+                .map(|t| (t.name.clone(), t.bounds.clone()))
+                .collect(),
         );
         let public = tinfo.public;
         // methods written in the impl
@@ -955,18 +1138,31 @@ impl Checker {
         for f in &im.fns {
             let Some((tdecl, _)) = tinfo.methods.iter().find(|(d, _)| d.name == f.name) else {
                 self.self_alias = None;
-                return Err(err(f.span, "E0217", format!("`{}` is not a method of trait `{}`", f.name, tname)));
+                return Err(err(
+                    f.span,
+                    "E0217",
+                    format!("`{}` is not a method of trait `{}`", f.name, tname),
+                ));
             };
             let q = format!("{}.{}", tykey, f.name);
             if self.sigs.contains_key(&q) {
                 self.self_alias = None;
-                return Err(err(f.span, "E0208", format!("method `{}` is defined twice for `{}`", f.name, im.type_name)));
+                return Err(err(
+                    f.span,
+                    "E0208",
+                    format!(
+                        "method `{}` is defined twice for `{}`",
+                        f.name, im.type_name
+                    ),
+                ));
             }
             self.add_sig(&q, f, &im_tps, Some(&self_ty), mi, public)?;
             // the signature must match the trait's, with Self = the implementing type
             let tsig = self.sigs[&format!("{}.{}", trait_q, f.name)].clone();
             let isig = self.sigs[&q].clone();
-            let sub: HashMap<String, Ty> = [("Self".to_string(), self_ty.clone())].into_iter().collect();
+            let sub: HashMap<String, Ty> = [("Self".to_string(), self_ty.clone())]
+                .into_iter()
+                .collect();
             let same = tsig.params.len() == isig.params.len()
                 && tsig.ret.subst(&sub) == isig.ret
                 && tsig
@@ -977,10 +1173,21 @@ impl Checker {
             if !same {
                 self.self_alias = None;
                 let _ = tdecl;
-                return Err(err(f.span, "E0219", format!("`{}` does not match its declaration in trait `{}`", f.name, tname))
-                    .help(format!("expected `{}`", self.sig_text(&tsig, &f.name, &sub))));
+                return Err(err(
+                    f.span,
+                    "E0219",
+                    format!(
+                        "`{}` does not match its declaration in trait `{}`",
+                        f.name, tname
+                    ),
+                )
+                .help(format!(
+                    "expected `{}`",
+                    self.sig_text(&tsig, &f.name, &sub)
+                )));
             }
-            self.methods.insert((tykey.clone(), f.name.clone()), q.clone());
+            self.methods
+                .insert((tykey.clone(), f.name.clone()), q.clone());
             let mut decl = f.clone();
             let mut tps = im_tps.clone();
             tps.extend(decl.type_params);
@@ -999,12 +1206,23 @@ impl Checker {
                 continue;
             }
             if !has_default {
-                return Err(err(im.span, "E0216", format!("missing method `{}` of trait `{}`", tdecl.name, tname))
-                    .help(format!("add `fn {}(...)` to this impl", tdecl.name)));
+                return Err(err(
+                    im.span,
+                    "E0216",
+                    format!("missing method `{}` of trait `{}`", tdecl.name, tname),
+                )
+                .help(format!("add `fn {}(...)` to this impl", tdecl.name)));
             }
             let q = format!("{}.{}", tykey, tdecl.name);
             if self.sigs.contains_key(&q) {
-                return Err(err(im.span, "E0208", format!("method `{}` is defined twice for `{}`", tdecl.name, im.type_name)));
+                return Err(err(
+                    im.span,
+                    "E0208",
+                    format!(
+                        "method `{}` is defined twice for `{}`",
+                        tdecl.name, im.type_name
+                    ),
+                ));
             }
             // a default body is resolved in the trait's module
             let saved = self.cur_mod;
@@ -1014,7 +1232,8 @@ impl Checker {
             self.self_alias = None;
             self.cur_mod = saved;
             r?;
-            self.methods.insert((tykey.clone(), tdecl.name.clone()), q.clone());
+            self.methods
+                .insert((tykey.clone(), tdecl.name.clone()), q.clone());
             let mut decl = tdecl.clone();
             decl.type_params = im_tps.clone();
             pending.push(Pending {
@@ -1033,7 +1252,11 @@ impl Checker {
             .iter()
             .map(|(n, t, io)| {
                 let io = if *io { "inout " } else { "" };
-                if n == "self" { format!("{}self", io) } else { format!("{}{}: {}", io, n, t.subst(sub)) }
+                if n == "self" {
+                    format!("{}self", io)
+                } else {
+                    format!("{}{}: {}", io, n, t.subst(sub))
+                }
             })
             .collect();
         format!("fn {}({}) -> {}", name, ps.join(", "), s.ret.subst(sub))
@@ -1042,12 +1265,16 @@ impl Checker {
     /// Does a concrete type have `impl bound for t` (with the impl's own bounds satisfied)?
     fn has_impl(&self, t: &Ty, bound: &str) -> bool {
         let Some(k) = ty_key(t) else { return false };
-        let Some(tps) = self.trait_impls.get(&(bound.to_string(), k)) else { return false };
+        let Some(tps) = self.trait_impls.get(&(bound.to_string(), k)) else {
+            return false;
+        };
         let args = match t {
             Ty::Adt(_, a) => a.clone(),
             _ => vec![],
         };
-        tps.iter().zip(args.iter()).all(|((_, bs), a)| bs.iter().all(|b| self.satisfies(a, b)))
+        tps.iter()
+            .zip(args.iter())
+            .all(|((_, bs), a)| bs.iter().all(|b| self.satisfies(a, b)))
     }
 
     // ------------------------------------------------------------ unification
@@ -1072,7 +1299,10 @@ impl Checker {
             Ty::Array(e) => Ty::Array(Box::new(self.zonk(&e))),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.zonk(t)).collect()),
             Ty::Adt(n, a) => Ty::Adt(n, a.iter().map(|t| self.zonk(t)).collect()),
-            Ty::Fn(p, r) => Ty::Fn(p.iter().map(|t| self.zonk(t)).collect(), Box::new(self.zonk(&r))),
+            Ty::Fn(p, r) => Ty::Fn(
+                p.iter().map(|t| self.zonk(t)).collect(),
+                Box::new(self.zonk(&r)),
+            ),
             other => other,
         }
     }
@@ -1113,7 +1343,9 @@ impl Checker {
                 xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| self.unify(x, y))
             }
             (Ty::Adt(n, xs), Ty::Adt(m, ys)) => {
-                n == m && xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| self.unify(x, y))
+                n == m
+                    && xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter()).all(|(x, y)| self.unify(x, y))
             }
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
@@ -1136,10 +1368,13 @@ impl Checker {
                 format!("type mismatch in {}: expected `{}`, found `{}`", what, e, a),
             );
             if e == Ty::Float && a == Ty::Int {
-                d = d.help("PG never converts numbers implicitly; use `.to_float()` or write `1.0`");
+                d = d
+                    .help("PG never converts numbers implicitly; use `.to_float()` or write `1.0`");
             } else if e == Ty::Int && a == Ty::Float {
                 d = d.help("use `.to_int()` (truncates toward zero) or `.round()`");
-            } else if matches!(&e, Ty::Adt(n, _) if n == "std.Option") && !matches!(&a, Ty::Adt(n, _) if n == "std.Option") {
+            } else if matches!(&e, Ty::Adt(n, _) if n == "std.Option")
+                && !matches!(&a, Ty::Adt(n, _) if n == "std.Option")
+            {
                 d = d.help("wrap the value with `Some(...)`");
             }
             Err(d)
@@ -1155,7 +1390,10 @@ impl Checker {
                 .last()
                 .map(|c| {
                     c.type_params.iter().any(|(n, bs)| {
-                        n == p && bs.iter().any(|b| b == bound || (bound == "Eq" && (b == "Ord" || b == "Hash")))
+                        n == p
+                            && bs.iter().any(|b| {
+                                b == bound || (bound == "Eq" && (b == "Ord" || b == "Hash"))
+                            })
                     })
                 })
                 .unwrap_or(false),
@@ -1190,12 +1428,20 @@ impl Checker {
             Ty::Array(e) => self.satisfies(e, bound),
             Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
             Ty::Adt(n, args) => {
-                if seen.contains(n) || self.has_impl(t, bound) || (bound == "Eq" && self.has_impl(t, "Ord")) {
+                if seen.contains(n)
+                    || self.has_impl(t, bound)
+                    || (bound == "Eq" && self.has_impl(t, "Ord"))
+                {
                     return true;
                 }
                 seen.push(n.clone());
                 let ok = if let Some(s) = self.structs.get(n) {
-                    let sub: HashMap<String, Ty> = s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                    let sub: HashMap<String, Ty> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
                     s.fields.iter().all(|(_, ft)| {
                         let ft = ft.subst(&sub);
                         match &ft {
@@ -1204,7 +1450,12 @@ impl Checker {
                         }
                     })
                 } else if let Some(e) = self.enums.get(n) {
-                    let sub: HashMap<String, Ty> = e.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                    let sub: HashMap<String, Ty> = e
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
                     e.variants.iter().all(|(_, fs)| {
                         fs.iter().all(|ft| {
                             let ft = ft.subst(&sub);
@@ -1235,7 +1486,11 @@ impl Checker {
             Ok(())
         } else {
             let z = self.zonk(&r);
-            let mut d = err(span, "E0301", format!("type `{}` does not implement `{}`", z, short(bound)));
+            let mut d = err(
+                span,
+                "E0301",
+                format!("type `{}` does not implement `{}`", z, short(bound)),
+            );
             if let Ty::Param(p) = &z {
                 d = d.help(format!("add the bound: `[{}: {}]`", p, bound));
             } else if bound == "Ord" {
@@ -1366,7 +1621,10 @@ impl Checker {
                 return Err(err(
                     sp,
                     "E0302",
-                    format!("function `{}` must return `{}` but its body can end without a value", f.name, ret),
+                    format!(
+                        "function `{}` must return `{}` but its body can end without a value",
+                        f.name, ret
+                    ),
                 )
                 .help("end the body with an expression or a `return`"));
             }
@@ -1509,16 +1767,24 @@ impl Checker {
     fn zonk_expr(&self, e: &mut TExpr) -> Result<()> {
         e.ty = self.zonk(&e.ty);
         if contains_var(&e.ty) {
-            return Err(err(e.span, "E0303", format!("cannot infer the type of this expression (`{}`)", e.ty))
-                .help("add a type annotation"));
+            return Err(err(
+                e.span,
+                "E0303",
+                format!("cannot infer the type of this expression (`{}`)", e.ty),
+            )
+            .help("add a type annotation"));
         }
         match &mut e.kind {
             TExprKind::Call { targs, args, .. } => {
                 for t in targs.iter_mut() {
                     *t = self.zonk(t);
                     if contains_var(t) {
-                        return Err(err(e.span, "E0303", "cannot infer the type arguments of this call")
-                            .help("add a type annotation to the result"));
+                        return Err(err(
+                            e.span,
+                            "E0303",
+                            "cannot infer the type arguments of this call",
+                        )
+                        .help("add a type annotation to the result"));
                     }
                 }
                 self.zonk_args(args)?;
@@ -1534,7 +1800,11 @@ impl Checker {
                 for t in targs.iter_mut() {
                     *t = self.zonk(t);
                     if contains_var(t) {
-                        return Err(err(e.span, "E0303", "cannot infer the type arguments of this function value"));
+                        return Err(err(
+                            e.span,
+                            "E0303",
+                            "cannot infer the type arguments of this function value",
+                        ));
                     }
                 }
             }
@@ -1546,9 +1816,12 @@ impl Checker {
                     self.zonk_expr(a)?;
                 }
             }
-            TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) | TExprKind::Try(b) | TExprKind::Assert(b, _) | TExprKind::ToDyn(b) => {
-                self.zonk_expr(b)?
-            }
+            TExprKind::Field(b, _)
+            | TExprKind::TupleField(b, _)
+            | TExprKind::Unary(_, b)
+            | TExprKind::Try(b)
+            | TExprKind::Assert(b, _)
+            | TExprKind::ToDyn(b) => self.zonk_expr(b)?,
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
                 self.zonk_expr(a)?;
                 self.zonk_expr(b)?;
@@ -1656,7 +1929,14 @@ impl Checker {
                     None => v.ty.clone(),
                 };
                 if is_cap(&self.resolve(&t)) && *mutable {
-                    return Err(err(*span, "E0305", format!("the `{}` capability cannot be stored in a `var`", self.zonk(&t))));
+                    return Err(err(
+                        *span,
+                        "E0305",
+                        format!(
+                            "the `{}` capability cannot be stored in a `var`",
+                            self.zonk(&t)
+                        ),
+                    ));
                 }
                 if name == "_" {
                     return Ok(TStmt::Expr(v));
@@ -1668,7 +1948,12 @@ impl Checker {
                 let id = self.new_local(name, t, *mutable);
                 Ok(TStmt::Let(id, v))
             }
-            Stmt::Assign { target, op, value, span } => {
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
                 let place = self.check_place(target, true)?;
                 let v = match op {
                     None => {
@@ -1679,10 +1964,19 @@ impl Checker {
                     Some(op) => {
                         let bin = Expr {
                             span: *span,
-                            kind: ExprKind::Binary(*op, Box::new(target.clone()), Box::new(value.clone())),
+                            kind: ExprKind::Binary(
+                                *op,
+                                Box::new(target.clone()),
+                                Box::new(value.clone()),
+                            ),
                         };
                         let v = self.check_expr(&bin, Some(&place.ty))?;
-                        self.expect_ty(&place.ty.clone(), &v.ty, value.span, "compound assignment")?;
+                        self.expect_ty(
+                            &place.ty.clone(),
+                            &v.ty,
+                            value.span,
+                            "compound assignment",
+                        )?;
                         v
                     }
                 };
@@ -1715,7 +2009,12 @@ impl Checker {
                 b.ty = Ty::Unit;
                 Ok(TStmt::While(c, b))
             }
-            Stmt::For { var, iter, body, span } => {
+            Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            } => {
                 self.decl_span = *span;
                 if let ExprKind::Range { lo, hi, inclusive } = &iter.kind {
                     let l = self.check_expr(lo, Some(&Ty::Int))?;
@@ -1747,7 +2046,11 @@ impl Checker {
                         e
                     }
                     t => {
-                        let mut d = err(iter.span, "E0306", format!("cannot iterate over `{}`", self.zonk(&t)));
+                        let mut d = err(
+                            iter.span,
+                            "E0306",
+                            format!("cannot iterate over `{}`", self.zonk(&t)),
+                        );
                         if t == Ty::Str {
                             d = d.help("iterate over `s.chars()` or `s.lines()`");
                         } else if t == Ty::Int {
@@ -1764,7 +2067,11 @@ impl Checker {
                 self.pop_scope();
                 let mut b = b?;
                 b.ty = Ty::Unit;
-                Ok(TStmt::ForArray { var: v, arr: a, body: b })
+                Ok(TStmt::ForArray {
+                    var: v,
+                    arr: a,
+                    body: b,
+                })
             }
             Stmt::Return(e, span) => {
                 let ret = self.ctx().ret.clone();
@@ -1776,7 +2083,11 @@ impl Checker {
                     }
                     None => {
                         if !self.unify(&ret, &Ty::Unit) {
-                            return Err(err(*span, "E0307", format!("this function must return a `{}`", ret)));
+                            return Err(err(
+                                *span,
+                                "E0307",
+                                format!("this function must return a `{}`", ret),
+                            ));
                         }
                         Ok(TStmt::Return(None, *span))
                     }
@@ -1794,11 +2105,18 @@ impl Checker {
                         return Err(err(
                             *span,
                             "E0308",
-                            format!("`{}` outside of a loop", if is_break { "break" } else { "continue" }),
+                            format!(
+                                "`{}` outside of a loop",
+                                if is_break { "break" } else { "continue" }
+                            ),
                         ));
                     }
                 }
-                Ok(if is_break { TStmt::Break } else { TStmt::Continue })
+                Ok(if is_break {
+                    TStmt::Break
+                } else {
+                    TStmt::Continue
+                })
             }
         }
     }
@@ -1814,9 +2132,9 @@ impl Checker {
     fn check_place(&mut self, e: &Expr, for_write: bool) -> Result<TPlace> {
         match &e.kind {
             ExprKind::Ident(name) => {
-                let id = self.lookup_var(name).ok_or_else(|| {
-                    err(e.span, "E0309", format!("unknown variable `{}`", name))
-                })?;
+                let id = self
+                    .lookup_var(name)
+                    .ok_or_else(|| err(e.span, "E0309", format!("unknown variable `{}`", name)))?;
                 let l = self.ctx().locals[id].clone();
                 if for_write && !l.mutable {
                     let mut d = err(e.span, "E0310", format!("cannot modify `{}`", name));
@@ -1852,7 +2170,11 @@ impl Checker {
                         p.ty = ts[*index].clone();
                         Ok(p)
                     }
-                    t => Err(err(e.span, "E0311", format!("no field `{}` on `{}`", index, self.zonk(&t)))),
+                    t => Err(err(
+                        e.span,
+                        "E0311",
+                        format!("no field `{}` on `{}`", index, self.zonk(&t)),
+                    )),
                 }
             }
             ExprKind::Index { base, index } => {
@@ -1865,9 +2187,17 @@ impl Checker {
                         p.ty = *el;
                         Ok(p)
                     }
-                    Ty::Str => Err(err(e.span, "E0312", "strings are immutable and cannot be indexed")
-                        .help("build a new string, e.g. with `slice` and `+`")),
-                    t => Err(err(e.span, "E0312", format!("cannot index into `{}`", self.zonk(&t)))),
+                    Ty::Str => Err(err(
+                        e.span,
+                        "E0312",
+                        "strings are immutable and cannot be indexed",
+                    )
+                    .help("build a new string, e.g. with `slice` and `+`")),
+                    t => Err(err(
+                        e.span,
+                        "E0312",
+                        format!("cannot index into `{}`", self.zonk(&t)),
+                    )),
                 }
             }
             _ => Err(err(
@@ -1884,17 +2214,35 @@ impl Checker {
 
     fn field_of(&mut self, bt: &Ty, name: &str, span: Span) -> Result<(usize, Ty)> {
         if let Ty::Adt(n, _) = bt {
-            if (RESOURCE_TYPES.contains(&n.as_str()) || CAP_TYPES.contains(&n.as_str())) && self.m().prefix != "std" {
-                return Err(err(span, "E0602", format!("the fields of `{}` are private to the standard library", short(n))));
+            if (RESOURCE_TYPES.contains(&n.as_str()) || CAP_TYPES.contains(&n.as_str()))
+                && self.m().prefix != "std"
+            {
+                return Err(err(
+                    span,
+                    "E0602",
+                    format!(
+                        "the fields of `{}` are private to the standard library",
+                        short(n)
+                    ),
+                ));
             }
         }
         if let Ty::Adt(n, args) = bt {
             if let Some(s) = self.structs.get(n).cloned() {
-                let sub: HashMap<String, Ty> = s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                let sub: HashMap<String, Ty> = s
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
                 if let Some(i) = s.fields.iter().position(|(f, _)| f == name) {
                     return Ok((i, s.fields[i].1.subst(&sub)));
                 }
-                let mut d = err(span, "E0311", format!("struct `{}` has no field `{}`", short(n), name));
+                let mut d = err(
+                    span,
+                    "E0311",
+                    format!("struct `{}` has no field `{}`", short(n), name),
+                );
                 let names: Vec<String> = s.fields.iter().map(|f| f.0.clone()).collect();
                 if let Some(sg) = self.suggest(name, names.iter()) {
                     d = d.help(format!("did you mean `{}`?", sg));
@@ -1902,7 +2250,11 @@ impl Checker {
                 return Err(d);
             }
         }
-        Err(err(span, "E0311", format!("type `{}` has no field `{}`", self.zonk(bt), name)))
+        Err(err(
+            span,
+            "E0311",
+            format!("type `{}` has no field `{}`", self.zonk(bt), name),
+        ))
     }
 
     // ------------------------------------------------------------ expressions
@@ -1922,7 +2274,12 @@ impl Checker {
                         return Err(err(
                             e.span,
                             "E0301",
-                            format!("type `{}` does not implement `{}`, so it cannot be used as `dyn {}`", self.zonk(&t), short(&k), short(&k)),
+                            format!(
+                                "type `{}` does not implement `{}`, so it cannot be used as `dyn {}`",
+                                self.zonk(&t),
+                                short(&k),
+                                short(&k)
+                            ),
                         ));
                     }
                     return Ok(self.mk(TExprKind::ToDyn(Box::new(te)), Ty::Dyn(k), e.span));
@@ -1938,8 +2295,12 @@ impl Checker {
             ExprKind::Int(i) => {
                 if let Some(t) = expected {
                     if self.resolve(t) == Ty::Float {
-                        return Err(err(span, "E0300", "expected a `Float`, found an integer literal")
-                            .help(format!("write `{}.0`", i)));
+                        return Err(err(
+                            span,
+                            "E0300",
+                            "expected a `Float`, found an integer literal",
+                        )
+                        .help(format!("write `{}.0`", i)));
                     }
                 }
                 Ok(self.mk(TExprKind::Int(*i), Ty::Int, span))
@@ -1968,7 +2329,9 @@ impl Checker {
             }
             ExprKind::Ident(name) => self.check_ident(name, span, expected),
             ExprKind::Call { callee, args } => self.check_call_expr(callee, args, span, expected),
-            ExprKind::Method { recv, name, args } => self.check_method(recv, name, args, span, expected),
+            ExprKind::Method { recv, name, args } => {
+                self.check_method(recv, name, args, span, expected)
+            }
             ExprKind::Field { base, name } => {
                 // module-qualified variant: `geo.Origin`
                 if let ExprKind::Ident(alias) = &base.kind {
@@ -1995,7 +2358,11 @@ impl Checker {
                         let t = ts[*index].clone();
                         Ok(self.mk(TExprKind::TupleField(Box::new(b), *index), t, span))
                     }
-                    t => Err(err(span, "E0311", format!("no field `{}` on `{}`", index, self.zonk(&t)))),
+                    t => Err(err(
+                        span,
+                        "E0311",
+                        format!("no field `{}` on `{}`", index, self.zonk(&t)),
+                    )),
                 }
             }
             ExprKind::Index { base, index } => {
@@ -2003,10 +2370,16 @@ impl Checker {
                 let i = self.check_expr(index, Some(&Ty::Int))?;
                 self.expect_ty(&Ty::Int, &i.ty, index.span, "index")?;
                 match self.resolve(&b.ty) {
-                    Ty::Array(el) => Ok(self.mk(TExprKind::Index(Box::new(b), Box::new(i)), *el, span)),
+                    Ty::Array(el) => {
+                        Ok(self.mk(TExprKind::Index(Box::new(b), Box::new(i)), *el, span))
+                    }
                     Ty::Str => Err(err(span, "E0312", "strings cannot be indexed directly")
                         .help("use `s.byte_at(i)`, `s.slice(a, b)` or `s.chars()`")),
-                    t => Err(err(span, "E0312", format!("cannot index into `{}`", self.zonk(&t)))),
+                    t => Err(err(
+                        span,
+                        "E0312",
+                        format!("cannot index into `{}`", self.zonk(&t)),
+                    )),
                 }
             }
             ExprKind::Binary(op, l, r) => self.check_binary(*op, l, r, span),
@@ -2017,8 +2390,14 @@ impl Checker {
                     UnOp::Neg if matches!(t, Ty::Int | Ty::Float) => {
                         Ok(self.mk(TExprKind::Unary(*op, Box::new(te)), t, span))
                     }
-                    UnOp::Not if t == Ty::Bool => Ok(self.mk(TExprKind::Unary(*op, Box::new(te)), t, span)),
-                    _ => Err(err(span, "E0314", format!("operator cannot be applied to `{}`", self.zonk(&t)))),
+                    UnOp::Not if t == Ty::Bool => {
+                        Ok(self.mk(TExprKind::Unary(*op, Box::new(te)), t, span))
+                    }
+                    _ => Err(err(
+                        span,
+                        "E0314",
+                        format!("operator cannot be applied to `{}`", self.zonk(&t)),
+                    )),
                 }
             }
             ExprKind::If { cond, then, else_ } => {
@@ -2031,7 +2410,11 @@ impl Checker {
                     }
                     Some(el) => {
                         let t = self.check_block(then, expected)?;
-                        let exp2 = if t.ty != Ty::Never { Some(t.ty.clone()) } else { expected.cloned() };
+                        let exp2 = if t.ty != Ty::Never {
+                            Some(t.ty.clone())
+                        } else {
+                            expected.cloned()
+                        };
                         let eb = match &el.kind {
                             ExprKind::Block(b) => self.check_block(b, exp2.as_ref())?,
                             _ => {
@@ -2081,8 +2464,12 @@ impl Checker {
                 }
                 Ok(self.mk(TExprKind::Tuple(out), Ty::Tuple(tys), span))
             }
-            ExprKind::StructLit { name, fields, base } => self.check_struct_lit(name, fields, base.as_deref(), span, expected),
-            ExprKind::Lambda { params, ret, body } => self.check_lambda(params, ret, body, span, expected),
+            ExprKind::StructLit { name, fields, base } => {
+                self.check_struct_lit(name, fields, base.as_deref(), span, expected)
+            }
+            ExprKind::Lambda { params, ret, body } => {
+                self.check_lambda(params, ret, body, span, expected)
+            }
             ExprKind::Try(inner) => {
                 let te = self.check_expr(inner, None)?;
                 let t = self.resolve(&te.ty);
@@ -2117,11 +2504,17 @@ impl Checker {
                         format!("`?` needs the enclosing function to return `{}`", short(n)),
                     )
                     .help("handle the case with `match`, or change the return type")),
-                    _ => Err(err(span, "E0315", format!("`?` applies to Option or Result, not `{}`", self.zonk(&t)))),
+                    _ => Err(err(
+                        span,
+                        "E0315",
+                        format!("`?` applies to Option or Result, not `{}`", self.zonk(&t)),
+                    )),
                 }
             }
-            ExprKind::Range { .. } => Err(err(span, "E0316", "ranges are only allowed in `for` loops")
-                .help("use `range(a, b)` to build an array")),
+            ExprKind::Range { .. } => {
+                Err(err(span, "E0316", "ranges are only allowed in `for` loops")
+                    .help("use `range(a, b)` to build an array"))
+            }
         }
     }
 
@@ -2156,11 +2549,19 @@ impl Checker {
                 // a constructor used as a function value: `xs.map(Some)`
                 let n = info.variants[idx].1.len();
                 let params: Vec<Param> = (0..n)
-                    .map(|i| Param { name: format!("$a{}", i), ty: None, inout: false, span })
+                    .map(|i| Param {
+                        name: format!("$a{}", i),
+                        ty: None,
+                        inout: false,
+                        span,
+                    })
                     .collect();
                 let args: Vec<Arg> = (0..n)
                     .map(|i| Arg {
-                        expr: Expr { span, kind: ExprKind::Ident(format!("$a{}", i)) },
+                        expr: Expr {
+                            span,
+                            kind: ExprKind::Ident(format!("$a{}", i)),
+                        },
                         inout: false,
                     })
                     .collect();
@@ -2168,7 +2569,10 @@ impl Checker {
                     stmts: vec![Stmt::Expr(Expr {
                         span,
                         kind: ExprKind::Call {
-                            callee: Box::new(Expr { span, kind: ExprKind::Ident(name.to_string()) }),
+                            callee: Box::new(Expr {
+                                span,
+                                kind: ExprKind::Ident(name.to_string()),
+                            }),
                             args,
                         },
                     })],
@@ -2181,21 +2585,48 @@ impl Checker {
             if let Some(ex) = expected {
                 let _ = self.unify(ex, &ty);
             }
-            return Ok(self.mk(TExprKind::Variant { index: idx, args: vec![] }, ty, span));
+            return Ok(self.mk(
+                TExprKind::Variant {
+                    index: idx,
+                    args: vec![],
+                },
+                ty,
+                span,
+            ));
         }
         if let Some(fq) = self.resolve_fn(name) {
             let sig = self.sigs[&fq].clone();
             if let SigKind::Extern(_) = sig.kind {
-                return Err(err(span, "E0318", "extern functions cannot be used as values"));
+                return Err(err(
+                    span,
+                    "E0318",
+                    "extern functions cannot be used as values",
+                ));
             }
             if !self.visible(&fq, sig.public, &sig.module) {
-                return Err(err(span, "E0201", format!("function `{}` is private to its module", name)));
+                return Err(err(
+                    span,
+                    "E0201",
+                    format!("function `{}` is private to its module", name),
+                ));
             }
             if sig.params.iter().any(|p| p.2) {
-                return Err(err(span, "E0318", "functions with `inout` parameters cannot be used as values"));
+                return Err(err(
+                    span,
+                    "E0318",
+                    "functions with `inout` parameters cannot be used as values",
+                ));
             }
-            let sub: HashMap<String, Ty> = sig.type_params.iter().map(|(n, _)| (n.clone(), self.fresh())).collect();
-            let targs: Vec<Ty> = sig.type_params.iter().map(|(n, _)| sub[n].clone()).collect();
+            let sub: HashMap<String, Ty> = sig
+                .type_params
+                .iter()
+                .map(|(n, _)| (n.clone(), self.fresh()))
+                .collect();
+            let targs: Vec<Ty> = sig
+                .type_params
+                .iter()
+                .map(|(n, _)| sub[n].clone())
+                .collect();
             for (n, bs) in &sig.type_params {
                 for b in bs {
                     self.require_bound(&sub[n].clone(), b, span)?;
@@ -2216,11 +2647,17 @@ impl Checker {
             .last()
             .map(|c| c.scopes.iter().flat_map(|s| s.keys().cloned()).collect())
             .unwrap_or_default();
-        cands.extend(self.sigs.keys().filter(|k| k.matches('.').count() == 1).cloned());
+        cands.extend(
+            self.sigs
+                .keys()
+                .filter(|k| k.matches('.').count() == 1)
+                .cloned(),
+        );
         if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));
         } else if name == "print" || name == "println" {
-            d = d.help("printing needs the Io capability: take `io: Io` and call `io.println(...)`");
+            d = d
+                .help("printing needs the Io capability: take `io: Io` and call `io.println(...)`");
         } else if name == "null" || name == "nil" {
             d = d.help("PG has no null; use `None` (Option)");
         }
@@ -2235,21 +2672,42 @@ impl Checker {
             BinOp::And | BinOp::Or => {
                 self.expect_ty(&Ty::Bool, &lt.ty, l.span, "logical operand")?;
                 self.expect_ty(&Ty::Bool, &rt.ty, r.span, "logical operand")?;
-                Ok(self.mk(TExprKind::Binary(op, Box::new(lt), Box::new(rt)), Ty::Bool, span))
+                Ok(self.mk(
+                    TExprKind::Binary(op, Box::new(lt), Box::new(rt)),
+                    Ty::Bool,
+                    span,
+                ))
             }
             BinOp::Eq | BinOp::Ne => {
                 self.expect_ty(&lt.ty.clone(), &rt.ty, r.span, "comparison")?;
                 self.require_bound(&lt.ty.clone(), "Eq", span)?;
-                Ok(self.mk(TExprKind::Binary(op, Box::new(lt), Box::new(rt)), Ty::Bool, span))
+                Ok(self.mk(
+                    TExprKind::Binary(op, Box::new(lt), Box::new(rt)),
+                    Ty::Bool,
+                    span,
+                ))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 self.expect_ty(&lt.ty.clone(), &rt.ty, r.span, "comparison")?;
                 self.require_bound(&lt.ty.clone(), "Ord", span)?;
-                Ok(self.mk(TExprKind::Binary(op, Box::new(lt), Box::new(rt)), Ty::Bool, span))
+                Ok(self.mk(
+                    TExprKind::Binary(op, Box::new(lt), Box::new(rt)),
+                    Ty::Bool,
+                    span,
+                ))
             }
             _ => {
-                self.expect_ty(&lt.ty.clone(), &rt.ty, r.span, &format!("operand of `{}`", op.symbol()))?;
-                let a = if let Ty::Var(_) = a { self.resolve(&rt.ty) } else { a };
+                self.expect_ty(
+                    &lt.ty.clone(),
+                    &rt.ty,
+                    r.span,
+                    &format!("operand of `{}`", op.symbol()),
+                )?;
+                let a = if let Ty::Var(_) = a {
+                    self.resolve(&rt.ty)
+                } else {
+                    a
+                };
                 let ok = match a {
                     Ty::Int | Ty::Float => true,
                     Ty::Str => op == BinOp::Add,
@@ -2260,7 +2718,11 @@ impl Checker {
                     return Err(err(
                         span,
                         "E0314",
-                        format!("operator `{}` cannot be applied to `{}`", op.symbol(), self.zonk(&a)),
+                        format!(
+                            "operator `{}` cannot be applied to `{}`",
+                            op.symbol(),
+                            self.zonk(&a)
+                        ),
                     ));
                 }
                 if a == Ty::Float && op == BinOp::Rem {
@@ -2280,9 +2742,17 @@ impl Checker {
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
         let q = self.resolve_type_name(name, span)?;
-        if (CAP_TYPES.contains(&q.as_str()) || RESOURCE_TYPES.contains(&q.as_str())) && self.m().prefix != "std" {
-            return Err(err(span, "E0602", format!("`{}` cannot be created directly", name))
-                .help("capabilities come from `Io` (`io.fs()`, `io.net()`, ...); connections from `Net`"));
+        if (CAP_TYPES.contains(&q.as_str()) || RESOURCE_TYPES.contains(&q.as_str()))
+            && self.m().prefix != "std"
+        {
+            return Err(err(
+                span,
+                "E0602",
+                format!("`{}` cannot be created directly", name),
+            )
+            .help(
+                "capabilities come from `Io` (`io.fs()`, `io.net()`, ...); connections from `Net`",
+            ));
         }
         let s = self
             .structs
@@ -2306,11 +2776,23 @@ impl Checker {
             base_let = Some((id, tb));
         }
         for (fname, fe, fspan) in fields {
-            let i = s.fields.iter().position(|(n, _)| n == fname).ok_or_else(|| {
-                err(*fspan, "E0311", format!("struct `{}` has no field `{}`", name, fname))
-            })?;
+            let i = s
+                .fields
+                .iter()
+                .position(|(n, _)| n == fname)
+                .ok_or_else(|| {
+                    err(
+                        *fspan,
+                        "E0311",
+                        format!("struct `{}` has no field `{}`", name, fname),
+                    )
+                })?;
             if vals[i].is_some() {
-                return Err(err(*fspan, "E0204", format!("field `{}` given twice", fname)));
+                return Err(err(
+                    *fspan,
+                    "E0204",
+                    format!("field `{}` given twice", fname),
+                ));
             }
             let ft = s.fields[i].1.subst(&sub);
             let te = self.check_expr(fe, Some(&ft))?;
@@ -2332,15 +2814,27 @@ impl Checker {
                     *v = Some(self.mk(TExprKind::Field(Box::new(bl), i), ft, span));
                 }
             }
-            let lit = self.mk(TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()), ty.clone(), span);
-            let block = TBlock { stmts: vec![TStmt::Let(id, tb)], tail: Some(Box::new(lit)), ty: ty.clone() };
+            let lit = self.mk(
+                TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()),
+                ty.clone(),
+                span,
+            );
+            let block = TBlock {
+                stmts: vec![TStmt::Let(id, tb)],
+                tail: Some(Box::new(lit)),
+                ty: ty.clone(),
+            };
             return Ok(self.mk(TExprKind::Block(block), ty, span));
         }
         if !missing.is_empty() {
             return Err(err(span, "E0320", format!("missing field(s) in `{}`: {}", name, missing.join(", ")))
                 .help("PG has no default values; every field must be given; `..base` copies the rest from another value"));
         }
-        Ok(self.mk(TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()), ty, span))
+        Ok(self.mk(
+            TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()),
+            ty,
+            span,
+        ))
     }
 
     fn check_lambda(
@@ -2359,7 +2853,11 @@ impl Checker {
         let mut ptys = Vec::new();
         for (i, p) in params.iter().enumerate() {
             if p.inout {
-                return Err(err(p.span, "E0321", "closures cannot take `inout` parameters"));
+                return Err(err(
+                    p.span,
+                    "E0321",
+                    "closures cannot take `inout` parameters",
+                ));
             }
             let t = match &p.ty {
                 Some(t) => self.resolve_ty(t, &tpn)?,
@@ -2404,7 +2902,11 @@ impl Checker {
             let rr = self.resolve(&ret_ty);
             if rr != Ty::Unit {
                 if b.tail.is_none() && b.ty != Ty::Never {
-                    return Err(err(body.span, "E0302", "closure body must end with a value"));
+                    return Err(err(
+                        body.span,
+                        "E0302",
+                        "closure body must end with a value",
+                    ));
                 }
                 self.expect_ty(&ret_ty, &b.ty, body.span, "closure result")?;
             }
@@ -2416,10 +2918,14 @@ impl Checker {
         let captures_inner: Vec<LocalId> = ctx.capture_map.iter().map(|(_, i)| *i).collect();
         for &o in &captures_outer {
             if self.ctx().locals[o].inout {
-                return Err(err(span, "E0322", format!(
-                    "closures cannot capture the `inout` parameter `{}`",
-                    self.ctx().locals[o].name
-                ))
+                return Err(err(
+                    span,
+                    "E0322",
+                    format!(
+                        "closures cannot capture the `inout` parameter `{}`",
+                        self.ctx().locals[o].name
+                    ),
+                )
                 .help("copy it into a local first: `let v = param`"));
             }
         }
@@ -2539,7 +3045,14 @@ fn mentions_self(t: &TypeExpr) -> bool {
 }
 
 /// Capability types: authority that may only be passed as parameters.
-pub const CAP_TYPES: [&str; 6] = ["std.Fs", "std.Net", "std.Clock", "std.Rand", "std.Env", "std.Console"];
+pub const CAP_TYPES: [&str; 6] = [
+    "std.Fs",
+    "std.Net",
+    "std.Clock",
+    "std.Rand",
+    "std.Env",
+    "std.Console",
+];
 /// Unforgeable resources: only the standard library can create them or see inside.
 pub const RESOURCE_TYPES: [&str; 2] = ["std.TcpConn", "std.TcpListener"];
 
