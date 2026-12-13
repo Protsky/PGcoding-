@@ -423,6 +423,356 @@ pub struct TcpListener {
     fd: Int,
 }
 
+// ------------------------------------------------------------------ lazy iterators
+
+/// A lazy sequence: nothing is computed until it is consumed, so iterators can be
+/// infinite and chains of `map`/`filter` build no intermediate arrays. Make one with
+/// `xs.iter()`, `range_iter`, `count_from`, `iterate`, `unfold` or `once`; consume it
+/// with `for x in it`, `to_array`, `fold`, `count`, `find` and friends. An `Iter` is a
+/// value: consuming it twice computes it twice.
+pub struct Iter[T] {
+    step: fn() -> Option[(T, Iter[T])],
+}
+
+impl Iter[T] {
+    /// The first element and the rest, or `None` when the iterator is exhausted.
+    pub fn next(self) -> Option[(T, Iter[T])] {
+        let f = self.step
+        f()
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Iter[U] {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, rest)) => Some((f(x), rest.map(f))),
+                    None => None,
+                }
+            },
+        }
+    }
+
+    pub fn filter(self, keep: fn(T) -> Bool) -> Iter[T] {
+        Iter {
+            step: fn() {
+                var s = self
+                while true {
+                    match s.next() {
+                        Some((x, rest)) => {
+                            if keep(x) {
+                                return Some((x, rest.filter(keep)))
+                            }
+                            s = rest
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Map and keep the `Some` results.
+    pub fn filter_map[U](self, f: fn(T) -> Option[U]) -> Iter[U] {
+        Iter {
+            step: fn() {
+                var s = self
+                while true {
+                    match s.next() {
+                        Some((x, rest)) => {
+                            match f(x) {
+                                Some(y) => return Some((y, rest.filter_map(f))),
+                                None => s = rest,
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        }
+    }
+
+    /// At most the first `n` elements.
+    pub fn take(self, n: Int) -> Iter[T] {
+        Iter {
+            step: fn() {
+                if n <= 0 {
+                    return None
+                }
+                match self.next() {
+                    Some((x, rest)) => Some((x, rest.take(n - 1))),
+                    None => None,
+                }
+            },
+        }
+    }
+
+    /// All but the first `n` elements.
+    pub fn skip(self, n: Int) -> Iter[T] {
+        Iter {
+            step: fn() {
+                var s = self
+                var k = n
+                while k > 0 {
+                    match s.next() {
+                        Some((_, rest)) => s = rest,
+                        None => return None,
+                    }
+                    k -= 1
+                }
+                s.next()
+            },
+        }
+    }
+
+    pub fn take_while(self, keep: fn(T) -> Bool) -> Iter[T] {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, rest)) => if keep(x) { Some((x, rest.take_while(keep))) } else { None },
+                    None => None,
+                }
+            },
+        }
+    }
+
+    pub fn skip_while(self, drop: fn(T) -> Bool) -> Iter[T] {
+        Iter {
+            step: fn() {
+                var s = self
+                while true {
+                    match s.next() {
+                        Some((x, rest)) => {
+                            if !drop(x) {
+                                return Some((x, rest))
+                            }
+                            s = rest
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Every `n`-th element, starting with the first.
+    pub fn step_by(self, n: Int) -> Iter[T]
+        requires n > 0
+    {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, rest)) => Some((x, rest.skip(n - 1).step_by(n))),
+                    None => None,
+                }
+            },
+        }
+    }
+
+    /// Pairs of elements; stops at the shorter iterator.
+    pub fn zip[U](self, other: Iter[U]) -> Iter[(T, U)] {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, r1)) => match other.next() {
+                        Some((y, r2)) => Some(((x, y), r1.zip(r2))),
+                        None => None,
+                    },
+                    None => None,
+                }
+            },
+        }
+    }
+
+    /// `(index, element)` pairs, counting from 0.
+    pub fn enumerate(self) -> Iter[(Int, T)] {
+        self.enumerate_from(0)
+    }
+
+    fn enumerate_from(self, i: Int) -> Iter[(Int, T)] {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, rest)) => Some(((i, x), rest.enumerate_from(i + 1))),
+                    None => None,
+                }
+            },
+        }
+    }
+
+    /// This iterator's elements, then `other`'s.
+    pub fn chain(self, other: Iter[T]) -> Iter[T] {
+        Iter {
+            step: fn() {
+                match self.next() {
+                    Some((x, rest)) => Some((x, rest.chain(other))),
+                    None => other.next(),
+                }
+            },
+        }
+    }
+
+    /// Map each element to an iterator and flatten the results.
+    pub fn flat_map[U](self, f: fn(T) -> Iter[U]) -> Iter[U] {
+        Iter {
+            step: fn() {
+                var s = self
+                while true {
+                    match s.next() {
+                        Some((x, rest)) => {
+                            match f(x).next() {
+                                Some((y, inner)) => return Some((y, inner.chain(rest.flat_map(f)))),
+                                None => s = rest,
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Collect the elements into an array.
+    pub fn to_array(self) -> [T] {
+        var out: [T] = []
+        for x in self {
+            out.push(x)
+        }
+        out
+    }
+
+    pub fn fold[A](self, init: A, f: fn(A, T) -> A) -> A {
+        var acc = init
+        for x in self {
+            acc = f(acc, x)
+        }
+        acc
+    }
+
+    pub fn each(self, f: fn(T)) {
+        for x in self {
+            f(x)
+        }
+    }
+
+    pub fn count(self) -> Int {
+        var n = 0
+        for _ in self {
+            n += 1
+        }
+        n
+    }
+
+    /// Sum of `f` over the elements.
+    pub fn sum_by(self, f: fn(T) -> Int) -> Int {
+        var t = 0
+        for x in self {
+            t += f(x)
+        }
+        t
+    }
+
+    pub fn any(self, pred: fn(T) -> Bool) -> Bool {
+        for x in self {
+            if pred(x) {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn all(self, pred: fn(T) -> Bool) -> Bool {
+        for x in self {
+            if !pred(x) {
+                return false
+            }
+        }
+        true
+    }
+
+    pub fn find(self, pred: fn(T) -> Bool) -> Option[T] {
+        for x in self {
+            if pred(x) {
+                return Some(x)
+            }
+        }
+        None
+    }
+
+    pub fn first(self) -> Option[T] {
+        match self.next() {
+            Some((x, _)) => Some(x),
+            None => None,
+        }
+    }
+
+    pub fn last(self) -> Option[T] {
+        var r: Option[T] = None
+        for x in self {
+            r = Some(x)
+        }
+        r
+    }
+
+    /// The element at position `n` (from 0).
+    pub fn nth(self, n: Int) -> Option[T] {
+        self.skip(n).first()
+    }
+}
+
+/// A lazy view of an array's elements.
+pub fn iter[T](xs: [T]) -> Iter[T] {
+    iter_at(xs, 0)
+}
+
+fn iter_at[T](xs: [T], i: Int) -> Iter[T] {
+    Iter {
+        step: fn() {
+            if i < xs.len() { Some((xs[i], iter_at(xs, i + 1))) } else { None }
+        },
+    }
+}
+
+/// The integers `lo, lo + 1, ..., hi - 1`.
+pub fn range_iter(lo: Int, hi: Int) -> Iter[Int] {
+    Iter {
+        step: fn() {
+            if lo < hi { Some((lo, range_iter(lo + 1, hi))) } else { None }
+        },
+    }
+}
+
+/// The integers `n, n + 1, n + 2, ...` (infinite).
+pub fn count_from(n: Int) -> Iter[Int] {
+    Iter { step: fn() { Some((n, count_from(n + 1))) } }
+}
+
+/// `x, f(x), f(f(x)), ...` (infinite).
+pub fn iterate[T](x: T, f: fn(T) -> T) -> Iter[T] {
+    Iter { step: fn() { Some((x, iterate(f(x), f))) } }
+}
+
+/// A generator: `f(state)` gives the next element and the next state, or `None` to stop.
+pub fn unfold[S, T](state: S, f: fn(S) -> Option[(T, S)]) -> Iter[T] {
+    Iter {
+        step: fn() {
+            match f(state) {
+                Some((x, s2)) => Some((x, unfold(s2, f))),
+                None => None,
+            }
+        },
+    }
+}
+
+/// An iterator with a single element.
+pub fn once[T](x: T) -> Iter[T] {
+    Iter { step: fn() { Some((x, empty_iter())) } }
+}
+
+/// An iterator with no elements.
+pub fn empty_iter[T]() -> Iter[T] {
+    Iter { step: fn() { None } }
+}
+
 // ------------------------------------------------------------------ maps
 
 /// An ordered map from keys to values (sorted array with binary search).
@@ -506,6 +856,11 @@ impl Map[K: Ord, V] {
 
     pub fn entries(self) -> [(K, V)] {
         zip(self.keys, self.vals)
+    }
+
+    /// The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+    pub fn iter(self) -> Iter[(K, V)] {
+        range_iter(0, self.keys.len()).map(fn(i) { (self.keys[i], self.vals[i]) })
     }
 }
 
@@ -640,6 +995,11 @@ impl HashMap[K: Hash, V] {
 
     pub fn entries(self) -> [(K, V)] {
         zip(self.keys, self.vals)
+    }
+
+    /// The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+    pub fn iter(self) -> Iter[(K, V)] {
+        range_iter(0, self.keys.len()).map(fn(i) { (self.keys[i], self.vals[i]) })
     }
 }
 

@@ -427,6 +427,247 @@ struct TcpListener {
 }
 ```
 
+## struct `Iter[T]`
+
+A lazy sequence: nothing is computed until it is consumed, so iterators can be
+infinite and chains of `map`/`filter` build no intermediate arrays. Make one with
+`xs.iter()`, `range_iter`, `count_from`, `iterate`, `unfold` or `once`; consume it
+with `for x in it`, `to_array`, `fold`, `count`, `find` and friends. An `Iter` is a
+value: consuming it twice computes it twice.
+
+```pg
+struct Iter[T] {
+    step: fn() -> Option[(T, Iter[T])],
+}
+```
+
+## impl `Iter[T]`
+
+### `Iter.next`
+
+The first element and the rest, or `None` when the iterator is exhausted.
+
+```pg
+fn next(self) -> Option[(T, Iter[T])]
+```
+
+### `Iter.map`
+
+```pg
+fn map[U](self, f: fn(T) -> U) -> Iter[U]
+```
+
+### `Iter.filter`
+
+```pg
+fn filter(self, keep: fn(T) -> Bool) -> Iter[T]
+```
+
+### `Iter.filter_map`
+
+Map and keep the `Some` results.
+
+```pg
+fn filter_map[U](self, f: fn(T) -> Option[U]) -> Iter[U]
+```
+
+### `Iter.take`
+
+At most the first `n` elements.
+
+```pg
+fn take(self, n: Int) -> Iter[T]
+```
+
+### `Iter.skip`
+
+All but the first `n` elements.
+
+```pg
+fn skip(self, n: Int) -> Iter[T]
+```
+
+### `Iter.take_while`
+
+```pg
+fn take_while(self, keep: fn(T) -> Bool) -> Iter[T]
+```
+
+### `Iter.skip_while`
+
+```pg
+fn skip_while(self, drop: fn(T) -> Bool) -> Iter[T]
+```
+
+### `Iter.step_by`
+
+Every `n`-th element, starting with the first.
+
+```pg
+fn step_by(self, n: Int) -> Iter[T]
+    requires n > 0
+```
+
+### `Iter.zip`
+
+Pairs of elements; stops at the shorter iterator.
+
+```pg
+fn zip[U](self, other: Iter[U]) -> Iter[(T, U)]
+```
+
+### `Iter.enumerate`
+
+`(index, element)` pairs, counting from 0.
+
+```pg
+fn enumerate(self) -> Iter[(Int, T)]
+```
+
+### `Iter.chain`
+
+This iterator's elements, then `other`'s.
+
+```pg
+fn chain(self, other: Iter[T]) -> Iter[T]
+```
+
+### `Iter.flat_map`
+
+Map each element to an iterator and flatten the results.
+
+```pg
+fn flat_map[U](self, f: fn(T) -> Iter[U]) -> Iter[U]
+```
+
+### `Iter.to_array`
+
+Collect the elements into an array.
+
+```pg
+fn to_array(self) -> [T]
+```
+
+### `Iter.fold`
+
+```pg
+fn fold[A](self, init: A, f: fn(A, T) -> A) -> A
+```
+
+### `Iter.each`
+
+```pg
+fn each(self, f: fn(T) -> ())
+```
+
+### `Iter.count`
+
+```pg
+fn count(self) -> Int
+```
+
+### `Iter.sum_by`
+
+Sum of `f` over the elements.
+
+```pg
+fn sum_by(self, f: fn(T) -> Int) -> Int
+```
+
+### `Iter.any`
+
+```pg
+fn any(self, pred: fn(T) -> Bool) -> Bool
+```
+
+### `Iter.all`
+
+```pg
+fn all(self, pred: fn(T) -> Bool) -> Bool
+```
+
+### `Iter.find`
+
+```pg
+fn find(self, pred: fn(T) -> Bool) -> Option[T]
+```
+
+### `Iter.first`
+
+```pg
+fn first(self) -> Option[T]
+```
+
+### `Iter.last`
+
+```pg
+fn last(self) -> Option[T]
+```
+
+### `Iter.nth`
+
+The element at position `n` (from 0).
+
+```pg
+fn nth(self, n: Int) -> Option[T]
+```
+
+## fn `iter`
+
+A lazy view of an array's elements.
+
+```pg
+fn iter[T](xs: [T]) -> Iter[T]
+```
+
+## fn `range_iter`
+
+The integers `lo, lo + 1, ..., hi - 1`.
+
+```pg
+fn range_iter(lo: Int, hi: Int) -> Iter[Int]
+```
+
+## fn `count_from`
+
+The integers `n, n + 1, n + 2, ...` (infinite).
+
+```pg
+fn count_from(n: Int) -> Iter[Int]
+```
+
+## fn `iterate`
+
+`x, f(x), f(f(x)), ...` (infinite).
+
+```pg
+fn iterate[T](x: T, f: fn(T) -> T) -> Iter[T]
+```
+
+## fn `unfold`
+
+A generator: `f(state)` gives the next element and the next state, or `None` to stop.
+
+```pg
+fn unfold[S, T](state: S, f: fn(S) -> Option[(T, S)]) -> Iter[T]
+```
+
+## fn `once`
+
+An iterator with a single element.
+
+```pg
+fn once[T](x: T) -> Iter[T]
+```
+
+## fn `empty_iter`
+
+An iterator with no elements.
+
+```pg
+fn empty_iter[T]() -> Iter[T]
+```
+
 ## struct `Map[K, V]`
 
 An ordered map from keys to values (sorted array with binary search).
@@ -504,6 +745,14 @@ fn values(self) -> [V]
 
 ```pg
 fn entries(self) -> [(K, V)]
+```
+
+### `Map.iter`
+
+The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+
+```pg
+fn iter(self) -> Iter[(K, V)]
 ```
 
 ## fn `show_nested`
@@ -596,6 +845,14 @@ fn values(self) -> [V]
 
 ```pg
 fn entries(self) -> [(K, V)]
+```
+
+### `HashMap.iter`
+
+The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+
+```pg
+fn iter(self) -> Iter[(K, V)]
 ```
 
 ## impl `Eq` for `HashMap[K: Hash, V: Eq]`

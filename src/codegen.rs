@@ -75,6 +75,8 @@ pub struct Gen<'a> {
     hidden: Vec<bool>,
     /// inside a function body with a `pg_fr` frame; the last line marked
     in_frame: bool,
+    ty_depth: u32,
+    deferred_tys: Vec<Ty>,
     mark_line: (u32, u32),
     local_tys: Vec<Ty>,
     /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
@@ -215,6 +217,8 @@ impl<'a> Gen<'a> {
             locals: vec![],
             hidden: vec![],
             in_frame: false,
+            ty_depth: 0,
+            deferred_tys: vec![],
             mark_line: (u32::MAX, 0),
             local_tys: vec![],
             bind_assign: false,
@@ -536,6 +540,22 @@ impl<'a> Gen<'a> {
 
     /// C type for a concrete PG type; registers definitions and helpers.
     fn cty(&mut self, t: &Ty) -> String {
+        self.ty_depth += 1;
+        let c = self.cty_inner(t);
+        self.ty_depth -= 1;
+        // element types of pointer types (arrays, functions) need not be complete inside a
+        // definition, and may refer back to it: define them once the outer type is done
+        while self.ty_depth == 0 {
+            let Some(d) = self.deferred_tys.pop() else {
+                break;
+            };
+            self.cty(&d);
+        }
+        c
+    }
+
+    fn cty_inner(&mut self, t: &Ty) -> String {
+        let defer = self.ty_depth > 1;
         match t {
             Ty::Int => return "int64_t".into(),
             Ty::Float => return "double".into(),
@@ -544,14 +564,21 @@ impl<'a> Gen<'a> {
             Ty::Str => return "PgStr*".into(),
             Ty::Array(e) => {
                 let e = (**e).clone();
-                self.cty(&e);
+                if defer {
+                    self.deferred_tys.push(e);
+                } else {
+                    self.cty(&e);
+                }
                 return "PgArr*".into();
             }
             Ty::Fn(ps, r) => {
-                for p in ps.clone() {
-                    self.cty(&p);
+                for p in ps.clone().into_iter().chain([(**r).clone()]) {
+                    if defer {
+                        self.deferred_tys.push(p);
+                    } else {
+                        self.cty(&p);
+                    }
                 }
-                self.cty(&(**r).clone());
                 return "PgFn".into();
             }
             Ty::Dyn(k) => {

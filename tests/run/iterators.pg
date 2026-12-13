@@ -1,0 +1,49 @@
+// Lazy iterators: infinite sources, adapters without intermediate arrays, `for` over
+// iterators and maps.
+
+fn primes() -> Iter[Int] {
+    count_from(2).filter(fn(n) { range_iter(2, n).take_while(fn(d) { d * d <= n }).all(fn(d) { n % d != 0 }) })
+}
+
+fn main(io: Io) {
+    let sq = count_from(1).map(fn(x) { x * x }).filter(fn(x) { x % 2 == 1 }).take(5)
+    io.println("{sq.to_array()} {sq.to_array()}")
+    for (i, c) in ["a", "b", "c"].iter().enumerate() {
+        io.print("{i}{c} ")
+    }
+    io.println("")
+    io.println("{range_iter(0, 10).step_by(3).to_array()} {range_iter(0, 4).zip(count_from(10)).to_array()}")
+    let fib = unfold((0, 1), fn(s) { Some((s.0, (s.1, s.0 + s.1))) })
+    io.println("{fib.take_while(fn(x) { x < 100 }).to_array()}")
+    io.println("{iterate(1, fn(x) { x * 2 }).nth(10)} {range_iter(1, 4).flat_map(fn(n) { range_iter(0, n) }).to_array()}")
+    io.println("{[3, 1, 2].iter().chain(once(9)).fold(0, fn(a, x) { a + x })} {count_from(0).find(fn(x) { x * x > 50 })}")
+    io.println("{primes().take(10).to_array()} {primes().nth(99)}")
+    io.println("{range_iter(0, 5).skip(2).to_array()} {range_iter(0, 9).skip_while(fn(x) { x < 6 }).to_array()}")
+    io.println("{["1", "x", "3"].iter().filter_map(fn(s) { s.parse_int() }).to_array()}")
+    io.println("{range_iter(0, 0).count()} {range_iter(0, 3).last()} {range_iter(0, 4).sum_by(fn(x) { x * 10 })}")
+    io.println("{range_iter(0, 4).any(fn(x) { x == 3 })} {range_iter(0, 4).first()}")
+    var total = 0
+    for x in count_from(0) {
+        if x > 5 {
+            break
+        }
+        if x == 2 {
+            continue
+        }
+        total += x
+    }
+    io.println("{total} {range_iter(0, 100000).count()}")
+    var m = Map.new()
+    m.set("b", 2)
+    m.set("a", 1)
+    for (k, v) in m {
+        io.print("{k}={v} ")
+    }
+    var h = HashMap.new()
+    h.set(10, "ten")
+    h.set(20, "twenty")
+    for (k, v) in h {
+        io.print("{k}:{v} ")
+    }
+    io.println("")
+}

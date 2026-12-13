@@ -350,8 +350,33 @@ while cond { ... }
 for i in 0..n { ... }               // also 0..=n
 for x in xs { ... }                 // iterates a snapshot of xs
 for (i, x) in xs.enumerate() { ... }
+for x in it { ... }                 // a lazy `Iter[T]`, pulled one element at a time
+for (k, v) in m { ... }             // any value with an `iter()` method (Map, HashMap)
 break / continue / return e
 ```
+
+### Lazy iterators
+
+`Iter[T]` (in the prelude) is a lazy sequence. Nothing is computed until it is consumed,
+so iterators can be infinite and a chain of adapters builds no intermediate arrays:
+
+```pg
+let primes = count_from(2).filter(fn(n) { range_iter(2, n).all(fn(d) { n % d != 0 }) })
+io.println("{primes.take(10).to_array()}")      // [2, 3, 5, ..., 29]
+for (i, line) in text.lines().iter().enumerate() { ... }
+```
+
+- Sources: `xs.iter()`, `range_iter(lo, hi)`, `count_from(n)`, `iterate(x, f)`,
+  `unfold(state, f)`, `once(x)`, `empty_iter()`, and `iter()` on `Map` / `HashMap`.
+- Adapters: `map filter filter_map take skip take_while skip_while step_by zip
+  enumerate chain flat_map`.
+- Consumers: `for`, `to_array fold each count sum_by any all find first last nth`, and
+  `next()`, which returns `Some((first, rest))` or `None`.
+- An iterator is a value: consuming it twice computes it twice, and copying one is O(1).
+- `for x in v` works for any type whose `iter()` method returns an `Iter`. The loop
+  calls `next()` until it returns `None`.
+- The eager array functions (`xs.map(f)`, `xs.filter(p)`) stay the fastest choice for
+  data that is already in an array. Each step of an iterator allocates a closure.
 
 `match` is an expression:
 

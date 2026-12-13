@@ -271,6 +271,21 @@ fn main(io: Io) {
 }
 ```
 
+### Lazy iterators
+
+```pg
+fn main(io: Io) {
+    let odd_squares = count_from(1).map(fn(x) { x * x }).filter(fn(x) { x % 2 == 1 })
+    io.println("{odd_squares.take(5).to_array()}")     // [1, 9, 25, 49, 81]
+    for (i, w) in ["a", "b"].iter().enumerate() {
+        io.println("{i}: {w}")
+    }
+}
+```
+
+`Iter[T]` is lazy and can be infinite; `for` works over iterators, maps and any type with
+an `iter()` method.
+
 ### Traits
 
 ```pg

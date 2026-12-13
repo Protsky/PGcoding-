@@ -71,6 +71,8 @@ pub struct Checker {
     variants: HashMap<String, (String, usize)>,
     sigs: HashMap<String, FnSig>,
     methods: HashMap<(String, String), String>,
+    /// hidden locals of desugared `for x in iter` loops
+    iter_counter: u32,
     vars: Vec<Option<Ty>>,
     obligations: Vec<(Ty, String, Span)>,
     ctxs: Vec<FnCtx>,
@@ -143,6 +145,7 @@ pub fn check_program(
         traits: HashMap::new(),
         trait_impls: HashMap::new(),
         trait_methods: HashSet::new(),
+        iter_counter: 0,
         self_alias: None,
         decl_span: Span::default(),
         or_reuse: None,
@@ -1981,6 +1984,121 @@ impl Checker {
         Ok(TBlock { stmts, tail, ty })
     }
 
+    /// `for x in it` over a lazy `Iter[T]` (or a value with an `iter()` method):
+    /// `{ var $it = it[.iter()]; while true { match $it.next() {
+    ///     Some((x, $rest)) => { $it = $rest; body }, None => break } } }`
+    fn for_iter(
+        &mut self,
+        var: &str,
+        src: TExpr,
+        is_iter: bool,
+        body: &Block,
+        span: Span,
+    ) -> Result<TStmt> {
+        self.iter_counter += 1;
+        let k = self.iter_counter;
+        let (src_name, it_name, rest_name) = (
+            format!("$isrc{k}"),
+            format!("$iter{k}"),
+            format!("$irest{k}"),
+        );
+        let e = |kind: ExprKind| Expr { kind, span };
+        let id = |n: &str| e(ExprKind::Ident(n.to_string()));
+        self.push_scope();
+        let sid = self.new_local(&src_name, src.ty.clone(), false);
+        let init = if is_iter {
+            id(&src_name)
+        } else {
+            e(ExprKind::Method {
+                recv: Box::new(id(&src_name)),
+                name: "iter".into(),
+                args: vec![],
+            })
+        };
+        let mut arm_body = vec![Stmt::Assign {
+            target: id(&it_name),
+            op: None,
+            value: id(&rest_name),
+            span,
+        }];
+        arm_body.extend(body.stmts.iter().cloned());
+        // the body's value is discarded
+        arm_body.push(Stmt::Expr(e(ExprKind::Unit)));
+        let lp = Stmt::While {
+            cond: e(ExprKind::Bool(true)),
+            invariants: vec![],
+            body: Block {
+                stmts: vec![Stmt::Expr(e(ExprKind::Match {
+                    scrut: Box::new(e(ExprKind::Method {
+                        recv: Box::new(id(&it_name)),
+                        name: "next".into(),
+                        args: vec![],
+                    })),
+                    arms: vec![
+                        Arm {
+                            pat: Pattern::Variant(
+                                "Some".into(),
+                                vec![Pattern::Tuple(
+                                    vec![
+                                        Pattern::Bind(var.to_string(), span),
+                                        Pattern::Bind(rest_name.clone(), span),
+                                    ],
+                                    span,
+                                )],
+                                span,
+                            ),
+                            guard: None,
+                            body: e(ExprKind::Block(Block {
+                                stmts: arm_body,
+                                span: body.span,
+                            })),
+                            span,
+                        },
+                        Arm {
+                            pat: Pattern::Variant("None".into(), vec![], span),
+                            guard: None,
+                            body: e(ExprKind::Block(Block {
+                                stmts: vec![Stmt::Break(span)],
+                                span,
+                            })),
+                            span,
+                        },
+                    ],
+                }))],
+                span: body.span,
+            },
+            span,
+        };
+        let r = (|| {
+            let decl = self.check_stmt(&Stmt::Let {
+                name: it_name.clone(),
+                mutable: true,
+                ty: None,
+                value: init,
+                span,
+            })?;
+            if let TStmt::Let(iid, _) = &decl {
+                let t = self.ctx().locals[*iid].ty.clone();
+                if !matches!(self.zonk(&t), Ty::Adt(n, _) if n == "std.Iter") {
+                    return Err(err(span, "E0306", "`iter()` must return an `Iter`"));
+                }
+            }
+            let w = self.check_stmt(&lp)?;
+            Ok(vec![TStmt::Let(sid, src), decl, w])
+        })();
+        self.pop_scope();
+        let stmts = r?;
+        Ok(TStmt::Expr(TExpr {
+            kind: TExprKind::Block(TBlock {
+                stmts,
+                tail: None,
+                ty: Ty::Unit,
+            }),
+            ty: Ty::Unit,
+            span,
+        }))
+    }
+
     fn check_stmt(&mut self, s: &Stmt) -> Result<TStmt> {
         match s {
             Stmt::Let {
@@ -2145,6 +2263,14 @@ impl Checker {
                     .help("iterate over indices: `for i in 0..xs.len() invariant ... { let x = xs[i] ... }`"));
                 }
                 let a = self.check_expr(iter, None)?;
+                let at = self.zonk(&a.ty);
+                let is_iter = matches!(&at, Ty::Adt(n, _) if n == "std.Iter");
+                let has_iter = !matches!(at, Ty::Array(_))
+                    && ty_key(&at)
+                        .is_some_and(|k| self.methods.contains_key(&(k, "iter".to_string())));
+                if is_iter || has_iter {
+                    return self.for_iter(var, a, is_iter, body, *span);
+                }
                 let elem = match self.resolve(&a.ty) {
                     Ty::Array(e) => *e,
                     Ty::Var(_) => {
