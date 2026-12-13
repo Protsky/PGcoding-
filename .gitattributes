@@ -1,0 +1,4 @@
+# test expectations and sources compare byte for byte: keep LF on every platform
+* text=auto eol=lf
+*.wasm binary
+*.png binary

@@ -1,0 +1,22 @@
+# docker compose -f deploy/compose.yml up -d
+# playground on :8080, package registry on :8090 (index and packages in the `registry` volume)
+services:
+  playground:
+    build: ..
+    image: pg
+    ports: ["8080:8080"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    environment: [PG_HOME=/tmp/pg]
+    pids_limit: 256
+    mem_limit: 1g
+  registry:
+    image: pg
+    depends_on: [playground]
+    command: ["registry", "serve", "/data", "--host", "0.0.0.0", "--port", "8090"]
+    ports: ["8090:8090"]
+    volumes: ["registry:/data"]
+    restart: unless-stopped
+volumes:
+  registry:

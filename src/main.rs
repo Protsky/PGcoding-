@@ -724,7 +724,8 @@ fn wasm_runner(module: &Path, dir: &Path, target: &str) -> std::io::Result<Comma
     if sandbox && target == "wasm32-wasi" {
         if let Some(w) = on_path("wasmtime") {
             let mut c = Command::new(w);
-            c.arg("run").arg(module).env_clear();
+            // no compilation cache: the sandbox may have no writable home
+            c.args(["run", "-C", "cache=n"]).arg(module).env_clear();
             return Ok(c);
         }
         if on_path("node").is_some() {

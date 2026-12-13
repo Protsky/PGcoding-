@@ -1041,8 +1041,47 @@ void __tsan_destroy_fiber(void *fiber);
 void __tsan_switch_to_fiber(void *fiber, unsigned flags);
 #endif
 
+/* Task contexts: fibers on Windows; on macOS (whose ucontext functions are
+ * deprecated and unreliable on arm64) a small switch routine of our own, which saves
+ * the callee-saved registers on the old stack and restores them from the new one;
+ * ucontext elsewhere. PG_ASM_CTX selects the routine on other x86-64/arm64 systems. */
+#if !defined(PG_WIN) && (defined(__APPLE__) || defined(PG_ASM_CTX))
+#undef PG_ASM_CTX
+#define PG_ASM_CTX 1
+#endif
 #ifdef PG_WIN
 typedef LPVOID pg_ctx; /* a fiber */
+#elif defined(PG_ASM_CTX)
+typedef void *pg_ctx; /* the saved stack pointer */
+void pg_ctx_switch(pg_ctx *save, pg_ctx to);
+#if !defined(PG_UNIT) || defined(PG_UNIT_STATE)
+#ifdef __APPLE__
+#define PG_ASM_SYM "_pg_ctx_switch"
+#else
+#define PG_ASM_SYM "pg_ctx_switch"
+#endif
+#if defined(__x86_64__)
+__asm__(".text\n.globl " PG_ASM_SYM "\n.p2align 4\n" PG_ASM_SYM ":\n"
+        "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
+        "subq $8, %rsp\nstmxcsr (%rsp)\nfnstcw 4(%rsp)\n"
+        "movq %rsp, (%rdi)\nmovq %rsi, %rsp\n"
+        "ldmxcsr (%rsp)\nfldcw 4(%rsp)\naddq $8, %rsp\n"
+        "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nret\n");
+#elif defined(__aarch64__)
+__asm__(".text\n.globl " PG_ASM_SYM "\n.p2align 4\n" PG_ASM_SYM ":\n"
+        "sub sp, sp, #176\n"
+        "stp x19, x20, [sp, #0]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\n"
+        "stp x25, x26, [sp, #48]\nstp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\n"
+        "stp d8, d9, [sp, #96]\nstp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\n"
+        "mov x9, sp\nstr x9, [x0]\nmov sp, x1\n"
+        "ldp x19, x20, [sp, #0]\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\n"
+        "ldp x25, x26, [sp, #48]\nldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\n"
+        "ldp d8, d9, [sp, #96]\nldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\n"
+        "add sp, sp, #176\nret\n");
+#else
+#error "PG tasks need x86-64 or arm64 on this system"
+#endif
+#endif
 #else
 typedef ucontext_t pg_ctx;
 #endif
@@ -1133,6 +1172,8 @@ static void pg_co_switch_out(PgCo *co) {
 #endif
 #ifdef PG_WIN
     SwitchToFiber(s->loop_ctx);
+#elif defined(PG_ASM_CTX)
+    pg_ctx_switch(&co->ctx, s->loop_ctx);
 #else
     swapcontext(&co->ctx, &s->loop_ctx);
 #endif
@@ -1162,6 +1203,8 @@ static void pg_co_resume(PgCo *co) {
 #endif
 #ifdef PG_WIN
     SwitchToFiber(co->ctx);
+#elif defined(PG_ASM_CTX)
+    pg_ctx_switch(&s->loop_ctx, co->ctx);
 #else
     swapcontext(&s->loop_ctx, &co->ctx);
 #endif
@@ -1257,6 +1300,8 @@ static void pg_co_main(void) {
 #endif
 #ifdef PG_WIN
     SwitchToFiber(s->loop_ctx);
+#elif defined(PG_ASM_CTX)
+    pg_ctx_switch(&co->ctx, s->loop_ctx); /* never resumed */
 #else
     setcontext(&s->loop_ctx);
 #endif
@@ -1294,11 +1339,30 @@ static PgCo *pg_co_new(PgTaskGroup *g, int64_t i) {
     co->stack = mmap(NULL, co->stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (co->stack == MAP_FAILED) pg_panic("cannot allocate a task stack", "runtime");
     mprotect(co->stack, 4096, PROT_NONE); /* guard page: a stack overflow faults */
+#ifdef PG_ASM_CTX
+    {
+        /* a frame for pg_ctx_switch to "return" from into pg_co_main */
+        uintptr_t top = ((uintptr_t)co->stack + co->stack_size) & ~(uintptr_t)15;
+        void **sp = (void **)top;
+#if defined(__x86_64__)
+        *--sp = NULL;                    /* pg_co_main's return address: it never returns */
+        *--sp = (void *)pg_co_main;      /* where `ret` goes */
+        for (int k = 0; k < 6; k++) *--sp = NULL; /* rbp rbx r12-r15 */
+        *--sp = (void *)(uintptr_t)(0x1F80u | (0x037Full << 32)); /* mxcsr, x87 control word */
+#else
+        sp -= 22;                        /* 176 bytes: x19-x30, d8-d15 */
+        memset(sp, 0, 176);
+        sp[11] = (void *)pg_co_main;     /* x30: where `ret` goes */
+#endif
+        co->ctx = (void *)sp;
+    }
+#else
     getcontext(&co->ctx);
     co->ctx.uc_stack.ss_sp = co->stack;
     co->ctx.uc_stack.ss_size = co->stack_size;
     co->ctx.uc_link = NULL;
     makecontext(&co->ctx, pg_co_main, 0);
+#endif
 #endif
 #ifdef PG_TSAN_FIBERS
     co->tsan = __tsan_create_fiber(0);
