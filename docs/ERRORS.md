@@ -978,8 +978,9 @@ indexing, `.len()` and `if`/`else`.
 
 ## E0372: cannot derive
 
-`@derive` names something other than `Json` or `Ord`, or `@derive(Json)` is used without
-`import std.json`.
+`@derive` names something other than `Json`, `Ord` or `Default`, `@derive(Json)` is used
+without `import std.json`, or `@derive(Default)` is used on an enum or on a struct with a
+function or `dyn` field.
 
 ```pg
 @derive(Debug)

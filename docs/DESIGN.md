@@ -252,7 +252,8 @@ Done in 0.5:
    With `PG_Z3`, obligations the built-in procedure cannot decide go to an SMT solver,
    keeping the default build free of dependencies.
 4. **Metaprogramming without macros.** `const` items evaluated by the compiler and
-   `@derive(Json, Ord)` for structs and enums: generated code is ordinary PG that the
+   `@derive(Json, Ord, Default)` for structs and enums, generic ones included (static
+   trait methods such as `T.from_json` make that possible): generated code is ordinary PG that the
    checker sees, so errors and tooling work on it.
 5. **Tooling.** The language server finds references, renames across modules, shows
    inferred types as inlay hints and offers quick fixes. Every diagnostic code has an

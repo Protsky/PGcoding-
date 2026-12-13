@@ -430,6 +430,10 @@ let newest = sorted(versions).last()
   variant order and then by payload. Every field must itself be `Ord`. On a generic type
   every type parameter gets an `Ord` bound: `@derive(Ord) struct Pair[A, B]` writes
   `impl Ord for Pair[A: Ord, B: Ord]`.
+- `Default` (structs only) adds `impl Default`, the static `default() -> Self`, built
+  from each field's default: `0`, `0.0`, `false`, `""`, `None`, `[]`, empty maps and sets,
+  tuples of defaults, and `T.default()` for other types. With struct update syntax it
+  gives configuration-style literals: `Config { port: 8080, ..Config.default() }`.
 - On generic types, derives bound every type parameter by the derived trait:
   `@derive(Json) struct Page[T]` writes `impl json.Codec for Page[T: json.Codec]`, so
   `Page[User].from_json(j)` works when `User` derives `Json` too.

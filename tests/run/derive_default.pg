@@ -1,0 +1,23 @@
+@derive(Default)
+struct Config {
+    name: Str,
+    port: Int,
+    verbose: Bool,
+    tags: [Str],
+    limit: Option[Int],
+    ratio: (Float, Int),
+    env: Map[Str, Str],
+}
+
+@derive(Default)
+struct Wrap[T] {
+    inner: T,
+    count: Int,
+}
+
+fn main(io: Io) {
+    let c = Config { port: 8080, ..Config.default() }
+    io.println("{c.name.len()} {c.port} {c.verbose} {c.tags} {c.limit} {c.ratio} {c.env.len()}")
+    let w: Wrap[Config] = Wrap.default()
+    io.println("{w.inner.port} {w.count}")
+}

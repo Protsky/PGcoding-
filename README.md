@@ -15,10 +15,10 @@ and put it in one coherent, deliberately small design:
   signature tells you whether it can touch the console, files, clock or randomness.
   `pg audit` prints a capability report for a program and its modules.
 - **Traits with coherent implementations.** `trait` / `impl Trait for Type`, default
-  methods, bounds on generics; `Eq`, `Ord`, `Show` and `Hash` are ordinary traits that are
-  derived automatically and can be overridden. `@derive(Json, Ord)` writes JSON
-  encoding/decoding and orderings for your own types; `const` items are evaluated at
-  compile time.
+  methods, static methods (`T.default()`), bounds on generics; `Eq`, `Ord`, `Show` and
+  `Hash` are ordinary traits that are derived automatically and can be overridden.
+  `@derive(Json, Ord, Default)` writes JSON encoding/decoding, orderings and default values
+  for your own types, generic ones included; `const` items are evaluated at compile time.
 - **Structured parallelism and tasks.** `par_map`, `par` and `par_all` run work on all
   cores and return only when every task has finished; value semantics means tasks share no
   mutable state, so there are no data races by construction. `concurrently`, `race` and

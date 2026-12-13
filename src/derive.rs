@@ -6,10 +6,11 @@
 //!   `{"Variant": [payload...]}`. Field types other than `Int Float Bool Str`, arrays,
 //!   options and `json.Json` must have `to_json`/`from_json` of their own (derived or
 //!   written by hand).
+//! - `Default` adds `impl Default` for a struct, built from its fields' defaults.
 //! - `Ord` adds `impl Ord`: structs compare field by field, enums by variant order, then
 //!   payload. On generic types every type parameter is bounded by `Ord`.
 
-use crate::ast::{EnumDecl, Item, Module, StructDecl, TypeExpr};
+use crate::ast::{EnumDecl, Item, Module, Span, StructDecl, TypeExpr};
 use crate::diag::{Diag, err};
 
 /// PG source with the derived items of module `m`. `json` is the name `std.json` is
@@ -36,11 +37,17 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
                         _ => unreachable!(),
                     });
                 }
+                ("Default", Item::Struct(s)) => out.push_str(&default_struct(s, *sp)?),
+                ("Default", _) => {
+                    return Err(err(*sp, "E0372", "`@derive(Default)` needs a struct").help(
+                        "an enum has no obvious default variant; write `impl Default` by hand",
+                    ));
+                }
                 ("Ord", Item::Struct(s)) => out.push_str(&ord_struct(s)),
                 ("Ord", Item::Enum(e)) => out.push_str(&ord_enum(e)),
                 _ => {
                     return Err(err(*sp, "E0372", format!("cannot derive `{}`", d)).help(
-                        "derivable: `Json`, `Ord` (`Eq`, `Show` and `Hash` are always derived)",
+                        "derivable: `Json`, `Ord`, `Default` (`Eq`, `Show` and `Hash` are always derived)",
                     ));
                 }
             }
@@ -288,4 +295,44 @@ fn ord_enum(e: &EnumDecl) -> String {
     format!(
         "impl Ord for {head} {{\n    fn cmp(self, other: {ty}) -> Int {{\n        let ta = __tag_{n}(self)\n        let tb = __tag_{n}(other)\n        if ta != tb {{\n            return ta - tb\n        }}\n        match (self, other) {{\n{same}            _ => 0,\n        }}\n    }}\n}}\n\nfn __tag_{n}{tp}(x: {ty}) -> Int {{\n    match x {{\n{tags}    }}\n}}\n\n"
     )
+}
+
+/// The default value of type `t`, as an expression.
+fn default_of(t: &TypeExpr, sp: Span) -> Result<String, Diag> {
+    Ok(match t {
+        TypeExpr::Array(..) => "[]".into(),
+        TypeExpr::Tuple(es, _) if es.is_empty() => "()".into(),
+        TypeExpr::Tuple(es, _) => format!(
+            "({})",
+            es.iter()
+                .map(|e| default_of(e, sp))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ")
+        ),
+        TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 => "None".into(),
+        TypeExpr::Name(n, _, _) => format!("{n}.default()"),
+        TypeExpr::Fn(..) | TypeExpr::Dyn(..) => {
+            return Err(err(
+                sp,
+                "E0372",
+                format!(
+                    "cannot derive `Default`: a field of type `{}` has no default",
+                    ty_text(t)
+                ),
+            )
+            .help("write `impl Default` by hand"));
+        }
+    })
+}
+
+fn default_struct(s: &StructDecl, sp: Span) -> Result<String, Diag> {
+    let (head, ty, _) = heads(&s.name, &s.type_params, "Default");
+    let mut fields = String::new();
+    for (f, t, _) in &s.fields {
+        fields.push_str(&format!("            {f}: {},\n", default_of(t, sp)?));
+    }
+    Ok(format!(
+        "impl Default for {head} {{\n    fn default() -> {ty} {{\n        {} {{\n{fields}        }}\n    }}\n}}\n\n",
+        s.name
+    ))
 }

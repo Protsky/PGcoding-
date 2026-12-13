@@ -66,6 +66,28 @@ enum Option[T] {
 
 ## impl `Hash` for `Option[T: Hash]`
 
+## trait `Default`
+
+Types with a default value: zero, `false`, `""`, `None`, empty collections.
+`@derive(Default)` builds a struct from its fields' defaults.
+
+```pg
+trait Default {
+    fn default() -> Self
+}
+```
+
+
+## impl `Default` for `Int`
+
+## impl `Default` for `Float`
+
+## impl `Default` for `Bool`
+
+## impl `Default` for `Str`
+
+## impl `Default` for `Option[T]`
+
 ## enum `Result[T, E]`
 
 The result of an operation that can fail.
@@ -1114,4 +1136,10 @@ Run every task in parallel and return their results in order.
 ```pg
 fn par_all[T](tasks: [fn() -> T]) -> [T]
 ```
+
+## impl `Default` for `Map[K: Ord, V]`
+
+## impl `Default` for `HashMap[K: Hash, V]`
+
+## impl `Default` for `Set[T: Hash]`
 
