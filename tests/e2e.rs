@@ -973,3 +973,430 @@ fn refinements_and_smt() {
     let s = String::from_utf8_lossy(&smt.stdout);
     assert!(s.contains("6 proved, 0 left"), "{}", s);
 }
+
+/// docs/ERRORS.md has an entry for every code the compiler emits, and each `pg`
+/// example in it fails with the code of its section.
+#[test]
+fn error_index() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let index = std::fs::read_to_string(root.join("docs/ERRORS.md")).unwrap();
+    let mut documented = std::collections::BTreeSet::new();
+    let dir = std::env::temp_dir().join(format!("pg-errors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    const ITEMS: [&str; 14] = [
+        "fn ", "struct ", "enum ", "trait ", "impl ", "type ", "const ", "import ", "@", "extern ",
+        "unsafe ", "pub ", "test ", "/*",
+    ];
+    for entry in index.split("\n## ").skip(1) {
+        let code = &entry[..5];
+        documented.insert(code.to_string());
+        let Some(start) = entry.find("```pg\n") else {
+            continue;
+        };
+        let rest = &entry[start + 6..];
+        let mut src = rest[..rest.find("```").unwrap()].to_string();
+        if !src.lines().any(|l| l.starts_with("fn main")) {
+            if src.lines().any(|l| ITEMS.iter().any(|k| l.starts_with(k))) {
+                src.push_str("\nfn main(io: Io) {\n}\n");
+            } else {
+                let body: String = src.lines().map(|l| format!("    {}\n", l)).collect();
+                src = format!("fn main(io: Io) {{\n{}}}\n", body);
+            }
+        }
+        let f = dir.join(format!("{}.pg", code));
+        std::fs::write(&f, &src).unwrap();
+        let out = pg().arg("check").arg("--json").arg(&f).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() || !stdout.contains(&format!("\"code\":\"{}\"", code)) {
+            failures.push(format!("{}: example gives:\n{}", code, stdout));
+        }
+    }
+    let mut used = std::collections::BTreeSet::new();
+    let mut stack = vec![root.join("src")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, _) in text.match_indices("\"E0") {
+                    let c = &text[i + 1..(i + 6).min(text.len())];
+                    if c.len() == 5 && c[1..].bytes().all(|b| b.is_ascii_digit()) {
+                        used.insert(c.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for c in used.difference(&documented) {
+        failures.push(format!("{} is not documented in docs/ERRORS.md", c));
+    }
+    let explained = pg().args(["explain", "E0342"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&explained.stdout).starts_with("E0342: non-exhaustive"));
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// `pg site`, `pg doc --html`, the playground's examples and the `pg playground` server.
+#[test]
+fn website_and_playground() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("pg-site-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = pg().arg("site").arg(&dir).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for page in [
+        "index.html",
+        "reference.html",
+        "errors.html",
+        "prelude.html",
+        "design.html",
+        "std/json.html",
+        "playground/index.html",
+        "playground/playground.js",
+        "style.css",
+    ] {
+        assert!(dir.join(page).is_file(), "missing {}", page);
+    }
+    let index = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    assert!(
+        index.contains("href=\"reference.html\"") && index.contains("<span class=\"k\">fn</span>")
+    );
+    let errors = std::fs::read_to_string(dir.join("errors.html")).unwrap();
+    assert!(errors.contains("id=\"e0342-non-exhaustive-match\""));
+    let regex = std::fs::read_to_string(dir.join("std/regex.html")).unwrap();
+    assert!(regex.contains("href=\"../style.css\"") && regex.contains("compile"));
+
+    // `pg doc --html` for a program and its modules
+    let docs = dir.join("api");
+    let out = pg()
+        .args(["doc", "tests/run/modules.pg", "--html"])
+        .arg(&docs)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(docs.join("index.html"))
+            .unwrap()
+            .contains("<li><a href=")
+    );
+
+    // every playground example compiles and runs
+    let html = std::fs::read_to_string(root.join("playground/index.html")).unwrap();
+    let mut examples = 0;
+    for part in html.split("<script type=\"text/x-pg\"").skip(1) {
+        let start = part.find('>').unwrap() + 1;
+        let src = &part[start..part.find("</script>").unwrap()];
+        let f = dir.join(format!("example{}.pg", examples));
+        std::fs::write(&f, src.trim_start()).unwrap();
+        let out = pg().arg("run").arg(&f).output().unwrap();
+        assert!(
+            out.status.success(),
+            "playground example {} failed:\n{}{}",
+            examples,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        examples += 1;
+    }
+    assert!(examples >= 5);
+
+    // the server: static files, /api/run with a time limit
+    let port = 20000 + (std::process::id() % 20000) as u16;
+    let mut server = pg()
+        .args([
+            "playground",
+            "--native",
+            "--timeout",
+            "3",
+            "--port",
+            &port.to_string(),
+            "--site",
+        ])
+        .arg(&dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let request = |method: &str, path: &str, body: &str| -> String {
+        use std::io::{Read, Write};
+        for _ in 0..50 {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                write!(
+                    s,
+                    "{} {} HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n\r\n{}",
+                    method,
+                    path,
+                    body.len(),
+                    body
+                )
+                .unwrap();
+                let mut r = String::new();
+                s.read_to_string(&mut r).unwrap();
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("the playground server did not start");
+    };
+    let page = request("GET", "/playground/", "");
+    assert!(
+        page.starts_with("HTTP/1.1 200") && page.contains("PG playground"),
+        "{}",
+        page
+    );
+    assert!(request("GET", "/../Cargo.toml", "").starts_with("HTTP/1.1 404"));
+    let ran = request(
+        "POST",
+        "/api/run",
+        "fn main(io: Io) {\n    io.println(\"hi {1 + 1}\")\n}\n",
+    );
+    assert!(
+        ran.contains("\"stdout\":\"hi 2\\n\"") && ran.contains("\"code\":0"),
+        "{}",
+        ran
+    );
+    let looped = request(
+        "POST",
+        "/api/run",
+        "fn main(io: Io) {\n    while true {\n    }\n}\n",
+    );
+    assert!(looped.contains("\"timed_out\":true"), "{}", looped);
+    let bad = request(
+        "POST",
+        "/api/run",
+        "fn main(io: Io) {\n    let x: Int = \"a\"\n}\n",
+    );
+    assert!(
+        bad.contains("E0300") && !bad.contains(&dir.display().to_string()),
+        "{}",
+        bad
+    );
+    server.kill().unwrap();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `pg mcp` answers the Model Context Protocol handshake and runs its tools.
+#[test]
+fn mcp_server() {
+    use std::io::Write;
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pg_check","arguments":{"source":"fn main(io: Io) {\n    let x: Int = \"a\"\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pg_run","arguments":{"source":"fn main(io: Io) {\n    io.println(\"hi {io.args()}\")\n}\n","args":["a"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pg_fmt","arguments":{"source":"fn main() {\nlet x=1\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pg_explain","arguments":{"code":"e0342"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#,
+    ];
+    let mut child = pg()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all((lines.join("\n") + "\n").as_bytes())
+        .unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let replies: Vec<&str> = out.lines().collect();
+    assert_eq!(replies.len(), 7, "{}", out);
+    assert!(replies[0].contains("\"serverInfo\"") && replies[0].contains("\"tools\""));
+    for tool in [
+        "pg_check",
+        "pg_run",
+        "pg_test",
+        "pg_fmt",
+        "pg_verify",
+        "pg_explain",
+        "pg_doc",
+        "pg_audit",
+    ] {
+        assert!(
+            replies[1].contains(&format!("\"name\":\"{}\"", tool)),
+            "{} missing",
+            tool
+        );
+    }
+    assert!(
+        replies[2].contains("E0300")
+            && replies[2].contains("\"isError\":true")
+            && replies[2].contains("main.pg")
+    );
+    assert!(
+        replies[3].contains("hi [\\\"a\\\"]") && replies[3].contains("\"isError\":false"),
+        "{}",
+        replies[3]
+    );
+    assert!(
+        replies[4].contains("fn main() {\\n    let x = 1\\n}\\n"),
+        "{}",
+        replies[4]
+    );
+    assert!(replies[5].contains("non-exhaustive"));
+    assert!(replies[6].contains("-32601"));
+}
+
+/// A registry served over HTTP by `pg registry serve`: publishing, owners, yanks, and a
+/// server that refuses changes no owner signed.
+#[test]
+fn registry_http() {
+    let dir = std::env::temp_dir().join(format!("pg-reg-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = 40000 + (std::process::id() % 20000) as u16;
+    let reg = format!("sparse+http://127.0.0.1:{}", port);
+    let mut server = pg()
+        .args(["registry", "serve"])
+        .arg(dir.join("served"))
+        .args(["--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let run = |cwd: &Path, home: &str, args: &[&str]| {
+        let out = pg()
+            .current_dir(cwd)
+            .env("PG_HOME", dir.join(home))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let write = |p: std::path::PathBuf, s: &str| std::fs::write(p, s).unwrap();
+    let set_version = |p: &Path, from: &str, to: &str| {
+        let t = std::fs::read_to_string(p.join("pg.toml")).unwrap();
+        write(
+            p.join("pg.toml"),
+            &t.replace(
+                &format!("version = \"{}\"", from),
+                &format!("version = \"{}\"", to),
+            ),
+        );
+    };
+    assert!(run(&dir, "alice", &["keygen"]).0);
+    assert!(run(&dir, "mallory", &["keygen"]).0);
+
+    assert!(run(&dir, "alice", &["new", "greet", "--lib"]).0);
+    let greet = dir.join("greet");
+    set_version(&greet, "0.1.0", "1.0.0");
+    write(
+        greet.join("src/lib.pg"),
+        "pub fn hi(n: Str) -> Str { \"hi {n}\" }\n",
+    );
+    let (ok, out) = run(&greet, "alice", &["publish", "--registry", &reg]);
+    assert!(ok && out.contains("accepted greet 1.0.0"), "{}", out);
+    let (ok, out) = run(&greet, "alice", &["publish", "--registry", &reg]);
+    assert!(!ok && out.contains("immutable"), "{}", out);
+
+    assert!(run(&dir, "alice", &["new", "app"]).0);
+    let app = dir.join("app");
+    let (ok, out) = run(
+        &app,
+        "alice",
+        &["add", "greet", "--version", "1", "--registry", &reg],
+    );
+    assert!(ok, "{}", out);
+    write(
+        app.join("src/main.pg"),
+        "import greet\nfn main(io: Io) { io.println(greet.hi(\"pg\")) }\n",
+    );
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hi pg"), "{}", out);
+
+    // mallory cannot publish a package she does not own
+    let evil = dir.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    assert!(run(&evil, "mallory", &["new", "greet", "--lib"]).0);
+    set_version(&evil.join("greet"), "0.1.0", "1.5.0");
+    let (ok, out) = run(
+        &evil.join("greet"),
+        "mallory",
+        &["publish", "--registry", &reg],
+    );
+    assert!(!ok && out.contains("not an owner"), "{}", out);
+    // nor can she send the server an index that makes her the owner
+    let (ok, out) = run(
+        &evil.join("greet"),
+        "mallory",
+        &["publish", "--registry", "../local"],
+    );
+    assert!(ok, "{}", out);
+    let mut forged = b"PGREG 1\n".to_vec();
+    for (name, file) in [
+        ("index/greet.toml", evil.join("local/index/greet.toml")),
+        (
+            "pkg/greet/greet-1.5.0.pgpkg",
+            evil.join("local/pkg/greet/greet-1.5.0.pgpkg"),
+        ),
+    ] {
+        let data = std::fs::read(file).unwrap();
+        forged.extend_from_slice(format!("{} {}\n", data.len(), name).as_bytes());
+        forged.extend_from_slice(&data);
+        forged.push(b'\n');
+    }
+    let body = dir.join("forged.pgreg");
+    std::fs::write(&body, forged).unwrap();
+    let refused = std::process::Command::new("curl")
+        .args(["-s", "-w", " %{http_code}", "--data-binary"])
+        .arg(format!("@{}", body.display()))
+        .arg(format!("http://127.0.0.1:{}/api/v1/update/greet", port))
+        .output()
+        .unwrap();
+    let refused = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        refused.ends_with(" 400") && refused.contains("owners cannot be removed or changed"),
+        "{}",
+        refused
+    );
+
+    // a new release, then a signed yank: `pg update` skips it
+    set_version(&greet, "1.0.0", "1.1.0");
+    write(
+        greet.join("src/lib.pg"),
+        "pub fn hi(n: Str) -> Str { \"bad {n}\" }\n",
+    );
+    assert!(run(&greet, "alice", &["publish", "--registry", &reg]).0);
+    let (ok, out) = run(&greet, "alice", &["yank", "1.1.0", "--registry", &reg]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&app, "alice", &["update"]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&app, "alice", &["run"]);
+    assert!(ok && out.contains("hi pg"), "{}", out);
+
+    let page = std::process::Command::new("curl")
+        .arg("-s")
+        .arg(format!("http://127.0.0.1:{}/", port))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&page.stdout).contains(">greet</a></td><td>1.0.0</td><td>2</td>")
+    );
+    server.kill().unwrap();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

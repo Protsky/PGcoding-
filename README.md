@@ -34,8 +34,8 @@ and put it in one coherent, deliberately small design:
 - **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
   contracts panic with `file:line:col` instead of corrupting memory.
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
-  (`pg fmt`), stable error codes with fix hints, and JSON diagnostics (`--json`) for
-  editors and AI coding agents.
+  (`pg fmt`), stable error codes with fix hints and explanations (`pg explain`), JSON
+  diagnostics (`--json`), and an MCP server (`pg mcp`) for AI coding agents.
 - **Systems-ready.** Fixed-width integers (`Int8` … `UInt32`) stored in their width, bitwise operators, and `[UInt8]` byte buffers, all overflow-checked.
 - **Fast to run and to build.** Monomorphized generics and C output put it within a small
   factor of hand-written C. Debug builds go through tcc when it is installed, large
@@ -93,7 +93,13 @@ doubled = [2, 4, 6], sum = 12
 | `pg add NAME --version REQ [--registry R]` | add a package from a registry |
 | `pg fetch` / `pg update` | fetch dependencies as locked / re-resolve them and rewrite `pg.lock` |
 | `pg keygen` / `pg publish` / `pg owner add KEY` / `pg yank VERSION [--undo]` | sign and publish releases to a registry (a directory or a git repository), grant owners, yank (signed) |
+| `pg registry serve DIR [--port N]` | host a registry over HTTP; clients use `--registry sparse+http://HOST:PORT` |
+| `pg explain E0xxx` | explain an error code, with an example (`--list` lists them) |
+| `pg doc [FILE.pg] --html DIR` | write HTML API docs |
+| `pg site DIR [--wasm pg.wasm]` | write the language website, with the in-browser playground |
+| `pg playground [--port N]` | serve the website and run playground programs as sandboxed WebAssembly |
 | `pg lsp` | run the language server on stdin/stdout |
+| `pg mcp` | run a Model Context Protocol server, so AI agents can check, run, test, format and verify PG code |
 
 Inside a package, the file argument can be left out: the manifest's entry file is used,
 and `pg fmt` formats all of `src/`.
@@ -455,6 +461,45 @@ Any LSP-capable editor can use it; for example in Neovim:
 vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { "pg.toml", ".git" }) })
 ```
 
+### AI agents
+
+`pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
+tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and
+`pg_audit`, which take a file path or inline source. For example, in Claude Code:
+
+```sh
+claude mcp add pg -- pg mcp
+```
+
+### Website and playground
+
+```sh
+cargo build --release --target wasm32-wasip1        # the compiler as WebAssembly
+pg site site --wasm target/wasm32-wasip1/release/pg.wasm
+pg playground                                       # http://localhost:8080/playground/
+```
+
+`pg site` writes the website: this guide, the language reference, the prelude, the
+standard library's API, the error index and the playground. In the playground the
+compiler runs in the browser (check, verify, format, show the C), with examples and
+shareable links. Running a program needs `pg playground`, which compiles it to
+WebAssembly and runs it with no file system access, an empty environment, a time limit
+and capped output (`--native` runs it natively instead, for local use only). CI builds
+the site as an artifact.
+
+### Hosting a registry
+
+```sh
+pg registry serve /srv/pg-registry --port 8090      # put a TLS proxy in front of it
+pg add json5 --version 1 --registry sparse+https://registry.example.com
+pg publish --registry sparse+https://registry.example.com
+```
+
+The server keeps the same layout as a directory registry and accepts a change only if
+it extends the package's signed history: owners granted by the chain, releases and yanks
+signed by an owner, archives matching their signed checksums. It holds no keys and has no
+accounts; an owner's signing key is the credential.
+
 ## Performance
 
 Release builds on the same machine (lower is better):
@@ -499,7 +544,10 @@ untrusted keys, git registries, signed yanks), the WebAssembly targets (`PG_WASM
 
 ## Status
 
-PG 0.4 is a working prototype, not a production language. It has fine-grained
+PG 0.5 is a working prototype, not a production language. It has a standard library
+(JSON, regex, HTTP, time, paths, processes), refinement types, property tests derived
+from contracts, an optional SMT backend, `@derive` and compile-time constants, a website
+with an in-browser playground, an HTTP registry server and an MCP server. It also has fine-grained
 capabilities, tasks with cancellation on an event loop, statically verified contracts,
 loop invariants and quantifiers, last-use moves and in-place reuse, C interop with
 strings, structs, callbacks and `inout` arrays, WebAssembly targets (WASI preview 1,

@@ -1,4 +1,4 @@
-# PG language reference (v0.2)
+# PG language reference (v0.5)
 
 This document describes the language as implemented by the compiler in this repository.
 Where the implementation and this text disagree, it is a bug in one of them.
@@ -109,7 +109,7 @@ most types satisfy them without an `impl`:
 | Trait | Method | Enables | Derived for |
 |---|---|---|---|
 | `Eq` | `eq(self, other: Self) -> Bool` | `==`, `!=`, `contains`, `index_of` | every type except functions and `Io` |
-| `Ord` | `cmp(self, other: Self) -> Int` | `<` `<=` `>` `>=`, `sort`, `minimum`, `maximum`, `Map` keys | `Int`, `Float`, `Bool`, `Str`, `()`, arrays and tuples of `Ord` types |
+| `Ord` | `cmp(self, other: Self) -> Int` | `<` `<=` `>` `>=`, `sort`, `minimum`, `maximum`, `Map` keys | `Int`, `Float`, `Bool`, `Str`, `()`, arrays, tuples and `Option`s of `Ord` types |
 | `Show` | `show(self) -> Str` | interpolation, `to_str()` | every type except functions and `Io` |
 | `Hash` | `hash(self) -> Int` | `HashMap` keys | every `Eq` type, unless it has a custom `Eq`/`Ord` impl and no `Hash` impl |
 
@@ -731,6 +731,12 @@ csv = { version = "=0.3.1", registry = "../registry", key = "9f2c…" }
   `--registry` may also be a git URL: `pg publish`, `pg owner add` and `pg yank` keep a
   clone under `$PG_HOME/registries`, apply the change, commit it and push. A push that
   loses a race with another publisher is retried on top of the new head.
+  `sparse+http://HOST` (or `sparse+https://`) names a registry served by
+  `pg registry serve DIR`: clients download `index/NAME.toml` and the archives they need
+  with `curl`, and send changes (the new index and archives) to
+  `POST /api/v1/update/NAME`. The server accepts a change only if it extends the signed
+  history (owners and releases are only added, every grant, release and yank is signed
+  by a trusted owner, archives match their checksums), so it needs no accounts.
 - **Owners.** The first publisher's key signs its own owner record. `pg owner add KEY`
   lets another key publish; the grant is signed by an existing owner. `pg yank VERSION`
   hides a release from new resolutions, while lockfiles that name it keep working. A yank
@@ -860,7 +866,19 @@ Two more WASI targets:
   compiles about twenty times faster than `cc -O0`. `--cc` or `$CC` picks a compiler
   explicitly and `PG_NO_TCC=1` opts out.
 - `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
-- `pg doc` renders `///` comments, signatures, traits and impls as Markdown.
+- `pg doc` renders `///` comments, signatures, traits and impls as Markdown; with
+  `--html DIR` it writes a page per module.
+- `pg explain E0xxx` prints the explanation of a diagnostic code from the error index
+  (docs/ERRORS.md), with an example that the test suite checks.
+- `pg site DIR [--wasm pg.wasm]` writes the website: guide, this reference, the prelude,
+  the standard library's API, the error index and the playground, in which the compiler
+  (built for `wasm32-wasip1`) checks, verifies and formats code in the browser.
+  `pg playground [--port N] [--site DIR] [--timeout S] [--native]` serves it and runs
+  programs: compiled to `wasm32-wasi`, with no preopened directories, an empty
+  environment, a time limit and at most 64 KiB of output per stream.
+- `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
+  stdin/stdout) with the tools `pg_check`, `pg_run`, `pg_test`, `pg_fmt`, `pg_verify`,
+  `pg_explain`, `pg_doc` and `pg_audit`.
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
   diagnostics, hover (types, signatures, doc comments), go to definition, find
   references, rename (locals and functions, across modules and inside string
@@ -872,6 +890,7 @@ Two more WASI targets:
 ## 13. Diagnostics
 
 Every error has a stable code (`E0xxx`), a primary location and usually a `help:` line.
+`pg explain CODE` explains it; [the error index](ERRORS.md) lists them all.
 `--json` prints one JSON object per diagnostic:
 
 ```json

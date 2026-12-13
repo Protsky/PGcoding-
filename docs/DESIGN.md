@@ -237,13 +237,44 @@ Done in 0.4:
    reuse for tuples and struct update, publishing to git registries (clone, commit,
    push, retry on a lost race) and signed yanks that registry hosts cannot forge.
 
+Done in 0.5:
+
+1. **Everyday programming.** Lazy iterators (`Iter[T]`, `for` over any type with
+   `iter()`), fixed-width integers and byte buffers, panics with stack traces and `#line`
+   mapping to PG sources, and a standard library: `Set`, `StrBuilder`, and the modules
+   `std.json`, `std.regex` (a linear-time Pike VM), `std.http` (client and server on the
+   event loop), `std.time`, `std.path`, plus a `Proc` capability for subprocesses.
+2. **Specifications that test themselves.** `pg test` derives property tests from
+   `requires`/`ensures` and refinement types, generating inputs that satisfy the
+   preconditions and shrinking failures to a minimal counterexample.
+3. **Refinement types.** `type Nat = Int where self >= 0` makes parameters, results,
+   bindings and fields carry checked predicates, which the verifier proves where it can.
+   With `PG_Z3`, obligations the built-in procedure cannot decide go to an SMT solver,
+   keeping the default build free of dependencies.
+4. **Metaprogramming without macros.** `const` items evaluated by the compiler and
+   `@derive(Json, Ord)` for structs and enums: generated code is ordinary PG that the
+   checker sees, so errors and tooling work on it.
+5. **Tooling.** The language server finds references, renames across modules, shows
+   inferred types as inlay hints and offers quick fixes. Every diagnostic code has an
+   explanation with a tested example (`pg explain`, docs/ERRORS.md).
+6. **Adoption.** `pg site` builds the website (guide, reference, error index, standard
+   library docs) and a playground in which the compiler itself, built for
+   `wasm32-wasip1`, checks, verifies and formats code in the browser; `pg playground`
+   serves it and runs programs as sandboxed WebAssembly. `pg doc --html` documents a
+   project. `pg registry serve` hosts a registry over HTTP that verifies every signature
+   itself, so it needs no accounts and cannot forge a release. `pg mcp` exposes the
+   compiler to AI agents over the Model Context Protocol.
+
 Still open:
 
 1. **A native debug backend.** tcc is fast but optional; a built-in backend (or
-   Cranelift) would make fast debug builds the default everywhere.
-2. **Deeper verification.** The verifier is a decision procedure for linear arithmetic
-   with heuristics for products. Contracts about array contents beyond quantifier
-   instantiation, termination, and user lemmas would need an SMT solver.
+   Cranelift) would make fast debug builds the default everywhere, and would let the
+   playground run programs in the browser without a server.
+2. **Deeper verification.** Termination, user lemmas and contracts over data structures
+   beyond arrays (the SMT backend helps with arithmetic, not with heap shapes).
 3. **WASI 0.3 async.** The event loop maps onto `poll`; preview 3's native async would
    let components yield to the host instead.
-4. **Ecosystem.** A hosted registry, documentation site and more of the standard library.
+4. **Generic derives and user-defined derives.** `@derive` works on non-generic types
+   and only for `Json` and `Ord`.
+5. **A public instance.** The registry server and playground are ready to deploy; none is
+   run for the public yet.

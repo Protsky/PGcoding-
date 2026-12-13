@@ -1,0 +1,393 @@
+//! `pg mcp`: a Model Context Protocol server on stdin/stdout, so that AI agents can check,
+//! run, test, format and verify PG code and read the error index. Messages are JSON-RPC
+//! 2.0, one per line. Each tool runs this executable as a subprocess with a time limit,
+//! on a file path or on source text given inline.
+
+use crate::json::{self, Json, obj, s};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+const PROTOCOL: &str = "2025-06-18";
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// (argument, JSON type, description, required)
+    args: &'static [(&'static str, &'static str, &'static str, bool)],
+}
+
+const SOURCE: (&str, &str, &str, bool) = (
+    "source",
+    "string",
+    "PG source code of a whole file (used when `path` is not given)",
+    false,
+);
+const PATH: (&str, &str, &str, bool) = (
+    "path",
+    "string",
+    "path of a .pg file (its imports are resolved next to it, and in its project)",
+    false,
+);
+
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "pg_check",
+        description: "Type-check PG code and verify its contracts. Returns `ok` or the diagnostics as JSON objects with code, message, file, line, col and help. `pg_explain` explains a code.",
+        args: &[PATH, SOURCE],
+    },
+    Tool {
+        name: "pg_run",
+        description: "Compile and run a PG program (its `main`), returning its exit code, stdout and stderr. Programs get the capabilities `main` asks for, so only run code you would run yourself.",
+        args: &[
+            PATH,
+            SOURCE,
+            (
+                "args",
+                "array",
+                "command-line arguments for the program",
+                false,
+            ),
+            (
+                "timeout_seconds",
+                "number",
+                "time limit (default 30)",
+                false,
+            ),
+        ],
+    },
+    Tool {
+        name: "pg_test",
+        description: "Run the `test` blocks of a PG file, and the property tests derived from its functions' contracts and refinement types.",
+        args: &[
+            PATH,
+            SOURCE,
+            (
+                "timeout_seconds",
+                "number",
+                "time limit (default 60)",
+                false,
+            ),
+        ],
+    },
+    Tool {
+        name: "pg_fmt",
+        description: "Format PG code in the canonical style and return it. With `path` and `write: true`, the file is rewritten in place.",
+        args: &[
+            PATH,
+            SOURCE,
+            ("write", "boolean", "rewrite the file at `path`", false),
+        ],
+    },
+    Tool {
+        name: "pg_verify",
+        description: "Show which `requires`/`ensures` contracts, loop invariants and refinement types the compiler proved statically and which remain run-time checks.",
+        args: &[PATH, SOURCE],
+    },
+    Tool {
+        name: "pg_explain",
+        description: "Explain a PG error code (such as E0300) with an example and the usual fix. Without a code, lists every code with its title.",
+        args: &[("code", "string", "error code, e.g. E0342", false)],
+    },
+    Tool {
+        name: "pg_doc",
+        description: "API documentation (Markdown) of a PG file and its modules from `///` comments; `module` set to `prelude` or a standard module name (json, path, time, regex, http) documents the standard library instead.",
+        args: &[
+            PATH,
+            SOURCE,
+            (
+                "module",
+                "string",
+                "`prelude`, `json`, `path`, `time`, `regex` or `http`",
+                false,
+            ),
+        ],
+    },
+    Tool {
+        name: "pg_audit",
+        description: "Report which modules of a PG program use I/O capabilities and `unsafe extern` functions.",
+        args: &[PATH, SOURCE],
+    },
+];
+
+fn schema(t: &Tool) -> Json {
+    let mut props = std::collections::BTreeMap::new();
+    let mut required = vec![];
+    for (name, ty, desc, req) in t.args {
+        let mut p = vec![("type", s(*ty)), ("description", s(*desc))];
+        if *ty == "array" {
+            p.push(("items", obj(vec![("type", s("string"))])));
+        }
+        props.insert(name.to_string(), obj(p));
+        if *req {
+            required.push(s(*name));
+        }
+    }
+    obj(vec![
+        ("type", s("object")),
+        ("properties", Json::Obj(props)),
+        ("required", Json::Arr(required)),
+    ])
+}
+
+pub fn run() -> std::process::ExitCode {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let scratch = std::env::temp_dir().join(format!("pg-mcp-{}", std::process::id()));
+    let mut calls = 0usize;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg = match json::parse(&line) {
+            Ok(m) => m,
+            Err(e) => {
+                let r = error(Json::Null, -32700, &format!("parse error: {}", e));
+                let _ = writeln!(out, "{}", r);
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let id = msg.get("id").clone();
+        let method = msg.get("method").str().unwrap_or("").to_string();
+        let params = msg.get("params").clone();
+        let reply = match method.as_str() {
+            "initialize" => Some(result(
+                id,
+                obj(vec![
+                    (
+                        "protocolVersion",
+                        s(params.get("protocolVersion").str().unwrap_or(PROTOCOL)),
+                    ),
+                    ("capabilities", obj(vec![("tools", obj(vec![]))])),
+                    (
+                        "serverInfo",
+                        obj(vec![
+                            ("name", s("pg")),
+                            ("version", s(env!("CARGO_PKG_VERSION"))),
+                        ]),
+                    ),
+                    (
+                        "instructions",
+                        s(
+                            "Tools for the PG programming language. Check code with pg_check before running it; diagnostics carry stable codes that pg_explain explains. Source can be passed inline (`source`) or as a file `path`.",
+                        ),
+                    ),
+                ]),
+            )),
+            "ping" => Some(result(id, obj(vec![]))),
+            "tools/list" => Some(result(
+                id,
+                obj(vec![(
+                    "tools",
+                    Json::Arr(
+                        TOOLS
+                            .iter()
+                            .map(|t| {
+                                obj(vec![
+                                    ("name", s(t.name)),
+                                    ("description", s(t.description)),
+                                    ("inputSchema", schema(t)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]),
+            )),
+            "tools/call" => {
+                calls += 1;
+                let dir = scratch.join(calls.to_string());
+                let name = params.get("name").str().unwrap_or("");
+                let r = if TOOLS.iter().any(|t| t.name == name) {
+                    let (text, is_error) = call(name, params.get("arguments"), &dir);
+                    result(
+                        id,
+                        obj(vec![
+                            (
+                                "content",
+                                Json::Arr(vec![obj(vec![("type", s("text")), ("text", s(text))])]),
+                            ),
+                            ("isError", Json::Bool(is_error)),
+                        ]),
+                    )
+                } else {
+                    error(id, -32602, &format!("unknown tool `{}`", name))
+                };
+                let _ = std::fs::remove_dir_all(&dir);
+                Some(r)
+            }
+            _ if id.is_null() => None, // a notification
+            _ => Some(error(id, -32601, &format!("method `{}` not found", method))),
+        };
+        if let Some(r) = reply {
+            let _ = writeln!(out, "{}", r);
+            let _ = out.flush();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::process::ExitCode::SUCCESS
+}
+
+fn result(id: Json, r: Json) -> Json {
+    obj(vec![("jsonrpc", s("2.0")), ("id", id), ("result", r)])
+}
+
+fn error(id: Json, code: i32, message: &str) -> Json {
+    obj(vec![
+        ("jsonrpc", s("2.0")),
+        ("id", id),
+        (
+            "error",
+            obj(vec![("code", json::n(code)), ("message", s(message))]),
+        ),
+    ])
+}
+
+/// The file a tool works on: `path`, or `source` written to a scratch file.
+fn target(args: &Json, dir: &std::path::Path) -> Result<PathBuf, String> {
+    if let Some(p) = args.get("path").str() {
+        let p = PathBuf::from(p);
+        if !p.is_file() {
+            return Err(format!("no file at `{}`", p.display()));
+        }
+        return Ok(p);
+    }
+    if let Some(src) = args.get("source").str() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let f = dir.join("main.pg");
+        std::fs::write(&f, src).map_err(|e| e.to_string())?;
+        return Ok(f);
+    }
+    Err("give `path` or `source`".into())
+}
+
+/// Runs a tool: (text, is_error).
+fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return (e.to_string(), true),
+    };
+    if name == "pg_explain" {
+        return match args.get("code").str() {
+            Some(c) => match crate::explain::explain(c) {
+                Some(t) => (t, false),
+                None => (format!("no error code `{}`", c), true),
+            },
+            None => (
+                crate::explain::entries()
+                    .iter()
+                    .map(|(c, t, _)| format!("{}  {}\n", c, t))
+                    .collect(),
+                false,
+            ),
+        };
+    }
+    if name == "pg_doc" {
+        if let Some(m) = args.get("module").str() {
+            if m == "prelude" {
+                return (crate::site::prelude_doc().to_string(), false);
+            }
+            return match crate::std_docs()
+                .into_iter()
+                .find(|(n, _)| n == m.trim_start_matches("std."))
+            {
+                Some((_, md)) => (md, false),
+                None => (format!("no standard module `{}`", m), true),
+            };
+        }
+    }
+    let file = match target(args, dir) {
+        Ok(f) => f,
+        Err(e) => return (e, true),
+    };
+    let timeout = args
+        .get("timeout_seconds")
+        .num()
+        .unwrap_or(if name == "pg_test" { 60.0 } else { 30.0 });
+    let mut cmd = Command::new(&exe);
+    // inline source runs in its scratch directory, so messages say `main.pg`
+    let file = if args.get("path").str().is_none() {
+        cmd.current_dir(dir);
+        PathBuf::from("main.pg")
+    } else {
+        file
+    };
+    match name {
+        "pg_check" => {
+            cmd.arg("check").arg("--json").arg(&file);
+        }
+        "pg_run" => {
+            cmd.arg("run").arg(&file);
+            if let Json::Arr(xs) = args.get("args") {
+                cmd.arg("--");
+                cmd.args(xs.iter().filter_map(|x| x.str()));
+            }
+        }
+        "pg_test" => {
+            cmd.arg("test").arg(&file);
+        }
+        "pg_fmt" => {
+            if matches!(args.get("write"), Json::Bool(true)) && args.get("path").str().is_some() {
+                cmd.arg("fmt").arg(&file);
+            } else {
+                // format a copy, so that the original is left alone
+                let original = if args.get("path").str().is_some() {
+                    file.clone()
+                } else {
+                    dir.join("main.pg")
+                };
+                let copy = dir.join("formatted.pg");
+                let text = std::fs::read_to_string(&original).unwrap_or_default();
+                if std::fs::create_dir_all(dir)
+                    .and_then(|_| std::fs::write(&copy, text))
+                    .is_err()
+                {
+                    return ("cannot write a scratch file".into(), true);
+                }
+                let (code, _, err, _) = exec(Command::new(&exe).arg("fmt").arg(&copy), timeout);
+                return match code {
+                    0 => (std::fs::read_to_string(&copy).unwrap_or_default(), false),
+                    _ => (clean(&err, dir).replace("formatted.pg", "main.pg"), true),
+                };
+            }
+        }
+        "pg_verify" => {
+            cmd.arg("verify").arg(&file);
+        }
+        "pg_doc" => {
+            cmd.arg("doc").arg(&file);
+        }
+        "pg_audit" => {
+            cmd.arg("audit").arg(&file);
+        }
+        _ => unreachable!(),
+    }
+    let (code, stdout, stderr, timed_out) = exec(&mut cmd, timeout);
+    let mut text = match name {
+        "pg_check" if code == 0 => "ok: no errors".to_string(),
+        "pg_check" => stdout,
+        "pg_run" => format!(
+            "exit code: {}\n--- stdout ---\n{}--- stderr ---\n{}",
+            code, stdout, stderr
+        ),
+        "pg_fmt" if code == 0 => "formatted".to_string(),
+        _ => format!("{}{}", stdout, stderr),
+    };
+    if timed_out {
+        text.push_str(&format!("\n[stopped after {} seconds]", timeout));
+    }
+    (clean(&text, dir), code != 0 || timed_out)
+}
+
+/// Scratch paths are noise to the caller.
+fn clean(text: &str, dir: &std::path::Path) -> String {
+    text.replace(&format!("{}/", dir.display()), "")
+}
+
+fn exec(cmd: &mut Command, timeout: f64) -> (i32, String, String, bool) {
+    let c = std::mem::replace(cmd, Command::new("true"));
+    crate::playground::run_limited(c, Duration::from_secs_f64(timeout.clamp(1.0, 600.0)))
+        .unwrap_or_else(|e| (1, String::new(), e.to_string(), false))
+}

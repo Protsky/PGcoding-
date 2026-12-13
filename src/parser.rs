@@ -60,6 +60,14 @@ impl Parser {
         }
     }
     fn unexpected(&self, what: &str) -> Diag {
+        if (self.at(&Tok::DotDot) || self.at(&Tok::DotDotEq)) && what != "pattern" {
+            return err(
+                self.span(),
+                "E0316",
+                "ranges are only allowed in `for` loops",
+            )
+            .help("use `range(a, b)` to build an array");
+        }
         err(
             self.span(),
             "E0100",

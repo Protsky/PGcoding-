@@ -7,15 +7,20 @@ mod codegen;
 mod derive;
 mod diag;
 mod ed25519;
+mod explain;
 mod fmt;
 mod json;
 mod lastuse;
 mod lexer;
 mod lsp;
+mod mcp;
 mod parser;
 mod pkg;
+mod playground;
 mod props;
 mod registry;
+mod regserver;
+mod site;
 mod tir;
 mod tools;
 mod verify;
@@ -70,16 +75,24 @@ usage:
                               let another key publish this package
   pg yank VERSION [--undo] [--registry R]
                               hide a release from new resolutions (signed)
+  pg registry serve DIR [--port N] [--host H]
+                              serve a registry over HTTP (clients use sparse+http://HOST:PORT)
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
   pg test FILE.pg             run the `test` blocks
   pg fmt FILE.pg [--check]    format source in place
-  pg doc FILE.pg              print API docs (Markdown) from `///` comments
+  pg doc FILE.pg [--html DIR] print API docs (Markdown) from `///` comments, or write HTML
+  pg site DIR [--wasm PG.WASM]
+                              write the language website (guide, reference, std, playground)
+  pg playground [--port N] [--site DIR] [--native]
+                              serve the site and run playground programs (sandboxed in wasm)
   pg audit FILE.pg            report which modules use Io and unsafe extern
   pg verify FILE.pg           show which contracts are proved at compile time
   pg emit-c FILE.pg           print the generated C
+  pg explain E0300            explain an error code (`pg explain --list` lists them)
   pg lsp                      run the language server (stdin/stdout)
+  pg mcp                      run a Model Context Protocol server for AI agents (stdin/stdout)
   pg version
 
 Inside a project, FILE.pg may be omitted: the manifest's entry is used.
@@ -112,6 +125,7 @@ struct Opts {
     target: Option<String>,
     out: Option<String>,
     check_only: bool,
+    html: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -132,11 +146,19 @@ fn main() -> ExitCode {
         target: None,
         out: None,
         check_only: false,
+        html: None,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
         "keygen" | "key" | "publish" | "owner" | "yank" => return registry_cmd(&cmd, &args),
         "lsp" => return lsp::run(),
+        "mcp" => return mcp::run(),
+        "registry" if args.first().map(|a| a.as_str()) == Some("serve") => {
+            return regserver::run(&args[1..]);
+        }
+        "explain" => return explain_cmd(&args),
+        "site" => return site_cmd(&args),
+        "playground" => return playground::run(&args),
         _ => {}
     }
     let mut rest = Vec::new();
@@ -165,6 +187,10 @@ fn main() -> ExitCode {
                 "-o" => {
                     i += 1;
                     opts.out = args.get(i).cloned();
+                }
+                "--html" => {
+                    i += 1;
+                    opts.html = args.get(i).cloned();
                 }
                 "--link" => {
                     i += 1;
@@ -278,8 +304,9 @@ fn main() -> ExitCode {
                 }
             };
             if cmd == "doc" {
+                let mut pages = vec![];
                 for m in &mods {
-                    if m.prefix == "std" {
+                    if m.prefix == "std" || m.prefix.starts_with("std_") {
                         continue;
                     }
                     let title = if m.prefix == "main" {
@@ -287,7 +314,21 @@ fn main() -> ExitCode {
                     } else {
                         format!("module {}", m.prefix)
                     };
-                    print!("{}", tools::doc(m, &title));
+                    pages.push((title.clone(), tools::doc(m, &title)));
+                }
+                match &opts.html {
+                    Some(dir) => {
+                        if let Err(e) = site::project_docs(&pages, Path::new(dir)) {
+                            eprintln!("error: cannot write `{}`: {}", dir, e);
+                            return ExitCode::from(1);
+                        }
+                        println!("wrote {}/index.html", dir);
+                    }
+                    None => {
+                        for (_, md) in &pages {
+                            print!("{}", md);
+                        }
+                    }
                 }
             } else {
                 print!("{}", tools::audit(&mods, &|f| sm.path(f).to_string()));
@@ -316,6 +357,9 @@ fn main() -> ExitCode {
             }
             if !opts.json {
                 eprintln!("{} error(s)", ds.len());
+                if let Some(d) = ds.iter().find(|d| explain::title(&d.code).is_some()) {
+                    eprintln!("run `pg explain {}` for more about this error", d.code);
+                }
             }
             return ExitCode::from(1);
         }
@@ -653,6 +697,22 @@ fn wasi_sysroot(triple: &str) -> Option<String> {
 /// A command that runs a WASI program: wasmtime if installed; otherwise Node's WASI for
 /// preview 1 modules, or `jco run` for components.
 fn wasm_runner(module: &Path, dir: &Path, target: &str) -> std::io::Result<Command> {
+    // `pg playground`: no preopened directories and no environment
+    let sandbox = std::env::var_os("PG_WASI_SANDBOX").is_some();
+    if sandbox && target == "wasm32-wasi" {
+        if let Some(w) = on_path("wasmtime") {
+            let mut c = Command::new(w);
+            c.arg("run").arg(module).env_clear();
+            return Ok(c);
+        }
+        if on_path("node").is_some() {
+            let js = dir.join("run_wasi.mjs");
+            std::fs::write(&js, WASI_SANDBOX_RUNNER)?;
+            let mut c = Command::new("node");
+            c.arg("--no-warnings").arg(js).arg(module);
+            return Ok(c);
+        }
+    }
     if let Some(w) = on_path("wasmtime") {
         let mut c = Command::new(w);
         c.arg("run");
@@ -695,6 +755,15 @@ const WASI_NODE_RUNNER: &str = r#"import { readFile } from 'node:fs/promises';
 import { WASI } from 'node:wasi';
 import { argv, env, cwd } from 'node:process';
 const wasi = new WASI({ version: 'preview1', args: argv.slice(2), env, preopens: { '.': cwd(), '/': '/' } });
+const mod = await WebAssembly.compile(await readFile(argv[2]));
+const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+process.exitCode = wasi.start(inst);
+"#;
+
+const WASI_SANDBOX_RUNNER: &str = r#"import { readFile } from 'node:fs/promises';
+import { WASI } from 'node:wasi';
+import { argv } from 'node:process';
+const wasi = new WASI({ version: 'preview1', args: argv.slice(2), env: {}, preopens: {} });
 const mod = await WebAssembly.compile(await readFile(argv[2]));
 const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
 process.exitCode = wasi.start(inst);
@@ -1255,6 +1324,88 @@ fn fmt_cmd(file: &str, opts: &Opts) -> ExitCode {
         }
         Err(d) => {
             eprint!("{}", sm.render(&d));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn explain_cmd(args: &[String]) -> ExitCode {
+    match args.first().map(|s| s.as_str()) {
+        None | Some("--list") => {
+            for (code, title, _) in explain::entries() {
+                println!("{}  {}", code, title);
+            }
+            ExitCode::SUCCESS
+        }
+        Some(code) => match explain::explain(code) {
+            Some(text) => {
+                print!("{}", text);
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!(
+                    "error: no error code `{}` (`pg explain --list` lists them)",
+                    code
+                );
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+/// The documentation of every standard module, as (name, Markdown).
+fn std_docs() -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (i, (name, src)) in STD_MODULES.iter().enumerate() {
+        let Ok(ast) = parser::parse_module(src, 1000 + i as u32) else {
+            continue;
+        };
+        let m = check::ModuleSrc {
+            prefix: format!("std_{}", name),
+            ast,
+            imports: HashMap::new(),
+            package: "std".into(),
+            allow: vec![],
+        };
+        out.push((name.to_string(), tools::doc(&m, &format!("std.{}", name))));
+    }
+    out
+}
+
+fn site_cmd(args: &[String]) -> ExitCode {
+    let mut dir = None;
+    let mut wasm = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wasm" => {
+                i += 1;
+                wasm = args.get(i).map(PathBuf::from);
+            }
+            a if dir.is_none() && !a.starts_with('-') => dir = Some(PathBuf::from(a)),
+            a => {
+                eprintln!("unknown option `{}`\n\n{}", a, USAGE);
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        eprintln!("missing DIR\n\n{}", USAGE);
+        return ExitCode::from(2);
+    };
+    match site::language_site(&dir, &std_docs(), wasm.as_deref()) {
+        Ok(()) => {
+            println!("wrote {}/index.html", dir.display());
+            if wasm.is_none() {
+                println!(
+                    "note: without --wasm the playground cannot load the compiler; build it with\n  cargo build --release --target wasm32-wasip1\nand pass --wasm target/wasm32-wasip1/release/pg.wasm"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: cannot write the site to `{}`: {}", dir.display(), e);
             ExitCode::from(1)
         }
     }

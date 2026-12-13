@@ -543,7 +543,8 @@ pub struct Program {
     /// (type key, method name) -> function
     pub methods: HashMap<(String, String), String>,
     /// (trait key, type key) pairs with a user `impl Trait for Type`
-    pub trait_impls: HashSet<(String, String)>,
+    /// (trait, type) -> the bounds of each of the impl's type parameters
+    pub trait_impls: HashMap<(String, String), Vec<Vec<String>>>,
     /// trait key -> methods in declaration order: (name, parameter types after `self`, return type)
     pub trait_sigs: HashMap<String, Vec<(String, Vec<Ty>, Ty)>>,
     /// functions whose `requires` / `ensures` were proved statically (no run-time check)

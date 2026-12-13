@@ -62,6 +62,10 @@ enum Option[T] {
 }
 ```
 
+## impl `Ord` for `Option[T: Ord]`
+
+## impl `Hash` for `Option[T: Hash]`
+
 ## enum `Result[T, E]`
 
 The result of an operation that can fail.

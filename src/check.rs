@@ -237,7 +237,11 @@ pub fn check_program(
         tests: test_names,
         trait_methods: c.trait_methods.clone(),
         methods: c.methods.clone(),
-        trait_impls: c.trait_impls.keys().cloned().collect(),
+        trait_impls: c
+            .trait_impls
+            .iter()
+            .map(|(k, tps)| (k.clone(), tps.iter().map(|(_, bs)| bs.clone()).collect()))
+            .collect(),
         ..Default::default()
     };
     for (tq, t) in &c.traits {

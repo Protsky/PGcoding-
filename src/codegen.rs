@@ -842,11 +842,7 @@ impl<'a> Gen<'a> {
     /// The C function implementing `impl trait_key for t`, if the program has one.
     fn user_impl(&mut self, trait_key: &str, t: &Ty, method: &str) -> Option<String> {
         let k = ty_key(t)?;
-        if !self
-            .p
-            .trait_impls
-            .contains(&(trait_key.to_string(), k.clone()))
-        {
+        if !self.impl_applies(trait_key, t) {
             return None;
         }
         let fq = self.p.methods.get(&(k, method.to_string()))?.clone();
@@ -855,6 +851,43 @@ impl<'a> Gen<'a> {
             _ => vec![],
         };
         Some(self.request_fn(&fq, &targs))
+    }
+
+    /// Whether `impl Trait for T` exists and its type parameters' bounds hold for `t`'s
+    /// arguments (`impl Ord for Option[T: Ord]` does not apply to `Option[Json]`).
+    fn impl_applies(&self, trait_key: &str, t: &Ty) -> bool {
+        let Some(k) = ty_key(t) else { return false };
+        let Some(bounds) = self.p.trait_impls.get(&(trait_key.to_string(), k)) else {
+            return false;
+        };
+        let args = match t {
+            Ty::Adt(_, a) => a.as_slice(),
+            _ => &[],
+        };
+        bounds
+            .iter()
+            .zip(args)
+            .all(|(bs, a)| bs.iter().all(|b| self.satisfies(a, b)))
+    }
+
+    /// The checker's `satisfies`, for the concrete types code is generated for.
+    fn satisfies(&self, t: &Ty, bound: &str) -> bool {
+        if self.impl_applies(bound, t) || (bound == "Eq" && self.impl_applies("Ord", t)) {
+            return true;
+        }
+        if bound == "Hash" && (self.impl_applies("Eq", t) || self.impl_applies("Ord", t)) {
+            return false;
+        }
+        match bound {
+            "Ord" => match t {
+                Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Str | Ty::Bool | Ty::Unit => true,
+                Ty::Array(e) => self.satisfies(e, bound),
+                Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
+                _ => false,
+            },
+            "Eq" | "Show" | "Hash" => true,
+            _ => false,
+        }
     }
 
     /// `static int cmp_<m>(T a, T b)` returning -1, 0 or 1, for any ordered type.
@@ -2689,11 +2722,7 @@ impl<'a> Gen<'a> {
         if let Some(k) = ty_key(&self_t) {
             // default method or a user trait implemented for this type
             if let Some(fq) = self.p.methods.get(&(k, m.to_string())).cloned() {
-                if self
-                    .p
-                    .trait_impls
-                    .contains(&(tkey.clone(), ty_key(&self_t).unwrap()))
-                {
+                if self.impl_applies(&tkey, &self_t) {
                     let ta = match &self_t {
                         Ty::Adt(_, a) => a.clone(),
                         _ => vec![],

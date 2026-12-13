@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PG playground</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+body { display:block; }
+header { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--side); }
+header .brand { font-weight:700; font-size:20px; color:var(--fg); text-decoration:none; margin-right:8px; }
+button, select { font:inherit; font-size:14px; padding:5px 12px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button:disabled { opacity:.5; cursor:default; }
+#status { color:var(--muted); font-size:14px; margin-left:auto; }
+.panes { display:flex; height:calc(100vh - 56px); }
+.panes > * { flex:1; min-width:0; }
+#editor { border:0; border-right:1px solid var(--line); resize:none; padding:14px; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; tab-size:4; background:var(--bg); color:var(--fg); outline:none; }
+#output { margin:0; border-radius:0; overflow:auto; padding:14px; white-space:pre-wrap; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+#output .err { color:#d33; } #output .ok { color:#2a8a3e; } #output a { cursor:pointer; }
+@media (max-width: 760px) { .panes { flex-direction:column; height:auto; } #editor { height:50vh; border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="../index.html">PG</a>
+  <button class="primary" id="run" title="Ctrl+Enter">Run</button>
+  <button id="check">Check</button>
+  <button id="verify">Verify</button>
+  <button id="test">Test</button>
+  <button id="fmt">Format</button>
+  <button id="c">Show C</button>
+  <select id="examples" aria-label="Examples"></select>
+  <button id="share">Share</button>
+  <span id="status">loading the compiler…</span>
+</header>
+<div class="panes">
+  <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+  <pre id="output"></pre>
+</div>
+
+<script type="text/x-pg" data-name="Hello">
+fn main(io: Io) {
+    io.println("Hello, world!")
+    let xs = [3, 1, 2]
+    let doubled = xs.map(fn(x) { x * 2 })
+    io.println("sorted = {sorted(xs)}, doubled = {doubled}, sum = {doubled.sum()}")
+}
+</script>
+<script type="text/x-pg" data-name="Enums and matching">
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => 3.14159 * r * r,
+        Rect(w, h) => w * h,
+    }
+}
+
+fn main(io: Io) {
+    let shapes = [Circle(1.0), Rect(2.0, 3.0)]
+    for s in shapes {
+        io.println("{s}: {area(s)}")
+    }
+}
+</script>
+<script type="text/x-pg" data-name="Contracts (try Verify)">
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn main(io: Io) {
+    io.println("{clamp(15, 0, 10)}")
+    // io.println("{clamp(1, 5, 0)}")   // uncomment: a compile error, the verifier proves it fails
+}
+
+test "clamp stays in range" {
+    assert(clamp(-5, 0, 10) == 0)
+}
+</script>
+<script type="text/x-pg" data-name="Refinement types">
+type Nat = Int where self >= 0
+type Percent = Nat where self <= 100
+
+fn share(part: Nat, total: Nat) -> Percent
+    requires part <= total && total > 0
+{
+    part * 100 / total
+}
+
+fn main(io: Io) {
+    io.println("{share(1, 4)}%")
+    // let p: Percent = 120   // uncomment: error[E0364]
+}
+</script>
+<script type="text/x-pg" data-name="Values, not references">
+fn main(io: Io) {
+    let a = [1, 2, 3]
+    var b = a          // a copy, as far as anyone can tell (copy-on-write)
+    b.push(4)
+    io.println("a = {a}, b = {b}")
+
+    var counts: HashMap[Str, Int] = HashMap.new()
+    for w in "the cat and the hat".split(" ") {
+        counts.set(w, counts.get_or(w, 0) + 1)
+    }
+    io.println("{counts}")
+}
+</script>
+<script type="text/x-pg" data-name="Errors as values">
+fn parse_pair(s: Str) -> Result[(Int, Int), Str] {
+    let parts = s.split(",")
+    if parts.len() != 2 {
+        return Err("expected `a,b`, got `{s}`")
+    }
+    let a = parts[0].trim().parse_int().ok_or("not a number: {parts[0]}")?
+    let b = parts[1].trim().parse_int().ok_or("not a number: {parts[1]}")?
+    Ok((a, b))
+}
+
+fn main(io: Io) {
+    for s in ["1, 2", "3", "x, 4"] {
+        match parse_pair(s) {
+            Ok((a, b)) => io.println("{a} + {b} = {a + b}"),
+            Err(e) => io.println("error: {e}"),
+        }
+    }
+}
+</script>
+<script type="text/x-pg" data-name="Derive JSON">
+import std.json
+
+@derive(Json, Ord)
+struct Release {
+    major: Int,
+    minor: Int,
+    notes: Option[Str],
+}
+
+fn main(io: Io) {
+    let rs = [Release { major: 1, minor: 4, notes: None }, Release { major: 1, minor: 2, notes: Some("first") }]
+    let text = json.encode_array(sorted(rs), fn(r: Release) -> json.Json { r.to_json() }).stringify()
+    io.println(text)
+    io.println("{Release.from_json(json.parse("[1]").unwrap())}")
+}
+</script>
+<script type="text/x-pg" data-name="Lazy iterators">
+fn main(io: Io) {
+    let odd_squares = count_from(1).map(fn(x) { x * x }).filter(fn(x) { x % 2 == 1 })
+    io.println("{odd_squares.take(5).to_array()}")
+    for (i, w) in ["a", "b"].iter().enumerate() {
+        io.println("{i}: {w}")
+    }
+}
+</script>
+<script src="playground.js"></script>
+</body>
+</html>

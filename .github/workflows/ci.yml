@@ -45,3 +45,13 @@ jobs:
         run: |
           ./target/release/pg run examples/hello.pg
           ./target/release/pg run examples/calc.pg
+      - name: Compiler as WebAssembly, website and playground
+        run: |
+          rustup target add wasm32-wasip1
+          cargo build --release --target wasm32-wasip1
+          wasmtime run --dir . target/wasm32-wasip1/release/pg.wasm check examples/calc.pg
+          ./target/release/pg site site --wasm target/wasm32-wasip1/release/pg.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: website
+          path: site

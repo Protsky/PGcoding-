@@ -16,10 +16,12 @@
 
 use crate::ed25519;
 use crate::pkg::{self, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &str = "PGPKG 1\n";
+/// A change sent to an HTTP registry: the new index and any new archives.
+const UPDATE_MAGIC: &str = "PGREG 1\n";
 
 // ------------------------------------------------------------------ keys
 
@@ -188,10 +190,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn unpack(data: &[u8], dest: &Path) -> Result<(), String> {
+/// The files of a container written by `pack` (or `archive`), checked for unsafe paths.
+fn entries(data: &[u8], magic: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let bad = || "corrupt package archive".to_string();
-    let mut rest = data.strip_prefix(MAGIC.as_bytes()).ok_or_else(bad)?;
-    let _ = std::fs::remove_dir_all(dest);
+    let mut rest = data.strip_prefix(magic.as_bytes()).ok_or_else(bad)?;
+    let mut out = vec![];
     while !rest.is_empty() {
         let nl = rest.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
         let header = std::str::from_utf8(&rest[..nl]).map_err(|_| bad())?;
@@ -204,10 +207,29 @@ fn unpack(data: &[u8], dest: &Path) -> Result<(), String> {
         if rest.len() < len + 1 {
             return Err(bad());
         }
+        out.push((name.to_string(), rest[..len].to_vec()));
+        rest = &rest[len + 1..];
+    }
+    Ok(out)
+}
+
+fn pack(magic: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = magic.as_bytes().to_vec();
+    for (name, data) in files {
+        out.extend_from_slice(format!("{} {}\n", data.len(), name).as_bytes());
+        out.extend_from_slice(data);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn unpack(data: &[u8], dest: &Path) -> Result<(), String> {
+    let files = entries(data, MAGIC)?;
+    let _ = std::fs::remove_dir_all(dest);
+    for (name, bytes) in files {
         let p = dest.join(name);
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, &rest[..len]).map_err(|e| e.to_string())?;
-        rest = &rest[len + 1..];
+        std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -267,7 +289,13 @@ fn read_index(reg: &Path, name: &str) -> Result<Option<Index>, String> {
     let Ok(src) = std::fs::read_to_string(&p) else {
         return Ok(None);
     };
-    let t = pkg::parse_toml(&src).map_err(|e| format!("{}: {}", p.display(), e))?;
+    parse_index(&src)
+        .map(Some)
+        .map_err(|e| format!("{}: {}", p.display(), e))
+}
+
+fn parse_index(src: &str) -> Result<Index, String> {
+    let t = pkg::parse_toml(src)?;
     let mut idx = Index::default();
     let s = |m: &BTreeMap<String, Value>, k: &str| {
         m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
@@ -298,7 +326,7 @@ fn read_index(reg: &Path, name: &str) -> Result<Option<Index>, String> {
             }
         }
     }
-    Ok(Some(idx))
+    Ok(idx)
 }
 
 fn write_index(reg: &Path, name: &str, idx: &Index) -> Result<(), String> {
@@ -372,9 +400,40 @@ fn trusted(name: &str, idx: &Index, pinned: &[String]) -> HashSet<String> {
 /// pushed; a push that loses a race is rebased onto the new head and pushed again.
 fn with_registry(
     reg: &str,
+    name: &str,
     what: &str,
     f: impl Fn(&Path) -> Result<String, String>,
 ) -> Result<String, String> {
+    if let Some(base) = sparse_base(reg) {
+        // an HTTP registry: change a scratch copy of the index, then send the new index
+        // and archives; the server checks every signature before it accepts them
+        let dest = pg_home()
+            .join("registries")
+            .join(format!("{}-sparse", &pkg::sha256(reg.as_bytes())[..16]));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        let ip = index_path(&dest, name);
+        http_get(&format!("{}/index/{}.toml", base, name), &ip)?;
+        let msg = f(&dest)?;
+        let mut entries = vec![(
+            format!("index/{}.toml", name),
+            std::fs::read(&ip).map_err(|e| e.to_string())?,
+        )];
+        if let Ok(rd) = std::fs::read_dir(dest.join("pkg").join(name)) {
+            for e in rd.flatten() {
+                let file = e.file_name().to_string_lossy().to_string();
+                entries.push((
+                    format!("pkg/{}/{}", name, file),
+                    std::fs::read(e.path()).map_err(|e| e.to_string())?,
+                ));
+            }
+        }
+        let body = dest.join("update.pgreg");
+        std::fs::write(&body, pack(UPDATE_MAGIC, &entries)).map_err(|e| e.to_string())?;
+        let reply = http_post(&format!("{}/api/v1/update/{}", base, name), &body)?;
+        let _ = std::fs::remove_dir_all(&dest);
+        return Ok(format!("{} ({}: {})", msg, base, reply.trim()));
+    }
     if !is_remote(reg) {
         let p = PathBuf::from(reg);
         std::fs::create_dir_all(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
@@ -420,6 +479,72 @@ fn with_registry(
     unreachable!()
 }
 
+/// `sparse+https://host/path`: a registry served over HTTP by `pg registry serve`.
+fn sparse_base(reg: &str) -> Option<&str> {
+    reg.strip_prefix("sparse+").map(|b| b.trim_end_matches('/'))
+}
+
+/// Downloads `url` to `dest` with curl; false if the server has no such file.
+fn http_get(url: &str, dest: &Path) -> Result<bool, String> {
+    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "-L", "-o"])
+        .arg(dest)
+        .args(["-w", "%{http_code}", url])
+        .output()
+        .map_err(|e| format!("cannot run curl (needed for HTTP registries): {}", e))?;
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match code.as_str() {
+        "200" => Ok(true),
+        "404" => {
+            let _ = std::fs::remove_file(dest);
+            Ok(false)
+        }
+        _ => {
+            let _ = std::fs::remove_file(dest);
+            Err(format!(
+                "GET {}: {}",
+                url,
+                if out.status.success() {
+                    format!("HTTP {}", code)
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                }
+            ))
+        }
+    }
+}
+
+fn http_post(url: &str, body: &Path) -> Result<String, String> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "-X",
+            "POST",
+            "-H",
+            "content-type: application/octet-stream",
+            "--data-binary",
+        ])
+        .arg(format!("@{}", body.display()))
+        .args(["-w", "\n%{http_code}", url])
+        .output()
+        .map_err(|e| format!("cannot run curl (needed for HTTP registries): {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "POST {}: {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    if code.trim() == "200" {
+        Ok(body.to_string())
+    } else {
+        Err(format!("the registry refused the change: {}", body.trim()))
+    }
+}
+
 pub fn is_remote(reg: &str) -> bool {
     reg.contains("://") || reg.starts_with("git@")
 }
@@ -450,7 +575,7 @@ pub fn publish(root: &Path, reg: &str) -> Result<String, String> {
         release_msg(&m.name, &m.version, &checksum).as_bytes(),
     );
     let what = format!("publish {} {}", m.name, m.version);
-    with_registry(reg, &what, |regp| {
+    with_registry(reg, &m.name, &what, |regp| {
         let mut idx = read_index(regp, &m.name)?.unwrap_or_default();
         if idx.owners.is_empty() {
             let sig = ed25519::sign(&seed, owner_msg(&m.name, &me).as_bytes());
@@ -504,7 +629,7 @@ pub fn owner_add(root: &Path, reg: &str, key: &str) -> Result<String, String> {
     let seed = load_seed()?;
     let me = ed25519::hex(&ed25519::public_key(&seed));
     let what = format!("owner add {} {}", m.name, &key[..16]);
-    with_registry(reg, &what, |regp| {
+    with_registry(reg, &m.name, &what, |regp| {
         let mut idx = read_index(regp, &m.name)?
             .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
         if !trusted(&m.name, &idx, &[]).contains(&me) {
@@ -537,7 +662,7 @@ pub fn yank(root: &Path, reg: &str, version: &str, undo: bool) -> Result<String,
         m.name,
         version
     );
-    with_registry(reg, &what, |regp| {
+    with_registry(reg, &m.name, &what, |regp| {
         let mut idx = read_index(regp, &m.name)?
             .ok_or_else(|| format!("`{}` is not in the registry", m.name))?;
         if !trusted(&m.name, &idx, &[]).contains(&me) {
@@ -555,6 +680,193 @@ pub fn yank(root: &Path, reg: &str, version: &str, undo: bool) -> Result<String,
         write_index(regp, &m.name, &idx)?;
         Ok(format!("{} {} {}", verb, m.name, version))
     })
+}
+
+// ------------------------------------------------------------------ serving
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// What an HTTP registry does with a change sent by `pg publish`, `pg owner add` or
+/// `pg yank`: accept it only if it extends the package's signed history. Owners and
+/// releases can only be added, every owner must be granted by the chain, every release
+/// and yank must be signed by a trusted owner, and archives must match their signed
+/// checksums. The server holds no keys and cannot forge any of this.
+pub fn apply_update(reg: &Path, name: &str, body: &[u8]) -> Result<String, String> {
+    if !valid_name(name) {
+        return Err(format!("invalid package name `{}`", name));
+    }
+    let files = entries(body, UPDATE_MAGIC)?;
+    let index_name = format!("index/{}.toml", name);
+    let mut new_index = None;
+    let mut archives: HashMap<String, Vec<u8>> = HashMap::new();
+    for (path, data) in files {
+        if path == index_name {
+            new_index =
+                Some(String::from_utf8(data).map_err(|_| "the index is not UTF-8".to_string())?);
+        } else if let Some(file) = path.strip_prefix(&format!("pkg/{}/", name)) {
+            let version = file
+                .strip_prefix(&format!("{}-", name))
+                .and_then(|f| f.strip_suffix(".pgpkg"))
+                .filter(|v| parse_version(v).is_some())
+                .ok_or_else(|| format!("unexpected file `{}`", path))?;
+            archives.insert(version.to_string(), data);
+        } else {
+            return Err(format!("unexpected file `{}`", path));
+        }
+    }
+    let text = new_index.ok_or("the change has no index")?;
+    let new = parse_index(&text)?;
+    let old = read_index(reg, name)?.unwrap_or_default();
+    // history only grows
+    if new.owners.len() < old.owners.len()
+        || old.owners.iter().zip(&new.owners).any(|(a, b)| {
+            a.key != b.key || a.granted_by != b.granted_by || a.signature != b.signature
+        })
+    {
+        return Err("owners cannot be removed or changed".into());
+    }
+    if new.releases.len() < old.releases.len()
+        || old.releases.iter().zip(&new.releases).any(|(a, b)| {
+            a.version != b.version
+                || a.checksum != b.checksum
+                || a.key != b.key
+                || a.signature != b.signature
+        })
+    {
+        return Err("releases cannot be removed or changed".into());
+    }
+    let keys = trusted(name, &new, &[]);
+    if new.owners.is_empty() {
+        return Err("a package needs an owner".into());
+    }
+    for o in &new.owners {
+        if !keys.contains(&o.key) {
+            return Err(format!(
+                "owner {}… is not granted by a valid signature",
+                &o.key[..o.key.len().min(16)]
+            ));
+        }
+    }
+    let mut seen = HashSet::new();
+    for (i, r) in new.releases.iter().enumerate() {
+        if !seen.insert(r.version.clone()) {
+            return Err(format!("{} is listed twice", r.version));
+        }
+        let is_new = i >= old.releases.len();
+        if is_new {
+            if parse_version(&r.version).is_none() {
+                return Err(format!("invalid version `{}`", r.version));
+            }
+            if !keys.contains(&r.key)
+                || !verify_hex(
+                    &r.key,
+                    &release_msg(name, &r.version, &r.checksum),
+                    &r.signature,
+                )
+            {
+                return Err(format!("{} {} is not signed by an owner", name, r.version));
+            }
+            let data = archives
+                .get(&r.version)
+                .ok_or_else(|| format!("the archive of {} {} is missing", name, r.version))?;
+            if pkg::sha256(data) != r.checksum {
+                return Err(format!(
+                    "the archive of {} {} does not match its signed checksum",
+                    name, r.version
+                ));
+            }
+            entries(data, MAGIC)?;
+        } else if archives.contains_key(&r.version) {
+            return Err(format!(
+                "{} {} is already published; releases are immutable",
+                name, r.version
+            ));
+        }
+        let before = old.releases.get(i);
+        let yank_changed = before.is_none_or(|b| {
+            b.yanked != r.yanked || b.yank_key != r.yank_key || b.yank_signature != r.yank_signature
+        });
+        if yank_changed && !r.yank_signature.is_empty() {
+            if !keys.contains(&r.yank_key)
+                || !verify_hex(
+                    &r.yank_key,
+                    &yank_msg(name, &r.version, r.yanked),
+                    &r.yank_signature,
+                )
+            {
+                return Err(format!(
+                    "the yank of {} {} is not signed by an owner",
+                    name, r.version
+                ));
+            }
+        } else if yank_changed && r.yanked {
+            return Err(format!("the yank of {} {} is not signed", name, r.version));
+        }
+    }
+    if archives.len() > new.releases.len() - old.releases.len().min(new.releases.len()) {
+        return Err("the change has archives for releases it does not add".into());
+    }
+    for (version, data) in &archives {
+        let ap = archive_path(reg, name, version);
+        std::fs::create_dir_all(ap.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&ap, data).map_err(|e| e.to_string())?;
+    }
+    let ip = index_path(reg, name);
+    std::fs::create_dir_all(ip.parent().unwrap()).map_err(|e| e.to_string())?;
+    let tmp = ip.with_extension("toml.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &ip).map_err(|e| e.to_string())?;
+    let added = new.releases.len() - old.releases.len();
+    Ok(match added {
+        0 => format!("updated {}", name),
+        _ => format!(
+            "accepted {} {}",
+            name,
+            new.releases
+                .last()
+                .map(|r| r.version.as_str())
+                .unwrap_or("")
+        ),
+    })
+}
+
+/// (name, latest unyanked version, number of releases, owners) of every package.
+pub fn listing(reg: &Path) -> Vec<(String, String, usize, usize)> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(reg.join("index")) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let file = e.file_name().to_string_lossy().to_string();
+        let Some(name) = file.strip_suffix(".toml") else {
+            continue;
+        };
+        if let Ok(Some(idx)) = read_index(reg, name) {
+            let keys = trusted(name, &idx, &[]);
+            let latest = idx
+                .releases
+                .iter()
+                .filter(|r| !r.yanked_by(name, &keys))
+                .filter_map(|r| Some((parse_version(&r.version)?, r.version.clone())))
+                .max()
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            out.push((
+                name.to_string(),
+                latest,
+                idx.releases.len(),
+                idx.owners.len(),
+            ));
+        }
+    }
+    out.sort();
+    out
 }
 
 // ------------------------------------------------------------------ fetching
@@ -583,7 +895,21 @@ fn git(args: &[&str], dir: Option<&Path>) -> Result<(), String> {
 }
 
 /// The registry's directory: itself if local, else a clone under `.pg/registries`.
-fn registry_dir(project: &Path, reg: &str, refresh: bool) -> Result<PathBuf, String> {
+fn registry_dir(project: &Path, reg: &str, name: &str, refresh: bool) -> Result<PathBuf, String> {
+    if let Some(base) = sparse_base(reg) {
+        let dest = project
+            .join(".pg")
+            .join("registries")
+            .join(&pkg::sha256(reg.as_bytes())[..16]);
+        let ip = index_path(&dest, name);
+        if refresh || !ip.exists() {
+            eprintln!("    fetching index of `{}` from {}", name, base);
+            if !http_get(&format!("{}/index/{}.toml", base, name), &ip)? {
+                let _ = std::fs::remove_file(&ip);
+            }
+        }
+        return Ok(dest);
+    }
     if !is_remote(reg) {
         let p = project.join(reg);
         return if p.is_dir() {
@@ -619,7 +945,7 @@ pub fn fetch(
     update: bool,
     frozen: bool,
 ) -> Result<Fetched, String> {
-    let mut regp = registry_dir(project, reg, update)?;
+    let mut regp = registry_dir(project, reg, name, update)?;
     let mut idx = read_index(&regp, name)?;
     let locked_ok = locked.filter(|(v, _)| parse_version(v).is_some_and(|pv| matches(req, pv)));
     let want_locked = |idx: &Option<Index>| match (idx, locked_ok) {
@@ -628,7 +954,7 @@ pub fn fetch(
         _ => false,
     };
     if !want_locked(&idx) && is_remote(reg) && !update {
-        regp = registry_dir(project, reg, true)?;
+        regp = registry_dir(project, reg, name, true)?;
         idx = read_index(&regp, name)?;
     }
     let idx = idx.ok_or_else(|| format!("package `{}` is not in registry {}", name, reg))?;
@@ -683,7 +1009,17 @@ pub fn fetch(
             name, rel.version
         ));
     }
-    let data = std::fs::read(archive_path(&regp, name, &rel.version))
+    let ap = archive_path(&regp, name, &rel.version);
+    if let Some(base) = sparse_base(reg).filter(|_| !ap.exists()) {
+        let url = format!("{}/pkg/{}/{}-{}.pgpkg", base, name, name, rel.version);
+        if !http_get(&url, &ap)? {
+            return Err(format!(
+                "`{}` {}: the registry has no archive at {}",
+                name, rel.version, url
+            ));
+        }
+    }
+    let data = std::fs::read(&ap)
         .map_err(|e| format!("`{}` {}: cannot read archive: {}", name, rel.version, e))?;
     let checksum = pkg::sha256(&data);
     if checksum != rel.checksum {

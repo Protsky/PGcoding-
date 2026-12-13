@@ -29,6 +29,27 @@ pub enum Option[T] {
     Some(T),
 }
 
+/// `None` sorts before every `Some`; two `Some`s compare by their values.
+impl Ord for Option[T: Ord] {
+    fn cmp(self, other: Self) -> Int {
+        match (self, other) {
+            (None, None) => 0,
+            (None, _) => -1,
+            (_, None) => 1,
+            (Some(a), Some(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl Hash for Option[T: Hash] {
+    fn hash(self) -> Int {
+        match self {
+            None => 1540483477,
+            Some(x) => x.hash() ^ 668265263,
+        }
+    }
+}
+
 /// The result of an operation that can fail.
 pub enum Result[T, E] {
     Ok(T),
