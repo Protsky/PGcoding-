@@ -3432,7 +3432,7 @@ impl<'a> Gen<'a> {
                 result
             }
             Cancelled => Val {
-                code: self.materialize("pg_is_cancelled()".into(), &Ty::Bool),
+                code: self.materialize("pg_io_cancelled()".into(), &Ty::Bool),
                 owned: false,
             },
             Par2 => {

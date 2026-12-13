@@ -490,7 +490,7 @@ fn wasm_target() {
         return;
     }
     // networking and real concurrency do not exist on wasm32-wasi
-    let native_only = ["capabilities", "tasks"];
+    let native_only = ["capabilities", "tasks", "event_loop"];
     let mut failures = Vec::new();
     for f in files("tests/run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();

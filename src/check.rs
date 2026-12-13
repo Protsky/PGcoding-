@@ -3097,7 +3097,9 @@ fn mentions_cap(t: &Ty) -> bool {
         Ty::Array(e) => mentions_cap(e),
         Ty::Tuple(ts) => ts.iter().any(mentions_cap),
         Ty::Adt(_, a) => is_cap(t) || a.iter().any(mentions_cap),
-        Ty::Fn(ps, r) => ps.iter().any(mentions_cap) || mentions_cap(r),
+        // a function value holds no authority: closures cannot capture capabilities, so a
+        // `fn(Io) -> T` needs one from its caller
+        Ty::Fn(..) => false,
         _ => is_cap(t),
     }
 }

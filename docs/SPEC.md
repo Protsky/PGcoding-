@@ -417,8 +417,8 @@ use parallelism keep non-atomic reference counts.
 
 ### Concurrent tasks and cancellation
 
-For work that waits (on sockets, timers, other processes), tasks run on their own threads
-and can be cancelled:
+For work that waits (on sockets, timers, other processes), tasks run as coroutines on an
+event loop and can be cancelled:
 
 | Function | Meaning |
 |---|---|
@@ -435,6 +435,17 @@ scoped: cancelling a task also cancels the tasks it started. In a cancelled task
 `Err("cancelled")`; long computations can poll `io.cancelled()`. A panic in
 `concurrently` cancels the siblings and is re-raised; in `race` and `with_timeout`, a
 panic after cancellation (e.g. from unwrapping `Err("cancelled")`) is ignored.
+
+Each task is a stackful coroutine with its own stack (1 MiB of reserved address space with
+a guard page, committed lazily; `PG_TASK_STACK_KB` changes the size). The thread that calls
+`concurrently`, `race` or `with_timeout` drives a `poll` reactor: when a task would block
+on `sleep_ms`, `accept`, `read`, `write` or `connect`, it parks and the loop runs another
+task, so ten thousand tasks waiting on sockets or timers cost ten thousand small stacks,
+not ten thousand threads. Nested task groups run on the same loop. Deadlines of
+`with_timeout` are timers on the loop, so a timed-out task is woken and cancelled even
+while it waits. Tasks on one loop never run at the same time; `io.cancelled()` also yields
+to the loop, so a long computation that polls it lets the other tasks progress. CPU-bound
+work belongs in `par_map` and friends, which use all cores.
 
 ## 9. Modules and packages
 

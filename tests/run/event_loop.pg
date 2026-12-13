@@ -1,0 +1,71 @@
+// The event loop: thousands of tasks on one thread, and many connections at once.
+
+fn nap(io: Io, i: Int) -> Int {
+    io.clock().sleep_ms(30)
+    i
+}
+
+fn serve(io: Io, l: TcpListener) -> Int {
+    match l.accept() {
+        Ok(c) => {
+            let got = c.read(100).unwrap_or("")
+            let _ = c.write("echo " + got)
+            c.close()
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+fn client(io: Io, port: Int, i: Int) -> Bool {
+    match io.net().tcp_connect("127.0.0.1", port) {
+        Ok(c) => {
+            let _ = c.write("{i}")
+            let back = c.read(100).unwrap_or("")
+            c.close()
+            back == "echo {i}"
+        }
+        Err(_) => false,
+    }
+}
+
+fn main(io: Io) {
+    // 10,000 tasks sleeping at the same time finish together
+    var naps: [fn(Io) -> Int] = []
+    for i in 0..10000 {
+        naps.push(fn(io) { nap(io, i) })
+    }
+    let t0 = io.clock_ms()
+    let rs = concurrently(io, naps)
+    let dt = io.clock_ms() - t0
+    var sum = 0
+    for r in rs {
+        sum += r
+    }
+    io.println("{rs.len()} naps, sum {sum}, concurrent: {dt < 2000}")
+
+    // 200 servers and 200 clients on one listener, all in flight together
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let n = 200
+    var servers: [fn(Io) -> Int] = []
+    var clients: [fn(Io) -> Bool] = []
+    for i in 0..n {
+        servers.push(fn(io) { serve(io, l) })
+        clients.push(fn(io) { client(io, port, i) })
+    }
+    let both = concurrently(io, [
+        fn(io) { "{concurrently(io, servers).len()}" },
+        fn(io) {
+            var ok = 0
+            for b in concurrently(io, clients) {
+                if b {
+                    ok += 1
+                }
+            }
+            "{ok}"
+        },
+    ])
+    l.close()
+    io.println("served {both[0]}, answered correctly {both[1]}")
+}

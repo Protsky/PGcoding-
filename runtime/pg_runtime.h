@@ -26,6 +26,9 @@ typedef int jmp_buf[1];
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <ucontext.h>
 #endif
 
 typedef uint8_t pg_unit;
@@ -50,33 +53,33 @@ typedef struct PgParJob {
     int stop;
     int panicked;
     /* tasks: a panic after this flag is set is a consequence of cancellation, not recorded */
-    int *lenient_flag;
+    struct PgCancel *lenient; /* race/timeout scope: panics after it is cancelled are dropped */
     struct PgCancel *cancel; /* the submitting task's cancellation scope */
     char msg[512];
     char loc[256];
 } PgParJob;
 
-/* Cancellation scopes: a task is cancelled when its scope or any enclosing one is. */
+/* Cancellation scopes: a task is cancelled when its scope or any enclosing one is, by a
+ * flag (race, panic) or once the clock passes a deadline (timeout). */
 typedef struct PgCancel {
     int flag;
     struct PgCancel *parent;
-#ifdef PG_WASI
-    int64_t deadline_ms; /* sequential timeouts: cancelled once the clock passes this */
-#endif
+    int64_t deadline_ms; /* 0: none */
 } PgCancel;
 static __thread PgCancel *pg_cur_cancel;
-#ifdef PG_WASI
-static int64_t pg_now_ms(void);
-#endif
-static bool pg_is_cancelled(void) {
-    for (PgCancel *c = pg_cur_cancel; c; c = c->parent) {
+static int64_t pg_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static bool pg_scope_cancelled(PgCancel *c) {
+    for (; c; c = c->parent) {
         if (__atomic_load_n(&c->flag, __ATOMIC_ACQUIRE)) return true;
-#ifdef PG_WASI
         if (c->deadline_ms && pg_now_ms() >= c->deadline_ms) return true;
-#endif
     }
     return false;
 }
+static bool pg_is_cancelled(void) { return pg_scope_cancelled(pg_cur_cancel); }
 
 static int pg_ncpu = 1;
 static int pg_active = 1; /* threads currently running PG code */
@@ -95,7 +98,7 @@ static void pg_panic_flush(void) { fflush(stdout); }
 __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc) {
     if (pg_cur_job) {
         /* inside a parallel task: record the first panic and unwind to the job */
-        if (pg_cur_job->lenient_flag && __atomic_load_n(pg_cur_job->lenient_flag, __ATOMIC_ACQUIRE)) longjmp(*pg_cur_jmp, 1);
+        if (pg_cur_job->lenient && pg_scope_cancelled(pg_cur_job->lenient)) longjmp(*pg_cur_jmp, 1);
         int z = 0;
         if (__atomic_compare_exchange_n(&pg_cur_job->panicked, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             snprintf(pg_cur_job->msg, sizeof pg_cur_job->msg, "%s", msg);
@@ -736,9 +739,6 @@ static int64_t pg_io_clock_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-#ifdef PG_WASI
-static int64_t pg_now_ms(void) { return pg_io_clock_ms(); }
-#endif
 static __thread uint64_t pg_rng_state = 0x9E3779B97F4A7C15ull;
 static uint64_t pg_rng_next(void) {
     pg_rng_state ^= pg_rng_state << 13;
@@ -796,8 +796,363 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     free(names);
     return a;
 }
+/* ------------------------------------------------------------------ coroutines and the event loop
+ * Tasks (`concurrently`, `race`, `with_timeout`) run as coroutines on the thread that
+ * started them. A task runs until it waits for a timer, a file descriptor or its own child
+ * tasks; the loop then polls every waiting descriptor at once and resumes whoever is ready.
+ * A task costs one stack (reserved, committed only as it is touched) and no thread, so tens
+ * of thousands of concurrent connections or timers are cheap. CPU-bound work still belongs
+ * in `par_map`, which uses threads. */
+#ifndef PG_WASI
+#if defined(__SANITIZE_ADDRESS__)
+#define PG_ASAN_FIBERS 1
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define PG_TSAN_FIBERS 1
+#endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(PG_ASAN_FIBERS)
+#define PG_ASAN_FIBERS 1
+#endif
+#if __has_feature(thread_sanitizer) && !defined(PG_TSAN_FIBERS)
+#define PG_TSAN_FIBERS 1
+#endif
+#endif
+#ifdef PG_ASAN_FIBERS
+void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size);
+void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old, size_t *size_old);
+#endif
+#ifdef PG_TSAN_FIBERS
+void *__tsan_get_current_fiber(void);
+void *__tsan_create_fiber(unsigned flags);
+void __tsan_destroy_fiber(void *fiber);
+void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+#endif
+
+typedef struct PgTaskGroup PgTaskGroup;
+typedef struct PgCo {
+    ucontext_t ctx;
+    char *stack;
+    size_t stack_size;
+    PgTaskGroup *g;
+    int64_t i;
+    int done;
+    struct PgCo *next; /* ready queue */
+    /* the task's thread-local state while it is switched out */
+    PgCancel *cancel;
+    PgParJob *job;
+    jmp_buf *jmp;
+    /* what it waits for: a descriptor (fd >= 0), a time (until >= 0), or both */
+    int fd;
+    short events, revents;
+    int64_t until;
+    int64_t last_yield;
+#ifdef PG_TSAN_FIBERS
+    void *tsan;
+#endif
+} PgCo;
+
+struct PgTaskGroup {
+    PgParJob job;
+    PgCancel cancel;
+    int mode; /* 0: all, 1: race, 2: timeout */
+    int64_t winner;
+    int64_t remaining;
+    int timed_out;
+    PgCo *waiter; /* the task waiting for this group; NULL when the loop's driver waits */
+};
+
+typedef struct {
+    ucontext_t loop_ctx;
+    PgCo *current;
+    PgCo *head, *tail;
+    PgCo **wait;
+    size_t nwait, capwait;
+    struct pollfd *pfd;
+    size_t cappfd;
+    PgCancel *cancel;
+    PgParJob *job;
+    jmp_buf *jmp;
+#ifdef PG_ASAN_FIBERS
+    const void *loop_bottom;
+    size_t loop_size;
+#endif
+#ifdef PG_TSAN_FIBERS
+    void *tsan;
+#endif
+} PgSched;
+static __thread PgSched *pg_sched;
+
+static PgCo *pg_co_self(void) { return pg_sched ? pg_sched->current : NULL; }
+
+static void pg_co_ready(PgCo *co) {
+    PgSched *s = pg_sched;
+    co->next = NULL;
+    if (s->tail) s->tail->next = co;
+    else s->head = co;
+    s->tail = co;
+}
+
+/* task -> loop */
+static void pg_co_switch_out(PgCo *co) {
+    PgSched *s = pg_sched;
+    co->cancel = pg_cur_cancel;
+    co->job = pg_cur_job;
+    co->jmp = pg_cur_jmp;
+    pg_cur_cancel = s->cancel;
+    pg_cur_job = s->job;
+    pg_cur_jmp = s->jmp;
+    s->current = NULL;
+#ifdef PG_ASAN_FIBERS
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, s->loop_bottom, s->loop_size);
+#endif
+#ifdef PG_TSAN_FIBERS
+    __tsan_switch_to_fiber(s->tsan, 0);
+#endif
+    swapcontext(&co->ctx, &s->loop_ctx);
+#ifdef PG_ASAN_FIBERS
+    __sanitizer_finish_switch_fiber(fake, &s->loop_bottom, &s->loop_size);
+#endif
+}
+
+/* loop -> task; frees the task once it has finished */
+static void pg_co_resume(PgCo *co) {
+    PgSched *s = pg_sched;
+    s->cancel = pg_cur_cancel;
+    s->job = pg_cur_job;
+    s->jmp = pg_cur_jmp;
+    pg_cur_cancel = co->cancel;
+    pg_cur_job = co->job;
+    pg_cur_jmp = co->jmp;
+    s->current = co;
+#ifdef PG_ASAN_FIBERS
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, co->stack, co->stack_size);
+#endif
+#ifdef PG_TSAN_FIBERS
+    __tsan_switch_to_fiber(co->tsan, 0);
+#endif
+    swapcontext(&s->loop_ctx, &co->ctx);
+#ifdef PG_ASAN_FIBERS
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
+    if (co->done) {
+#ifdef PG_TSAN_FIBERS
+        __tsan_destroy_fiber(co->tsan);
+#endif
+        munmap(co->stack, co->stack_size);
+        free(co);
+    }
+}
+
+/* Wait for fd to become ready for `events` and/or until the clock reaches `until`. The
+ * task also wakes when its scope is cancelled; callers re-check their condition. */
+static void pg_co_wait(int fd, short events, int64_t until) {
+    PgSched *s = pg_sched;
+    PgCo *co = s->current;
+    co->fd = fd;
+    co->events = events;
+    co->revents = 0;
+    co->until = until;
+    if (s->nwait == s->capwait) {
+        s->capwait = s->capwait ? s->capwait * 2 : 64;
+        s->wait = realloc(s->wait, s->capwait * sizeof *s->wait);
+    }
+    s->wait[s->nwait++] = co;
+    pg_co_switch_out(co);
+}
+
+/* Let the other tasks run (used by `io.cancelled()`, so busy loops stay fair). */
+static void pg_co_yield(PgCo *co) {
+    co->last_yield = pg_now_ms();
+    pg_co_ready(co);
+    pg_co_switch_out(co);
+}
+
+static void pg_group_cancel(PgTaskGroup *g) {
+    __atomic_store_n(&g->cancel.flag, 1, __ATOMIC_RELEASE);
+    /* wake every waiting task: those in this scope see the cancellation, the rest wait again */
+    PgSched *s = pg_sched;
+    for (size_t k = 0; k < s->nwait; k++) pg_co_ready(s->wait[k]);
+    s->nwait = 0;
+}
+
+static int64_t pg_scope_deadline(PgCancel *c) {
+    int64_t d = -1;
+    for (; c; c = c->parent)
+        if (c->deadline_ms && (d < 0 || c->deadline_ms < d)) d = c->deadline_ms;
+    return d;
+}
+
+static void pg_co_main(void) {
+    PgSched *s = pg_sched;
+    PgCo *co = s->current;
+#ifdef PG_ASAN_FIBERS
+    __sanitizer_finish_switch_fiber(NULL, &s->loop_bottom, &s->loop_size);
+#endif
+    PgTaskGroup *g = co->g;
+    jmp_buf jb;
+    pg_cur_job = &g->job;
+    pg_cur_jmp = &jb;
+    pg_cur_cancel = &g->cancel;
+    if (setjmp(jb) == 0) {
+        g->job.body(g->job.ctx, co->i);
+        if (g->mode == 1 && g->winner < 0) {
+            g->winner = co->i;
+            pg_group_cancel(g);
+        }
+    } else {
+        pg_group_cancel(g);
+    }
+    if (g->mode == 2 && g->cancel.deadline_ms && pg_now_ms() >= g->cancel.deadline_ms) g->timed_out = 1;
+    co->done = 1;
+    if (--g->remaining == 0 && g->waiter) pg_co_ready(g->waiter);
+    pg_cur_cancel = s->cancel;
+    pg_cur_job = s->job;
+    pg_cur_jmp = s->jmp;
+    s->current = NULL;
+#ifdef PG_ASAN_FIBERS
+    __sanitizer_start_switch_fiber(NULL, s->loop_bottom, s->loop_size);
+#endif
+#ifdef PG_TSAN_FIBERS
+    __tsan_switch_to_fiber(s->tsan, 0);
+#endif
+    setcontext(&s->loop_ctx);
+}
+
+static size_t pg_co_stack_size(void) {
+    static size_t sz;
+    if (!sz) {
+        const char *e = getenv("PG_TASK_STACK_KB");
+        long kb = e ? atol(e) : 1024;
+        sz = (size_t)(kb < 64 ? 64 : kb) * 1024;
+    }
+    return sz;
+}
+
+static PgCo *pg_co_new(PgTaskGroup *g, int64_t i) {
+    PgCo *co = calloc(1, sizeof *co);
+    if (!co) pg_panic("out of memory", "runtime");
+    co->g = g;
+    co->i = i;
+    co->fd = -1;
+    co->until = -1;
+    co->stack_size = pg_co_stack_size();
+    co->stack = mmap(NULL, co->stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (co->stack == MAP_FAILED) pg_panic("cannot allocate a task stack", "runtime");
+    mprotect(co->stack, 4096, PROT_NONE); /* guard page: a stack overflow faults */
+    getcontext(&co->ctx);
+    co->ctx.uc_stack.ss_sp = co->stack;
+    co->ctx.uc_stack.ss_size = co->stack_size;
+    co->ctx.uc_link = NULL;
+    makecontext(&co->ctx, pg_co_main, 0);
+#ifdef PG_TSAN_FIBERS
+    co->tsan = __tsan_create_fiber(0);
+#endif
+    co->last_yield = pg_now_ms();
+    return co;
+}
+
+/* Run tasks until group g has finished: resume ready tasks; when none is ready, poll. */
+static void pg_loop_until(PgTaskGroup *g) {
+    PgSched *s = pg_sched;
+    while (g->remaining > 0) {
+        PgCo *co = s->head;
+        if (co) {
+            s->head = co->next;
+            if (!s->head) s->tail = NULL;
+            pg_co_resume(co);
+            continue;
+        }
+        if (s->nwait == 0) pg_panic("deadlock: every task waits and none can proceed", "runtime");
+        if (s->cappfd < s->nwait) {
+            s->cappfd = s->nwait * 2;
+            s->pfd = realloc(s->pfd, s->cappfd * sizeof *s->pfd);
+        }
+        int64_t now = pg_now_ms(), next = -1;
+        nfds_t n = 0;
+        for (size_t k = 0; k < s->nwait; k++) {
+            PgCo *w = s->wait[k];
+            int64_t d = pg_scope_deadline(w->cancel);
+            if (w->until >= 0 && (d < 0 || w->until < d)) d = w->until;
+            if (d >= 0 && (next < 0 || d < next)) next = d;
+            if (w->fd >= 0) s->pfd[n++] = (struct pollfd){ w->fd, w->events, 0 };
+        }
+        int timeout = next < 0 ? -1 : next <= now ? 0 : (int)(next - now);
+        int r = poll(s->pfd, n, timeout);
+        if (r < 0 && errno != EINTR) pg_panic("poll failed", "runtime");
+        now = pg_now_ms();
+        n = 0;
+        for (size_t k = 0; k < s->nwait; k++) {
+            PgCo *w = s->wait[k];
+            if (w->fd >= 0) w->revents = s->pfd[n++].revents;
+        }
+        size_t keep = 0;
+        for (size_t k = 0; k < s->nwait; k++) {
+            PgCo *w = s->wait[k];
+            int64_t d = pg_scope_deadline(w->cancel);
+            if (w->until >= 0 && (d < 0 || w->until < d)) d = w->until;
+            if (w->revents || (d >= 0 && now >= d) || pg_scope_cancelled(w->cancel)) pg_co_ready(w);
+            else s->wait[keep++] = w;
+        }
+        s->nwait = keep;
+    }
+}
+
+static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx, int mode, int64_t timeout_ms, const char *loc) {
+    (void)loc;
+    if (n <= 0) return -1;
+    if (!pg_sched) {
+        pg_sched = calloc(1, sizeof *pg_sched);
+#ifdef PG_TSAN_FIBERS
+        pg_sched->tsan = __tsan_get_current_fiber();
+#endif
+    }
+    PgSched *s = pg_sched;
+    PgTaskGroup g;
+    memset(&g, 0, sizeof g);
+    g.job.body = body;
+    g.job.ctx = ctx;
+    g.job.n = n;
+    if (mode != 0) g.job.lenient = &g.cancel;
+    g.cancel.parent = pg_cur_cancel;
+    if (timeout_ms >= 0) g.cancel.deadline_ms = pg_now_ms() + timeout_ms;
+    g.mode = mode;
+    g.winner = -1;
+    g.remaining = n;
+    for (int64_t i = 0; i < n; i++) pg_co_ready(pg_co_new(&g, i));
+    PgCo *self = s->current;
+    if (self) {
+        g.waiter = self;
+        while (g.remaining > 0) pg_co_switch_out(self);
+    } else {
+        pg_loop_until(&g);
+    }
+    if (g.job.panicked) pg_panic(g.job.msg, g.job.loc);
+    if (mode == 1) return g.winner;
+    return g.timed_out ? -1 : 0;
+}
+#endif
+
+/* `io.cancelled()`: also a scheduling point, so a busy task lets the others run. */
+static bool pg_io_cancelled(void) {
+#ifndef PG_WASI
+    PgCo *co = pg_co_self();
+    if (co && pg_now_ms() - co->last_yield >= 1) pg_co_yield(co);
+#endif
+    return pg_is_cancelled();
+}
+
 static void pg_clock_sleep_ms(int64_t ms) {
-    /* sleeps in short slices so that a cancelled task wakes up promptly */
+#ifndef PG_WASI
+    if (pg_co_self()) {
+        int64_t until = pg_now_ms() + ms;
+        while (!pg_is_cancelled() && pg_now_ms() < until) pg_co_wait(-1, 0, until);
+        return;
+    }
+#endif
+    /* outside a task: sleep in short slices so that cancellation is noticed promptly */
     while (ms > 0 && !pg_is_cancelled()) {
         int64_t step = ms < 10 ? ms : 10;
         struct timespec ts = { 0, (long)step * 1000000L };
@@ -808,6 +1163,14 @@ static void pg_clock_sleep_ms(int64_t ms) {
 #ifndef PG_WASI
 /* Wait until fd is readable; false (with *err set) if the task is cancelled first. */
 static bool pg_wait_readable(int fd, PgStr **err) {
+    if (pg_co_self()) {
+        for (;;) {
+            if (pg_is_cancelled()) { *err = pg_str_new("cancelled", 9); return false; }
+            struct pollfd p = { fd, POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) return true;
+            pg_co_wait(fd, POLLIN, -1);
+        }
+    }
     for (;;) {
         if (pg_is_cancelled()) { *err = pg_str_new("cancelled", 9); return false; }
         struct pollfd p = { fd, POLLIN, 0 };
@@ -854,6 +1217,32 @@ static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
     for (struct addrinfo *a = res; a; a = a->ai_next) {
         fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (fd < 0) continue;
+        if (pg_co_self()) {
+            /* inside a task: connect without blocking the event loop */
+            int fl = fcntl(fd, F_GETFL, 0);
+            fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int rc2 = connect(fd, a->ai_addr, a->ai_addrlen);
+            if (rc2 != 0 && errno == EINPROGRESS) {
+                for (;;) {
+                    if (pg_is_cancelled()) { errno = ECANCELED; break; }
+                    struct pollfd p = { fd, POLLOUT, 0 };
+                    if (poll(&p, 1, 0) > 0) {
+                        int e = 0;
+                        socklen_t el = sizeof e;
+                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el);
+                        errno = e;
+                        rc2 = e ? -1 : 0;
+                        break;
+                    }
+                    pg_co_wait(fd, POLLOUT, -1);
+                }
+            }
+            fcntl(fd, F_SETFL, fl);
+            if (rc2 == 0) break;
+            close(fd);
+            fd = -1;
+            continue;
+        }
         if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -880,8 +1269,25 @@ static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
     return fd;
 }
 static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
-    if (!pg_wait_readable((int)lfd, err)) return -1;
     int fd;
+    if (pg_co_self()) {
+        /* several tasks may wait on one listener: whoever loses the race waits again */
+        for (;;) {
+            if (!pg_wait_readable((int)lfd, err)) return -1;
+            int fl = fcntl((int)lfd, F_GETFL, 0);
+            fcntl((int)lfd, F_SETFL, fl | O_NONBLOCK);
+            fd = accept((int)lfd, NULL, NULL);
+            int e = errno;
+            fcntl((int)lfd, F_SETFL, fl);
+            if (fd >= 0) return fd;
+            if (e != EAGAIN && e != EWOULDBLOCK && e != EINTR) {
+                errno = e;
+                *err = pg_errno_err("accept", NULL);
+                return -1;
+            }
+        }
+    }
+    if (!pg_wait_readable((int)lfd, err)) return -1;
     while ((fd = accept((int)lfd, NULL, NULL)) < 0 && errno == EINTR) {}
     if (fd < 0) *err = pg_errno_err("accept", NULL);
     return fd;
@@ -894,10 +1300,13 @@ static int64_t pg_tcp_port(int64_t fd) {
 }
 static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
     if (max <= 0) max = 65536;
-    if (!pg_wait_readable((int)fd, err)) return NULL;
     char *buf = pg_alloc((size_t)max);
     ssize_t n;
-    while ((n = recv((int)fd, buf, (size_t)max, 0)) < 0 && errno == EINTR) {}
+    for (;;) {
+        if (!pg_wait_readable((int)fd, err)) { free(buf); return NULL; }
+        n = recv((int)fd, buf, (size_t)max, pg_co_self() ? MSG_DONTWAIT : 0);
+        if (n >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+    }
     if (n < 0) { free(buf); *err = pg_errno_err("read", NULL); return NULL; }
     PgStr *s = pg_str_new(buf, (int64_t)n);
     free(buf);
@@ -906,9 +1315,15 @@ static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
 static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
     int64_t off = 0;
     while (off < data->len) {
-        ssize_t n = send((int)fd, data->data + off, (size_t)(data->len - off), MSG_NOSIGNAL);
+        int co = pg_co_self() != NULL;
+        ssize_t n = send((int)fd, data->data + off, (size_t)(data->len - off), MSG_NOSIGNAL | (co ? MSG_DONTWAIT : 0));
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (co && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (pg_is_cancelled()) return pg_str_new("cancelled", 9);
+                pg_co_wait((int)fd, POLLOUT, -1);
+                continue;
+            }
             return pg_errno_err("write", NULL);
         }
         off += n;
@@ -1011,11 +1426,10 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
 
 #endif
 
-/* ------------------------------------------------------------------ tasks
- * Each task runs on its own thread (tasks may block on I/O). The group waits for all of
- * them before returning. mode 0: all tasks (a panic cancels the rest and is re-raised);
- * 1: race (the first to finish wins, the rest are cancelled); 2: one task with a
- * deadline of timeout_ms. Returns the winner (race), 0, or -1 if the deadline passed. */
+/* ------------------------------------------------------------------ tasks on wasm32-wasi
+ * (natively, pg_tasks_run is the event loop above). mode 0: all tasks; 1: race (the first
+ * to finish wins, the rest are cancelled); 2: one task with a deadline of timeout_ms.
+ * Returns the winner (race), 0, or -1 if the deadline passed. */
 #ifdef PG_WASI
 /* Sequential tasks: `all` runs each in turn, `race` runs the first (which therefore wins),
  * a timeout cancels the task cooperatively once its deadline passes. */
@@ -1035,95 +1449,5 @@ static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx,
     if (timeout_ms >= 0 && pg_now_ms() >= c.deadline_ms) return -1;
     return 0;
 }
-#else
-typedef struct {
-    PgParJob job;
-    PgCancel cancel;
-    int mode;
-    int64_t winner;
-    int remaining;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-} PgTaskGroup;
-typedef struct {
-    PgTaskGroup *g;
-    int64_t i;
-} PgTaskArg;
-
-static void *pg_task_thread(void *a_) {
-    PgTaskArg *a = a_;
-    PgTaskGroup *g = a->g;
-    pg_rng_state ^= (uint64_t)(uintptr_t)&a_ * 0x2545F4914F6CDD1Dull + (uint64_t)a->i;
-    pg_cur_cancel = &g->cancel;
-    jmp_buf jb;
-    pg_cur_job = &g->job;
-    pg_cur_jmp = &jb;
-    if (setjmp(jb) == 0) {
-        g->job.body(g->job.ctx, a->i);
-        if (g->mode == 1) {
-            int64_t none = -1;
-            if (__atomic_compare_exchange_n(&g->winner, &none, a->i, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                __atomic_store_n(&g->cancel.flag, 1, __ATOMIC_RELEASE);
-        }
-    } else {
-        __atomic_store_n(&g->cancel.flag, 1, __ATOMIC_RELEASE);
-    }
-    pg_cur_job = NULL;
-    pthread_mutex_lock(&g->mu);
-    g->remaining--;
-    pthread_cond_broadcast(&g->cv);
-    pthread_mutex_unlock(&g->mu);
-    return NULL;
-}
-
-static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx, int mode, int64_t timeout_ms, const char *loc) {
-    if (n <= 0) return -1;
-    PgTaskGroup g;
-    memset(&g, 0, sizeof g);
-    g.job.body = body;
-    g.job.ctx = ctx;
-    g.job.n = n;
-    if (mode != 0) g.job.lenient_flag = &g.cancel.flag;
-    g.cancel.parent = pg_cur_cancel;
-    g.mode = mode;
-    g.winner = -1;
-    g.remaining = (int)n;
-    pthread_mutex_init(&g.mu, NULL);
-    pthread_cond_init(&g.cv, NULL);
-    pthread_t *th = pg_alloc(sizeof(pthread_t) * (size_t)n);
-    PgTaskArg *args = pg_alloc(sizeof(PgTaskArg) * (size_t)n);
-    for (int64_t i = 0; i < n; i++) {
-        args[i].g = &g;
-        args[i].i = i;
-        if (pthread_create(&th[i], NULL, pg_task_thread, &args[i]) != 0) pg_panic("cannot start a task thread", loc);
-    }
-    int timed_out = 0;
-    struct timespec deadline;
-    if (timeout_ms >= 0) {
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += timeout_ms / 1000;
-        deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-    }
-    pthread_mutex_lock(&g.mu);
-    while (g.remaining > 0) {
-        if (timeout_ms >= 0 && !timed_out) {
-            if (pthread_cond_timedwait(&g.cv, &g.mu, &deadline) == ETIMEDOUT && g.remaining > 0) {
-                timed_out = 1;
-                __atomic_store_n(&g.cancel.flag, 1, __ATOMIC_RELEASE);
-            }
-        } else {
-            pthread_cond_wait(&g.cv, &g.mu);
-        }
-    }
-    pthread_mutex_unlock(&g.mu);
-    for (int64_t i = 0; i < n; i++) pthread_join(th[i], NULL);
-    free(th);
-    free(args);
-    pthread_mutex_destroy(&g.mu);
-    pthread_cond_destroy(&g.cv);
-    if (g.job.panicked) pg_panic(g.job.msg, g.job.loc);
-    if (mode == 1) return g.winner;
-    return timed_out ? -1 : 0;
-}
 #endif
+
