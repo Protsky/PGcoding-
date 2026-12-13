@@ -85,12 +85,12 @@ pub fn lcm(a: Int, b: Int) -> Int {
 }
 
 test "constants and helpers" {
-    assert(approx_eq(PI.sin(), 0.0, 1e - 12))
-    assert(approx_eq(degrees(PI), 180.0, 1e - 12))
-    assert(approx_eq(radians(90.0), PI / 2.0, 1e - 12))
-    assert(approx_eq(1.0.atan2(1.0), PI / 4.0, 1e - 12))
-    assert(approx_eq(E.ln(), 1.0, 1e - 12))
-    assert(approx_eq(3.0.hypot(4.0), 5.0, 1e - 12))
+    assert(approx_eq(PI.sin(), 0.0, 1e-12))
+    assert(approx_eq(degrees(PI), 180.0, 1e-12))
+    assert(approx_eq(radians(90.0), PI / 2.0, 1e-12))
+    assert(approx_eq(1.0.atan2(1.0), PI / 4.0, 1e-12))
+    assert(approx_eq(E.ln(), 1.0, 1e-12))
+    assert(approx_eq(3.0.hypot(4.0), 5.0, 1e-12))
     assert(inf().is_inf() && !inf().is_finite() && nan().is_nan())
     assert(lerp(2.0, 4.0, 0.5) == 3.0)
     assert(clamp_f(5.0, 0.0, 1.0) == 1.0 && clamp_f(-1.0, 0.0, 1.0) == 0.0)

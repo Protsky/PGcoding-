@@ -120,6 +120,19 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                     i += 1;
                 }
             }
+            // a signed exponent: 1e-12, 2.5E+3
+            if b[s].is_ascii_digit()
+                && !(b[s] == b'0' && matches!(b.get(s + 1), Some(b'x' | b'b')))
+                && matches!(b[i - 1], b'e' | b'E')
+                && i + 1 < b.len()
+                && matches!(b[i], b'+' | b'-')
+                && b[i + 1].is_ascii_digit()
+            {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
             out.push(T {
                 k: K::Word,
                 s: src[s..i].to_string(),
