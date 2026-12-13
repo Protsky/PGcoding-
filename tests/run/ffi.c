@@ -36,3 +36,19 @@ double dot(const double *a, int64_t n, const double *b, int64_t m) {
     for (int64_t i = 0; i < n && i < m; i++) s += a[i] * b[i];
     return s;
 }
+
+void scale(double *xs, int64_t n, double k) {
+    for (int64_t i = 0; i < n; i++) xs[i] *= k;
+}
+
+void bump(int64_t *n) { (*n)++; }
+
+/* callbacks arrive as a function pointer and a context pointer to pass back */
+int64_t apply_n(int64_t (*f)(void *, int64_t), void *ctx, int64_t n, int64_t x) {
+    for (int64_t i = 0; i < n; i++) x = f(ctx, x);
+    return x;
+}
+
+void each(void (*f)(void *, int64_t), void *ctx, int64_t n) {
+    for (int64_t i = 0; i < n; i++) f(ctx, i);
+}

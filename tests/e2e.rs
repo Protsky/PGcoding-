@@ -541,6 +541,25 @@ fn wasm_suite(target: &str, required_env: &str) {
             ));
         }
     }
+    // test blocks: one process per test, same report as natively
+    for f in files("tests/test") {
+        let native = pg().arg("test").arg(&f).output().unwrap();
+        let out = pg()
+            .args(["test", "--target", target])
+            .arg(&f)
+            .output()
+            .unwrap();
+        if !out.status.success() || out.stdout != native.stdout {
+            failures.push(format!(
+                "pg test {} ({})\n--- expected\n{}\n--- got\n{}{}",
+                f.display(),
+                target,
+                String::from_utf8_lossy(&native.stdout),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 

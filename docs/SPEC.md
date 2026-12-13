@@ -601,6 +601,9 @@ in a program. These types may cross the boundary (anything else is E0209):
 | `Str` | `const char *` (NUL-terminated, borrowed for the call) | `const char *`, copied; C keeps ownership |
 | `[Int]`, `[Float]` | two arguments: `const int64_t *` / `const double *` and `int64_t` length | — |
 | struct of `Int`/`Float`/`Bool` fields, or of such structs | the same C struct, by value | same |
+| `inout Int`, `inout Float`, `inout Bool` | `int64_t *`, `double *`, `bool *` into the variable | — |
+| `inout [Int]`, `inout [Float]` | `int64_t *` / `double *` and `int64_t` length; C may change elements, not the length | — |
+| `fn(A...) -> R` with `Int`/`Float`/`Bool` parameters and an `Int`/`Float`/`Bool`/`()` result | two arguments: `R (*)(void *ctx, A...)` and `void *ctx`; C calls `f(ctx, ...)` during the call only | — |
 
 A struct crosses with the layout C gives the equivalent declaration, fields in order:
 
@@ -609,7 +612,14 @@ struct Vec2 { x: Float, y: Float }               // typedef struct { double x, y
 unsafe extern fn vec2_add(a: Vec2, b: Vec2) -> Vec2 = "vec2_add"
 unsafe extern fn shout(s: Str) -> Str = "shout"
 unsafe extern fn sum(xs: [Int]) -> Int = "sum_ints"  // int64_t sum_ints(const int64_t *, int64_t)
+unsafe extern fn scale(inout xs: [Float], k: Float) = "scale"  // void scale(double *, int64_t, double)
+unsafe extern fn apply_n(f: fn(Int) -> Int, n: Int, x: Int) -> Int = "apply_n"
+// int64_t apply_n(int64_t (*f)(void *, int64_t), void *ctx, int64_t n, int64_t x)
 ```
+
+An `inout` array is made unique before the call (copy on write), so values that shared
+it keep their old elements. A callback may be any closure; a panic inside it unwinds
+through the C frames without running C cleanup.
 
 C code is compiled and linked with `--link`, which takes C sources, objects, archives,
 `-lNAME` and `-LDIR`: `pg run --link native/vec.c main.pg`. A package lists its native
@@ -631,7 +641,7 @@ WASI has one thread, no stack unwinding and no sockets, so on this target:
   wins. `with_timeout` cancels cooperatively: sleeps and `io.cancelled()` see the
   deadline.
 - `tcp_connect` and `tcp_listen` return `Err`. A panic ends the program with exit
-  code 101. `pg test` runs natively only.
+  code 101. `pg test` runs each test in a process of its own.
 
 Two more WASI targets:
 

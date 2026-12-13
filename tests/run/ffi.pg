@@ -1,4 +1,5 @@
-// Calling C: plain structs by value, strings, and arrays as pointer + length.
+// Calling C: plain structs by value, strings, arrays as pointer + length, inout
+// parameters and callbacks.
 // The C side lives in ffi.c next to this file (`pg run --link ffi.c ffi.pg`).
 
 struct Vec2 { x: Float, y: Float }
@@ -10,6 +11,10 @@ unsafe extern fn count_vowels(s: Str) -> Int = "count_vowels"
 unsafe extern fn shout(s: Str) -> Str = "shout"
 unsafe extern fn sum_ints(xs: [Int]) -> Int = "sum_ints"
 unsafe extern fn dot(a: [Float], b: [Float]) -> Float = "dot"
+unsafe extern fn scale(inout xs: [Float], k: Float) = "scale"
+unsafe extern fn bump(inout n: Int) = "bump"
+unsafe extern fn apply_n(f: fn(Int) -> Int, n: Int, x: Int) -> Int = "apply_n"
+unsafe extern fn each(f: fn(Int), n: Int) = "each"
 
 fn main(io: Io) {
     let v = vec2_add(Vec2 { x: 1.5, y: 2.0 }, Vec2 { x: 0.5, y: -1.0 })
@@ -21,4 +26,16 @@ fn main(io: Io) {
     var xs = [1, 2, 3]
     xs.push(4)
     io.println("{sum_ints(xs)} {dot([1.0, 2.0], [3.0, 4.0])}")
+    // inout: C changes elements in place; a copy taken before is unaffected
+    var ys = [1.0, 2.0, 3.0]
+    let before = ys
+    scale(&ys, 10.0)
+    var n = 41
+    bump(&n)
+    io.println("{ys} {before} {n}")
+    // callbacks: closures, captured values included
+    let k = 3
+    io.println("{apply_n(fn(v: Int) -> Int { v * k }, 4, 1)}")
+    each(fn(i: Int) { assert(i >= 0 && i < 3) }, 3)
+    io.println("each ok")
 }

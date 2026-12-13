@@ -240,6 +240,7 @@ pub fn check_program(
                 ExternInfo {
                     symbol: sym.clone(),
                     params: s.params.iter().map(|p| p.1.clone()).collect(),
+                    inout: s.params.iter().map(|p| p.2).collect(),
                     ret: s.ret.clone(),
                 },
             );
@@ -534,6 +535,13 @@ impl Checker {
             Ty::Int | Ty::Float | Ty::Bool | Ty::Str => true,
             Ty::Unit => ret,
             Ty::Array(e) => !ret && matches!(**e, Ty::Int | Ty::Float),
+            // a callback: C gets a function pointer and a context pointer
+            Ty::Fn(ps, r) => {
+                !ret && ps
+                    .iter()
+                    .all(|p| matches!(p, Ty::Int | Ty::Float | Ty::Bool))
+                    && matches!(**r, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit)
+            }
             Ty::Adt(n, args) if args.is_empty() => self.c_struct(n),
             _ => false,
         }
@@ -851,15 +859,29 @@ impl Checker {
                         let mut params = Vec::new();
                         for p in &e.params {
                             let t = self.resolve_ty(p.ty.as_ref().unwrap(), &[])?;
-                            if !self.ffi_ok(&t, false) {
+                            let ok = if p.inout {
+                                matches!(&t, Ty::Int | Ty::Float | Ty::Bool)
+                                    || matches!(&t, Ty::Array(e) if matches!(**e, Ty::Int | Ty::Float))
+                            } else {
+                                self.ffi_ok(&t, false)
+                            };
+                            if !ok {
                                 return Err(err(
                                     p.span,
                                     "E0209",
-                                    format!("type `{}` cannot cross the C boundary", t),
+                                    format!(
+                                        "type `{}{}` cannot cross the C boundary",
+                                        if p.inout { "inout " } else { "" },
+                                        t
+                                    ),
                                 )
-                                .help("extern parameters may be Int, Float, Bool, Str, [Int], [Float] or a struct of Int, Float and Bool fields"));
+                                .help(if p.inout {
+                                    "inout extern parameters may be Int, Float, Bool, [Int] or [Float]"
+                                } else {
+                                    "extern parameters may be Int, Float, Bool, Str, [Int], [Float], a struct of Int, Float and Bool fields, or a function of those scalars"
+                                }));
                             }
-                            params.push((p.name.clone(), t, false));
+                            params.push((p.name.clone(), t, p.inout));
                         }
                         let ret = match &e.ret {
                             Some(t) => self.resolve_ty(t, &[])?,

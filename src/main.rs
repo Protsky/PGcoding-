@@ -370,12 +370,6 @@ fn main() -> ExitCode {
     let build_dir = std::env::temp_dir().join(format!("pg-build-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&build_dir);
     let wasm = opts.target.is_some();
-    if wasm && cmd == "test" {
-        eprintln!(
-            "error: `pg test` runs natively only (tests unwind on panic; wasm32-wasi cannot)"
-        );
-        return ExitCode::from(1);
-    }
     let out_name = if wasm {
         format!("{}.wasm", stem)
     } else {
@@ -509,6 +503,40 @@ fn main() -> ExitCode {
     if cmd == "build" {
         let _ = std::fs::remove_dir_all(&build_dir);
         return ExitCode::SUCCESS;
+    }
+    if wasm && cmd == "test" {
+        // WASI cannot unwind a panic: run each test in a process of its own
+        let names: Vec<String> = prog
+            .tests
+            .iter()
+            .map(|t| prog.fns[t].test_name.clone().unwrap_or_default())
+            .collect();
+        let mut passed = 0;
+        for (i, name) in names.iter().enumerate() {
+            print!("test {} ... ", name);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let st = wasm_runner(&exe, &build_dir, &target)
+                .and_then(|mut c| c.arg("--pg-test").arg(i.to_string()).status());
+            match st {
+                Ok(s) if s.success() => {
+                    println!("ok");
+                    passed += 1;
+                }
+                Ok(_) => println!("FAILED"),
+                Err(e) => {
+                    eprintln!("error: cannot run program: {}", e);
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&build_dir);
+        println!("\n{} passed, {} failed", passed, names.len() - passed);
+        return if passed == names.len() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
     let st = if wasm {
         wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())

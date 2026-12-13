@@ -366,6 +366,12 @@ impl<'a> Gen<'a> {
         if self.opts.test_mode {
             let tests = self.p.tests.clone();
             let mut calls = String::new();
+            // on WASI the driver runs one test per process: `--pg-test N`
+            let mut one = String::new();
+            for (k, t) in tests.iter().enumerate() {
+                let c = self.request_fn(t, &[]);
+                let _ = write!(one, " case {}: {}(); return 0;", k, c);
+            }
             for t in &tests {
                 let c = self.request_fn(t, &[]);
                 let name = self.p.fns[t].test_name.clone().unwrap_or_default();
@@ -378,8 +384,8 @@ impl<'a> Gen<'a> {
             }
             let _ = write!(
                 main_c,
-                "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n{}    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
-                calls
+                "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    if (argc > 2 && strcmp(argv[1], \"--pg-test\") == 0) {{\n        switch (atoi(argv[2])) {{{} }}\n        return 2;\n    }}\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n{}    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
+                one, calls
             );
         } else if let Some(m) = self.p.main.clone() {
             let c = self.request_fn(&m, &[]);
@@ -2372,8 +2378,72 @@ impl<'a> Gen<'a> {
             // C views of PG values: strings as NUL-terminated `const char *`, arrays as
             // pointer and length, plain structs by value
             let mut pcs: Vec<String> = Vec::new();
-            for (t, code) in ext.params.clone().iter().zip(codes.iter_mut()) {
+            let inouts = ext.inout.clone();
+            for (k, (t, code)) in ext.params.clone().iter().zip(codes.iter_mut()).enumerate() {
+                if inouts.get(k).copied().unwrap_or(false) {
+                    // a pointer into the variable; arrays are made unique first, and C
+                    // may change their elements but not their length
+                    match t {
+                        Ty::Array(e) => {
+                            let ec = if **e == Ty::Float {
+                                "double"
+                            } else {
+                                "int64_t"
+                            };
+                            self.emit(format!("pg_arr_unique({});", code));
+                            pcs.push(format!("{} *", ec));
+                            pcs.push("int64_t".into());
+                            *code = format!("(({} *)(*{})->data), (*{})->len", ec, code, code);
+                        }
+                        _ => pcs.push(format!("{} *", self.cty(t))),
+                    }
+                    continue;
+                }
                 match t {
+                    Ty::Fn(ps, r) => {
+                        // a callback: a trampoline that calls the closure, which C receives
+                        // as its context pointer (valid during the call)
+                        let m = mangle(t);
+                        let rc = if **r == Ty::Unit {
+                            "void".to_string()
+                        } else {
+                            self.cty(r)
+                        };
+                        let ps_c: Vec<String> = ps.iter().map(|p| self.cty(p)).collect();
+                        let tramp = format!("pg_cb_{}", m);
+                        if !self.helpers.contains(&format!("{}(void *ctx", tramp)) {
+                            let params: String = ps_c
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| format!(", {} a{}", c, i))
+                                .collect();
+                            let args: String = (0..ps.len()).map(|i| format!(", a{}", i)).collect();
+                            let fty = format!(
+                                "{} (*)(PgEnv *{})",
+                                self.cty(r),
+                                ps_c.iter().map(|c| format!(", {}", c)).collect::<String>()
+                            );
+                            let call = format!("(({}) f->fn)(f->env{})", fty, args);
+                            let body = if **r == Ty::Unit {
+                                format!("{};", call)
+                            } else {
+                                format!("return {};", call)
+                            };
+                            let _ = writeln!(
+                                self.helpers,
+                                "static {rc} {tramp}(void *ctx{params}) {{ PgFn *f = (PgFn *)ctx; {body} }}"
+                            );
+                        }
+                        let cb = self.fresh();
+                        self.emit(format!("PgFn {} = {};", cb, code));
+                        pcs.push(format!(
+                            "{} (*)(void *{})",
+                            rc,
+                            ps_c.iter().map(|c| format!(", {}", c)).collect::<String>()
+                        ));
+                        pcs.push("void *".into());
+                        *code = format!("{}, (void *)&{}", tramp, cb);
+                    }
                     Ty::Str => {
                         pcs.push("const char *".into());
                         *code = format!("((const char *)({})->data)", code);

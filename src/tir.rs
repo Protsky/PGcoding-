@@ -423,6 +423,7 @@ pub struct EnumInfo {
 pub struct ExternInfo {
     pub symbol: String,
     pub params: Vec<Ty>,
+    pub inout: Vec<bool>,
     pub ret: Ty,
 }
 
