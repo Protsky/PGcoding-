@@ -1,0 +1,13 @@
+fn greet(name: Str, xs: [Int]) -> Int {
+    let msg = "hello " + name
+    var total = 0
+    for x in xs {
+        total += x
+    }
+    total + msg.len()
+}
+
+fn main(io: Io) {
+    let n = greet("world", [1, 2, 3])
+    io.println("{n}")
+}

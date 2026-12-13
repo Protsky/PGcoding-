@@ -337,7 +337,16 @@ impl<'a> Gen<'a> {
                 h = (h ^ b as u64).wrapping_mul(0x100000001b3);
             }
             let k = (h % units as u64) as usize;
-            chunks[k].push_str(text.strip_prefix("static ").unwrap_or(text));
+            // the definition is shared between units: drop its `static` (after any `#line`)
+            let at = text.find("static ").unwrap_or(0);
+            if text[..at].lines().all(|l| l.starts_with("#line "))
+                && text[at..].starts_with("static ")
+            {
+                chunks[k].push_str(&text[..at]);
+                chunks[k].push_str(&text[at + 7..]);
+            } else {
+                chunks[k].push_str(text);
+            }
         }
         chunks[0].push_str(&main_c);
         let helper_ids = ident_set(&self.helpers);
@@ -1535,19 +1544,63 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        let mut out = format!("static {} {}({}) {{\n", ret_c, body_name, params_s);
+        let mut out = String::new();
         let framed = self.in_frame;
+        // in debug builds every C line gets the PG line it comes from: after a `#line`,
+        // C would count on from it, putting the rest of a statement on later PG lines
+        let mut cur = String::new();
+        if framed {
+            // the header and the frame push belong to the `fn` line
+            let file = self
+                .p
+                .file_names
+                .get(f.span.file as usize)
+                .cloned()
+                .unwrap_or_default();
+            cur = format!("#line {} \"{}\"", f.span.line, c_escape(&file));
+        }
+        let mut marked = false;
+        let mut put = |out: &mut String, line: &str| {
+            let t = line.trim_start();
+            if framed && t.starts_with("#line ") {
+                cur = t.to_string();
+                marked = true;
+            } else if framed && !marked {
+                out.push_str(&cur);
+                out.push('\n');
+            } else {
+                marked = false;
+            }
+            out.push_str(line);
+            out.push('\n');
+            if framed && !t.starts_with("#line ") {
+                marked = false;
+            }
+        };
+        put(
+            &mut out,
+            &format!("static {} {}({}) {{", ret_c, body_name, params_s),
+        );
         self.in_frame = false;
         for l in &self.lines {
-            if framed && l.trim_start().starts_with("return") {
-                let ind = &l[..l.len() - l.trim_start().len()];
-                out.push_str(&format!("{}pg_top = pg_fr.prev; {}", ind, l.trim_start()));
-            } else {
-                out.push_str(l);
+            for phys in l.split('\n') {
+                if framed && phys.trim_start().starts_with("return") {
+                    let ind = &phys[..phys.len() - phys.trim_start().len()];
+                    put(
+                        &mut out,
+                        &format!("{}pg_top = pg_fr.prev; {}", ind, phys.trim_start()),
+                    );
+                } else {
+                    put(&mut out, phys);
+                }
             }
-            out.push('\n');
         }
-        out.push_str("}\n\n");
+        out.push_str("}\n");
+        if framed {
+            // what follows is not PG code: keep a debugger from placing it on PG lines
+            out.push_str("#line 1 \"<generated>\"\n");
+        }
+        out.push('\n');
         self.bodies.push_str(&out);
         self.parts.push((body_name.clone(), out));
 

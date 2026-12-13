@@ -4,6 +4,7 @@ mod ast;
 mod build;
 mod check;
 mod codegen;
+mod debugger;
 mod derive;
 mod diag;
 mod ed25519;
@@ -92,6 +93,8 @@ usage:
   pg emit-c FILE.pg           print the generated C
   pg explain E0300            explain an error code (`pg explain --list` lists them)
   pg lsp                      run the language server (stdin/stdout)
+  pg debug [FILE.pg] [ARGS]   run the program under gdb or lldb, stopped at main, with
+                              PG names, PG values and runtime functions stepped over
   pg mcp                      run a Model Context Protocol server for AI agents (stdin/stdout)
   pg version
 
@@ -139,7 +142,12 @@ fn main() -> ExitCode {
         eprint!("{}", USAGE);
         return ExitCode::from(2);
     }
-    let cmd = args.remove(0);
+    let mut cmd = args.remove(0);
+    // `pg debug` is `pg run` under a debugger
+    let debug = cmd == "debug";
+    if debug {
+        cmd = "run".into();
+    }
     let mut opts = Opts {
         json: false,
         release: false,
@@ -461,6 +469,7 @@ fn main() -> ExitCode {
     } else if !opts.cc_explicit
         && !opts.release
         && opts.link.is_empty()
+        && !debug
         && !uses_threads
         && std::env::var_os("PG_NO_TCC").is_none()
         && !cfg!(windows)
@@ -636,6 +645,19 @@ fn main() -> ExitCode {
         } else {
             ExitCode::from(1)
         };
+    }
+    if debug {
+        if wasm || opts.release {
+            eprintln!("error: `pg debug` debugs native debug builds (no --target, no --release)");
+            return ExitCode::from(1);
+        }
+        let main_c = format!(
+            "pg_{}",
+            prog.main.clone().unwrap_or_default().replace('.', "__")
+        );
+        let code = debugger::launch(&exe, &build_dir, &main_c, &rest);
+        let _ = std::fs::remove_dir_all(&build_dir);
+        return code;
     }
     let st = if wasm {
         wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())

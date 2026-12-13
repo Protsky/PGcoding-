@@ -1477,3 +1477,39 @@ fn profiler() {
     );
     let _ = std::fs::remove_file(&folded);
 }
+
+#[test]
+fn debugger() {
+    if Command::new("gdb").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pg-gdb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cmds = dir.join("cmds.gdb");
+    std::fs::write(
+        &cmds,
+        "break tests/trace/debug.pg:5\ncontinue\nprint total_3\ndelete\nbreak tests/trace/debug.pg:7\ncontinue\nprint total_3\nbt\n",
+    )
+    .unwrap();
+    let out = pg()
+        .args(["debug", "tests/trace/debug.pg"])
+        .env("PG_DEBUGGER", "gdb")
+        .env("PG_DEBUG_BATCH", &cmds)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    for want in [
+        // stopped at main, then in the loop and after it, with PG names and values
+        "pg_main__main (",
+        "debug.pg:10",
+        "pg_main__greet (p0_name=\"world\", p1_xs=[3 element(s)])",
+        "5\t        total += x",
+        "$1 = 0",
+        "$2 = 6",
+        "debug.pg:11",
+    ] {
+        assert!(text.contains(want), "missing `{}` in:\n{}", want, text);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
