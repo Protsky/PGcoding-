@@ -115,6 +115,34 @@ most types satisfy them without an `impl`:
 An explicit `impl` replaces the derived behaviour; structs and enums become `Ord` only
 through an `impl Ord`. `cmp` returns a negative number, zero or a positive number.
 
+### Type aliases and refinement types
+
+```pg
+type Grid = [[Int]]                          // an alias: the same type under a new name
+type Nat = Int where self >= 0               // a refinement: Int values satisfying the predicate
+type Percent = Nat where self <= 100         // refinements stack
+pub type Name = Str where self.len() > 0
+```
+
+An alias is interchangeable with the type it names. A refinement adds a predicate over
+`self` that every value given that type must satisfy. It is enforced where the type is
+written:
+
+- a **parameter** of refinement type is an implicit `requires`, a **return type** an
+  implicit `ensures`;
+- `let x: Nat = e` and a **struct field** declared with a refinement check the value when
+  it is bound or the struct is built (`var` bindings cannot have a refinement type, E0363).
+
+Like contracts, these checks are first given to the verifier: proved ones are removed
+from the executable, impossible ones are compile errors (E0360 for an argument, E0364 for
+a binding or field), and the rest run at run time and panic with
+``refinement violated: `x` must be Nat (Int where self >= 0)``. Within the function, the
+predicate is known to hold for the parameter, so `fn pred(n: Nat) -> Int { n - 1 }`
+needs no further check. Predicates should use only `self`, literals, operators and
+methods; values read back from fields or array elements are not assumed to satisfy their
+refinement. Aliases take no type parameters, and an alias cannot refer to itself (E0207).
+`pg test` generates property tests for functions whose signatures use refinement types.
+
 ## 3. Bindings and mutation
 
 ```pg
@@ -262,6 +290,12 @@ fn sum_nonneg(xs: [Int]) -> Int
     s
 }
 ```
+
+**SMT backend.** The built-in procedure (linear integer arithmetic over case splits, with
+lemmas for products) gives up on large case analyses. With `PG_Z3=1`, obligations it leaves
+open are passed to Z3 as QF_LIA queries (`PG_Z3="cvc5 --lang smt2"` names another solver
+that reads SMT-LIB 2 on standard input); a query has a 5-second limit and an unanswered
+one stays a run-time check, so results never depend on the solver being installed.
 
 `pg verify FILE` lists every obligation with its state and the run-time checks that were
 removed.

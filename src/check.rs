@@ -50,6 +50,17 @@ struct TypeDef {
     span: Span,
 }
 
+/// `type Name = T [where PRED]`
+#[derive(Clone)]
+struct AliasInfo {
+    public: bool,
+    module: usize,
+    prefix: String,
+    te: TypeExpr,
+    ty: Option<Ty>,
+    pred: Option<Expr>,
+}
+
 struct FnCtx {
     locals: Vec<Local>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -93,6 +104,9 @@ pub struct Checker {
     or_reuse: Option<HashMap<String, LocalId>>,
     /// names bound by the pattern being checked
     pat_binds: Vec<(String, LocalId)>,
+    aliases: HashMap<String, AliasInfo>,
+    /// struct fields declared with a refinement type: (struct, field) -> aliases
+    field_refine: HashMap<(String, String), Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -102,7 +116,7 @@ struct TraitInfo {
     methods: Vec<(FnDecl, bool)>,
 }
 
-mod calls;
+pub(crate) mod calls;
 mod patterns;
 
 fn qual(prefix: &str, name: &str) -> String {
@@ -150,6 +164,8 @@ pub fn check_program(
         decl_span: Span::default(),
         or_reuse: None,
         pat_binds: Vec::new(),
+        aliases: HashMap::new(),
+        field_refine: HashMap::new(),
     };
     let mut pending = Vec::new();
     let mut tests = Vec::new();
@@ -264,7 +280,13 @@ pub fn check_program(
         if o.status != crate::verify::Status::Violated {
             continue;
         }
-        let (code, msg, help) = if let Some(phase) = o.invariant {
+        let (code, msg, help) = if o.invariant == Some("refinement") {
+            (
+                "E0364",
+                format!("this value can never satisfy its type: {}", o.text),
+                "the value is outside the refinement type's predicate; check the value or the type",
+            )
+        } else if let Some(phase) = o.invariant {
             (
                 "E0362",
                 format!(
@@ -501,6 +523,27 @@ impl Checker {
                         "`Self` is only available inside `trait` and `impl` blocks",
                     ));
                 }
+                if let Some(aq) = self.resolve_name(name, &|q| self.aliases.contains_key(q)) {
+                    let a = &self.aliases[&aq];
+                    if !self.visible(&aq, a.public, &a.prefix) {
+                        return Err(err(
+                            *span,
+                            "E0201",
+                            format!("type `{}` is private to its module", name),
+                        )
+                        .help("mark it `pub` in its module"));
+                    }
+                    if !args.is_empty() {
+                        return Err(err(
+                            *span,
+                            "E0202",
+                            format!("`{}` takes no type arguments", name),
+                        ));
+                    }
+                    if let Some(t) = &a.ty {
+                        return Ok(t.clone());
+                    }
+                }
                 let q = self.resolve_type_name(name, *span)?;
                 let arity = if let Some(s) = self.structs.get(&q) {
                     s.type_params.len()
@@ -618,6 +661,66 @@ impl Checker {
                 let _ = mi;
             }
         }
+        // 1a. type aliases and refinements, resolved in dependency order
+        for (mi, m) in mods.iter().enumerate() {
+            for item in &m.ast.items {
+                if let Item::Alias(a) = item {
+                    let q = qual(&m.prefix, &a.name);
+                    if self.typedefs.contains_key(&q) || self.aliases.contains_key(&q) {
+                        return Err(err(
+                            a.span,
+                            "E0203",
+                            format!("type `{}` is defined twice", a.name),
+                        ));
+                    }
+                    self.aliases.insert(
+                        q,
+                        AliasInfo {
+                            public: a.public || m.prefix == "std",
+                            module: mi,
+                            prefix: m.prefix.clone(),
+                            te: a.ty.clone(),
+                            ty: None,
+                            pred: a.pred.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let mut order: Vec<String> = self.aliases.keys().cloned().collect();
+        order.sort();
+        loop {
+            let mut progress = false;
+            for q in &order {
+                if self.aliases[q].ty.is_some() {
+                    continue;
+                }
+                let info = self.aliases[q].clone();
+                self.cur_mod = info.module;
+                let mut names = Vec::new();
+                type_names(&info.te, &mut names);
+                let waiting = names.iter().any(|n| {
+                    self.resolve_name(n, &|x| self.aliases.contains_key(x))
+                        .is_some_and(|d| self.aliases[&d].ty.is_none())
+                });
+                if waiting {
+                    continue;
+                }
+                let t = self.resolve_ty(&info.te, &[])?;
+                self.aliases.get_mut(q).unwrap().ty = Some(t);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        if let Some((q, _)) = self.aliases.iter().find(|(_, a)| a.ty.is_none()) {
+            return Err(err(
+                self.aliases[q].te.span(),
+                "E0207",
+                format!("type alias `{}` refers to itself", short(q)),
+            ));
+        }
         // 1b. traits
         for (mi, m) in mods.iter().enumerate() {
             for item in &m.ast.items {
@@ -686,6 +789,10 @@ impl Checker {
                                 ));
                             }
                             let ft = self.resolve_ty(te, &tpn)?;
+                            let rs = self.refinements(te);
+                            if !rs.is_empty() {
+                                self.field_refine.insert((q.clone(), fname.clone()), rs);
+                            }
                             if mentions_cap(&ft) && m.prefix != "std" {
                                 return Err(err(*fspan, "E0350", format!("field `{}` holds a capability (`{}`)", fname, ft))
                                     .help("capabilities can only be passed as parameters, so that every function's signature shows its authority"));
@@ -1582,6 +1689,114 @@ impl Checker {
         self.ctxs.last_mut().unwrap()
     }
 
+    /// The refinement aliases (with a `where` clause) that type expression `te` names,
+    /// following aliases of aliases.
+    fn refinements(&self, te: &TypeExpr) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = te.clone();
+        let mut module = self.cur_mod;
+        for _ in 0..64 {
+            let TypeExpr::Name(n, args, _) = &cur else {
+                break;
+            };
+            if !args.is_empty() {
+                break;
+            }
+            let found = {
+                let m = &self.mods[module];
+                let q = match n.split_once('.') {
+                    Some((imp, rest)) => m.imports.get(imp).map(|t| qual(t, rest)),
+                    None => Some(qual(&m.prefix, n)),
+                };
+                q.filter(|q| self.aliases.contains_key(q))
+            };
+            let Some(aq) = found else {
+                break;
+            };
+            let a = &self.aliases[&aq];
+            if a.pred.is_some() {
+                out.push(aq.clone());
+            }
+            module = a.module;
+            cur = a.te.clone();
+        }
+        out
+    }
+
+    /// `PRED` of refinement `aq` with `self` bound to local `id`, as a contract check.
+    fn refinement_check(
+        &mut self,
+        aq: &str,
+        id: LocalId,
+        span: Span,
+        subject: &str,
+    ) -> Result<TExpr> {
+        let a = self.aliases[aq].clone();
+        let pred = a.pred.clone().unwrap();
+        let saved = self.cur_mod;
+        self.cur_mod = a.module;
+        self.push_scope();
+        self.ctx()
+            .scopes
+            .last_mut()
+            .unwrap()
+            .insert("self".into(), id);
+        let r = self.check_expr(&pred, Some(&Ty::Bool));
+        self.pop_scope();
+        self.cur_mod = saved;
+        let e = r?;
+        self.expect_ty(&Ty::Bool, &e.ty, pred.span, "refinement predicate")?;
+        let text = format!(
+            "{} must be {} ({} where {})",
+            subject,
+            short(aq),
+            a.ty.as_ref().map(|t| t.to_string()).unwrap_or_default(),
+            calls::expr_text(&pred)
+        );
+        Ok(self.mk(TExprKind::Assert(Box::new(e), text), Ty::Unit, span))
+    }
+
+    /// `{ let $r = v; check PRED($r); $r }`
+    fn refine_value(
+        &mut self,
+        rs: &[String],
+        v: TExpr,
+        ty: Ty,
+        span: Span,
+        subject: &str,
+    ) -> Result<TExpr> {
+        self.push_scope();
+        self.decl_span = span;
+        let id = self.new_local("$refined", ty.clone(), false);
+        let mut stmts = vec![TStmt::Let(id, v)];
+        for aq in rs {
+            match self.refinement_check(aq, id, span, subject) {
+                Ok(mut c) => {
+                    // marks a check the verifier treats as an obligation
+                    if let TExprKind::Assert(_, t) = &mut c.kind {
+                        *t = format!("refine {}", t);
+                    }
+                    stmts.push(TStmt::Expr(c))
+                }
+                Err(e) => {
+                    self.pop_scope();
+                    return Err(e);
+                }
+            }
+        }
+        self.pop_scope();
+        let tail = self.mk(TExprKind::Local(id), ty.clone(), span);
+        Ok(self.mk(
+            TExprKind::Block(TBlock {
+                stmts,
+                tail: Some(Box::new(tail)),
+                ty: ty.clone(),
+            }),
+            ty,
+            span,
+        ))
+    }
+
     fn new_local(&mut self, name: &str, ty: Ty, mutable: bool) -> LocalId {
         let span = self.decl_span;
         let c = self.ctx();
@@ -1687,6 +1902,20 @@ impl Checker {
             let text = format!("requires {}", calls::expr_text(r));
             requires.push(self.mk(TExprKind::Assert(Box::new(e), text), Ty::Unit, r.span));
         }
+        // parameters of refinement types: implicit preconditions
+        for (i, p) in f.params.iter().enumerate() {
+            if let (Some(te), Some(&id)) = (&p.ty, params.get(i)) {
+                for aq in self.refinements(te) {
+                    let subject = format!("`{}`", p.name);
+                    requires.push(self.refinement_check(&aq, id, p.span, &subject)?);
+                }
+            }
+        }
+        let ret_refine = f
+            .ret
+            .as_ref()
+            .map(|te| self.refinements(te))
+            .unwrap_or_default();
         let ret = sig.ret.clone();
         let body = self.check_block(&f.body, Some(&ret))?;
         if ret != Ty::Unit {
@@ -1707,11 +1936,15 @@ impl Checker {
         }
         let mut ensures = Vec::new();
         let mut result_local = None;
-        if !f.ensures.is_empty() {
+        if !f.ensures.is_empty() || !ret_refine.is_empty() {
             self.push_scope();
             self.decl_span = f.span;
             let id = self.new_local("result", ret.clone(), false);
             result_local = Some(id);
+            for aq in &ret_refine {
+                let sp = f.ret.as_ref().map(|t| t.span()).unwrap_or(f.span);
+                ensures.push(self.refinement_check(aq, id, sp, "the result")?);
+            }
             for e in &f.ensures {
                 let te = self.check_expr(e, Some(&Ty::Bool))?;
                 self.expect_ty(&Ty::Bool, &te.ty, e.span, "`ensures` clause")?;
@@ -2119,7 +2352,24 @@ impl Checker {
                     Some(t) => Some(self.resolve_ty(t, &self.tparam_names())?),
                     None => None,
                 };
+                let refine = ty.as_ref().map(|t| self.refinements(t)).unwrap_or_default();
+                if !refine.is_empty() && *mutable {
+                    return Err(err(
+                        *span,
+                        "E0363",
+                        "a `var` cannot have a refinement type",
+                    )
+                    .help("bind the checked value with `let`, or annotate the `var` with the underlying type"));
+                }
                 let v = self.check_expr(value, declared.as_ref())?;
+                let v = if refine.is_empty() {
+                    v
+                } else {
+                    let t = declared.clone().unwrap();
+                    self.expect_ty(&t, &v.ty, value.span, "`let` binding")?;
+                    let subject = format!("`{}`", name);
+                    self.refine_value(&refine, v, t, ty.as_ref().unwrap().span(), &subject)?
+                };
                 let t = match declared {
                     Some(d) => {
                         self.expect_ty(&d, &v.ty, value.span, "`let` binding")?;
@@ -3140,6 +3390,13 @@ impl Checker {
             let ft = s.fields[i].1.subst(&sub);
             let te = self.check_expr(fe, Some(&ft))?;
             self.expect_ty(&ft, &te.ty, fe.span, &format!("field `{}`", fname))?;
+            let te = match self.field_refine.get(&(q.clone(), fname.clone())).cloned() {
+                Some(rs) => {
+                    let subject = format!("field `{}`", fname);
+                    self.refine_value(&rs, te, ft, fe.span, &subject)?
+                }
+                None => te,
+            };
             vals[i] = Some(te);
         }
         let missing: Vec<&str> = s
@@ -3418,5 +3675,30 @@ fn mentions_cap(t: &Ty) -> bool {
         // `fn(Io) -> T` needs one from its caller
         Ty::Fn(..) => false,
         _ => is_cap(t),
+    }
+}
+
+/// Every type name mentioned in a type expression.
+fn type_names(te: &TypeExpr, out: &mut Vec<String>) {
+    match te {
+        TypeExpr::Name(n, args, _) => {
+            out.push(n.clone());
+            for a in args {
+                type_names(a, out);
+            }
+        }
+        TypeExpr::Array(e, _) => type_names(e, out),
+        TypeExpr::Fn(ps, r, _) => {
+            for p in ps {
+                type_names(p, out);
+            }
+            type_names(r, out);
+        }
+        TypeExpr::Tuple(es, _) => {
+            for e in es {
+                type_names(e, out);
+            }
+        }
+        TypeExpr::Dyn(..) => {}
     }
 }

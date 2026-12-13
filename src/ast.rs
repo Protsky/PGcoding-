@@ -17,6 +17,7 @@ pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Alias(AliasDecl),
     Impl(ImplDecl),
     Trait(TraitDecl),
     Test(TestDecl),
@@ -97,6 +98,17 @@ pub struct TraitDecl {
     pub public: bool,
     /// methods with a flag telling whether they have a default body
     pub methods: Vec<(FnDecl, bool)>,
+    pub span: Span,
+    pub doc: String,
+}
+
+/// `type Name = T` or the refinement `type Name = T where PRED` (PRED uses `self`).
+#[derive(Debug, Clone)]
+pub struct AliasDecl {
+    pub name: String,
+    pub public: bool,
+    pub ty: TypeExpr,
+    pub pred: Option<Expr>,
     pub span: Span,
     pub doc: String,
 }

@@ -1,0 +1,41 @@
+// Type aliases and refinement types.
+
+/// Natural numbers.
+type Nat = Int where self >= 0
+type Percent = Nat where self <= 100
+type Name = Str where self.len() > 0
+type Grid = [[Int]]
+
+struct Account {
+    owner: Name,
+    balance: Nat,
+}
+
+fn withdraw(a: Account, amount: Nat) -> Account
+    requires amount <= a.balance
+{
+    Account { balance: a.balance - amount, ..a }
+}
+
+fn scale(x: Nat, p: Percent) -> Nat {
+    x * p / 100
+}
+
+fn pred(n: Nat) -> Int {
+    n - 1
+}
+
+fn main(io: Io) {
+    let a = Account { owner: "ada", balance: 100 }
+    let b = withdraw(a, 30)
+    io.println("{b.balance} {scale(b.balance, 50)}")
+    let g: Grid = [[1, 2], [3]]
+    io.println("{g}")
+    let k: Nat = io.args().len()
+    io.println("{pred(k)}")
+    let raw = io.args().len() - 5
+    match __catch_panic(fn() { let bad: Nat = raw }) {
+        Some(msg) => io.println(msg.split(" (at ")[0]),
+        None => io.println("no panic"),
+    }
+}

@@ -306,6 +306,7 @@ fn item_span(i: &Item) -> Span {
         Item::Fn(f) => f.span,
         Item::Struct(s) => s.span,
         Item::Enum(e) => e.span,
+        Item::Alias(a) => a.span,
         Item::Impl(im) => im.span,
         Item::Trait(t) => t.span,
         Item::Test(t) => t.span,
@@ -763,6 +764,7 @@ fn definition(c: &Ctx) -> Json {
                 Item::Struct(s) if s.name == name => Some(s.span),
                 Item::Struct(s) => s.fields.iter().find(|f| f.0 == name).map(|f| f.2),
                 Item::Enum(e) if e.name == name => Some(e.span),
+                Item::Alias(a) if a.name == name => Some(a.span),
                 Item::Enum(e) => e.variants.iter().find(|v| v.name == name).map(|v| v.span),
                 Item::Trait(t) if t.name == name => Some(t.span),
                 Item::Trait(t) => t
@@ -860,6 +862,7 @@ fn completion(c: &Ctx) -> Json {
                         }
                     }
                     Item::Trait(t) => items.push((t.name.clone(), 8, "trait".into())),
+                    Item::Alias(a) => items.push((a.name.clone(), 22, "type".into())),
                     _ => {}
                 }
             }
@@ -943,6 +946,7 @@ fn symbols(c: &Ctx) -> Json {
                     .collect();
                 out.push(sym(&t.name, 11, t.span, ch));
             }
+            Item::Alias(a) => out.push(sym(&a.name, 26, a.span, vec![])),
             Item::Impl(im) => {
                 let ch = im
                     .fns

@@ -106,6 +106,20 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 }
                 out.push_str("}\n```\n\n");
             }
+            Item::Alias(a) if a.public => {
+                out.push_str(&format!("## type `{}`\n\n", a.name));
+                doc_block(&mut out, &a.doc);
+                let pred = match &a.pred {
+                    Some(p) => format!(" where {}", crate::check::calls::expr_text(p)),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "```pg\ntype {} = {}{}\n```\n\n",
+                    a.name,
+                    type_text(&a.ty),
+                    pred
+                ));
+            }
             Item::Enum(e) if e.public => {
                 out.push_str(&format!(
                     "## enum `{}{}`\n\n",

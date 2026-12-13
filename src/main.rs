@@ -701,7 +701,11 @@ process.exitCode = wasi.start(inst);
 
 /// `pg verify`: which contracts were proved at compile time.
 fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
-    let mut out = String::from("PG contract verification\n\n");
+    let mut out = String::from("PG contract verification\n");
+    if std::env::var("PG_Z3").is_ok() {
+        out.push_str("solver: built-in, then SMT (PG_Z3)\n");
+    }
+    out.push('\n');
     let (mut proved, mut unknown) = (0, 0);
     let mut obs: Vec<&verify::Obligation> = prog
         .contracts

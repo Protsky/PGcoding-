@@ -1,0 +1,6 @@
+// error: E0207
+type A = [B]
+type B = (A, Int)
+
+fn main(io: Io) {
+}

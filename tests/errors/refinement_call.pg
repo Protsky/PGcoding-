@@ -1,0 +1,10 @@
+// error: E0360
+type Nat = Int where self >= 0
+
+fn root(n: Nat) -> Int {
+    n
+}
+
+fn main(io: Io) {
+    io.println("{root(-4)}")
+}

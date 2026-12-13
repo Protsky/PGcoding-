@@ -26,6 +26,9 @@ and put it in one coherent, deliberately small design:
   loop `invariant`s and `forall` / `exists` over index ranges are proved at compile time
   when the verifier can, and checked at run time otherwise. `test "name" { ... }` blocks
   run with `pg test`.
+- **Refinement types.** `type Nat = Int where self >= 0`: parameters, results, bindings
+  and fields of a refinement type are checked by the verifier where possible and at run
+  time otherwise; with `PG_Z3=1` open obligations also go to an SMT solver.
 - **Checked arithmetic and bounds.** Integer overflow, out-of-bounds indexing and failed
   contracts panic with `file:line:col` instead of corrupting memory.
 - **Machine-friendly by design.** One obvious way to write things, a canonical formatter
@@ -231,6 +234,16 @@ test contract of `isqrt` (100 generated cases) ... ok
 Every function with a contract also gets a *property test* for free: `pg test` calls it
 with generated inputs that satisfy its `requires`, checks its `ensures`, and shrinks any
 failure to a minimal counterexample (`abs_val(x = -1)`).
+
+Refinement types put such contracts into signatures:
+
+```pg
+type Nat = Int where self >= 0
+
+fn dec(n: Nat) -> Nat { n - 1 }     // pg test: the result must be Nat, fails for dec(n = 0)
+
+let k: Nat = -3                     // error[E0364]: this value can never satisfy its type
+```
 
 `pg verify` shows what the compiler proved: proved checks are removed from the
 executable, refuted ones are compile errors, and the rest stay as run-time checks. Loops

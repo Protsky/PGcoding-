@@ -375,6 +375,7 @@ pub enum Status {
 }
 
 fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Status {
+    let original = facts;
     // drop facts whose normal form is too large: weaker assumptions are still sound
     let facts: Vec<F> = facts.iter().filter(|f| dnf(f).is_some()).cloned().collect();
     let Some(ng) = goal.not() else {
@@ -390,7 +391,132 @@ fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Status {
     if unsat_all(&b, lemmas) == Some(true) && unsat_all(&facts, lemmas) == Some(false) {
         return Status::Violated;
     }
-    Status::Unknown
+    smt::prove(original, goal, lemmas).unwrap_or(Status::Unknown)
+}
+
+/// Optional SMT backend: with `PG_Z3` set (to `1` for `z3` on the PATH, or to a solver
+/// command that reads SMT-LIB 2 on standard input), obligations the built-in procedure
+/// leaves open are passed to the solver as linear integer arithmetic.
+mod smt {
+    use super::{F, Lin, Status};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    fn solver() -> Option<&'static Vec<String>> {
+        static S: OnceLock<Option<Vec<String>>> = OnceLock::new();
+        S.get_or_init(|| {
+            let v = std::env::var("PG_Z3").ok()?;
+            let cmd: Vec<String> = if v == "1" || v.is_empty() {
+                vec!["z3".into(), "-in".into(), "-smt2".into(), "-T:5".into()]
+            } else {
+                v.split_whitespace().map(String::from).collect()
+            };
+            Some(cmd)
+        })
+        .as_ref()
+    }
+
+    fn lin(l: &Lin) -> String {
+        let mut terms: Vec<String> =
+            l.c.iter()
+                .map(|(v, c)| format!("(* {} x{})", num(*c), v))
+                .collect();
+        terms.push(num(l.k));
+        if terms.len() == 1 {
+            terms.pop().unwrap()
+        } else {
+            format!("(+ {})", terms.join(" "))
+        }
+    }
+
+    fn num(n: i128) -> String {
+        if n < 0 {
+            format!("(- {})", -n)
+        } else {
+            n.to_string()
+        }
+    }
+
+    fn form(f: &F) -> String {
+        match f {
+            F::True => "true".into(),
+            F::False => "false".into(),
+            F::Ge(l) => format!("(>= {} 0)", lin(l)),
+            F::Eq(l) => format!("(= {} 0)", lin(l)),
+            F::And(fs) if fs.is_empty() => "true".into(),
+            F::Or(fs) if fs.is_empty() => "false".into(),
+            F::And(fs) => format!(
+                "(and {})",
+                fs.iter().map(form).collect::<Vec<_>>().join(" ")
+            ),
+            F::Or(fs) => format!("(or {})", fs.iter().map(form).collect::<Vec<_>>().join(" ")),
+        }
+    }
+
+    fn vars(f: &F, out: &mut std::collections::BTreeSet<usize>) {
+        match f {
+            F::Ge(l) | F::Eq(l) => out.extend(l.c.keys().copied()),
+            F::And(fs) | F::Or(fs) => fs.iter().for_each(|g| vars(g, out)),
+            _ => {}
+        }
+    }
+
+    /// `Some(true)` if the conjunction is unsatisfiable, `Some(false)` if satisfiable.
+    fn unsat(assertions: &[String], all: &[&F]) -> Option<bool> {
+        let cmd = solver()?;
+        let mut vs = std::collections::BTreeSet::new();
+        for f in all {
+            vars(f, &mut vs);
+        }
+        let mut q = String::from("(set-logic QF_LIA)\n");
+        for v in vs {
+            q.push_str(&format!("(declare-const x{} Int)\n", v));
+        }
+        for a in assertions {
+            q.push_str(&format!("(assert {})\n", a));
+        }
+        q.push_str("(check-sat)\n");
+        let mut child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(q.as_bytes()).ok()?;
+        let out = child.wait_with_output().ok()?;
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            "unsat" => Some(true),
+            "sat" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Option<Status> {
+        solver()?;
+        let mut all: Vec<&F> = facts.iter().collect();
+        all.push(goal);
+        for (p, c) in lemmas {
+            all.push(p);
+            all.push(c);
+        }
+        let mut base: Vec<String> = facts.iter().map(form).collect();
+        for (p, c) in lemmas {
+            base.push(format!("(=> {} {})", form(p), form(c)));
+        }
+        let mut neg = base.clone();
+        neg.push(format!("(not {})", form(goal)));
+        if unsat(&neg, &all)? {
+            return Some(Status::Proved);
+        }
+        let mut pos = base.clone();
+        pos.push(form(goal));
+        if unsat(&pos, &all)? && !unsat(&base, &all)? {
+            return Some(Status::Violated);
+        }
+        Some(Status::Unknown)
+    }
 }
 
 // ====================================================================== symbolic execution
@@ -843,8 +969,24 @@ impl<'a> Verifier<'a> {
                 };
                 self.opaque(k, &e.ty)
             }
-            TExprKind::Assert(c, _) => {
+            TExprKind::Assert(c, text) => {
                 self.eval(c, st);
+                if let Some(rest) = text.strip_prefix("refine ") {
+                    if !self.quiet {
+                        let base = st.clone();
+                        let mut est = st.clone();
+                        let status = self.goal(c, &mut est, &base);
+                        self.out.push(Obligation {
+                            span: e.span,
+                            text: rest.to_string(),
+                            func: self.cur.clone(),
+                            site: self.cur.clone(),
+                            is_requires: false,
+                            invariant: Some("refinement"),
+                            status,
+                        });
+                    }
+                }
                 self.assume(c, st);
                 Val::Unknown
             }

@@ -511,8 +511,14 @@ fn wasm_suite(target: &str, required_env: &str) {
         eprintln!("skipping {}: no toolchain", target);
         return;
     }
-    // networking and stack switching do not exist on WASI
-    let native_only = ["capabilities", "tasks", "event_loop", "stdlib"];
+    // networking, stack switching and catching panics do not exist on WASI
+    let native_only = [
+        "capabilities",
+        "tasks",
+        "event_loop",
+        "stdlib",
+        "refinements",
+    ];
     let mut failures = Vec::new();
     for f in files("tests/run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
@@ -901,4 +907,31 @@ fn property_tests() {
         .output()
         .unwrap();
     assert!(off.status.success());
+}
+
+/// Refinement types: static errors, run-time checks, and the optional SMT backend.
+#[test]
+fn refinements_and_smt() {
+    let out = pg()
+        .args(["check", "tests/errors/refinement_literal.pg"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E0364"));
+    let probe = std::process::Command::new("z3").arg("--version").output();
+    if probe.is_err() {
+        eprintln!("skipping SMT backend: no z3");
+        return;
+    }
+    let plain = pg()
+        .args(["verify", "tests/verify/smt.pg"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("1 left to run-time checks"));
+    let smt = pg()
+        .args(["verify", "tests/verify/smt.pg"])
+        .env("PG_Z3", "1")
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&smt.stdout);
+    assert!(s.contains("6 proved, 0 left"), "{}", s);
 }

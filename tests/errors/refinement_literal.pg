@@ -1,0 +1,7 @@
+// error: E0364
+type Percent = Int where self >= 0 && self <= 100
+
+fn main(io: Io) {
+    let p: Percent = 150
+    io.println("{p}")
+}

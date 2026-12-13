@@ -2359,6 +2359,11 @@ impl<'a> Gen<'a> {
                 b(res)
             }
             TExprKind::Assert(c, text) => {
+                let sp = (e.span.file, e.span.line, e.span.col);
+                if text.starts_with("refine ") && self.p.invariants_static.contains(&sp) {
+                    // a refinement the verifier proved
+                    return b("0".into());
+                }
                 let loc = self.loc(e.span);
                 if let TExprKind::Binary(BinOp::Eq, l, r) = &c.kind {
                     let lt = self.sub(&l.ty);
@@ -2374,10 +2379,14 @@ impl<'a> Gen<'a> {
                     self.drop_val(&vals[1], &lt);
                 } else {
                     let v = self.gen_expr(c);
+                    let msg = match text.strip_prefix("refine ") {
+                        Some(rest) => format!("refinement violated: {}", rest),
+                        None => format!("assertion failed: {}", text),
+                    };
                     self.emit(format!(
-                        "if (!({})) pg_panic(\"assertion failed: {}\", {});",
+                        "if (!({})) pg_panic(\"{}\", {});",
                         v.code,
-                        c_escape(text),
+                        c_escape(&msg),
                         loc
                     ));
                 }

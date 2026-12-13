@@ -116,6 +116,7 @@ impl Parser {
             Tok::Fn => Ok(vec![Item::Fn(self.fn_decl(public, doc, true)?)]),
             Tok::Struct => Ok(vec![Item::Struct(self.struct_decl(public, doc)?)]),
             Tok::Enum => Ok(vec![Item::Enum(self.enum_decl(public, doc)?)]),
+            Tok::Type => Ok(vec![Item::Alias(self.alias_decl(public, doc)?)]),
             Tok::Impl => Ok(vec![Item::Impl(self.impl_decl()?)]),
             Tok::Trait => Ok(vec![Item::Trait(self.trait_decl(public, doc)?)]),
             Tok::Test => {
@@ -339,6 +340,32 @@ impl Parser {
             name,
             public,
             methods,
+            span,
+            doc,
+        })
+    }
+
+    fn alias_decl(&mut self, public: bool, doc: String) -> Result<AliasDecl> {
+        let span = self.bump().span;
+        let (name, _) = self.ident("type name")?;
+        if self.at(&Tok::LBracket) {
+            return Err(self.unexpected("`=` (type aliases take no type parameters)"));
+        }
+        self.expect(&Tok::Eq, "`=`")?;
+        let ty = self.type_expr()?;
+        let save = self.pos;
+        self.skip_semis();
+        let pred = if self.eat(&Tok::Where) {
+            Some(self.expr()?)
+        } else {
+            self.pos = save;
+            None
+        };
+        Ok(AliasDecl {
+            name,
+            public,
+            ty,
+            pred,
             span,
             doc,
         })

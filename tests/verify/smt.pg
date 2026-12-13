@@ -1,0 +1,26 @@
+// Obligations the built-in procedure leaves open but an SMT solver proves (PG_Z3=1).
+
+fn parity(x: Int, y: Int) -> Int
+    requires 2 * x == 2 * y + 1 || x >= 0
+    ensures result >= 0
+{
+    x
+}
+
+fn many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int
+    requires (a == 0 || a == 1) && (b == 0 || b == 1) && (c == 0 || c == 1) && (d == 0 || d == 1) && (e == 0 || e == 1) && (f == 0 || f == 1) && (g == 0 || g == 1) && (h == 0 || h == 1) && (i == 0 || i == 1)
+    ensures result <= 9
+{
+    a + b + c + d + e + f + g + h + i
+}
+
+fn tri(x: Int, y: Int) -> Int
+    requires 3 * x + 3 * y == 7 || y > 10
+    ensures result > 10
+{
+    y
+}
+
+fn main(io: Io) {
+    io.println("{parity(1, 0)} {many(1, 0, 1, 0, 1, 0, 1, 0, 1)} {tri(1, 11)}")
+}

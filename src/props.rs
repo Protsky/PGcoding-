@@ -9,15 +9,23 @@
 //! counterexample. Runs are deterministic: the seed comes from the function's name.
 
 use crate::ast::{FnDecl, Item, Module, TypeExpr};
+use std::collections::HashMap;
 
 const CASES: u32 = 100;
 
 /// PG source text holding one `test` block per eligible function.
 pub fn property_tests(m: &Module, file: &str) -> String {
+    // the module's type aliases: name -> (underlying type, is a refinement)
+    let mut aliases: HashMap<String, (TypeExpr, bool)> = HashMap::new();
+    for item in &m.items {
+        if let Item::Alias(a) = item {
+            aliases.insert(a.name.clone(), (a.ty.clone(), a.pred.is_some()));
+        }
+    }
     let mut out = String::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
-            if let Some(t) = property_test(f, file) {
+            if let Some(t) = property_test(f, file, &aliases) {
                 out.push_str(&t);
             }
         }
@@ -25,8 +33,57 @@ pub fn property_tests(m: &Module, file: &str) -> String {
     out
 }
 
-fn property_test(f: &FnDecl, file: &str) -> Option<String> {
-    if (f.requires.is_empty() && f.ensures.is_empty())
+/// `t` with the module's aliases replaced by what they stand for.
+fn expand(t: &TypeExpr, aliases: &HashMap<String, (TypeExpr, bool)>, depth: u32) -> TypeExpr {
+    if depth > 32 {
+        return t.clone();
+    }
+    match t {
+        TypeExpr::Name(n, a, _) if a.is_empty() && aliases.contains_key(n) => {
+            expand(&aliases[n].0, aliases, depth + 1)
+        }
+        TypeExpr::Name(n, a, s) => TypeExpr::Name(
+            n.clone(),
+            a.iter().map(|x| expand(x, aliases, depth + 1)).collect(),
+            *s,
+        ),
+        TypeExpr::Array(e, s) => TypeExpr::Array(Box::new(expand(e, aliases, depth + 1)), *s),
+        TypeExpr::Tuple(es, s) => TypeExpr::Tuple(
+            es.iter().map(|x| expand(x, aliases, depth + 1)).collect(),
+            *s,
+        ),
+        other => other.clone(),
+    }
+}
+
+fn refined(t: &TypeExpr, aliases: &HashMap<String, (TypeExpr, bool)>) -> bool {
+    let mut cur = t;
+    for _ in 0..32 {
+        match cur {
+            TypeExpr::Name(n, a, _) if a.is_empty() && aliases.contains_key(n) => {
+                if aliases[n].1 {
+                    return true;
+                }
+                cur = &aliases[n].0;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn property_test(
+    f: &FnDecl,
+    file: &str,
+    aliases: &HashMap<String, (TypeExpr, bool)>,
+) -> Option<String> {
+    let refined_sig = f
+        .params
+        .iter()
+        .filter_map(|p| p.ty.as_ref())
+        .chain(f.ret.iter())
+        .any(|t| refined(t, aliases));
+    if (f.requires.is_empty() && f.ensures.is_empty() && !refined_sig)
         || !f.type_params.is_empty()
         || f.name == "main"
         || f.params.is_empty()
@@ -36,8 +93,13 @@ fn property_test(f: &FnDecl, file: &str) -> Option<String> {
     let mut gens = Vec::new();
     let mut shrinks = Vec::new();
     let mut tys = Vec::new();
-    for p in &f.params {
-        let t = p.ty.as_ref()?;
+    let expanded: Vec<Option<TypeExpr>> = f
+        .params
+        .iter()
+        .map(|p| p.ty.as_ref().map(|t| expand(t, aliases, 0)))
+        .collect();
+    for (p, t) in f.params.iter().zip(expanded.iter()) {
+        let t = t.as_ref()?;
         if p.inout {
             return None;
         }
@@ -51,10 +113,13 @@ fn property_test(f: &FnDecl, file: &str) -> Option<String> {
     }
     let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
     let n = names.len();
+    // a violated `requires`, or a parameter outside its refinement type, rejects the input
     let pre: Vec<String> = f
         .requires
         .iter()
-        .map(|r| format!("{}:{}:{}", file, r.span.line, r.span.col))
+        .map(|r| r.span)
+        .chain(f.params.iter().map(|p| p.span))
+        .map(|sp| format!("{}:{}:{}", file, sp.line, sp.col))
         .collect();
     let pre_lit = format!(
         "[{}]",
