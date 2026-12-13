@@ -1,0 +1,8 @@
+15.0
+circle with area 3.0
+a 2.0x3.0 rect
+[v0.9, v1.0, v1.2] max v1.2 true
+true
+((. 1 .) 2 .) odd even
+1 1 true Circle { r: 1.0 }
+[(1, "z"), (2, "a"), (2, "b")]

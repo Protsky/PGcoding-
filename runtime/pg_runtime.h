@@ -108,6 +108,20 @@ static inline bool pg_str_eq(PgStr *a, PgStr *b) {
     return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
 }
 
+static inline int64_t pg_hash_mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (int64_t)x;
+}
+static inline uint64_t pg_hash_combine(uint64_t h, int64_t v) {
+    return (uint64_t)pg_hash_mix(h * 31 + (uint64_t)v);
+}
+static int64_t pg_str_hash(PgStr *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int64_t i = 0; i < s->len; i++) { h ^= (unsigned char)s->data[i]; h *= 1099511628211ULL; }
+    return pg_hash_mix(h);
+}
 static int pg_str_cmp(PgStr *a, PgStr *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
     int c = memcmp(a->data, b->data, (size_t)n);

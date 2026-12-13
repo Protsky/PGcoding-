@@ -18,6 +18,7 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Impl(ImplDecl),
+    Trait(TraitDecl),
     Test(TestDecl),
     Import(ImportDecl),
     Extern(ExternDecl),
@@ -81,10 +82,23 @@ pub struct EnumDecl {
 
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
+    /// `impl Trait for Type`
+    pub trait_name: Option<String>,
     pub type_name: String,
     pub type_params: Vec<TypeParam>,
     pub fns: Vec<FnDecl>,
     pub span: Span,
+}
+
+/// `trait Name { fn m(self) -> T; fn d(self) -> U { default } }`
+#[derive(Debug, Clone)]
+pub struct TraitDecl {
+    pub name: String,
+    pub public: bool,
+    /// methods with a flag telling whether they have a default body
+    pub methods: Vec<(FnDecl, bool)>,
+    pub span: Span,
+    pub doc: String,
 }
 
 #[derive(Debug, Clone)]

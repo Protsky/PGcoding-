@@ -54,6 +54,8 @@ pub struct Gen<'a> {
     work: VecDeque<(String, Vec<Ty>, String)>,
     wrappers: HashSet<String>,
     lits: HashMap<String, String>,
+    cmp_done: HashSet<Ty>,
+    hash_done: HashSet<Ty>,
     // per function
     lines: Vec<String>,
     indent: usize,
@@ -132,6 +134,8 @@ impl<'a> Gen<'a> {
             work: VecDeque::new(),
             wrappers: HashSet::new(),
             lits: HashMap::new(),
+            cmp_done: HashSet::new(),
+            hash_done: HashSet::new(),
             lines: vec![],
             indent: 1,
             tmp: 0,
@@ -448,11 +452,143 @@ impl<'a> Gen<'a> {
             Ty::Str => format!("pg_str_eq({}, {})", a, b),
             Ty::Fn(..) => "false".into(),
             _ => {
+                if let Some(f) = self.user_impl("Eq", t, "eq") {
+                    return format!("{}({}, {})", f, a, b);
+                }
+                if let Some(f) = self.user_impl("Ord", t, "cmp") {
+                    return format!("({}({}, {}) == 0)", f, a, b);
+                }
                 self.cty(t);
                 self.ensure_array_helpers(t);
                 format!("eq_{}({}, {})", mangle(t), a, b)
             }
         }
+    }
+
+    /// The C function implementing `impl trait_key for t`, if the program has one.
+    fn user_impl(&mut self, trait_key: &str, t: &Ty, method: &str) -> Option<String> {
+        let k = ty_key(t)?;
+        if !self.p.trait_impls.contains(&(trait_key.to_string(), k.clone())) {
+            return None;
+        }
+        let fq = self.p.methods.get(&(k, method.to_string()))?.clone();
+        let targs = match t {
+            Ty::Adt(_, a) => a.clone(),
+            _ => vec![],
+        };
+        Some(self.request_fn(&fq, &targs))
+    }
+
+    /// `static int cmp_<m>(T a, T b)` returning -1, 0 or 1, for any ordered type.
+    fn cmp_fn(&mut self, t: &Ty) -> String {
+        let m = mangle(t);
+        let name = format!("cmp_{}", m);
+        if !self.cmp_done.insert(t.clone()) {
+            return name;
+        }
+        let c = self.cty(t);
+        let _ = writeln!(
+            self.helper_protos,
+            "static int {name}({c} a, {c} b);\nstatic int cmpv_{m}(const void *a, const void *b);"
+        );
+        let body = match t {
+            Ty::Int | Ty::Float | Ty::Bool => "return (a > b) - (a < b);".to_string(),
+            Ty::Unit | Ty::Never | Ty::Io => "(void)a; (void)b; return 0;".to_string(),
+            Ty::Str => "int c = pg_str_cmp(a, b); return (c > 0) - (c < 0);".to_string(),
+            Ty::Array(e) => {
+                let e = (**e).clone();
+                let ec = self.cty(&e);
+                let ce = self.cmp_fn(&e);
+                format!(
+                    "int64_t n = a->len < b->len ? a->len : b->len; for (int64_t i = 0; i < n; i++) {{ int c = {ce}((({ec}*)a->data)[i], (({ec}*)b->data)[i]); if (c) return c; }} return (a->len > b->len) - (a->len < b->len);"
+                )
+            }
+            Ty::Tuple(ts) => {
+                let mut b = String::new();
+                for (i, ft) in ts.clone().iter().enumerate() {
+                    let cf = self.cmp_fn(ft);
+                    let _ = write!(b, "{{ int c = {}(a._{}, b._{}); if (c) return c; }} ", cf, i, i);
+                }
+                b.push_str("return 0;");
+                b
+            }
+            _ => match self.user_impl("Ord", t, "cmp") {
+                Some(f) => format!("int64_t c = {}(a, b); return (c > 0) - (c < 0);", f),
+                None => panic!("type {} is not ordered", t),
+            },
+        };
+        let _ = writeln!(
+            self.helpers,
+            "static int {name}({c} a, {c} b) {{ {body} }}\nstatic int cmpv_{m}(const void *a, const void *b) {{ return {name}(*({c} const *)a, *({c} const *)b); }}"
+        );
+        name
+    }
+
+    /// `static int64_t hash_<m>(T v)`, consistent with `==`.
+    fn hash_fn(&mut self, t: &Ty) -> String {
+        let m = mangle(t);
+        let name = format!("hash_{}", m);
+        if !self.hash_done.insert(t.clone()) {
+            return name;
+        }
+        let c = self.cty(t);
+        let _ = writeln!(self.helper_protos, "static int64_t {name}({c} v);");
+        let body = match t {
+            Ty::Int => "return pg_hash_mix((uint64_t)v);".to_string(),
+            Ty::Bool => "return pg_hash_mix(v ? 1 : 2);".to_string(),
+            Ty::Float => "if (v == 0.0) v = 0.0; uint64_t u; memcpy(&u, &v, 8); return pg_hash_mix(u);".to_string(),
+            Ty::Unit | Ty::Never | Ty::Io => "(void)v; return 0;".to_string(),
+            Ty::Str => "return pg_str_hash(v);".to_string(),
+            Ty::Array(e) => {
+                let e = (**e).clone();
+                let ec = self.cty(&e);
+                let he = self.hash_fn(&e);
+                format!("uint64_t h = pg_hash_mix((uint64_t)v->len); for (int64_t i = 0; i < v->len; i++) h = pg_hash_combine(h, {he}((({ec}*)v->data)[i])); return (int64_t)h;")
+            }
+            Ty::Tuple(ts) => {
+                let mut b = String::from("uint64_t h = 7; ");
+                for (i, ft) in ts.clone().iter().enumerate() {
+                    let hf = self.hash_fn(ft);
+                    let _ = write!(b, "h = pg_hash_combine(h, {}(v._{})); ", hf, i);
+                }
+                b.push_str("return (int64_t)h;");
+                b
+            }
+            Ty::Adt(n, args) => {
+                if let Some(f) = self.user_impl("Hash", t, "hash") {
+                    format!("return {}(v);", f)
+                } else if self.p.structs.contains_key(n) {
+                    let fields = self.struct_fields(n, args);
+                    let mut b = String::from("uint64_t h = 11; ");
+                    for (f, ft) in &fields {
+                        let hf = self.hash_fn(ft);
+                        let _ = write!(b, "h = pg_hash_combine(h, {}(v.f_{})); ", hf, f);
+                    }
+                    b.push_str("return (int64_t)h;");
+                    b
+                } else {
+                    let vs = self.enum_variants(n, args);
+                    let mut b = String::from("uint64_t h = pg_hash_mix((uint64_t)v->tag + 13); switch (v->tag) {");
+                    for (i, (_, fs)) in vs.iter().enumerate() {
+                        if fs.is_empty() {
+                            continue;
+                        }
+                        let _ = write!(b, " case {}:", i);
+                        for (k, ft) in fs.iter().enumerate() {
+                            let hf = self.hash_fn(ft);
+                            let _ = write!(b, " h = pg_hash_combine(h, {}(v->u.v{}.f{}));", hf, i, k);
+                        }
+                        b.push_str(" break;");
+                    }
+                    b.push_str(" } return (int64_t)h;");
+                    b
+                }
+            }
+            Ty::Fn(..) => "(void)v; return 0;".to_string(),
+            Ty::Param(_) | Ty::Var(_) => unreachable!(),
+        };
+        let _ = writeln!(self.helpers, "static int64_t {name}({c} v) {{ {body} }}");
+        name
     }
 
     /// Statement appending the textual form of `v` (type t) to buffer `buf` (a PgBuf*).
@@ -472,6 +608,9 @@ impl<'a> Gen<'a> {
             }
             Ty::Fn(..) => format!("pg_buf_cstr({}, \"<fn>\")", buf),
             _ => {
+                if let Some(f) = self.user_impl("Show", t, "show") {
+                    return format!("do {{ PgStr *s_ = {}({}); pg_buf_str({}, s_); pg_str_release(s_); }} while (0)", f, v, buf);
+                }
                 self.cty(t);
                 self.ensure_array_helpers(t);
                 format!("sh_{}({}, {})", mangle(t), buf, v)
@@ -1492,6 +1631,8 @@ impl<'a> Gen<'a> {
             } else {
                 format!("{}({})", ext.symbol, codes.join(", "))
             }
+        } else if self.p.trait_methods.contains(func) {
+            self.trait_call(func, targs, &codes)
         } else {
             let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
             let c = self.request_fn(func, &targs);
@@ -1506,6 +1647,48 @@ impl<'a> Gen<'a> {
         Val {
             code: res,
             owned: self.managed(ty),
+        }
+    }
+
+    /// A call through a trait method signature: pick the implementation for the concrete type.
+    fn trait_call(&mut self, func: &str, targs: &[Ty], codes: &[String]) -> String {
+        let self_t = self.sub(&targs[0]);
+        let (tq, m) = func.rsplit_once('.').unwrap();
+        let tkey = trait_key(tq);
+        if let Some(c) = self.user_impl(&tkey, &self_t, m) {
+            return format!("{}({})", c, codes.join(", "));
+        }
+        if let Some(k) = ty_key(&self_t) {
+            // default method or a user trait implemented for this type
+            if let Some(fq) = self.p.methods.get(&(k, m.to_string())).cloned() {
+                if self.p.trait_impls.contains(&(tkey.clone(), ty_key(&self_t).unwrap())) {
+                    let ta = match &self_t {
+                        Ty::Adt(_, a) => a.clone(),
+                        _ => vec![],
+                    };
+                    let c = self.request_fn(&fq, &ta);
+                    return format!("{}({})", c, codes.join(", "));
+                }
+            }
+        }
+        match m {
+            "eq" => self.eq_expr(&codes[0], &codes[1], &self_t),
+            "cmp" => {
+                let f = self.cmp_fn(&self_t);
+                format!("((int64_t){}({}, {}))", f, codes[0], codes[1])
+            }
+            "hash" => {
+                let f = self.hash_fn(&self_t);
+                format!("{}({})", f, codes[0])
+            }
+            "show" => {
+                let b = self.fresh();
+                self.emit(format!("PgBuf {}; pg_buf_init(&{});", b, b));
+                let sh = self.show_call(&format!("&{}", b), &codes[0], &self_t, true);
+                self.emit(format!("{};", sh));
+                format!("pg_buf_finish(&{})", b)
+            }
+            _ => panic!("no implementation of {} for {}", func, self_t),
         }
     }
 
@@ -1559,6 +1742,10 @@ impl<'a> Gen<'a> {
             (_, Ty::Str) => {
                 let sym = op.symbol();
                 format!("(pg_str_cmp({}, {}) {} 0)", a, b, sym)
+            }
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, t) if !matches!(t, Ty::Int | Ty::Float | Ty::Bool) => {
+                let f = self.cmp_fn(&lt);
+                format!("({}({}, {}) {} 0)", f, a, b, op.symbol())
             }
             _ => format!("({} {} {})", a, op.symbol(), b),
         };
@@ -1901,10 +2088,14 @@ impl<'a> Gen<'a> {
             ArrSort => {
                 let et = slot_elem.clone().unwrap();
                 let cmp = match et {
-                    Ty::Int => "pg_cmp_Int",
-                    Ty::Float => "pg_cmp_Float",
-                    Ty::Str => "pg_cmp_Str",
-                    _ => "pg_cmp_Bool",
+                    Ty::Int => "pg_cmp_Int".to_string(),
+                    Ty::Float => "pg_cmp_Float".to_string(),
+                    Ty::Str => "pg_cmp_Str".to_string(),
+                    Ty::Bool => "pg_cmp_Bool".to_string(),
+                    _ => {
+                        self.cmp_fn(&et);
+                        format!("cmpv_{}", mangle(&et))
+                    }
                 };
                 self.emit(format!("pg_arr_sort({}, {});", slot_code.clone().unwrap(), cmp));
                 return Val { code: "0".into(), owned: false };

@@ -420,10 +420,30 @@ impl Checker {
         }
         let r = self.check_expr(recv, None)?;
         let rt = self.zonk(&r.ty);
-        if let Ty::Adt(n, _) = &rt {
-            if let Some(fq) = self.methods.get(&(n.clone(), name.to_string())).cloned() {
+        if let Some(k) = ty_key(&rt) {
+            if let Some(fq) = self.methods.get(&(k, name.to_string())).cloned() {
                 return self.call_sig(&fq, Some(r), args, span, expected);
             }
+        }
+        // a method of a trait the type parameter is bounded by
+        if let Ty::Param(p) = &rt {
+            let bounds: Vec<String> = self
+                .ctxs
+                .last()
+                .and_then(|c| c.type_params.iter().find(|(n, _)| n == p).map(|(_, bs)| bs.clone()))
+                .unwrap_or_default();
+            let mut keys = bounds.clone();
+            if bounds.iter().any(|b| b == "Ord" || b == "Hash") {
+                keys.push("Eq".into());
+            }
+            for b in keys {
+                let fq = format!("{}.{}", trait_qname(&b), name);
+                if self.trait_methods.contains(&fq) {
+                    return self.call_sig(&fq, Some(r), args, span, expected);
+                }
+            }
+        }
+        if let Ty::Adt(n, _) = &rt {
             // a struct field holding a function: `s.f(x)`
             if let Some(s) = self.structs.get(n).cloned() {
                 if s.fields.iter().any(|(f, _)| f == name) {
@@ -441,6 +461,20 @@ impl Checker {
         if let Some(op) = builtin_for(&rt, name) {
             return self.check_builtin(op, r, &rt, args, span);
         }
+        // methods of the built-in traits, derived for every type that satisfies them
+        let derived = match name {
+            "eq" => Some("Eq"),
+            "cmp" => Some("Ord"),
+            "show" => Some("Show"),
+            "hash" => Some("Hash"),
+            _ => None,
+        };
+        if let Some(b) = derived {
+            if !matches!(rt, Ty::Var(_)) && self.satisfies(&rt, b) {
+                let fq = format!("std.{}.{}", b, name);
+                return self.call_sig(&fq, Some(r), args, span, expected);
+            }
+        }
         if let Some(fq) = self.resolve_fn(name) {
             let sig = self.sigs[&fq].clone();
             if !sig.params.is_empty() {
@@ -449,8 +483,8 @@ impl Checker {
         }
         let mut d = err(span, "E0333", format!("no method `{}` on type `{}`", name, self.zonk(&rt)));
         let mut cands: Vec<String> = builtin_names(&rt).iter().map(|s| s.to_string()).collect();
-        if let Ty::Adt(n, _) = &rt {
-            cands.extend(self.methods.keys().filter(|(t, _)| t == n).map(|(_, m)| m.clone()));
+        if let Some(k) = ty_key(&rt) {
+            cands.extend(self.methods.keys().filter(|(t, _)| *t == k).map(|(_, m)| m.clone()));
         }
         if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));

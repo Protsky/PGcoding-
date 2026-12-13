@@ -1,0 +1,95 @@
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    fn describe(self) -> Str {
+        "{self.name()} with area {self.area()}"
+    }
+}
+
+struct Circle {
+    r: Float,
+}
+
+struct Rect {
+    w: Float,
+    h: Float,
+}
+
+impl Shape for Circle {
+    fn area(self) -> Float { 3.0 * self.r * self.r }
+    fn name(self) -> Str { "circle" }
+}
+
+impl Shape for Rect {
+    fn area(self) -> Float { self.w * self.h }
+    fn name(self) -> Str { "rect" }
+    fn describe(self) -> Str { "a {self.w}x{self.h} rect" }
+}
+
+fn total[T: Shape](xs: [T]) -> Float {
+    xs.fold(0.0, fn(acc, s) { acc + s.area() })
+}
+
+fn report[T: Shape](s: T) -> Str {
+    s.describe()
+}
+
+struct Version {
+    major: Int,
+    minor: Int,
+}
+
+impl Ord for Version {
+    fn cmp(self, other: Self) -> Int {
+        if self.major != other.major { self.major - other.major } else { self.minor - other.minor }
+    }
+}
+
+impl Show for Version {
+    fn show(self) -> Str { "v{self.major}.{self.minor}" }
+}
+
+enum Tree[T] {
+    Leaf,
+    Node(Tree[T], T, Tree[T]),
+}
+
+impl Show for Tree[T: Show] {
+    fn show(self) -> Str {
+        match self {
+            Leaf => ".",
+            Node(l, x, r) => "({l} {x} {r})",
+        }
+    }
+}
+
+trait Describe {
+    fn describe(self) -> Str
+}
+
+impl Describe for Int {
+    fn describe(self) -> Str {
+        if self % 2 == 0 { "even" } else { "odd" }
+    }
+}
+
+fn largest[T: Ord](xs: [T]) -> T {
+    var best = xs[0]
+    for x in xs {
+        if x > best { best = x }
+    }
+    best
+}
+
+fn main(io: Io) {
+    io.println("{total([Circle { r: 1.0 }, Circle { r: 2.0 }])}")
+    io.println(report(Circle { r: 1.0 }))
+    io.println(report(Rect { w: 2.0, h: 3.0 }))
+    let vs = [Version { major: 1, minor: 2 }, Version { major: 0, minor: 9 }, Version { major: 1, minor: 0 }]
+    io.println("{vs.sorted()} max {largest(vs)} {vs[0] == Version { major: 1, minor: 2 }}")
+    io.println("{Version { major: 1, minor: 0 } < Version { major: 1, minor: 1 }}")
+    let t = Node(Node(Leaf, 1, Leaf), 2, Leaf)
+    io.println("{t} {7.describe()} {4.describe()}")
+    io.println("{[3, 1, 2].cmp([3, 1])} {"b".cmp("a")} {(1, "x").hash() == (1, "x").hash()} {Circle { r: 1.0 }.show()}")
+    io.println("{[(2, "b"), (1, "z"), (2, "a")].sorted()}")
+}

@@ -1,0 +1,10 @@
+// error: E0301
+trait Shape {
+    fn area(self) -> Float
+}
+fn total[T: Shape](xs: [T]) -> Float {
+    xs.fold(0.0, fn(a, s) { a + s.area() })
+}
+fn main() {
+    let t = total([1, 2])
+}

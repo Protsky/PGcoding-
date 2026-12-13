@@ -1,2 +1,5 @@
 pub fn area(w: Int, h: Int) -> Int { w * h }
 fn secret() -> Int { 42 }
+pub struct Point {
+    x: Int,
+}

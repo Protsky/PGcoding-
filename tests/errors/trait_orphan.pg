@@ -1,0 +1,6 @@
+// error: E0207
+import lib.geo
+impl Show for geo.Point {
+    fn show(self) -> Str { "p" }
+}
+fn main() {}

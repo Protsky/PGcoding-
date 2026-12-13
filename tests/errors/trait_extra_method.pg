@@ -1,0 +1,12 @@
+// error: E0217
+trait Shape {
+    fn area(self) -> Float
+}
+struct Sq {
+    s: Float,
+}
+impl Shape for Sq {
+    fn area(self) -> Float { self.s * self.s }
+    fn perimeter(self) -> Float { 4.0 * self.s }
+}
+fn main() {}

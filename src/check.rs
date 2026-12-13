@@ -76,6 +76,19 @@ pub struct Checker {
     errors: Vec<Diag>,
     file_names: Vec<String>,
     lambda_buf: Vec<TFn>,
+    traits: HashMap<String, TraitInfo>,
+    /// (trait key, type key) -> the impl's type parameters with their bounds
+    trait_impls: HashMap<(String, String), Vec<(String, Vec<String>)>>,
+    trait_methods: HashSet<String>,
+    /// what `Self` means while resolving types (impl blocks)
+    self_alias: Option<Ty>,
+}
+
+#[derive(Clone)]
+struct TraitInfo {
+    public: bool,
+    module: usize,
+    methods: Vec<(FnDecl, bool)>,
 }
 
 mod calls;
@@ -115,6 +128,10 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         errors: Vec::new(),
         file_names,
         lambda_buf: Vec::new(),
+        traits: HashMap::new(),
+        trait_impls: HashMap::new(),
+        trait_methods: HashSet::new(),
+        self_alias: None,
     };
     let mut pending = Vec::new();
     let mut tests = Vec::new();
@@ -181,6 +198,9 @@ pub fn check_program(mods: Vec<ModuleSrc>, file_names: Vec<String>) -> std::resu
         enums: c.enums.clone(),
         file_names: c.file_names.clone(),
         tests: test_names,
+        trait_methods: c.trait_methods.clone(),
+        methods: c.methods.clone(),
+        trait_impls: c.trait_impls.keys().cloned().collect(),
         ..Default::default()
     };
     for (name, s) in &c.sigs {
@@ -342,6 +362,15 @@ impl Checker {
                 if tparams.iter().any(|t| t == name) {
                     return Ok(Ty::Param(name.clone()));
                 }
+                if name == "Self" {
+                    if let Some(t) = &self.self_alias {
+                        if !args.is_empty() {
+                            return Err(err(*span, "E0202", "`Self` takes no type arguments"));
+                        }
+                        return Ok(t.clone());
+                    }
+                    return Err(err(*span, "E0200", "`Self` is only available inside `trait` and `impl` blocks"));
+                }
                 let q = self.resolve_type_name(name, *span)?;
                 let arity = if let Some(s) = self.structs.get(&q) {
                     s.type_params.len()
@@ -418,6 +447,38 @@ impl Checker {
                 let _ = mi;
             }
         }
+        // 1b. traits
+        for (mi, m) in mods.iter().enumerate() {
+            for item in &m.ast.items {
+                if let Item::Trait(t) = item {
+                    let q = qual(&m.prefix, &t.name);
+                    if self.traits.contains_key(&q) || self.typedefs.contains_key(&q) {
+                        return Err(err(t.span, "E0203", format!("`{}` is defined twice", t.name)));
+                    }
+                    let mut seen = HashSet::new();
+                    for (f, _) in &t.methods {
+                        if !seen.insert(f.name.clone()) {
+                            return Err(err(f.span, "E0208", format!("method `{}` defined twice", f.name)));
+                        }
+                        if !f.type_params.is_empty() {
+                            return Err(err(f.span, "E0215", "trait methods cannot have their own type parameters in this version"));
+                        }
+                        if f.params.first().is_none_or(|p| p.name != "self") {
+                            return Err(err(f.span, "E0215", "trait methods must take `self` as their first parameter")
+                                .help("a function without `self` belongs in a module, not a trait"));
+                        }
+                    }
+                    self.traits.insert(
+                        q,
+                        TraitInfo {
+                            public: t.public || m.prefix == "std",
+                            module: mi,
+                            methods: t.methods.clone(),
+                        },
+                    );
+                }
+            }
+        }
         // 2. fields and variants
         for (mi, m) in mods.iter().enumerate() {
             self.cur_mod = mi;
@@ -477,6 +538,26 @@ impl Checker {
                 .help("use an enum (enums are heap-allocated) or an array to make the type recursive"));
             }
         }
+        // 3b. trait method signatures (before impls, which are checked against them)
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur_mod = mi;
+            for item in &m.ast.items {
+                if let Item::Trait(t) = item {
+                        let tq = qual(&m.prefix, &t.name);
+                        let self_tp = TypeParam {
+                            name: "Self".into(),
+                            bounds: vec![tq.clone()],
+                            span: t.span,
+                        };
+                        let public = t.public || m.prefix == "std";
+                        for (f, _) in &t.methods {
+                            let q = format!("{}.{}", tq, f.name);
+                            self.add_sig(&q, f, std::slice::from_ref(&self_tp), Some(&Ty::Param("Self".into())), mi, public)?;
+                            self.trait_methods.insert(q);
+                        }
+                    }
+            }
+        }
         // 4. function signatures
         for (mi, m) in mods.iter().enumerate() {
             self.cur_mod = mi;
@@ -491,6 +572,9 @@ impl Checker {
                             module: mi,
                             self_ty: None,
                         });
+                    }
+                    Item::Impl(im) if im.trait_name.is_some() => {
+                        self.collect_trait_impl(im, mi, pending)?;
                     }
                     Item::Impl(im) => {
                         let tq = self.resolve_type_name(&im.type_name, im.span)?;
@@ -518,15 +602,17 @@ impl Checker {
                             tq.clone(),
                             im.type_params.iter().map(|t| Ty::Param(t.name.clone())).collect(),
                         );
+                        let im_tps = self.resolve_tparam_bounds(&im.type_params)?;
+                        self.self_alias = Some(self_ty.clone());
                         for f in &im.fns {
                             let q = format!("{}.{}", tq, f.name);
                             if self.sigs.contains_key(&q) {
                                 return Err(err(f.span, "E0208", format!("method `{}` defined twice", f.name)));
                             }
-                            self.add_sig(&q, f, &im.type_params, Some(&self_ty), mi, f.public || m.prefix == "std")?;
+                            self.add_sig(&q, f, &im_tps, Some(&self_ty), mi, f.public || m.prefix == "std")?;
                             self.methods.insert((tq.clone(), f.name.clone()), q.clone());
                             let mut decl = f.clone();
-                            let mut tps = im.type_params.clone();
+                            let mut tps = im_tps.clone();
                             tps.extend(decl.type_params);
                             decl.type_params = tps;
                             pending.push(Pending {
@@ -536,6 +622,7 @@ impl Checker {
                                 self_ty: Some(self_ty.clone()),
                             });
                         }
+                        self.self_alias = None;
                     }
                     Item::Extern(e) => {
                         let q = qual(&m.prefix, &e.name);
@@ -637,21 +724,17 @@ impl Checker {
         if self.sigs.contains_key(q) {
             return Err(err(f.span, "E0208", format!("function `{}` is defined twice", f.name)));
         }
-        let mut tps: Vec<(String, Vec<String>)> = impl_tps
-            .iter()
-            .map(|t| (t.name.clone(), t.bounds.clone()))
-            .collect();
+        let mut tps: Vec<(String, Vec<String>)> = Vec::new();
+        for t in impl_tps {
+            let bs = t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<Vec<_>>>()?;
+            tps.push((t.name.clone(), bs));
+        }
         for t in &f.type_params {
             if tps.iter().any(|(n, _)| n == &t.name) {
                 return Err(err(t.span, "E0211", format!("type parameter `{}` shadows an outer one", t.name)));
             }
-            for b in &t.bounds {
-                if !matches!(b.as_str(), "Eq" | "Ord" | "Show") {
-                    return Err(err(t.span, "E0212", format!("unknown bound `{}`", b))
-                        .help("available bounds: Eq, Ord, Show"));
-                }
-            }
-            tps.push((t.name.clone(), t.bounds.clone()));
+            let bs = t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<Vec<_>>>()?;
+            tps.push((t.name.clone(), bs));
         }
         let names: Vec<String> = tps.iter().map(|t| t.0.clone()).collect();
         let mut params = Vec::new();
@@ -685,6 +768,206 @@ impl Checker {
             },
         );
         Ok(())
+    }
+
+
+    /// Resolve a bound written in source (`Ord`, `Shape`, `geo.Shape`) to its key.
+    fn resolve_bound(&self, b: &str, span: Span) -> Result<String> {
+        if BUILTIN_TRAITS.contains(&b) {
+            return Ok(b.to_string());
+        }
+        if self.traits.contains_key(b) {
+            return Ok(trait_key(b));
+        }
+        match self.resolve_name(b, &|q| self.traits.contains_key(q)) {
+            Some(q) => {
+                let t = &self.traits[&q];
+                if !self.visible(&q, t.public, &self.mods[t.module].prefix) {
+                    return Err(err(span, "E0201", format!("trait `{}` is private to its module", b)));
+                }
+                Ok(trait_key(&q))
+            }
+            None => {
+                let mut d = err(span, "E0212", format!("unknown trait `{}`", b));
+                if let Some(s) = self.suggest(b, self.traits.keys()) {
+                    d = d.help(format!("did you mean `{}`?", s));
+                } else {
+                    d = d.help("built-in traits: Eq, Ord, Show, Hash; others are declared with `trait`");
+                }
+                Err(d)
+            }
+        }
+    }
+
+    fn resolve_tparam_bounds(&self, tps: &[TypeParam]) -> Result<Vec<TypeParam>> {
+        tps.iter()
+            .map(|t| {
+                Ok(TypeParam {
+                    name: t.name.clone(),
+                    bounds: t.bounds.iter().map(|b| self.resolve_bound(b, t.span)).collect::<Result<_>>()?,
+                    span: t.span,
+                })
+            })
+            .collect()
+    }
+
+    /// `impl Trait for Type[params] { ... }`
+    fn collect_trait_impl(&mut self, im: &ImplDecl, mi: usize, pending: &mut Vec<Pending>) -> Result<()> {
+        let tname = im.trait_name.clone().unwrap();
+        let tkey = self.resolve_bound(&tname, im.span)?;
+        let trait_q = trait_qname(&tkey);
+        let tinfo = self.traits[&trait_q].clone();
+        let prim = match im.type_name.as_str() {
+            "Int" => Some(Ty::Int),
+            "Float" => Some(Ty::Float),
+            "Bool" => Some(Ty::Bool),
+            "Str" => Some(Ty::Str),
+            _ => None,
+        };
+        let here = self.mods[mi].prefix.clone();
+        let im_tps = self.resolve_tparam_bounds(&im.type_params)?;
+        let self_ty = match prim.clone() {
+            Some(t) => {
+                if !im.type_params.is_empty() {
+                    return Err(err(im.span, "E0202", format!("`{}` takes no type parameters", im.type_name)));
+                }
+                t
+            }
+            None => {
+                let tq = self.resolve_type_name(&im.type_name, im.span)?;
+                let arity = self
+                    .structs
+                    .get(&tq)
+                    .map(|s| s.type_params.len())
+                    .or_else(|| self.enums.get(&tq).map(|e| e.type_params.len()))
+                    .unwrap_or(0);
+                if im.type_params.len() != arity {
+                    return Err(err(
+                        im.span,
+                        "E0202",
+                        format!("`impl {} for {}` must name its {} type parameter(s)", tname, im.type_name, arity),
+                    ));
+                }
+                if self.typedefs[&tq].module != here && self.mods[tinfo.module].prefix != here {
+                    return Err(err(im.span, "E0207", "a trait can only be implemented in the module of the trait or of the type")
+                        .help("this rule keeps implementations unique across the program"));
+                }
+                Ty::Adt(tq, im.type_params.iter().map(|t| Ty::Param(t.name.clone())).collect())
+            }
+        };
+        if prim.is_some() && self.mods[tinfo.module].prefix != here {
+            return Err(err(im.span, "E0207", "a trait can only be implemented for a built-in type in the trait's module"));
+        }
+        let tykey = ty_key(&self_ty).unwrap();
+        if self.trait_impls.contains_key(&(tkey.clone(), tykey.clone())) {
+            return Err(err(im.span, "E0218", format!("`{}` is already implemented for `{}`", tname, im.type_name)));
+        }
+        if tkey == "Hash" && !self.trait_impls.contains_key(&("Eq".into(), tykey.clone())) {
+            // fine: structural or derived equality is used
+        }
+        self.trait_impls.insert(
+            (tkey.clone(), tykey.clone()),
+            im_tps.iter().map(|t| (t.name.clone(), t.bounds.clone())).collect(),
+        );
+        let public = tinfo.public;
+        // methods written in the impl
+        self.self_alias = Some(self_ty.clone());
+        for f in &im.fns {
+            let Some((tdecl, _)) = tinfo.methods.iter().find(|(d, _)| d.name == f.name) else {
+                self.self_alias = None;
+                return Err(err(f.span, "E0217", format!("`{}` is not a method of trait `{}`", f.name, tname)));
+            };
+            let q = format!("{}.{}", tykey, f.name);
+            if self.sigs.contains_key(&q) {
+                self.self_alias = None;
+                return Err(err(f.span, "E0208", format!("method `{}` is defined twice for `{}`", f.name, im.type_name)));
+            }
+            self.add_sig(&q, f, &im_tps, Some(&self_ty), mi, public)?;
+            // the signature must match the trait's, with Self = the implementing type
+            let tsig = self.sigs[&format!("{}.{}", trait_q, f.name)].clone();
+            let isig = self.sigs[&q].clone();
+            let sub: HashMap<String, Ty> = [("Self".to_string(), self_ty.clone())].into_iter().collect();
+            let same = tsig.params.len() == isig.params.len()
+                && tsig.ret.subst(&sub) == isig.ret
+                && tsig
+                    .params
+                    .iter()
+                    .zip(isig.params.iter())
+                    .all(|(a, b)| a.1.subst(&sub) == b.1 && a.2 == b.2);
+            if !same {
+                self.self_alias = None;
+                let _ = tdecl;
+                return Err(err(f.span, "E0219", format!("`{}` does not match its declaration in trait `{}`", f.name, tname))
+                    .help(format!("expected `{}`", self.sig_text(&tsig, &f.name, &sub))));
+            }
+            self.methods.insert((tykey.clone(), f.name.clone()), q.clone());
+            let mut decl = f.clone();
+            let mut tps = im_tps.clone();
+            tps.extend(decl.type_params);
+            decl.type_params = tps;
+            pending.push(Pending {
+                qname: q,
+                decl,
+                module: mi,
+                self_ty: Some(self_ty.clone()),
+            });
+        }
+        self.self_alias = None;
+        // missing methods and default bodies
+        for (tdecl, has_default) in &tinfo.methods {
+            if im.fns.iter().any(|f| f.name == tdecl.name) {
+                continue;
+            }
+            if !has_default {
+                return Err(err(im.span, "E0216", format!("missing method `{}` of trait `{}`", tdecl.name, tname))
+                    .help(format!("add `fn {}(...)` to this impl", tdecl.name)));
+            }
+            let q = format!("{}.{}", tykey, tdecl.name);
+            if self.sigs.contains_key(&q) {
+                return Err(err(im.span, "E0208", format!("method `{}` is defined twice for `{}`", tdecl.name, im.type_name)));
+            }
+            // a default body is resolved in the trait's module
+            let saved = self.cur_mod;
+            self.cur_mod = tinfo.module;
+            self.self_alias = Some(self_ty.clone());
+            let r = self.add_sig(&q, tdecl, &im_tps, Some(&self_ty), tinfo.module, public);
+            self.self_alias = None;
+            self.cur_mod = saved;
+            r?;
+            self.methods.insert((tykey.clone(), tdecl.name.clone()), q.clone());
+            let mut decl = tdecl.clone();
+            decl.type_params = im_tps.clone();
+            pending.push(Pending {
+                qname: q,
+                decl,
+                module: tinfo.module,
+                self_ty: Some(self_ty.clone()),
+            });
+        }
+        Ok(())
+    }
+
+    fn sig_text(&self, s: &FnSig, name: &str, sub: &HashMap<String, Ty>) -> String {
+        let ps: Vec<String> = s
+            .params
+            .iter()
+            .map(|(n, t, io)| {
+                let io = if *io { "inout " } else { "" };
+                if n == "self" { format!("{}self", io) } else { format!("{}{}: {}", io, n, t.subst(sub)) }
+            })
+            .collect();
+        format!("fn {}({}) -> {}", name, ps.join(", "), s.ret.subst(sub))
+    }
+
+    /// Does a concrete type have `impl bound for t` (with the impl's own bounds satisfied)?
+    fn has_impl(&self, t: &Ty, bound: &str) -> bool {
+        let Some(k) = ty_key(t) else { return false };
+        let Some(tps) = self.trait_impls.get(&(bound.to_string(), k)) else { return false };
+        let args = match t {
+            Ty::Adt(_, a) => a.clone(),
+            _ => vec![],
+        };
+        tps.iter().zip(args.iter()).all(|((_, bs), a)| bs.iter().all(|b| self.satisfies(a, b)))
     }
 
     // ------------------------------------------------------------ unification
@@ -792,16 +1075,31 @@ impl Checker {
                 .last()
                 .map(|c| {
                     c.type_params.iter().any(|(n, bs)| {
-                        n == p && bs.iter().any(|b| b == bound || (bound == "Eq" && b == "Ord"))
+                        n == p && bs.iter().any(|b| b == bound || (bound == "Eq" && (b == "Ord" || b == "Hash")))
                     })
                 })
                 .unwrap_or(false),
             Ty::Var(_) => true, // checked again after zonk
             Ty::Never => true,
-            _ => match bound {
-                "Ord" => matches!(t, Ty::Int | Ty::Float | Ty::Str | Ty::Bool),
-                _ => self.structurally(&t, bound, &mut vec![]),
-            },
+            _ => {
+                if self.has_impl(&t, bound) || (bound == "Eq" && self.has_impl(&t, "Ord")) {
+                    return true;
+                }
+                if bound == "Hash" && (self.has_impl(&t, "Eq") || self.has_impl(&t, "Ord")) {
+                    // a derived hash would disagree with the custom equality
+                    return false;
+                }
+                match bound {
+                    "Ord" => match &t {
+                        Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::Unit => true,
+                        Ty::Array(e) => self.satisfies(e, bound),
+                        Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
+                        _ => false,
+                    },
+                    "Eq" | "Show" | "Hash" => self.structurally(&t, bound, &mut vec![]),
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -811,7 +1109,7 @@ impl Checker {
             Ty::Array(e) => self.satisfies(e, bound),
             Ty::Tuple(ts) => ts.iter().all(|t| self.satisfies(t, bound)),
             Ty::Adt(n, args) => {
-                if seen.contains(n) {
+                if seen.contains(n) || self.has_impl(t, bound) || (bound == "Eq" && self.has_impl(t, "Ord")) {
                     return true;
                 }
                 seen.push(n.clone());
@@ -856,11 +1154,13 @@ impl Checker {
             Ok(())
         } else {
             let z = self.zonk(&r);
-            let mut d = err(span, "E0301", format!("type `{}` does not support `{}`", z, bound));
+            let mut d = err(span, "E0301", format!("type `{}` does not implement `{}`", z, short(bound)));
             if let Ty::Param(p) = &z {
                 d = d.help(format!("add the bound: `[{}: {}]`", p, bound));
             } else if bound == "Ord" {
-                d = d.help("only Int, Float, Str and Bool are ordered; compare a field instead");
+                d = d.help(format!("implement it: `impl Ord for {} {{ fn cmp(self, other: Self) -> Int {{ ... }} }}`", z));
+            } else if !BUILTIN_TRAITS.contains(&bound) {
+                d = d.help(format!("add `impl {} for {} {{ ... }}`", short(bound), z));
             }
             Err(d)
         }
@@ -936,6 +1236,7 @@ impl Checker {
     fn check_fn(&mut self, p: &Pending) -> Result<()> {
         let sig = self.sigs[&p.qname].clone();
         let f = &p.decl;
+        self.self_alias = p.self_ty.clone();
         self.vars.clear();
         self.obligations.clear();
         self.lambda_buf.clear();

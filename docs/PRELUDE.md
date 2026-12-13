@@ -4,6 +4,53 @@
 
 Available in every module without an import.
 
+## trait `Eq`
+
+Equality. Derived for every type except functions and `Io`;
+implement it to customize `==`.
+
+```pg
+trait Eq {
+    fn eq(self, other: Self) -> Bool
+}
+```
+
+
+## trait `Ord`
+
+Ordering: `cmp` returns a negative number, zero, or a positive number.
+Derived for Int, Float, Str, Bool, and arrays and tuples of ordered types;
+implement it to make `<`, `sort` and `Map` work with your types.
+
+```pg
+trait Ord {
+    fn cmp(self, other: Self) -> Int
+}
+```
+
+
+## trait `Show`
+
+Text form used by string interpolation. Derived for every type except functions.
+
+```pg
+trait Show {
+    fn show(self) -> Str
+}
+```
+
+
+## trait `Hash`
+
+Hashing, used by `HashMap`. Derived for every type that is `Eq`.
+
+```pg
+trait Hash {
+    fn hash(self) -> Int
+}
+```
+
+
 ## enum `Option[T]`
 
 An optional value. PG has no null.

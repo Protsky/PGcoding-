@@ -1,0 +1,11 @@
+// error: E0218
+trait Named {
+    fn name(self) -> Str
+}
+impl Named for Int {
+    fn name(self) -> Str { "int" }
+}
+impl Named for Int {
+    fn name(self) -> Str { "int" }
+}
+fn main() {}

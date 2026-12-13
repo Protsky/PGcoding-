@@ -114,6 +114,7 @@ impl Parser {
             Tok::Struct => Ok(vec![Item::Struct(self.struct_decl(public, doc)?)]),
             Tok::Enum => Ok(vec![Item::Enum(self.enum_decl(public, doc)?)]),
             Tok::Impl => Ok(vec![Item::Impl(self.impl_decl()?)]),
+            Tok::Trait => Ok(vec![Item::Trait(self.trait_decl(public, doc)?)]),
             Tok::Test => {
                 let span = self.bump().span;
                 let name = match self.peek().clone() {
@@ -176,7 +177,7 @@ impl Parser {
                 "foreign functions must be declared `unsafe extern fn`",
             )
             .help("calling C can break every guarantee PG gives; the `unsafe` marks the audit point")),
-            _ => Err(self.unexpected("item (`fn`, `struct`, `enum`, `impl`, `test`, `import`)")),
+            _ => Err(self.unexpected("item (`fn`, `struct`, `enum`, `trait`, `impl`, `test`, `import`)")),
         }
     }
 
@@ -187,9 +188,9 @@ impl Parser {
                 let (name, span) = self.ident("type parameter")?;
                 let mut bounds = Vec::new();
                 if self.eat(&Tok::Colon) {
-                    bounds.push(self.ident("bound (Eq, Ord, Show)")?.0);
+                    bounds.push(self.path_name("bound (a trait such as Eq, Ord, Show, Hash)")?);
                     while self.eat(&Tok::Plus) {
-                        bounds.push(self.ident("bound")?.0);
+                        bounds.push(self.path_name("bound")?);
                     }
                 }
                 tps.push(TypeParam { name, bounds, span });
@@ -200,6 +201,16 @@ impl Parser {
             self.expect(&Tok::RBracket, "`]`")?;
         }
         Ok(tps)
+    }
+
+    /// `name` or `module.name`
+    fn path_name(&mut self, what: &str) -> Result<String> {
+        let mut n = self.ident(what)?.0;
+        while self.at(&Tok::Dot) {
+            self.bump();
+            n = format!("{}.{}", n, self.ident(what)?.0);
+        }
+        Ok(n)
     }
 
     fn params(&mut self, allow_self: bool) -> Result<Vec<Param>> {
@@ -234,6 +245,11 @@ impl Parser {
     }
 
     fn fn_decl(&mut self, public: bool, doc: String, allow_self: bool) -> Result<FnDecl> {
+        Ok(self.fn_decl_ex(public, doc, allow_self, false)?.0)
+    }
+
+    /// With `body_optional`, a signature followed by a newline has no body (trait methods).
+    fn fn_decl_ex(&mut self, public: bool, doc: String, allow_self: bool, body_optional: bool) -> Result<(FnDecl, bool)> {
         let span = self.expect(&Tok::Fn, "`fn`")?;
         let (name, _) = self.ident("function name")?;
         let type_params = self.type_params()?;
@@ -260,17 +276,52 @@ impl Parser {
                 break;
             }
         }
+        let has_body = !body_optional || {
+            let mut k = 0;
+            while matches!(self.peek_at(k), Tok::Semi) {
+                k += 1;
+            }
+            matches!(self.peek_at(k), Tok::LBrace)
+        };
+        let body = if has_body {
+            self.skip_semis();
+            self.block()?
+        } else {
+            Block { stmts: vec![], span }
+        };
+        Ok((
+            FnDecl {
+                name,
+                public,
+                type_params,
+                params,
+                ret,
+                requires,
+                ensures,
+                body,
+                span,
+                doc,
+            },
+            has_body,
+        ))
+    }
+
+    fn trait_decl(&mut self, public: bool, doc: String) -> Result<TraitDecl> {
+        let span = self.bump().span;
+        let (name, _) = self.ident("trait name")?;
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut methods = Vec::new();
         self.skip_semis();
-        let body = self.block()?;
-        Ok(FnDecl {
+        while !self.at(&Tok::RBrace) {
+            let mdoc = self.toks[self.pos].doc.clone();
+            methods.push(self.fn_decl_ex(true, mdoc, true, true)?);
+            self.skip_semis();
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        Ok(TraitDecl {
             name,
             public,
-            type_params,
-            params,
-            ret,
-            requires,
-            ensures,
-            body,
+            methods,
             span,
             doc,
         })
@@ -344,7 +395,12 @@ impl Parser {
 
     fn impl_decl(&mut self) -> Result<ImplDecl> {
         let span = self.bump().span;
-        let (type_name, _) = self.ident("type name")?;
+        let first = self.path_name("type or trait name")?;
+        let (trait_name, type_name) = if self.eat(&Tok::For) {
+            (Some(first), self.path_name("type name")?)
+        } else {
+            (None, first)
+        };
         let type_params = self.type_params()?;
         self.expect(&Tok::LBrace, "`{`")?;
         let mut fns = Vec::new();
@@ -357,6 +413,7 @@ impl Parser {
         }
         self.expect(&Tok::RBrace, "`}`")?;
         Ok(ImplDecl {
+            trait_name,
             type_name,
             type_params,
             fns,

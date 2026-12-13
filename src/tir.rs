@@ -1,7 +1,7 @@
 //! Typed intermediate representation produced by the checker and consumed by codegen.
 
 use crate::ast::{BinOp, Span, UnOp};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -70,6 +70,34 @@ impl fmt::Display for Ty {
             Ty::Var(_) => write!(f, "_"),
         }
     }
+}
+
+/// The name methods and trait impls are registered under, for types that can have them.
+pub fn ty_key(t: &Ty) -> Option<String> {
+    match t {
+        Ty::Int => Some("Int".into()),
+        Ty::Float => Some("Float".into()),
+        Ty::Bool => Some("Bool".into()),
+        Ty::Str => Some("Str".into()),
+        Ty::Adt(n, _) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// Bare names of the built-in traits, which the compiler can derive structurally.
+pub const BUILTIN_TRAITS: [&str; 4] = ["Eq", "Ord", "Show", "Hash"];
+
+/// Map a trait's qualified name to the key used in bounds (`std.Eq` -> `Eq`).
+pub fn trait_key(q: &str) -> String {
+    match q.strip_prefix("std.") {
+        Some(b) if BUILTIN_TRAITS.contains(&b) => b.to_string(),
+        _ => q.to_string(),
+    }
+}
+
+/// Inverse of `trait_key`.
+pub fn trait_qname(key: &str) -> String {
+    if BUILTIN_TRAITS.contains(&key) { format!("std.{}", key) } else { key.to_string() }
 }
 
 impl Ty {
@@ -357,4 +385,10 @@ pub struct Program {
     pub main_returns_result: bool,
     /// Source files (for panic locations).
     pub file_names: Vec<String>,
+    /// Qualified names of trait method signatures (`main.Shape.area`), resolved per type in codegen.
+    pub trait_methods: HashSet<String>,
+    /// (type key, method name) -> function
+    pub methods: HashMap<(String, String), String>,
+    /// (trait key, type key) pairs with a user `impl Trait for Type`
+    pub trait_impls: HashSet<(String, String)>,
 }

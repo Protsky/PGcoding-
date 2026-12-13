@@ -105,6 +105,30 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
                 doc_block(&mut out, &f.doc);
                 out.push_str(&format!("```pg\n{}\n```\n\n", sig_text(f)));
             }
+            Item::Trait(t) if t.public => {
+                out.push_str(&format!("## trait `{}`\n\n", t.name));
+                doc_block(&mut out, &t.doc);
+                out.push_str(&format!("```pg\ntrait {} {{\n", t.name));
+                for (f, has_default) in &t.methods {
+                    let sig = sig_text(f).replace('\n', "\n    ");
+                    out.push_str(&format!("    {}{}\n", sig, if *has_default { " { ... }" } else { "" }));
+                }
+                out.push_str("}\n```\n\n");
+                for (f, _) in &t.methods {
+                    if !f.doc.trim().is_empty() {
+                        out.push_str(&format!("- `{}`: {}\n", f.name, f.doc.trim().replace('\n', " ")));
+                    }
+                }
+                out.push('\n');
+            }
+            Item::Impl(im) if im.trait_name.is_some() => {
+                out.push_str(&format!(
+                    "## impl `{}` for `{}{}`\n\n",
+                    im.trait_name.as_ref().unwrap(),
+                    im.type_name,
+                    tparams_text(&im.type_params)
+                ));
+            }
             Item::Impl(im) => {
                 let pubs: Vec<&FnDecl> = im.fns.iter().filter(|f| f.public).collect();
                 if pubs.is_empty() {

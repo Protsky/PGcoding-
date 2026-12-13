@@ -1,0 +1,9 @@
+// error: E0216
+trait Shape {
+    fn area(self) -> Float
+}
+struct Sq {
+    s: Float,
+}
+impl Shape for Sq {}
+fn main() {}

@@ -1,5 +1,28 @@
 // The PG prelude: available in every module without an import.
 
+/// Equality. Derived for every type except functions and `Io`;
+/// implement it to customize `==`.
+pub trait Eq {
+    fn eq(self, other: Self) -> Bool
+}
+
+/// Ordering: `cmp` returns a negative number, zero, or a positive number.
+/// Derived for Int, Float, Str, Bool, and arrays and tuples of ordered types;
+/// implement it to make `<`, `sort` and `Map` work with your types.
+pub trait Ord {
+    fn cmp(self, other: Self) -> Int
+}
+
+/// Text form used by string interpolation. Derived for every type except functions.
+pub trait Show {
+    fn show(self) -> Str
+}
+
+/// Hashing, used by `HashMap`. Derived for every type that is `Eq`.
+pub trait Hash {
+    fn hash(self) -> Int
+}
+
 /// An optional value. PG has no null.
 pub enum Option[T] {
     None,

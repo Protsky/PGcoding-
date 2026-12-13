@@ -1,0 +1,11 @@
+// error: E0219
+trait Shape {
+    fn area(self) -> Float
+}
+struct Sq {
+    s: Float,
+}
+impl Shape for Sq {
+    fn area(self) -> Int { 1 }
+}
+fn main() {}
