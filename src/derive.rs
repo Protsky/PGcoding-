@@ -7,9 +7,9 @@
 //!   options and `json.Json` must have `to_json`/`from_json` of their own (derived or
 //!   written by hand).
 //! - `Ord` adds `impl Ord`: structs compare field by field, enums by variant order, then
-//!   payload.
+//!   payload. On generic types every type parameter is bounded by `Ord`.
 
-use crate::ast::{EnumDecl, Item, Module, Span, StructDecl, TypeExpr};
+use crate::ast::{EnumDecl, Item, Module, StructDecl, TypeExpr};
 use crate::diag::{Diag, err};
 
 /// PG source with the derived items of module `m`. `json` is the name `std.json` is
@@ -23,7 +23,7 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
             _ => continue,
         };
         for (d, sp) in derives {
-            if !tps.is_empty() {
+            if !tps.is_empty() && d != "Ord" {
                 return Err(err(
                     *sp,
                     "E0372",
@@ -31,7 +31,8 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
                         "cannot derive `{}` for generic type `{}` in this version",
                         d, name
                     ),
-                ));
+                )
+                .help("write `to_json`/`from_json` by hand, or derive on a non-generic wrapper"));
             }
             match (d.as_str(), item) {
                 ("Json", _) => {
@@ -228,6 +229,29 @@ fn json_enum(e: &EnumDecl, j: &str) -> String {
     )
 }
 
+/// `Name[T: Ord, ...]` (the impl head) and `Name[T, ...]` (the type), for type params `tps`.
+fn heads(name: &str, tps: &[crate::ast::TypeParam]) -> (String, String, String) {
+    if tps.is_empty() {
+        return (name.to_string(), name.to_string(), String::new());
+    }
+    let bound: Vec<String> = tps
+        .iter()
+        .map(|t| {
+            let mut b = t.bounds.clone();
+            if !b.iter().any(|x| x == "Ord") {
+                b.push("Ord".into());
+            }
+            format!("{}: {}", t.name, b.join(" + "))
+        })
+        .collect();
+    let plain: Vec<&str> = tps.iter().map(|t| t.name.as_str()).collect();
+    (
+        format!("{}[{}]", name, bound.join(", ")),
+        format!("{}[{}]", name, plain.join(", ")),
+        format!("[{}]", plain.join(", ")),
+    )
+}
+
 fn ord_struct(s: &StructDecl) -> String {
     let mut body = String::new();
     for (f, _, _) in &s.fields {
@@ -235,9 +259,9 @@ fn ord_struct(s: &StructDecl) -> String {
             "        let c_{f} = self.{f}.cmp(other.{f})\n        if c_{f} != 0 {{\n            return c_{f}\n        }}\n"
         ));
     }
+    let (head, ty, _) = heads(&s.name, &s.type_params);
     format!(
-        "impl Ord for {n} {{\n    fn cmp(self, other: {n}) -> Int {{\n{body}        0\n    }}\n}}\n\n",
-        n = s.name
+        "impl Ord for {head} {{\n    fn cmp(self, other: {ty}) -> Int {{\n{body}        0\n    }}\n}}\n\n"
     )
 }
 
@@ -267,8 +291,8 @@ fn ord_enum(e: &EnumDecl) -> String {
             b.join(", ")
         ));
     }
-    let _ = Span::default();
+    let (head, ty, tp) = heads(n, &e.type_params);
     format!(
-        "impl Ord for {n} {{\n    fn cmp(self, other: {n}) -> Int {{\n        let ta = __tag_{n}(self)\n        let tb = __tag_{n}(other)\n        if ta != tb {{\n            return ta - tb\n        }}\n        match (self, other) {{\n{same}            _ => 0,\n        }}\n    }}\n}}\n\nfn __tag_{n}(x: {n}) -> Int {{\n    match x {{\n{tags}    }}\n}}\n\n"
+        "impl Ord for {head} {{\n    fn cmp(self, other: {ty}) -> Int {{\n        let ta = __tag_{n}(self)\n        let tb = __tag_{n}(other)\n        if ta != tb {{\n            return ta - tb\n        }}\n        match (self, other) {{\n{same}            _ => 0,\n        }}\n    }}\n}}\n\nfn __tag_{n}{tp}(x: {ty}) -> Int {{\n    match x {{\n{tags}    }}\n}}\n\n"
     )
 }

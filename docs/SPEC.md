@@ -415,8 +415,10 @@ let newest = sorted(versions).last()
   types with `@derive(Json)`. Decoding errors say where they happened:
   `User.tags[1]: expected a string, found a number`. The module must `import std.json`.
 - `Ord` adds `impl Ord`: structs compare field by field in declaration order, enums by
-  variant order and then by payload. Every field must itself be `Ord`.
-- Derives are only available on types without type parameters. Anything else is E0372.
+  variant order and then by payload. Every field must itself be `Ord`. On a generic type
+  every type parameter gets an `Ord` bound: `@derive(Ord) struct Pair[A, B]` writes
+  `impl Ord for Pair[A: Ord, B: Ord]`.
+- `Json` is only derived for types without type parameters. Anything else is E0372.
 
 ## 6. Expressions and statements
 

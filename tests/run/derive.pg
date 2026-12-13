@@ -31,6 +31,18 @@ fn decode(text: Str) -> Result[User, Str] {
     User.from_json(json.parse(text)?)
 }
 
+@derive(Ord)
+struct Pair[A, B] {
+    a: A,
+    b: B,
+}
+
+@derive(Ord)
+enum Tree[T] {
+    Leaf,
+    Node(Tree[T], T, Tree[T]),
+}
+
 fn main(io: Io) {
     let u = User {
         name: "ada",
@@ -53,4 +65,6 @@ fn main(io: Io) {
     let a = Version { major: 1, minor: 10, label: "" }
     let b = Version { major: 1, minor: 9, label: "rc" }
     io.println("{a > b} {a.cmp(b)} {sorted([a, b]).map(fn(v: Version) -> Int { v.minor })}")
+    io.println("{sorted([Pair { a: 2, b: "x" }, Pair { a: 1, b: "z" }, Pair { a: 1, b: "a" }])}")
+    io.println("{sorted([Node(Leaf, 3, Leaf), Leaf, Node(Leaf, 2, Node(Leaf, 9, Leaf))])}")
 }
