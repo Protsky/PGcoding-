@@ -512,7 +512,13 @@ inside an or-pattern (E0347).
 ### Error propagation
 
 `e?` on a `Result[T, E]` evaluates to the `Ok` value or returns the `Err` from the
-enclosing function, whose return type must be a `Result` with the same error type.
+enclosing function, whose return type must be a `Result`. When the error types differ,
+`?` converts the error:
+
+- into the function's error enum, if exactly one of its variants holds a single field of
+  that type (`Parse(ParseError)` wraps a `ParseError`); two such variants are E0315;
+- into `Str`, if the function's error type is `Str` and the error implements `Show`.
+
 On an `Option[T]` it returns `None` from a function returning an `Option`.
 
 ### Panics

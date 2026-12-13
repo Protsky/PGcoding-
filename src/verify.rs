@@ -1048,7 +1048,7 @@ impl<'a> Verifier<'a> {
                     _ => self.fresh_val(&e.ty),
                 }
             }
-            TExprKind::Try(x) => {
+            TExprKind::Try(x, _) => {
                 self.eval(x, st);
                 // may return early; the obligations at that return are not modelled
                 self.ensures_failed = true;
@@ -2032,7 +2032,7 @@ fn assigned_expr(e: &TExpr, out: &mut HashSet<LocalId>) {
         TExprKind::Unary(_, a)
         | TExprKind::Field(a, _)
         | TExprKind::TupleField(a, _)
-        | TExprKind::Try(a)
+        | TExprKind::Try(a, _)
         | TExprKind::Assert(a, _)
         | TExprKind::ToDyn(a) => assigned_expr(a, out),
         TExprKind::StructLit(xs)
@@ -2098,7 +2098,7 @@ pub fn escaping_fns(p: &Program) -> HashSet<String> {
             TExprKind::Unary(_, a)
             | TExprKind::Field(a, _)
             | TExprKind::TupleField(a, _)
-            | TExprKind::Try(a)
+            | TExprKind::Try(a, _)
             | TExprKind::Assert(a, _)
             | TExprKind::ToDyn(a) => walk_e(a, out),
             TExprKind::StructLit(xs)

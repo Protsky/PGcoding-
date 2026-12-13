@@ -584,6 +584,40 @@ impl Checker {
     // ------------------------------------------------------------ collection
 
     /// Types that may cross the C boundary of an `extern fn`.
+    /// How `?` may turn an error of type `from` into the function's `to`: by the one
+    /// variant of the error enum `to` that holds a `from`, or, when `to` is `Str`, by
+    /// `show()`. None when the types are the same or nothing applies.
+    fn err_conv(&mut self, from: &Ty, to: &Ty) -> Option<ErrConv> {
+        let from = self.zonk(from);
+        let to = self.zonk(to);
+        if from == to || matches!(from, Ty::Var(_)) || matches!(to, Ty::Var(_)) {
+            return None;
+        }
+        if let Ty::Adt(n, args) = &to
+            && let Some(e) = self.enums.get(n)
+        {
+            let subst: HashMap<String, Ty> = e
+                .type_params
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            let hits: Vec<String> = e
+                .variants
+                .iter()
+                .filter(|(_, fs)| fs.len() == 1 && fs[0].subst(&subst) == from)
+                .map(|(v, _)| v.clone())
+                .collect();
+            if hits.len() == 1 {
+                return Some(ErrConv::Wrap(hits[0].clone()));
+            }
+        }
+        if to == Ty::Str && !matches!(from, Ty::Fn(..) | Ty::Never) {
+            return Some(ErrConv::Show);
+        }
+        None
+    }
+
     fn ffi_ok(&self, t: &Ty, ret: bool) -> bool {
         match t {
             Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Str => true,
@@ -2142,7 +2176,7 @@ impl Checker {
             TExprKind::Field(b, _)
             | TExprKind::TupleField(b, _)
             | TExprKind::Unary(_, b)
-            | TExprKind::Try(b)
+            | TExprKind::Try(b, _)
             | TExprKind::Assert(b, _)
             | TExprKind::ToDyn(b) => self.zonk_expr(b)?,
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
@@ -2994,11 +3028,12 @@ impl Checker {
                     (Ty::Adt(n, a), Ty::Adt(m, b)) if n == "std.Option" && m == "std.Option" => {
                         let _ = b;
                         let out = a[0].clone();
-                        Ok(self.mk(TExprKind::Try(Box::new(te)), out, span))
+                        Ok(self.mk(TExprKind::Try(Box::new(te), None), out, span))
                     }
                     (Ty::Adt(n, a), Ty::Adt(m, b)) if n == "std.Result" && m == "std.Result" => {
                         let (ea, eb) = (a[1].clone(), b[1].clone());
-                        if !self.unify(&ea, &eb) {
+                        let conv = self.err_conv(&ea, &eb);
+                        if conv.is_none() && !self.unify(&ea, &eb) {
                             return Err(err(
                                 span,
                                 "E0315",
@@ -3008,10 +3043,10 @@ impl Checker {
                                     self.zonk(&eb)
                                 ),
                             )
-                            .help("convert explicitly with `.map_err(...)` before `?`"));
+                            .help("convert explicitly with `.map_err(...)` before `?`, or give the function's error enum a variant that holds this error"));
                         }
                         let out = a[0].clone();
-                        Ok(self.mk(TExprKind::Try(Box::new(te)), out, span))
+                        Ok(self.mk(TExprKind::Try(Box::new(te), conv), out, span))
                     }
                     (Ty::Adt(n, _), _) if n == "std.Option" || n == "std.Result" => Err(err(
                         span,

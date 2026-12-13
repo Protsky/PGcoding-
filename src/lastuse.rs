@@ -96,7 +96,7 @@ impl<'a> Live<'a> {
             | TExprKind::Unary(_, a)
             | TExprKind::Assert(a, _)
             | TExprKind::ToDyn(a) => self.expr(a, live),
-            TExprKind::Try(a) => {
+            TExprKind::Try(a, _) => {
                 live.extend(self.exit.iter().copied());
                 self.expr(a, live)
             }
@@ -342,7 +342,7 @@ impl Units {
             | TExprKind::Unary(_, a)
             | TExprKind::Assert(a, _)
             | TExprKind::ToDyn(a)
-            | TExprKind::Try(a) => plain(self, a, out),
+            | TExprKind::Try(a, _) => plain(self, a, out),
             TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
                 plain(self, a, out);
                 plain(self, b, out);

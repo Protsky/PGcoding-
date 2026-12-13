@@ -1,0 +1,18 @@
+// error: E0315
+enum E {
+    A(Int),
+    B(Int),
+}
+
+fn f() -> Result[Int, Int] {
+    Err(1)
+}
+
+fn g() -> Result[Int, E] {
+    let x = f()?
+    Ok(x)
+}
+
+fn main() {
+    let _ = g()
+}

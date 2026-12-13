@@ -491,7 +491,8 @@ pub enum TExprKind {
     Block(TBlock),
     Interp(Vec<TPart>),
     /// `e?` on Option or Result; the function returns the same family.
-    Try(Box<TExpr>),
+    /// `e?`; the conversion applies to the error before it is returned
+    Try(Box<TExpr>, Option<ErrConv>),
     /// assert(cond) with source text; for `a == b` both sides are shown on failure.
     Assert(Box<TExpr>, String),
 }
@@ -509,6 +510,15 @@ pub struct StructInfo {
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
+}
+
+/// How `?` turns the error of its operand into the function's error type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ErrConv {
+    /// wrap it in this variant of the function's error enum
+    Wrap(String),
+    /// the function's errors are `Str`: the error's `show()`
+    Show,
 }
 
 #[derive(Clone, Debug)]

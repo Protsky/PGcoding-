@@ -2425,7 +2425,7 @@ impl<'a> Gen<'a> {
                     owned: true,
                 }
             }
-            TExprKind::Try(inner) => self.gen_try(inner, &ty),
+            TExprKind::Try(inner, conv) => self.gen_try(inner, &ty, conv.as_ref()),
             TExprKind::Assert(_, text) if text.starts_with("invariant ") => {
                 self.gen_invariant(e);
                 b("0".into())
@@ -3283,7 +3283,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn gen_try(&mut self, inner: &TExpr, ty: &Ty) -> Val {
+    fn gen_try(&mut self, inner: &TExpr, ty: &Ty, conv: Option<&ErrConv>) -> Val {
         let it = self.sub(&inner.ty);
         let iv = self.gen_expr(inner);
         let io = self.own(iv, &it);
@@ -3316,10 +3316,34 @@ impl<'a> Gen<'a> {
                 _ => unreachable!(),
             };
             let payload = format!("{}->u.v{}.f0", t, fail_idx);
-            if let Some(r) = self.retain_stmt(payload.clone(), &et) {
-                self.emit(format!("{};", r));
-            }
-            format!("mk_{}_{}({})", mangle(&rt), err_idx, payload)
+            let err = match conv {
+                None | Some(ErrConv::Wrap(_)) => {
+                    if let Some(r) = self.retain_stmt(payload.clone(), &et) {
+                        self.emit(format!("{};", r));
+                    }
+                    payload
+                }
+                Some(ErrConv::Show) => {
+                    let b = self.fresh();
+                    self.emit(format!("PgBuf {b}; pg_buf_init(&{b});"));
+                    let show = self.show_call(&format!("&{b}"), &payload, &et, false);
+                    self.emit(format!("{show};"));
+                    format!("pg_buf_finish(&{b})")
+                }
+            };
+            let err = match conv {
+                Some(ErrConv::Wrap(v)) => {
+                    let target = match &rt {
+                        Ty::Adt(_, a) => a[1].clone(),
+                        _ => unreachable!(),
+                    };
+                    self.cty(&target);
+                    let vi = self.variant_index(&target, v);
+                    format!("mk_{}_{}({})", mangle(&target), vi, err)
+                }
+                _ => err,
+            };
+            format!("mk_{}_{}({})", mangle(&rt), err_idx, err)
         };
         let r = self.fresh();
         self.emit(format!("{} {} = {};", rc, r, rv));
@@ -4174,7 +4198,7 @@ fn may_effect(e: &TExpr) -> bool {
         | TExprKind::Unary(_, b)
         | TExprKind::ToDyn(b) => may_effect(b),
         TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => may_effect(a) || may_effect(b),
-        TExprKind::Try(_) | TExprKind::Quant { .. } => true,
+        TExprKind::Try(..) | TExprKind::Quant { .. } => true,
         TExprKind::Assert(c, _) => may_effect(c),
         TExprKind::If(c, t, el) => {
             may_effect(c) || block_effect(t) || el.as_ref().is_some_and(block_effect)

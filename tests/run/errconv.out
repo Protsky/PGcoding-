@@ -1,0 +1,5 @@
+Ok(6)
+Err(Parse(ParseError { line: 2, why: "not a number: x" }))
+Ok(41)
+Err("ParseError { line: 1, why: \"not a number: z\" }")
+Err("invalid JSON at byte 0: unexpected character")

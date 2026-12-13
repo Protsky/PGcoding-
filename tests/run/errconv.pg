@@ -1,0 +1,39 @@
+// `?` across error types: wrapping in the error enum's variant, or show() into Str
+import std.json
+
+struct ParseError { line: Int, why: Str }
+
+enum AppError {
+    Parse(ParseError),
+    Io(Str),
+    Missing,
+}
+
+fn parse_line(s: Str, n: Int) -> Result[Int, ParseError] {
+    match s.parse_int() {
+        Some(v) => Ok(v),
+        None => Err(ParseError { line: n, why: "not a number: {s}" }),
+    }
+}
+
+fn total(lines: [Str]) -> Result[Int, AppError] {
+    var t = 0
+    for i in 0..lines.len() {
+        t += parse_line(lines[i], i + 1)?
+    }
+    Ok(t)
+}
+
+fn config(text: Str) -> Result[Int, Str] {
+    let j = json.parse(text)?
+    let n = parse_line(j.get("n").and_then(fn(x) { x.as_str() }).unwrap_or("?"), 1)?
+    Ok(n)
+}
+
+fn main(io: Io) {
+    io.println("{total(["1", "2", "3"])}")
+    io.println("{total(["1", "x"])}")
+    io.println("{config("\{\"n\": \"41\"}")}")
+    io.println("{config("\{\"n\": \"z\"}")}")
+    io.println("{config("nope")}")
+}
