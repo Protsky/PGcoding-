@@ -1,0 +1,140 @@
+struct Bag {
+    name: Str,
+    items: [Str],
+}
+
+struct Pt {
+    x: Int,
+    y: Int,
+}
+
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+fn insert(t: Tree, v: Int) -> Tree {
+    match t {
+        Leaf => Node(Leaf, v, Leaf),
+        Node(l, x, r) => if v < x { Node(insert(l, v), x, r) } else { Node(l, x, insert(r, v)) },
+    }
+}
+
+fn to_list(t: Tree) -> [Int] {
+    match t {
+        Leaf => [],
+        Node(l, x, r) => to_list(l) + [x] + to_list(r),
+    }
+}
+
+fn first_long(words: [Str], n: Int) -> Option[Str] {
+    for w in words {
+        let upper = w.to_upper()
+        if upper.len() > n {
+            return Some(upper)
+        }
+    }
+    None
+}
+
+fn find_pair(xs: [Int], target: Int) -> Option[(Int, Int)] {
+    for i in 0..xs.len() {
+        for j in i + 1..xs.len() {
+            let label = "{xs[i]}+{xs[j]}"
+            if xs[i] + xs[j] == target {
+                return Some((i, j))
+            }
+            if label.len() > 100 {
+                break
+            }
+        }
+    }
+    None
+}
+
+fn parse_all(xs: [Str]) -> Result[[Int], Str] {
+    var out: [Int] = []
+    for x in xs {
+        let tmp = "item " + x
+        let v = x.parse_int().ok_or("bad: {tmp}")?
+        out.push(v)
+    }
+    Ok(out)
+}
+
+fn add_item(inout b: Bag, item: Str) {
+    b.items.push(item)
+}
+
+fn main(io: Io) {
+    // self-referencing updates
+    var xs = [1, 2]
+    xs = xs + xs
+    var s = "ab"
+    s = s + s
+    s += "!"
+    io.println("{xs} {s}")
+
+    // nested copy-on-write
+    var g = [[1], [2]]
+    let h = g
+    g[0].push(10)
+    io.println("g = {g}, h = {h}")
+
+    // struct fields through inout and paths
+    var bag = Bag { name: "tools", items: [] }
+    let snapshot = bag
+    add_item(&bag, "hammer")
+    bag.items.push("saw")
+    bag.name = bag.name + "!"
+    io.println("{bag} / {snapshot}")
+
+    var pts = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    pts[1].x = 30
+    pts[0].y += 100
+    io.println("{pts}")
+
+    // trees
+    var t = Leaf
+    for v in [5, 3, 8, 1, 4, 9] {
+        t = insert(t, v)
+    }
+    io.println("{to_list(t)}")
+
+    // early exits with owned locals
+    io.println("{first_long(["a", "bbb", "cccc"], 2)} {first_long(["x"], 5)}")
+    io.println("{find_pair([1, 5, 7, 3], 10)} {find_pair([1, 2], 10)}")
+    io.println("{parse_all(["1", "2"])} {parse_all(["1", "x", "3"])}")
+
+    // shadowing
+    let name = "pg"
+    let name = name + "-lang"
+    io.println(name)
+
+    // closures capture by value
+    var counter = 1
+    let show = fn() -> Int { counter * 10 }
+    counter = 5
+    io.println("{show()} {counter}")
+
+    // break inside match inside loop
+    var seen: [Str] = []
+    for w in ["a", "b", "stop", "c"] {
+        match w {
+            "stop" => break,
+            _ => seen.push(w + w),
+        }
+    }
+    io.println("{seen}")
+
+    // long list: deep structures are freed
+    var big: [Str] = []
+    for i in 0..10000 {
+        big.push("n{i}")
+    }
+    var chain = Leaf
+    for i in 0..2000 {
+        chain = Node(chain, i, Leaf)
+    }
+    io.println("{big.len()} {big[9999]}")
+}

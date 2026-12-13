@@ -1,0 +1,33 @@
+fn num(s: Str) -> Option[Int] {
+    s.parse_int()
+}
+
+fn concat_nums(a: Str, b: Str) -> Option[Str] {
+    Some("{[a, b]}={num(a)?}+{num(b)?}")
+}
+
+fn build(xs: [Str]) -> Option[[Int]] {
+    Some([num(xs[0])?, num(xs[1])?, num(xs[2])?])
+}
+
+fn pairs(a: Str, b: Str) -> Result[(Str, Int), Str] {
+    Ok((a + "!", b.parse_int().ok_or("not a number: " + b)?))
+}
+
+fn main(io: Io) {
+    io.println("{concat_nums("1", "2")} {concat_nums("1", "x")}")
+    io.println("{build(["1", "2", "3"])} {build(["1", "y", "3"])}")
+    io.println("{pairs("a", "5")} {pairs("a", "z")}")
+    var total = 0
+    for w in ["3", "4", "five", "6"] {
+        let n = match w.parse_int() {
+            Some(n) => n,
+            None => {
+                io.println("stopping at {w}")
+                break
+            }
+        }
+        total += n
+    }
+    io.println("total {total}")
+}

@@ -62,7 +62,9 @@ pub struct Gen<'a> {
     locals: Vec<Option<LKind>>,
     local_tys: Vec<Ty>,
     scopes: Vec<Vec<(String, Ty)>>,
-    loop_marks: Vec<usize>,
+    /// owned temporaries held while sibling expressions are evaluated
+    live: Vec<(String, Ty)>,
+    loop_marks: Vec<(usize, usize)>,
     ret_ty: Ty,
     env_type: String,
 }
@@ -137,6 +139,7 @@ impl<'a> Gen<'a> {
             locals: vec![],
             local_tys: vec![],
             scopes: vec![],
+            live: vec![],
             loop_marks: vec![],
             ret_ty: Ty::Unit,
             env_type: String::new(),
@@ -700,6 +703,21 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn release_live_from(&mut self, from: usize) {
+        let temps: Vec<(String, Ty)> = self.live[from..].iter().rev().cloned().collect();
+        for (c, t) in temps {
+            if let Some(s) = self.release_stmt(c, &t) {
+                self.emit(format!("{};", s));
+            }
+        }
+    }
+
+    /// Release everything owned by the function before an early `return`.
+    fn release_all(&mut self) {
+        self.release_live_from(0);
+        self.release_scopes_from(0);
+    }
+
     fn release_scopes_from(&mut self, from: usize) {
         let mut stmts = Vec::new();
         for sc in self.scopes[from..].iter().rev() {
@@ -725,6 +743,7 @@ impl<'a> Gen<'a> {
         self.locals = vec![None; f.locals.len()];
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
         self.scopes = vec![vec![]];
+        self.live.clear();
         self.loop_marks.clear();
         self.ret_ty = self.sub(&f.ret);
         let ret_c = self.cty(&self.ret_ty.clone());
@@ -915,7 +934,14 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 let o = self.own(v, &t);
+                let managed = self.managed(&t);
+                if managed {
+                    self.live.push((o.clone(), t.clone()));
+                }
                 let ptr = self.place_ptr(place);
+                if managed {
+                    self.live.pop();
+                }
                 if self.managed(&t) {
                     let c = self.cty(&t);
                     let p = self.fresh();
@@ -942,7 +968,7 @@ impl<'a> Gen<'a> {
                 self.indent += 1;
                 let cv = self.gen_expr(c);
                 self.emit(format!("if (!({})) break;", cv.code));
-                self.loop_marks.push(self.scopes.len());
+                self.loop_marks.push((self.scopes.len(), self.live.len()));
                 self.gen_block_scoped(body, None);
                 self.loop_marks.pop();
                 self.indent -= 1;
@@ -964,7 +990,7 @@ impl<'a> Gen<'a> {
                     self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
                 }
                 self.indent += 1;
-                self.loop_marks.push(self.scopes.len());
+                self.loop_marks.push((self.scopes.len(), self.live.len()));
                 self.gen_block_scoped(body, None);
                 self.loop_marks.pop();
                 self.indent -= 1;
@@ -980,6 +1006,8 @@ impl<'a> Gen<'a> {
                 let a = self.own(av, &at);
                 let snap = self.fresh();
                 self.emit(format!("PgArr *{} = {};", snap, a));
+                // the snapshot lives in its own scope: `return` releases it, `break` does not
+                self.scopes.push(vec![(snap.clone(), at.clone())]);
                 let k = self.fresh();
                 let ec = self.cty(&et);
                 self.emit(format!("for (int64_t {k} = 0; {k} < {snap}->len; {k}++) {{"));
@@ -987,11 +1015,12 @@ impl<'a> Gen<'a> {
                 let v = format!("l{}", var);
                 self.emit(format!("{} {} = (({}*){}->data)[{}];", ec, v, ec, snap, k));
                 self.locals[*var] = Some(LKind::Borrowed(v));
-                self.loop_marks.push(self.scopes.len());
+                self.loop_marks.push((self.scopes.len(), self.live.len()));
                 self.gen_block_scoped(body, None);
                 self.loop_marks.pop();
                 self.indent -= 1;
                 self.emit("}");
+                self.scopes.pop();
                 self.emit(format!("pg_arr_release({});", snap));
             }
             TStmt::Return(e, _) => {
@@ -1005,25 +1034,26 @@ impl<'a> Gen<'a> {
                         if Self::is_unitlike(&rt) {
                             let et = self.sub(&e.ty);
                             self.drop_val(&v, &et);
-                            self.release_scopes_from(0);
+                            self.release_all();
                             self.emit("return 0;");
                         } else {
                             let o = self.own(v, &rt);
                             let c = self.cty(&rt);
                             let r = self.fresh();
                             self.emit(format!("{} {} = {};", c, r, o));
-                            self.release_scopes_from(0);
+                            self.release_all();
                             self.emit(format!("return {};", r));
                         }
                     }
                     None => {
-                        self.release_scopes_from(0);
+                        self.release_all();
                         self.emit("return 0;");
                     }
                 }
             }
             TStmt::Break | TStmt::Continue => {
-                let mark = *self.loop_marks.last().unwrap();
+                let (mark, live_mark) = *self.loop_marks.last().unwrap();
+                self.release_live_from(live_mark);
                 self.release_scopes_from(mark);
                 self.emit(if matches!(s, TStmt::Break) { "break;" } else { "continue;" });
             }
@@ -1075,50 +1105,39 @@ impl<'a> Gen<'a> {
 
     // ================================================================= expressions
 
-    /// Evaluate expressions left to right; values whose C code would be evaluated
-    /// after a later expression's side effects are pinned in temporaries.
+    /// Evaluate expressions left to right. A value whose C code reads a variable
+    /// is pinned in a temporary when a later sibling may modify variables or exit
+    /// early; owned temporaries are tracked so early exits release them.
     fn gen_seq(&mut self, es: &[&TExpr], pin_all: bool) -> Vec<Val> {
+        let effects: Vec<bool> = es.iter().map(|e| may_effect(e)).collect();
+        let base = self.live.len();
         let mut vals: Vec<Val> = Vec::new();
-        let mut ends: Vec<usize> = Vec::new();
-        let mut starts: Vec<usize> = Vec::new();
-        for e in es {
-            starts.push(self.lines.len());
-            let v = self.gen_expr(e);
-            vals.push(v);
-            ends.push(self.lines.len());
-        }
-        // pin value i if some later expression emitted statements
-        for i in (0..vals.len()).rev() {
-            let later_effects = (i + 1..vals.len()).any(|j| ends[j] > starts[j]);
-            let simple = vals[i].owned
-                || vals[i].code.parse::<f64>().is_ok()
-                || vals[i].code == "true"
-                || vals[i].code == "false"
-                || vals[i].code.starts_with("((PgStr*)&lit");
-            if (later_effects || pin_all) && !simple {
-                let t = self.sub(&es[i].ty);
-                if Self::is_unitlike(&t) {
-                    continue;
-                }
+        for i in 0..es.len() {
+            let mut v = self.gen_expr(es[i]);
+            let t = self.sub(&es[i].ty);
+            let later = effects[i + 1..].iter().any(|&b| b);
+            let simple = v.owned
+                || v.code.starts_with("INT64_C(")
+                || v.code.parse::<f64>().is_ok()
+                || v.code == "true"
+                || v.code == "false"
+                || v.code.starts_with("((PgStr*)&lit");
+            if (later || pin_all) && !simple && !Self::is_unitlike(&t) {
                 let c = self.cty(&t);
                 let tmp = self.fresh();
-                let mut ins = vec![format!("{}{} {} = {};", "    ".repeat(self.indent), c, tmp, vals[i].code)];
+                self.emit(format!("{} {} = {};", c, tmp, v.code));
                 if let Some(r) = self.retain_stmt(tmp.clone(), &t) {
-                    ins.push(format!("{}{};", "    ".repeat(self.indent), r));
-                    vals[i].owned = true;
+                    self.emit(format!("{};", r));
+                    v.owned = true;
                 }
-                let at = ends[i];
-                for (k, l) in ins.into_iter().enumerate() {
-                    self.lines.insert(at + k, l);
-                }
-                let shift = if self.managed(&t) { 2 } else { 1 };
-                for j in i + 1..vals.len() {
-                    starts[j] += shift;
-                    ends[j] += shift;
-                }
-                vals[i].code = tmp;
+                v.code = tmp;
             }
+            if v.owned && self.managed(&t) {
+                self.live.push((v.code.clone(), t));
+            }
+            vals.push(v);
         }
+        self.live.truncate(base);
         vals
     }
 
@@ -1235,6 +1254,7 @@ impl<'a> Gen<'a> {
                 let res = self.fresh();
                 self.emit(format!("PgArr *{} = pg_arr_new(&{}, {});", res, d, elems.len()));
                 let ec = self.cty(&et);
+                self.live.push((res.clone(), ty.clone()));
                 for x in elems {
                     let v = self.gen_expr(x);
                     let o = self.own(v, &et);
@@ -1242,6 +1262,7 @@ impl<'a> Gen<'a> {
                     self.emit(format!("{} {} = {};", ec, tmp, o));
                     self.emit(format!("pg_arr_push(&{}, &{});", res, tmp));
                 }
+                self.live.pop();
                 Val { code: res, owned: true }
             }
             TExprKind::Field(base, i) => {
@@ -1715,7 +1736,7 @@ impl<'a> Gen<'a> {
         self.emit(format!("{} {} = {};", rc, r, rv));
         let rel = self.release_stmt(t.clone(), &it).unwrap();
         self.emit(format!("{};", rel));
-        self.release_scopes_from(0);
+        self.release_all();
         self.emit(format!("return {};", r));
         self.indent -= 1;
         self.emit("}");
@@ -1980,4 +2001,35 @@ impl<'a> Gen<'a> {
         }
         result
     }
+}
+
+/// Can evaluating `e` modify a local variable or leave the expression early?
+/// (Calls without `inout` arguments cannot: PG has no references and no globals.)
+fn may_effect(e: &TExpr) -> bool {
+    let args_effect = |args: &[TArg]| args.iter().any(|a| a.inout.is_some() || may_effect(&a.expr));
+    match &e.kind {
+        TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => args_effect(args),
+        TExprKind::CallValue { callee, args } => may_effect(callee) || args.iter().any(may_effect),
+        TExprKind::Variant { args, .. } | TExprKind::StructLit(args) | TExprKind::Tuple(args) | TExprKind::Array(args) => {
+            args.iter().any(may_effect)
+        }
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) | TExprKind::Unary(_, b) => may_effect(b),
+        TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => may_effect(a) || may_effect(b),
+        TExprKind::Try(_) => true,
+        TExprKind::Assert(c, _) => may_effect(c),
+        TExprKind::If(c, t, el) => may_effect(c) || block_effect(t) || el.as_ref().is_some_and(block_effect),
+        TExprKind::Match(s, arms) => {
+            may_effect(s) || arms.iter().any(|a| may_effect(&a.body) || a.guard.as_ref().is_some_and(may_effect))
+        }
+        TExprKind::Block(b) => block_effect(b),
+        TExprKind::Interp(parts) => parts.iter().any(|p| matches!(p, TPart::Expr(e) if may_effect(e))),
+        _ => false,
+    }
+}
+
+fn block_effect(b: &TBlock) -> bool {
+    b.stmts.iter().any(|s| match s {
+        TStmt::Let(_, e) | TStmt::Expr(e) => may_effect(e),
+        _ => true,
+    }) || b.tail.as_ref().is_some_and(|t| may_effect(t))
 }

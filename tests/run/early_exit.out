@@ -1,0 +1,5 @@
+Some("[\"1\", \"2\"]=1+2") None
+Some([1, 2, 3]) None
+Ok(("a!", 5)) Err("not a number: z")
+stopping at five
+total 7
