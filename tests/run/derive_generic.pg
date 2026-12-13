@@ -1,0 +1,40 @@
+import std.json
+
+@derive(Json)
+struct User {
+    name: Str,
+    age: Int,
+}
+
+@derive(Json)
+struct Page[T] {
+    items: [T],
+    next: Option[Int],
+    first: Option[T],
+}
+
+@derive(Json)
+enum Tree[T] {
+    Leaf,
+    Node(Tree[T], T, Tree[T]),
+}
+
+fn roundtrip[T: json.Codec + Eq + Show](io: Io, x: T) {
+    let text = x.to_json().stringify()
+    io.println(text)
+    match json.parse(text) {
+        Ok(j) => {
+            let back: Result[T, Str] = T.from_json(j)
+            io.println("{back == Ok(x)}")
+        }
+        Err(e) => io.println(e),
+    }
+}
+
+fn main(io: Io) {
+    roundtrip(io, Page { items: [User { name: "a", age: 3 }], next: Some(2), first: None })
+    roundtrip(io, Page { items: [1, 2], next: None, first: Some(1) })
+    roundtrip(io, Node(Leaf, "x", Node(Leaf, "y", Leaf)))
+    let bad: Result[Page[Int], Str] = Page.from_json(json.parse("\{\"items\": [1, \"x\"], \"first\": 1}").unwrap())
+    io.println("{bad}")
+}

@@ -98,6 +98,8 @@ pub struct Checker {
     trait_methods: HashSet<String>,
     /// what `Self` means while resolving types (impl blocks)
     self_alias: Option<Ty>,
+    /// `Self` of the next `call_sig`, for a static trait method called as `T.f(...)`.
+    force_self: Option<Ty>,
     /// declaration site recorded for the next local
     decl_span: Span,
     /// while checking the 2nd+ alternative of an or-pattern: names bound by the first
@@ -163,6 +165,7 @@ pub fn check_program(
         trait_methods: HashSet::new(),
         iter_counter: 0,
         self_alias: None,
+        force_self: None,
         decl_span: Span::default(),
         or_reuse: None,
         pat_binds: Vec::new(),
@@ -456,6 +459,14 @@ impl Checker {
                 let tq = trait_qname(&k);
                 if let Some(t) = self.traits.get(&tq) {
                     for (f, _) in &t.methods {
+                        if f.params.first().is_none_or(|p| p.name != "self") {
+                            return Err(err(
+                                *span,
+                                "E0220",
+                                format!("trait `{}` cannot be used as `dyn {}`: `{}` has no `self`", name, name, f.name),
+                            )
+                            .help("a trait object only has methods; a function without `self` needs the concrete type, so use a generic `[T: Trait]` instead"));
+                        }
                         let bad = f.params.first().is_some_and(|p| p.inout)
                             || f.params
                                 .iter()
@@ -791,13 +802,12 @@ impl Checker {
                                 "trait methods cannot have their own type parameters in this version",
                             ));
                         }
-                        if f.params.first().is_none_or(|p| p.name != "self") {
+                        if f.params.iter().skip(1).any(|p| p.name == "self") {
                             return Err(err(
                                 f.span,
                                 "E0215",
-                                "trait methods must take `self` as their first parameter",
-                            )
-                            .help("a function without `self` belongs in a module, not a trait"));
+                                "`self` must be the first parameter of a trait method",
+                            ));
                         }
                     }
                     self.traits.insert(

@@ -1,0 +1,7 @@
+{"items":[{"name":"a","age":3}],"next":2,"first":null}
+true
+{"items":[1,2],"next":null,"first":1}
+true
+{"Node":["Leaf","x",{"Node":["Leaf","y","Leaf"]}]}
+true
+Err("Page.items[1]: expected an integer, found a string")

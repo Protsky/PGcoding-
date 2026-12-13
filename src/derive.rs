@@ -23,17 +23,7 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
             _ => continue,
         };
         for (d, sp) in derives {
-            if !tps.is_empty() && d != "Ord" {
-                return Err(err(
-                    *sp,
-                    "E0372",
-                    format!(
-                        "cannot derive `{}` for generic type `{}` in this version",
-                        d, name
-                    ),
-                )
-                .help("write `to_json`/`from_json` by hand, or derive on a non-generic wrapper"));
-            }
+            let _ = (name, tps);
             match (d.as_str(), item) {
                 ("Json", _) => {
                     let j = json.ok_or_else(|| {
@@ -132,6 +122,7 @@ fn dec(t: &TypeExpr, v: &str, j: &str) -> String {
             ty_text(e),
             dec(e, "x", j)
         ),
+        TypeExpr::Name(n, _, _) => format!("{}.from_json({v})", n),
         _ => format!("{}.from_json({v})", ty_text(t)),
     }
 }
@@ -145,7 +136,8 @@ fn lit(s: &str) -> String {
 }
 
 fn json_struct(s: &StructDecl, j: &str) -> String {
-    let name = &s.name;
+    let (head, name, _) = heads(&s.name, &s.type_params, &format!("{j}.Codec"));
+    let ctor = &s.name;
     let members: Vec<String> = s
         .fields
         .iter()
@@ -163,20 +155,21 @@ fn json_struct(s: &StructDecl, j: &str) -> String {
             format!(
                 "            {f}: {{\n                let x = {j}.within({j}.{get}(j, {}), {})?\n                {j}.within({}, {})?\n            }},\n",
                 lit(f),
-                lit(name),
+                lit(ctor),
                 dec(t, "x", j),
-                lit(&format!("{name}.{f}"))
+                lit(&format!("{ctor}.{f}"))
             )
         })
         .collect();
     format!(
-        "impl {name} {{\n    /// This value as JSON (derived).\n    pub fn to_json(self) -> {j}.Json {{\n        {j}.object([{}])\n    }}\n\n    /// A value from JSON, as `to_json` writes it (derived).\n    pub fn from_json(j: {j}.Json) -> Result[{name}, Str] {{\n        Ok({name} {{\n{}        }})\n    }}\n}}\n\n",
+        "impl {j}.Codec for {head} {{\n    /// This value as JSON (derived).\n    fn to_json(self) -> {j}.Json {{\n        {j}.object([{}])\n    }}\n\n    /// A value from JSON, as `to_json` writes it (derived).\n    fn from_json(j: {j}.Json) -> Result[{name}, Str] {{\n        Ok({ctor} {{\n{}        }})\n    }}\n}}\n\n",
         members.join(", "),
         inits.concat()
     )
 }
 
 fn json_enum(e: &EnumDecl, j: &str) -> String {
+    let (head, ty, _) = heads(&e.name, &e.type_params, &format!("{j}.Codec"));
     let name = &e.name;
     let mut to = String::new();
     let mut units = String::new();
@@ -225,12 +218,12 @@ fn json_enum(e: &EnumDecl, j: &str) -> String {
         }
     }
     format!(
-        "impl {name} {{\n    /// This value as JSON (derived).\n    pub fn to_json(self) -> {j}.Json {{\n        match self {{\n{to}        }}\n    }}\n\n    /// A value from JSON, as `to_json` writes it (derived).\n    pub fn from_json(j: {j}.Json) -> Result[{name}, Str] {{\n        match j {{\n            {j}.Text(s) => {{\n{units}                Err(\"unknown variant `\" + s + \"` of {name}\")\n            }}\n            {j}.Object(ps) => {{\n                if ps.len() == 1 {{\n                    let (k, v) = ps[0]\n{tagged}                    return Err(\"unknown variant `\" + k + \"` of {name}\")\n                }}\n                Err(\"expected one variant of {name}\")\n            }}\n            _ => Err(\"expected a variant of {name}, found \" + {j}.kind(j)),\n        }}\n    }}\n}}\n\n"
+        "impl {j}.Codec for {head} {{\n    /// This value as JSON (derived).\n    fn to_json(self) -> {j}.Json {{\n        match self {{\n{to}        }}\n    }}\n\n    /// A value from JSON, as `to_json` writes it (derived).\n    fn from_json(j: {j}.Json) -> Result[{ty}, Str] {{\n        match j {{\n            {j}.Text(s) => {{\n{units}                Err(\"unknown variant `\" + s + \"` of {name}\")\n            }}\n            {j}.Object(ps) => {{\n                if ps.len() == 1 {{\n                    let (k, v) = ps[0]\n{tagged}                    return Err(\"unknown variant `\" + k + \"` of {name}\")\n                }}\n                Err(\"expected one variant of {name}\")\n            }}\n            _ => Err(\"expected a variant of {name}, found \" + {j}.kind(j)),\n        }}\n    }}\n}}\n\n"
     )
 }
 
 /// `Name[T: Ord, ...]` (the impl head) and `Name[T, ...]` (the type), for type params `tps`.
-fn heads(name: &str, tps: &[crate::ast::TypeParam]) -> (String, String, String) {
+fn heads(name: &str, tps: &[crate::ast::TypeParam], tr: &str) -> (String, String, String) {
     if tps.is_empty() {
         return (name.to_string(), name.to_string(), String::new());
     }
@@ -238,8 +231,8 @@ fn heads(name: &str, tps: &[crate::ast::TypeParam]) -> (String, String, String) 
         .iter()
         .map(|t| {
             let mut b = t.bounds.clone();
-            if !b.iter().any(|x| x == "Ord") {
-                b.push("Ord".into());
+            if !b.iter().any(|x| x == tr) {
+                b.push(tr.into());
             }
             format!("{}: {}", t.name, b.join(" + "))
         })
@@ -259,7 +252,7 @@ fn ord_struct(s: &StructDecl) -> String {
             "        let c_{f} = self.{f}.cmp(other.{f})\n        if c_{f} != 0 {{\n            return c_{f}\n        }}\n"
         ));
     }
-    let (head, ty, _) = heads(&s.name, &s.type_params);
+    let (head, ty, _) = heads(&s.name, &s.type_params, "Ord");
     format!(
         "impl Ord for {head} {{\n    fn cmp(self, other: {ty}) -> Int {{\n{body}        0\n    }}\n}}\n\n"
     )
@@ -291,7 +284,7 @@ fn ord_enum(e: &EnumDecl) -> String {
             b.join(", ")
         ));
     }
-    let (head, ty, tp) = heads(n, &e.type_params);
+    let (head, ty, tp) = heads(n, &e.type_params, "Ord");
     format!(
         "impl Ord for {head} {{\n    fn cmp(self, other: {ty}) -> Int {{\n        let ta = __tag_{n}(self)\n        let tb = __tag_{n}(other)\n        if ta != tb {{\n            return ta - tb\n        }}\n        match (self, other) {{\n{same}            _ => 0,\n        }}\n    }}\n}}\n\nfn __tag_{n}{tp}(x: {ty}) -> Int {{\n    match x {{\n{tags}    }}\n}}\n\n"
     )

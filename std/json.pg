@@ -520,6 +520,60 @@ fn utf8(cp: Int) -> Str {
 // ------------------------------------------------------------------ @derive(Json) support
 // The code that `@derive(Json)` generates calls these.
 
+/// Types that convert to and from JSON. `@derive(Json)` implements it; a generic type
+/// derives it for type arguments that implement it too (`Page[T: Codec]`).
+pub trait Codec {
+    /// This value as JSON.
+    fn to_json(self) -> Json
+    /// A value from JSON, as `to_json` writes it.
+    fn from_json(j: Json) -> Result[Self, Str]
+}
+
+impl Codec for Int {
+    fn to_json(self) -> Json {
+        int(self)
+    }
+    fn from_json(j: Json) -> Result[Int, Str] {
+        decode_int(j)
+    }
+}
+
+impl Codec for Float {
+    fn to_json(self) -> Json {
+        Number(self)
+    }
+    fn from_json(j: Json) -> Result[Float, Str] {
+        decode_float(j)
+    }
+}
+
+impl Codec for Bool {
+    fn to_json(self) -> Json {
+        Boolean(self)
+    }
+    fn from_json(j: Json) -> Result[Bool, Str] {
+        decode_bool(j)
+    }
+}
+
+impl Codec for Str {
+    fn to_json(self) -> Json {
+        Text(self)
+    }
+    fn from_json(j: Json) -> Result[Str, Str] {
+        decode_str(j)
+    }
+}
+
+impl Codec for Json {
+    fn to_json(self) -> Json {
+        self
+    }
+    fn from_json(j: Json) -> Result[Json, Str] {
+        Ok(j)
+    }
+}
+
 /// `xs` as an array, each element encoded with `f`.
 pub fn encode_array[T](xs: [T], f: fn(T) -> Json) -> Json {
     var out: [Json] = []

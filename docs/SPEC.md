@@ -362,8 +362,20 @@ impl Show for Tree[T: Show] { ... }     // generic impl with bounds
 fn total[T: Shape](xs: [T]) -> Float { xs.fold(0.0, fn(acc, s) { acc + s.area() }) }
 ```
 
-- Every trait method takes `self` (E0215) and has no type parameters of its own. `Self`
-  names the implementing type inside a trait or impl.
+- A trait method has no type parameters of its own (E0215). `Self` names the
+  implementing type inside a trait or impl.
+- A method without `self` is a static method, called on a type: `Int.zero()`, or `T.zero()`
+  on a type parameter bounded by the trait (E0333 if no bound declares it):
+
+  ```pg
+  trait Zero { fn zero() -> Self; fn add(self, other: Self) -> Self }
+
+  fn total[T: Zero](xs: [T]) -> T {
+      var acc = T.zero()
+      for x in xs { acc = acc.add(x) }
+      acc
+  }
+  ```
 - An impl must define every method without a default (E0216), no others (E0217), with
   exactly the declared signature (E0219).
 - Coherence: at most one impl of a trait per type (E0218), written in the module of the
@@ -385,8 +397,8 @@ let things: [dyn Show] = [1, "two", [3]]
   arguments, fields, array elements, return values); E0301 if its type lacks the impl.
 - Calls go through a vtable. `dyn Trait` itself satisfies the bound `Trait`, so it can be
   passed to generic functions such as `fn largest[T: Shape](xs: [T])`.
-- A trait can be used as `dyn` only if no method mentions `Self` outside the receiver
-  and none takes `inout self` (E0220). `Show` and `Hash` qualify; `Eq` and `Ord` do not.
+- A trait can be used as `dyn` only if every method takes `self`, no method mentions
+  `Self` outside the receiver and none takes `inout self` (E0220). `Show` and `Hash` qualify; `Eq` and `Ord` do not.
 - Trait objects are immutable, reference-counted boxes; copying one is O(1).
 
 ### Derived impls
@@ -407,18 +419,21 @@ let back = Version.from_json(json.parse(text)?)?
 let newest = sorted(versions).last()
 ```
 
-- `Json` adds `to_json(self) -> json.Json` and `from_json(j: json.Json) ->
-  Result[Self, Str]`. Structs become objects with one member per field; `Option` fields are
+- `Json` adds `impl json.Codec`: `to_json(self) -> json.Json` and the static
+  `from_json(j: json.Json) -> Result[Self, Str]`. Structs become objects with one member per field; `Option` fields are
   written as `null` and may be missing when decoding. Unit variants become strings
   (`"Dot"`), variants with a payload single-member objects (`{"Rect": [2, 3]}`). Fields can
   be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and other
-  types with `@derive(Json)`. Decoding errors say where they happened:
+  types that implement `json.Codec` (derived or by hand). Decoding errors say where they happened:
   `User.tags[1]: expected a string, found a number`. The module must `import std.json`.
 - `Ord` adds `impl Ord`: structs compare field by field in declaration order, enums by
   variant order and then by payload. Every field must itself be `Ord`. On a generic type
   every type parameter gets an `Ord` bound: `@derive(Ord) struct Pair[A, B]` writes
   `impl Ord for Pair[A: Ord, B: Ord]`.
-- `Json` is only derived for types without type parameters. Anything else is E0372.
+- On generic types, derives bound every type parameter by the derived trait:
+  `@derive(Json) struct Page[T]` writes `impl json.Codec for Page[T: json.Codec]`, so
+  `Page[User].from_json(j)` works when `User` derives `Json` too.
+- Other derives are E0372.
 
 ## 6. Expressions and statements
 

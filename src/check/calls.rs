@@ -484,6 +484,12 @@ impl Checker {
             .iter()
             .map(|(n, _)| (n.clone(), self.fresh()))
             .collect();
+        if let Some(st) = self.force_self.take() {
+            if let Some(v) = sub.get("Self") {
+                let v = v.clone();
+                self.unify(&v, &st);
+            }
+        }
         let targs: Vec<Ty> = sig
             .type_params
             .iter()
@@ -606,6 +612,49 @@ impl Checker {
             let full = format!("{}.{}", path, name);
             if self.resolve_variant(&full).is_some() {
                 return self.call_by_name(&full, args, span, span, expected);
+            }
+        }
+        // static trait method on a type parameter: `T.default()`
+        if let ExprKind::Ident(tname) = &recv.kind {
+            let bounds = self.ctxs.last().and_then(|c| {
+                c.type_params
+                    .iter()
+                    .find(|(n, _)| n == tname)
+                    .map(|(_, bs)| bs.clone())
+            });
+            if let (None, Some(bounds)) = (self.lookup_var(tname), bounds) {
+                for b in &bounds {
+                    let fq = format!("{}.{}", trait_qname(b), name);
+                    if self.trait_methods.contains(&fq) {
+                        self.force_self = Some(Ty::Param(tname.clone()));
+                        let r = self.call_sig(&fq, None, args, span, expected);
+                        self.force_self = None;
+                        return r;
+                    }
+                }
+                return Err(err(
+                    span,
+                    "E0333",
+                    format!("no bound of `{}` has a function `{}`", tname, name),
+                )
+                .help(format!(
+                    "bound `{}` by a trait that declares `fn {}(...)`",
+                    tname, name
+                )));
+            }
+        }
+        // static method of a primitive type: `Int.default()`
+        if let ExprKind::Ident(tname) = &recv.kind {
+            let prim = matches!(tname.as_str(), "Int" | "Float" | "Bool" | "Str")
+                || crate::tir::IntW::from_name(tname).is_some();
+            if prim && self.lookup_var(tname).is_none() {
+                if let Some(fq) = self
+                    .methods
+                    .get(&(tname.clone(), name.to_string()))
+                    .cloned()
+                {
+                    return self.call_sig(&fq, None, args, span, expected);
+                }
             }
         }
         // static method: `Type.func(args)`

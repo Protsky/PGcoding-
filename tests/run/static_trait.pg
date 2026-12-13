@@ -1,0 +1,41 @@
+trait Zero {
+    fn zero() -> Self
+    fn add(self, other: Self) -> Self
+}
+
+impl Zero for Int {
+    fn zero() -> Int {
+        0
+    }
+    fn add(self, other: Int) -> Int {
+        self + other
+    }
+}
+
+struct V2 {
+    x: Float,
+    y: Float,
+}
+
+impl Zero for V2 {
+    fn zero() -> V2 {
+        V2 { x: 0.0, y: 0.0 }
+    }
+    fn add(self, other: V2) -> V2 {
+        V2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+fn total[T: Zero](xs: [T]) -> T {
+    var acc = T.zero()
+    for x in xs {
+        acc = acc.add(x)
+    }
+    acc
+}
+
+fn main(io: Io) {
+    io.println("{total([1, 2, 3])} {total([V2 { x: 1.0, y: 2.0 }, V2 { x: 0.5, y: 0.5 }])}")
+    let empty: [Int] = []
+    io.println("{Int.zero()} {V2.zero()} {total(empty)}")
+}

@@ -321,11 +321,12 @@ Move the function into `impl Type { ... }`, or give the parameter a name and a t
 
 ## E0215: invalid trait method
 
-Trait methods must take `self` first and cannot have type parameters of their own.
+Trait methods cannot have type parameters of their own, and `self` can only be the first
+parameter.
 
 ```pg
 trait T {
-    fn make() -> Int
+    fn make[U](self, u: U) -> U
 }
 ```
 
@@ -397,8 +398,8 @@ impl Shape for Sq {
 
 ## E0220: trait cannot be used as `dyn`
 
-A trait object only knows the receiver's type at run time, so its methods may not mention
-`Self` outside the receiver, nor take `inout self`.
+A trait object only knows the receiver's type at run time, so every method must take
+`self`, and none may mention `Self` outside the receiver or take `inout self`.
 
 ```pg
 fn f(x: dyn Eq) {}
@@ -977,8 +978,8 @@ indexing, `.len()` and `if`/`else`.
 
 ## E0372: cannot derive
 
-`@derive` names something other than `Json` or `Ord`, is used on a generic type, or
-`@derive(Json)` is used without `import std.json`.
+`@derive` names something other than `Json` or `Ord`, or `@derive(Json)` is used without
+`import std.json`.
 
 ```pg
 @derive(Debug)

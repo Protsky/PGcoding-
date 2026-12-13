@@ -274,8 +274,7 @@ Still open:
    beyond arrays (the SMT backend helps with arithmetic, not with heap shapes).
 3. **WASI 0.3 async.** The event loop maps onto `poll`; preview 3's native async would
    let components yield to the host instead.
-4. **Generic `Json` and user-defined derives.** `@derive(Ord)` works on generic types;
-   `@derive(Json)` does not yet, because decoding a `T` needs a static trait method
-   (`T.from_json`).
+4. **User-defined derives.** `@derive` covers `Json` and `Ord` (generic types included);
+   a library cannot add its own derive yet.
 5. **A public instance.** The registry server and playground are ready to deploy; none is
    run for the public yet.
