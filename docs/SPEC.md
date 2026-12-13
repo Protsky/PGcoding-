@@ -392,6 +392,19 @@ On an `Option[T]` it returns `None` from a function returning an `Option`.
 indexing and `unwrap()` on `None`/`Err` stop the program with a message and the source
 location. Panics are for bugs; recoverable errors use `Result`.
 
+Debug builds also print the PG call stack, most recent call first, and map the generated
+C to PG lines with `#line`, so gdb and lldb step through PG source:
+
+```
+panic at app.pg:2:15: index 7 out of bounds for array of length 3
+stack trace (most recent call first):
+  at main.inner (app.pg:2)
+  at main.outer (app.pg:8)
+  at main.main (app.pg:13)
+```
+
+Release builds keep neither, so they pay nothing for them.
+
 ## 7. Effects: capabilities
 
 There is no ambient I/O. The program entry point receives the root capability:

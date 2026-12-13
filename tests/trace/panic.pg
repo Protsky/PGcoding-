@@ -1,0 +1,14 @@
+fn inner(xs: [Int], i: Int) -> Int {
+    let y = xs[i]
+    y * 2
+}
+
+fn outer(n: Int) -> Int {
+    let xs = [1, 2, 3]
+    inner(xs, n)
+}
+
+fn main(io: Io) {
+    io.println("{outer(1)}")
+    io.println("{outer(7)}")
+}

@@ -328,6 +328,7 @@ fn main() -> ExitCode {
             test_mode: cmd == "test",
             contracts: opts.contracts,
             moves: opts.moves,
+            trace: !opts.release,
         },
     )
     .generate_units(

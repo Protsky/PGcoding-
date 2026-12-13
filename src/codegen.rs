@@ -33,6 +33,8 @@ pub struct Options {
     pub contracts: bool,
     /// move values at their last use and pass consumed parameters owned
     pub moves: bool,
+    /// debug builds: `#line` markers and a shadow stack for panic stack traces
+    pub trace: bool,
 }
 
 pub struct Gen<'a> {
@@ -71,6 +73,9 @@ pub struct Gen<'a> {
     /// hidden locals of destructuring (`let (a, b) = ...`) and struct update (`..base`):
     /// each of their fields is read once, so the reads move the fields out
     hidden: Vec<bool>,
+    /// inside a function body with a `pg_fr` frame; the last line marked
+    in_frame: bool,
+    mark_line: (u32, u32),
     local_tys: Vec<Ty>,
     /// `pat_bind` assigns to already-declared locals (or-pattern alternatives)
     bind_assign: bool,
@@ -209,6 +214,8 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             hidden: vec![],
+            in_frame: false,
+            mark_line: (u32::MAX, 0),
             local_tys: vec![],
             bind_assign: false,
             vt_types: HashSet::new(),
@@ -1400,6 +1407,27 @@ impl<'a> Gen<'a> {
         // body
         let body = f.body.clone();
         let rt = self.ret_ty.clone();
+        self.in_frame = self.opts.trace;
+        self.mark_line = (u32::MAX, 0);
+        if self.in_frame {
+            let file = self
+                .p
+                .file_names
+                .get(f.span.file as usize)
+                .cloned()
+                .unwrap_or_default();
+            let shown = if f.is_lambda {
+                "<closure>".to_string()
+            } else {
+                name.to_string()
+            };
+            self.emit(format!(
+                "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; pg_top = &pg_fr;",
+                c_escape(&shown),
+                c_escape(&file),
+                f.span.line
+            ));
+        }
         let v = self.gen_block_inline(&body);
         if body.ty != Ty::Never {
             match v {
@@ -1423,8 +1451,15 @@ impl<'a> Gen<'a> {
             }
         }
         let mut out = format!("static {} {}({}) {{\n", ret_c, body_name, params_s);
+        let framed = self.in_frame;
+        self.in_frame = false;
         for l in &self.lines {
-            out.push_str(l);
+            if framed && l.trim_start().starts_with("return") {
+                let ind = &l[..l.len() - l.trim_start().len()];
+                out.push_str(&format!("{}pg_top = pg_fr.prev; {}", ind, l.trim_start()));
+            } else {
+                out.push_str(l);
+            }
             out.push('\n');
         }
         out.push_str("}\n\n");
@@ -1517,9 +1552,43 @@ impl<'a> Gen<'a> {
     /// returns the tail value (if any). Locals declared are released by the caller's scope.
     fn gen_block_inline(&mut self, b: &TBlock) -> Option<Val> {
         for s in &b.stmts {
+            let sp = match s {
+                TStmt::Let(_, e) | TStmt::Assign(_, e) | TStmt::Expr(e) | TStmt::While(e, _) => {
+                    Some(e.span)
+                }
+                TStmt::ForRange { lo, .. } => Some(lo.span),
+                TStmt::ForArray { arr, .. } => Some(arr.span),
+                TStmt::Return(_, sp) => Some(*sp),
+                TStmt::Break | TStmt::Continue => None,
+            };
+            if let Some(sp) = sp {
+                self.mark(sp);
+            }
             self.gen_stmt(s);
         }
+        if let Some(t) = &b.tail {
+            self.mark(t.span);
+        }
         b.tail.as_ref().map(|t| self.gen_expr(t))
+    }
+
+    /// Debug builds: map the C that follows to its PG line, for debuggers and stack traces.
+    fn mark(&mut self, sp: Span) {
+        if !self.opts.trace || !self.in_frame || sp.line == 0 {
+            return;
+        }
+        if self.mark_line == (sp.file, sp.line) {
+            return;
+        }
+        self.mark_line = (sp.file, sp.line);
+        let f = self
+            .p
+            .file_names
+            .get(sp.file as usize)
+            .cloned()
+            .unwrap_or_default();
+        self.emit(format!("#line {} \"{}\"", sp.line, c_escape(&f)));
+        self.emit(format!("pg_fr.line = {};", sp.line));
     }
 
     /// Generate a block as a C compound statement; if `dest` is given and the block

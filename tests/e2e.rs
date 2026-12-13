@@ -841,3 +841,25 @@ fn registry_git() {
     assert!(out.contains("hello pg"), "{}", out);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Debug builds print the PG call stack on a panic; release builds do not keep it.
+#[test]
+fn stack_trace() {
+    let out = pg().args(["run", "tests/trace/panic.pg"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{}", err);
+    let want = [
+        "panic at tests/trace/panic.pg:2:15: index 7 out of bounds",
+        "  at main.inner (tests/trace/panic.pg:2)",
+        "  at main.outer (tests/trace/panic.pg:8)",
+        "  at main.main (tests/trace/panic.pg:13)",
+    ];
+    for w in want {
+        assert!(err.contains(w), "missing `{}` in:\n{}", w, err);
+    }
+    let out = pg()
+        .args(["run", "--release", "tests/trace/panic.pg"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("stack trace"));
+}

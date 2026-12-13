@@ -137,6 +137,27 @@ PG_STATE(__thread jmp_buf *pg_cur_jmp, );
 
 /* ------------------------------------------------------------------ panics */
 
+/* Debug builds keep a shadow stack of PG frames for panic stack traces. */
+typedef struct PgFrame {
+    const char *fn;
+    const char *file;
+    int line;
+    struct PgFrame *prev;
+} PgFrame;
+PG_STATE(__thread PgFrame *pg_top, );
+
+static void pg_print_trace(void) {
+    int n = 0;
+    for (PgFrame *f = pg_top; f; f = f->prev) {
+        if (n == 0) fprintf(stderr, "stack trace (most recent call first):\n");
+        if (++n > 64) {
+            fprintf(stderr, "  ...\n");
+            break;
+        }
+        fprintf(stderr, "  at %s (%s:%d)\n", f->fn, f->file, f->line);
+    }
+}
+
 PG_STATE(int pg_test_mode, = 0);
 PG_STATE(jmp_buf pg_test_jmp, );
 PG_STATE(int pg_argc, );
@@ -150,6 +171,7 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
     if (pg_cur_job) {
         pg_panic_flush();
         fprintf(stderr, "panic at %s: %s\n", loc, msg);
+        pg_print_trace();
         exit(101);
     }
 #endif
@@ -165,6 +187,8 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
     }
     pg_panic_flush();
     fprintf(stderr, "panic at %s: %s\n", loc, msg);
+    pg_print_trace();
+    pg_top = NULL;
     if (pg_test_mode) longjmp(pg_test_jmp, 1);
     exit(101);
 }
@@ -899,6 +923,7 @@ typedef struct PgCo {
     PgCancel *cancel;
     PgParJob *job;
     jmp_buf *jmp;
+    PgFrame *top;
     /* what it waits for: a descriptor (fd >= 0), a time (until >= 0), or both */
     int fd;
     short events, revents;
@@ -930,6 +955,7 @@ typedef struct {
     PgCancel *cancel;
     PgParJob *job;
     jmp_buf *jmp;
+    PgFrame *top;
 #ifdef PG_ASAN_FIBERS
     const void *loop_bottom;
     size_t loop_size;
@@ -956,9 +982,11 @@ static void pg_co_switch_out(PgCo *co) {
     co->cancel = pg_cur_cancel;
     co->job = pg_cur_job;
     co->jmp = pg_cur_jmp;
+    co->top = pg_top;
     pg_cur_cancel = s->cancel;
     pg_cur_job = s->job;
     pg_cur_jmp = s->jmp;
+    pg_top = s->top;
     s->current = NULL;
 #ifdef PG_ASAN_FIBERS
     void *fake = NULL;
@@ -979,9 +1007,11 @@ static void pg_co_resume(PgCo *co) {
     s->cancel = pg_cur_cancel;
     s->job = pg_cur_job;
     s->jmp = pg_cur_jmp;
+    s->top = pg_top;
     pg_cur_cancel = co->cancel;
     pg_cur_job = co->job;
     pg_cur_jmp = co->jmp;
+    pg_top = co->top;
     s->current = co;
 #ifdef PG_ASAN_FIBERS
     void *fake = NULL;
@@ -1053,6 +1083,7 @@ static void pg_co_main(void) {
     pg_cur_job = &g->job;
     pg_cur_jmp = &jb;
     pg_cur_cancel = &g->cancel;
+    pg_top = NULL;
     if (setjmp(jb) == 0) {
         g->job.body(g->job.ctx, co->i);
         if (g->mode == 1 && g->winner < 0) {
@@ -1068,6 +1099,7 @@ static void pg_co_main(void) {
     pg_cur_cancel = s->cancel;
     pg_cur_job = s->job;
     pg_cur_jmp = s->jmp;
+    pg_top = s->top;
     s->current = NULL;
 #ifdef PG_ASAN_FIBERS
     __sanitizer_start_switch_fiber(NULL, s->loop_bottom, s->loop_size);
@@ -1429,6 +1461,7 @@ static void pg_par_run(PgParJob *j) {
     PgParJob *outer_job = pg_cur_job;
     jmp_buf *outer_jmp = pg_cur_jmp;
     struct PgCancel *outer_cancel = pg_cur_cancel;
+    PgFrame *outer_top = pg_top;
     jmp_buf jb;
     pg_cur_job = j;
     pg_cur_jmp = &jb;
@@ -1446,6 +1479,7 @@ static void pg_par_run(PgParJob *j) {
     pg_cur_job = outer_job;
     pg_cur_jmp = outer_jmp;
     pg_cur_cancel = outer_cancel;
+    pg_top = outer_top;
 }
 
 static void *pg_par_thread(void *arg) {
