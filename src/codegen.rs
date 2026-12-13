@@ -2280,7 +2280,8 @@ impl<'a> Gen<'a> {
         let TExprKind::Local(id) = &base.kind else {
             return None;
         };
-        if !self.opts.moves || self.no_moves > 0 || !self.hidden.get(*id).copied().unwrap_or(false) {
+        if !self.opts.moves || self.no_moves > 0 || !self.hidden.get(*id).copied().unwrap_or(false)
+        {
             return None;
         }
         let Some(LKind::Owned(c)) = self.locals[*id].clone() else {
@@ -2291,7 +2292,9 @@ impl<'a> Gen<'a> {
         }
         let ct = self.cty(ft);
         let tmp = self.fresh();
-        self.emit(format!("{ct} {tmp} = {c}.{field}; {c}.{field} = ({ct}){{0}};"));
+        self.emit(format!(
+            "{ct} {tmp} = {c}.{field}; {c}.{field} = ({ct}){{0}};"
+        ));
         Some(Val {
             code: tmp,
             owned: true,

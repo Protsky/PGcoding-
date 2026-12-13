@@ -419,9 +419,22 @@ fn main() -> ExitCode {
     let mut cflags: Vec<String> = vec!["-std=gnu11".into(), "-w".into()];
     let mut ldflags: Vec<String> = Vec::new();
     if wasm {
-        cflags.push(format!("--target={}", triple));
         match wasi_sysroot(triple) {
-            Some(r) => cflags.push(format!("--sysroot={}", r)),
+            Some(r) => {
+                // newer sysroots name the preview 1 targets wasm32-wasip1(-threads) only
+                let lib = Path::new(&r).join("lib");
+                let alt = match triple {
+                    "wasm32-wasi" => Some("wasm32-wasip1"),
+                    "wasm32-wasi-threads" => Some("wasm32-wasip1-threads"),
+                    _ => None,
+                };
+                let t = match alt {
+                    Some(a) if !lib.join(triple).exists() && lib.join(a).exists() => a,
+                    _ => triple,
+                };
+                cflags.push(format!("--target={}", t));
+                cflags.push(format!("--sysroot={}", r))
+            }
             None => {
                 eprintln!("error: no WASI sysroot for {} found", triple);
                 let help = match triple {
@@ -598,6 +611,7 @@ fn wasi_sysroot(triple: &str) -> Option<String> {
     let has = |root: &str| {
         let names: &[&str] = match triple {
             "wasm32-wasi" => &["wasm32-wasi", "wasm32-wasip1"],
+            "wasm32-wasi-threads" => &["wasm32-wasi-threads", "wasm32-wasip1-threads"],
             t => &[t],
         };
         names
@@ -626,7 +640,7 @@ fn wasm_runner(module: &Path, dir: &Path, target: &str) -> std::io::Result<Comma
         let mut c = Command::new(w);
         c.arg("run");
         if target == "wasm32-wasi-threads" {
-            c.args(["-W", "threads=y", "-S", "threads=y"]);
+            c.args(["-W", "threads=y,shared-memory=y", "-S", "threads=y"]);
         }
         c.arg("--dir=.").arg(module);
         return Ok(c);

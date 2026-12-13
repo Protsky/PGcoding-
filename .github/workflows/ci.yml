@@ -4,18 +4,41 @@ on:
   push:
   pull_request:
 
+env:
+  WASMTIME: "46.0.1"
+  WASM_TOOLS: "1.264.0"
+  WASI_SDK: "25"
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: WASI toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
+      - name: C toolchains (cc, tcc)
+        run: sudo apt-get update && sudo apt-get install -y tcc
+      - name: WASI toolchain (WASI SDK, wasmtime, wasm-tools, preview 2 adapter)
+        run: |
+          set -eux
+          gh_dl() { curl -fsSL --retry 3 "https://github.com/$1/releases/download/$2/$3" -o "$RUNNER_TEMP/$3"; }
+          gh_dl WebAssembly/wasi-sdk "wasi-sdk-$WASI_SDK" "wasi-sdk-$WASI_SDK.0-x86_64-linux.tar.gz"
+          sudo mkdir -p /opt/wasi-sdk
+          sudo tar -xzf "$RUNNER_TEMP/wasi-sdk-$WASI_SDK.0-x86_64-linux.tar.gz" -C /opt/wasi-sdk --strip-components=1
+          gh_dl bytecodealliance/wasmtime "v$WASMTIME" "wasmtime-v$WASMTIME-x86_64-linux.tar.xz"
+          gh_dl bytecodealliance/wasmtime "v$WASMTIME" wasi_snapshot_preview1.command.wasm
+          gh_dl bytecodealliance/wasm-tools "v$WASM_TOOLS" "wasm-tools-$WASM_TOOLS-x86_64-linux.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          tar -xJf "$RUNNER_TEMP/wasmtime-v$WASMTIME-x86_64-linux.tar.xz" -C "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/wasm-tools-$WASM_TOOLS-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/wasmtime-v$WASMTIME-x86_64-linux/wasmtime" "$RUNNER_TEMP/wasm-tools-$WASM_TOOLS-x86_64-linux/wasm-tools" "$HOME/.local/bin/"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "PG_WASI_ADAPTER=$RUNNER_TEMP/wasi_snapshot_preview1.command.wasm" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release
-      - name: Tests
-        run: PG_WASM=1 PG_WASM_CC=clang-18 cargo test
+      - name: Tests (native, tcc debug backend, WASI preview 1, preview 2, threads)
+        run: PG_WASM=1 PG_WASM_P2=1 PG_WASM_THREADS=1 PG_WASM_CC=/opt/wasi-sdk/bin/clang WASI_SYSROOT=/opt/wasi-sdk/share/wasi-sysroot cargo test
+      - name: Tests with cc and 4 parallel C units
+        run: PG_NO_TCC=1 PG_UNITS=4 PG_NO_CACHE=1 cargo test --test e2e run_programs
       - name: Tests under AddressSanitizer and UBSan
         run: PG_ASAN=1 cargo test
       - name: Examples
