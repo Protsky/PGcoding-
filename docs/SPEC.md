@@ -836,11 +836,17 @@ stack trace (most recent call first):
   at main.main (app.pg:13)
 ```
 
+A panic raised inside the prelude or the standard library (`unwrap` on `None`, for
+example) is reported at the line of the program's own code that called it, and the trace
+still lists the library frames. `unwrap()` and `expect(msg)` on an `Err` include the
+error's text: `called `unwrap` on `Err`: not a number: '80x'`.
+
 A panic inside a task of `concurrently`, `race`, `with_timeout` or a parallel function is
 re-raised where the tasks are awaited. Its trace lists the task's own frames first (down to
 the task's closure), then the frames that started it, through nested tasks.
 
-Release builds keep neither, so they pay nothing for them.
+Release builds keep neither, so they pay nothing for them (a panic in library code is then
+reported at its location in the library).
 
 ## 7. Effects: capabilities
 

@@ -167,11 +167,15 @@ fn is_err(self) -> Bool
 
 ### `Result.unwrap`
 
+Returns the value, or panics with the error's text.
+
 ```pg
 fn unwrap(self) -> T
 ```
 
 ### `Result.expect`
+
+Returns the value, or panics with `msg` and the error's text.
 
 ```pg
 fn expect(self, msg: Str) -> T

@@ -1,0 +1,10 @@
+fn lookup(m: HashMap[Str, Int], k: Str) -> Int {
+    m.get(k).unwrap()
+}
+
+fn main(io: Io) {
+    var m: HashMap[Str, Int] = HashMap.new()
+    m.set("a", 1)
+    io.println("{lookup(m, "a")}")
+    io.println("{lookup(m, "b")}")
+}

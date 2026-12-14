@@ -160,17 +160,19 @@ impl Result[T, E] {
         !self.is_ok()
     }
 
+    /// Returns the value, or panics with the error's text.
     pub fn unwrap(self) -> T {
         match self {
             Ok(x) => x,
-            Err(_) => panic("called `unwrap` on `Err`"),
+            Err(e) => panic("called `unwrap` on `Err`: " + __show_any(e)),
         }
     }
 
+    /// Returns the value, or panics with `msg` and the error's text.
     pub fn expect(self, msg: Str) -> T {
         match self {
             Ok(x) => x,
-            Err(_) => panic(msg),
+            Err(e) => panic(msg + ": " + __show_any(e)),
         }
     }
 

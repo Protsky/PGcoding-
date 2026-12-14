@@ -347,7 +347,23 @@ PG_STATE(char **pg_argv, );
 
 static void pg_panic_flush(void) { fflush(stdout); }
 
+/* A panic raised in library code (the prelude, `std`, generated code: files named `<...>`)
+ * is reported where the program's own code called it, the innermost frame of a file of
+ * its own; the stack trace still lists the library frames. */
+static const char *pg_panic_loc(const char *loc, char *buf, size_t cap) {
+    if (!loc || loc[0] != '<') return loc;
+    for (PgFrame *f = pg_top; f; f = f->prev) {
+        if (f->file && f->file[0] != '<') {
+            snprintf(buf, cap, "%s:%d", f->file, f->line);
+            return buf;
+        }
+    }
+    return loc;
+}
+
 __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc) {
+    char loc_buf[512];
+    loc = pg_panic_loc(loc, loc_buf, sizeof loc_buf);
 #ifdef PG_WASI
     /* no unwinding on WASI: a panic in a parallel task ends the program */
     if (pg_cur_job) {

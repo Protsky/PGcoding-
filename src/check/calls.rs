@@ -120,6 +120,14 @@ impl Checker {
                     span,
                 ));
             }
+            // the prelude's text of any value (no `Show` bound: functions show as `<fn>`),
+            // for panic messages of generic code such as `Result.unwrap`
+            "__show_any" => {
+                let t = self.fresh();
+                let mut a = self.plain_args(args, &[t], span, "__show_any")?;
+                let x = a.remove(0).expr;
+                return Ok(self.mk(TExprKind::Interp(vec![TPart::Expr(x)]), Ty::Str, span));
+            }
             "todo" => {
                 let a = self.plain_args(args, &[], span, "todo")?;
                 return Ok(self.mk(

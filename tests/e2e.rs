@@ -1668,6 +1668,29 @@ stack trace (most recent call first):
             err
         );
     }
+    // a panic in the prelude is placed in the caller's code; `unwrap` shows the error
+    let out = pg()
+        .args(["run", "tests/trace/unwrap_none.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("panic at tests/trace/unwrap_none.pg:2: called `unwrap` on `None`\nstack trace (most recent call first):\n  at std.Option.unwrap (<prelude>:"),
+        "{}",
+        err
+    );
+    let out = pg()
+        .args(["run", "tests/trace/unwrap_err.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with(
+            "panic at tests/trace/unwrap_err.pg:9: called `unwrap` on `Err`: not a number: '80x'\n"
+        ),
+        "{}",
+        err
+    );
     // a string slice must not cut a UTF-8 character
     let out = pg().args(["run", "tests/trace/slice.pg"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
