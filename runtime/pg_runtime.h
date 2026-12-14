@@ -617,6 +617,18 @@ static PgStr *pg_str_new(const char *data, int64_t len) {
 static struct { int64_t rc; int64_t len; int64_t cap; char d[1]; } pg_empty_str_lit = {-1, 0, 1, ""};
 #define PG_EMPTY_STR ((PgStr *)&pg_empty_str_lit)
 
+/* The 128 one-byte ASCII strings, immortal like literals: `chars()` and `chr` return them
+ * instead of allocating a string per character. */
+typedef struct { int64_t rc; int64_t len; int64_t cap; char d[2]; } PgAsciiStr;
+#define PG_A1(c) {-1, 1, 2, {(char)(c), 0}}
+#define PG_A8(c) PG_A1(c), PG_A1(c + 1), PG_A1(c + 2), PG_A1(c + 3), PG_A1(c + 4), PG_A1(c + 5), PG_A1(c + 6), PG_A1(c + 7)
+#define PG_A32(c) PG_A8(c), PG_A8(c + 8), PG_A8(c + 16), PG_A8(c + 24)
+static PgAsciiStr pg_ascii_strs[128] = {PG_A32(0), PG_A32(32), PG_A32(64), PG_A32(96)};
+#undef PG_A1
+#undef PG_A8
+#undef PG_A32
+#define PG_ASCII_STR(c) ((PgStr *)&pg_ascii_strs[(unsigned char)(c)])
+
 /* a string returned by C code: copied, so C keeps ownership of its buffer */
 static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_new(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
 static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
@@ -651,7 +663,7 @@ static PgStr *pg_str_append(PgStr *a, PgStr *b) {
 }
 
 static inline bool pg_str_eq(PgStr *a, PgStr *b) {
-    return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
+    return a == b || (a->len == b->len && (a->len == 0 || (a->data[0] == b->data[0] && memcmp(a->data, b->data, (size_t)a->len) == 0)));
 }
 
 static inline int64_t pg_hash_mix(uint64_t x) {
@@ -668,8 +680,11 @@ static int64_t pg_str_hash(PgStr *s) {
     for (int64_t i = 0; i < s->len; i++) { h ^= (unsigned char)s->data[i]; h *= 1099511628211ULL; }
     return pg_hash_mix(h);
 }
-static int pg_str_cmp(PgStr *a, PgStr *b) {
+static inline int pg_str_cmp(PgStr *a, PgStr *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
+    /* the first byte usually decides (`c >= "0"` on characters): no call to memcmp */
+    if (n > 0 && a->data[0] != b->data[0])
+        return (unsigned char)a->data[0] < (unsigned char)b->data[0] ? -1 : 1;
     int c = memcmp(a->data, b->data, (size_t)n);
     if (c) return c < 0 ? -1 : 1;
     return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0);
@@ -906,8 +921,8 @@ static PgStr *pg_str_from_char(int64_t cp, const char *loc) {
         snprintf(msg, sizeof msg, "chr: %lld is not a Unicode scalar value (0 to 0x10FFFF, without surrogates)", (long long)cp);
         pg_panic(msg, loc);
     }
-    if (cp < 0x80) { b[0] = (char)cp; n = 1; }
-    else if (cp < 0x800) { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
+    if (cp < 0x80) return PG_ASCII_STR(cp);
+    if (cp < 0x800) { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
     else if (cp < 0x10000) {
         b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
     } else {
@@ -1427,7 +1442,7 @@ static PgArr *pg_str_chars(PgStr *s) {
         unsigned char c = (unsigned char)s->data[i];
         int64_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
         if (i + n > s->len) n = s->len - i;
-        PgStr *p = pg_str_new(s->data + i, n);
+        PgStr *p = c < 0x80 ? PG_ASCII_STR(c) : pg_str_new(s->data + i, n);
         pg_arr_push(&a, &p);
         i += n;
     }

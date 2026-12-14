@@ -1,0 +1,26 @@
+// One-byte characters from `chars()` and `chr` are shared immortal strings: changing
+// a copy must never change them.
+fn main(io: Io) {
+    let s = "ab€c"
+    let cs = s.chars()
+    io.println(cs)
+    var first = cs[0]
+    first = first + "x"
+    first += "y"
+    io.println("{first} {cs[0]} {s.chars()[0]}")
+    var a = chr(97)
+    a = a + "b"
+    io.println("{a} {chr(97)} {chr(8364)} {chr(0).len()}")
+    var b = StrBuilder.new()
+    for c in "hello".chars() { b.push(c) }
+    b.push(chr(33))
+    io.println(b.to_str())
+    io.println("{chr(97) == "a"} {"a" < "b"} {"b" < "a"} {"ab" < "a"} {"" < "a"} {"é" > "z"}")
+    let up = "x1y2".chars().par_map(fn(c: Str) -> Str { c + c })
+    io.println(up)
+    var digits = 0
+    for c in "a1b22c333".chars() {
+        if c >= "0" && c <= "9" { digits += 1 }
+    }
+    io.println(digits)
+}
