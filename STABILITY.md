@@ -1,6 +1,4 @@
-# Stability policy (draft)
-
-> **Draft for the owner's approval.** Nothing here is a promise until this line is removed.
+# Stability policy
 
 PG is at version 0.5. Before 1.0, any release may change the language, but changes follow
 the rules below so that code written today keeps working or fails with a clear error and,
@@ -46,4 +44,4 @@ where possible, an automatic fix.
 
 Breaking changes to the source language only in a new edition, chosen per package in
 `pg.toml`, with both editions supported by the same compiler and `pg fix --edition`
-migrating code. (To be decided before 1.0.)
+migrating code. The details are settled before 1.0.

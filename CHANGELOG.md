@@ -1,7 +1,6 @@
 # Changelog
 
-> **Draft for the owner's approval.** Reconstructed from the commit history of the last
-> two days (the clone is shallow); earlier releases are not described.
+Entries before 0.5.0 are not described.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 [STABILITY.md](STABILITY.md).

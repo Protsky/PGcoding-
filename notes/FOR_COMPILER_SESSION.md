@@ -402,3 +402,10 @@ path errors, and my prefix-collision fix followed that local convention. Before
 `STABILITY.md` (draft at the repository root) promises that a code keeps its meaning,
 the module-loading errors deserve a code of their own, e.g. E0006 "conflicting
 imports", with an ERRORS.md entry.
+
+## 15. Approved by the owner: STABILITY.md, CHANGELOG.md, MIT licence
+
+`STABILITY.md` and `CHANGELOG.md` are no longer drafts, `LICENSE` is MIT and
+`Cargo.toml` says `license = "MIT"`. In your files: a "License: MIT" line in README,
+CHANGELOG entries for your future changes, and the E0002 split of §14, since the policy
+now promises that an error code keeps its meaning.
