@@ -101,7 +101,7 @@ class Gen:
                  "fold", "sort", "rev", "nest_push", "nest_elem", "nest_get", "nest_set",
                  "field", "field_push", "field_inout", "update", "str", "str_alias", "map_set",
                  "map_rm", "print", "slicepop", "iflet", "chain", "iterfold", "itercount",
-                 "rangeiter", "enum", "takeskip", "chainzip"]
+                 "rangeiter", "enum", "takeskip", "chainzip", "copystore", "fieldcopy"]
         if depth > 0:
             kinds += ["for", "if", "for", "if"]
         k = r.choice(kinds)
@@ -205,6 +205,47 @@ class Gen:
                 if len(n) > 0:
                     n[cmod(abs(itf(env)), len(n))] = list(env[a])
             return [f"if n0.len() > 0 {{ n0[({it}).abs() % n0.len()] = {a} }}"], ex
+        if k == "copystore":
+            # copy out of a place, change the copy, maybe read the place, store back: the
+            # read in between must see the old value (a "move out of the place" must not fire)
+            it, itf = self.int_expr(env_names)
+            t, f = self.small(env_names)
+            read = r.random() < 0.5
+            def ex(env, o):
+                n = env["n0"]
+                if len(n) > 0:
+                    i = cmod(abs(itf(env)), len(n))
+                    c = list(n[i])
+                    c.append(f(env))
+                    if read:
+                        env[a] = list(n[i])
+                    if len(c) > CAP:
+                        c = c[:8]
+                    n[i] = c
+            return [f"if n0.len() > 0 {{",
+                    f"    let i = ({it}).abs() % n0.len()",
+                    "    var cs = n0[i]",
+                    f"    cs.push({t})"] + ([f"    {a} = n0[i]"] if read else []) + [
+                    f"    if cs.len() > {CAP} {{ cs = cs.slice(0, 8) }}",
+                    "    n0[i] = cs",
+                    "}"], ex
+        if k == "fieldcopy":
+            t, f = self.small(env_names)
+            read = r.random() < 0.5
+            def ex(env, o):
+                c = list(env["p0"]["xs"])
+                c.append(f(env))
+                if read:
+                    env[a] = list(env["p0"]["xs"])
+                if len(c) > CAP:
+                    c = c[:8]
+                env["p0"]["xs"] = c
+            return ["if true {",
+                    "    var fc = p0.xs",
+                    f"    fc.push({t})"] + ([f"    {a} = p0.xs"] if read else []) + [
+                    f"    if fc.len() > {CAP} {{ fc = fc.slice(0, 8) }}",
+                    "    p0.xs = fc",
+                    "}"], ex
         if k == "field":
             t, f = self.small(env_names)
             return [f"p0.a = {t}"], lambda env, o: env["p0"].__setitem__("a", f(env))
