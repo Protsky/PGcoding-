@@ -14,10 +14,13 @@ import argparse, json, pathlib, re, subprocess, sys, tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from tasks import TASKS  # noqa: E402
+import tasks as _easy  # noqa: E402
+import tasks_hard as _hard  # noqa: E402
+SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS}
+TASKS = SETS["easy"]
 
 
-def run_tests(pg, code, tests):
+def run_tests(pg, code, tests, verify=None):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "sol.pg"
         f.write_text(code.rstrip() + "\n\n" + tests + "\n")
@@ -29,13 +32,17 @@ def run_tests(pg, code, tests):
                            env={"PG_NO_PROPERTIES": "1", "PATH": "/usr/bin:/bin:/usr/local/bin"})
         if t.returncode != 0:
             return "test_fail", [], (t.stdout + t.stderr)[-2000:]
+        if verify:
+            v = subprocess.run([pg, "verify", str(f)], capture_output=True, text=True, timeout=120)
+            if not re.search(r"proved\s+\S+\s+ensures .*\(return from %s\)" % re.escape(verify), v.stdout):
+                return "not_proved", [], v.stdout[-2000:]
         return "pass", [], ""
 
 
 def cmd_check(a):
     bad = 0
     for t in TASKS:
-        st, codes, log = run_tests(a.pg, t["reference"], t["tests"])
+        st, codes, log = run_tests(a.pg, t["reference"], t["tests"], t.get("verify"))
         if st != "pass":
             bad += 1
             print(f"FAIL {t['id']}: {st} {codes}\n{log}")
@@ -54,6 +61,8 @@ def cmd_prompt(a):
     out.append("## Tasks")
     for t in TASKS:
         out += ["", f"### {t['id']}", "", t["prompt"], "", "```pg", t["signature"], "```"]
+        if t.get("verify"):
+            out += ["", f"(`pg verify` must report the postcondition of `{t['verify']}` as proved.)"]
     print("\n".join(out))
     return 0
 
@@ -66,15 +75,16 @@ def cmd_score(a):
         if not f.exists():
             res[t["id"]] = dict(status="missing", codes=[])
             continue
-        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"])
+        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"))
         res[t["id"]] = dict(status=st, codes=codes, log=log)
     n = len(TASKS)
     p = sum(r["status"] == "pass" for r in res.values())
     ce = sum(r["status"] == "compile_error" for r in res.values())
+    np_ = sum(r["status"] == "not_proved" for r in res.values())
     tf = sum(r["status"] == "test_fail" for r in res.values())
     for k, r in res.items():
         print(f"{k:16} {r['status']:14} {' '.join(r['codes'])}")
-    print(f"pass {p}/{n} ({100 * p / n:.1f}%), compile errors {ce}, test failures {tf}")
+    print(f"pass {p}/{n} ({100 * p / n:.1f}%), compile errors {ce}, test failures {tf}, not proved {np_}")
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(dict(pass_=p, n=n, results=res), indent=1))
     return 0
@@ -83,6 +93,7 @@ def cmd_score(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pg", default=str(ROOT / "target/release/pg"))
+    ap.add_argument("--set", default="easy", choices=sorted(SETS))
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check-tasks")
     pp = sub.add_parser("prompt")
@@ -91,6 +102,8 @@ def main():
     sp.add_argument("dir")
     sp.add_argument("--json")
     a = ap.parse_args()
+    global TASKS
+    TASKS = SETS[a.set]
     return {"check-tasks": cmd_check, "prompt": cmd_prompt, "score": cmd_score}[a.cmd](a)
 
 
