@@ -3088,6 +3088,7 @@ impl Checker {
                     UnOp::Not if t == Ty::Bool => {
                         Ok(self.mk(TExprKind::Unary(*op, Box::new(te)), t, span))
                     }
+                    _ if matches!(t, Ty::Var(_)) => Err(unknown_operand(span)),
                     _ => Err(err(
                         span,
                         "E0314",
@@ -3502,6 +3503,9 @@ impl Checker {
                     Ty::Array(_) => op == BinOp::Add,
                     _ => false,
                 };
+                if !ok && matches!(a, Ty::Var(_)) {
+                    return Err(unknown_operand(span));
+                }
                 if !ok {
                     return Err(err(
                         span,
@@ -3898,4 +3902,15 @@ fn type_names(te: &TypeExpr, out: &mut Vec<String>) {
         }
         TypeExpr::Dyn(..) => {}
     }
+}
+
+/// An arithmetic operand whose type is not known yet: in practice a lambda parameter
+/// without an annotation, used where nothing else fixes its type.
+fn unknown_operand(span: Span) -> Diag {
+    err(
+        span,
+        "E0314",
+        "the type of this operand is not known here",
+    )
+    .help("annotate the lambda's parameter (`fn(x: Int) { ... }`): its type comes from where the lambda is passed, not from later calls")
 }

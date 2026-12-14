@@ -1,0 +1,6 @@
+// error: E0314
+// a lambda parameter used in arithmetic where nothing fixes its type
+fn main(io: Io) {
+    let neg = fn(x) { -x }
+    io.println("{neg(2)}")
+}

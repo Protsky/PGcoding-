@@ -594,6 +594,16 @@ let x = 1.5 & 2.0
 
 Convert explicitly or use string interpolation: `"{a}{b}"`.
 
+The same code is given when an operand's type is not known yet, which happens with a
+lambda parameter that has no annotation and nothing in scope fixes its type:
+
+```pg
+let neg = fn(x) { -x }
+```
+
+A lambda's parameter types come from where it is passed (`xs.map(fn(x) { -x })` works);
+here, annotate it: `fn(x: Int) { -x }`.
+
 ## E0315: invalid `?`
 
 `?` returns early with the error or `None`, so the enclosing function must return a
