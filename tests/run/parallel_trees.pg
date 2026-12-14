@@ -1,0 +1,31 @@
+// Trees built and freed on par_map's worker threads, round after round. Each worker frees
+// its pool of freed nodes when it ends (e2e worker_pools_are_freed runs this under a memory
+// limit that a leak of those pools exceeds).
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn make(d: Int) -> Tree {
+    if d == 0 { Node(Leaf, Leaf) } else { Node(make(d - 1), make(d - 1)) }
+}
+
+fn check(t: Tree) -> Int {
+    match t {
+        Leaf => 0,
+        Node(l, r) => 1 + check(l) + check(r),
+    }
+}
+
+fn work(d: Int) -> Int {
+    check(make(d))
+}
+
+fn main(io: Io) {
+    var total = 0
+    for round in 0..300 {
+        let r = par_map([14, 14, 14, 14], work)
+        total += r.sum()
+    }
+    io.println(total.to_str())
+}

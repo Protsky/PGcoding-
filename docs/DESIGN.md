@@ -55,10 +55,16 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   that a pointer swap: binarytrees went from 1.27 s to 0.77 s (median of 10 interleaved
   runs). Strings up to about 100 bytes use the same lists (their capacity is rounded up to
   the size class, so a block's class always follows from its capacity): the strings
-  benchmark, which splits 300,000 lines into fields, went from 0.061 s to 0.052 s. The lists are per program and only used without threads (programs that use
-  `par`, `par_map`, `par_all`, `concurrently`, `race` or `timeout` keep `malloc`, whose per-thread caches already do this) and
-  without sanitizers, which must see every allocation. Memory on a list is reused only
-  for nodes of the same size class and is not returned to the system until exit.
+  benchmark, which splits 300,000 lines into fields, went from 0.061 s to 0.052 s. Programs that start threads (`par`, `par_map`, `par_all`) have one set of lists per thread, so
+  there is no locking: a node freed on another thread joins that thread's lists. A worker
+  thread gives its lists back to `malloc` when it ends; without that, 300 rounds of
+  `par_map` building trees grew to 1.25 GB instead of 13 MB (`tests/run/parallel_trees.pg`,
+  checked under a memory limit by the e2e test `worker_pools_are_freed`). A parallel
+  binarytrees (depths computed with `par_map`, 4 cores) went from 2.51 s to 1.12 s of CPU
+  time and from 0.73 s to 0.37 s of wall time, with the same peak memory. The lists are
+  not used under sanitizers, which must see every allocation. Memory on a list is reused
+  only for blocks of the same size class, and the main thread's lists are not returned to
+  the system until exit.
 - Closures capture by value and cannot mutate what they capture.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data

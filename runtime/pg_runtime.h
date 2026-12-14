@@ -382,12 +382,14 @@ static char *pg_strdup(const char *s) {
     return memcpy(pg_alloc(n), s, n);
 }
 
-/* Enum nodes (fixed sizes, allocated and freed in great numbers by trees and lists) come
- * from free lists by size class: a freed node is kept for the next one of its class
- * instead of going back to malloc. Only in programs that run on one thread (no atomic
- * reference counts), and not under sanitizers, which must see every allocation. Memory
- * kept on the lists is not returned to the system before the program exits. */
-#if !defined(PG_ATOMIC_RC) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(__TINYC__)
+/* Enum nodes and short strings (fixed sizes, allocated and freed in great numbers) come
+ * from free lists by size class: a freed block is kept for the next one of its class
+ * instead of going back to malloc. Programs that start threads have one set of lists per
+ * thread (no locking: a block freed on another thread joins that thread's lists), and a
+ * worker thread frees its lists when it ends. Not under sanitizers, which must see every
+ * allocation. Memory kept on the main thread's lists is not returned to the system
+ * before the program exits. */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(__TINYC__)
 #define PG_NODE_POOL 1
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
@@ -397,7 +399,12 @@ static char *pg_strdup(const char *s) {
 #endif
 #define PG_NODE_CLASSES 9 /* 16-byte classes up to 128 bytes */
 #ifdef PG_NODE_POOL
-PG_STATE(void *pg_node_lists[PG_NODE_CLASSES], = {0});
+#ifdef PG_ATOMIC_RC
+#define PG_POOL_TLS __thread
+#else
+#define PG_POOL_TLS
+#endif
+PG_STATE(PG_POOL_TLS void *pg_node_lists[PG_NODE_CLASSES], = {0});
 static inline void *pg_node_alloc(size_t n) {
     size_t c = (n + 15) >> 4;
     if (c < PG_NODE_CLASSES) {
@@ -412,9 +419,18 @@ static inline void pg_node_free(void *p, size_t n) {
     if (c < PG_NODE_CLASSES) { *(void **)p = pg_node_lists[c]; pg_node_lists[c] = p; return; }
     free(p);
 }
+/* give this thread's free blocks back to malloc (a worker thread, as it ends) */
+static void pg_node_flush(void) {
+    for (int c = 0; c < PG_NODE_CLASSES; c++) {
+        void *p = pg_node_lists[c];
+        while (p) { void *next = *(void **)p; free(p); p = next; }
+        pg_node_lists[c] = NULL;
+    }
+}
 #else
 #define pg_node_alloc(n) pg_alloc(n)
 #define pg_node_free(p, n) free(p)
+#define pg_node_flush() ((void)0)
 #endif
 
 /* ------------------------------------------------------------------ checked integers */
@@ -2402,6 +2418,7 @@ static void pg_par_run(PgParJob *j) {
 static void *pg_par_thread(void *arg) {
     pg_rng_state ^= (uint64_t)(uintptr_t)&arg * 0x2545F4914F6CDD1Dull + (uint64_t)time(NULL);
     pg_par_run((PgParJob *)arg);
+    pg_node_flush();
     __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }

@@ -2459,3 +2459,47 @@ fn stress_models_match() {
         );
     }
 }
+
+/// Programs that start threads keep a pool of freed nodes per thread; a worker thread frees
+/// its pool when it ends, so repeated `par_map` calls do not grow memory (Linux: run under
+/// an address-space limit that the leaked pools would exceed, about 1.2 GB).
+#[test]
+fn worker_pools_are_freed() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pg-pools-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = dir.join("prog.c");
+    let exe = dir.join("prog");
+    let generated = pg()
+        .arg("emit-c")
+        .arg("tests/run/parallel_trees.pg")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    std::fs::write(&c, generated.stdout).unwrap();
+    let st = Command::new("cc")
+        .args(["-std=gnu11", "-w", "-O2"])
+        .arg(&c)
+        .arg("-o")
+        .arg(&exe)
+        .args(["-lm", "-pthread"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v 400000 && exec {}", exe.display()))
+        .env("PG_THREADS", "4")
+        .env("MALLOC_ARENA_MAX", "2")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
