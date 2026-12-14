@@ -207,7 +207,7 @@ impl Stack[T] {
     assert(sum_to(1000) == 500500)
 }"""),
     dict(id="percent",
-         prompt="Define the refinement type `type Percent = Int where self >= 0 && self <= 100` and implement `discount`, which returns `price` reduced by `p` percent, rounded down (integer arithmetic).",
+         prompt="Define the refinement type `type Percent = Int where self >= 0 && self <= 100` and implement `discount`, which returns the price after a discount of `p` percent, rounded down: discount(99, 50) is 49 (99 * 0.5 = 49.5).",
          signature="fn discount(price: Int, p: Percent) -> Int",
          reference="""type Percent = Int where self >= 0 && self <= 100
 

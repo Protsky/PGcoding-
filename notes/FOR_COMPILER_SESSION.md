@@ -21,6 +21,19 @@ have taken it from 10% to about 90%.
   a method: `s.parse_int()`". The same holds for every free-function call whose name
   is a method of the argument's type (`len(xs)` is already handled).
 
+- `impl[T] Stack[T] { ... }` (Rust syntax) → E0100 `expected type or trait name,
+  found '['`, no help. Every model in the hard set wrote it (3 of 3, even with the
+  card). Wanted: "PG declares the type parameters on the type: `impl Stack[T]`", with
+  a fix that deletes `[T]` after `impl`.
+- A bare variant of an imported enum (`Array(items)` in a match on `json.Json`) →
+  E0344 `unknown variant 'Array'` whose help lists `Array` among the variants, which
+  reads as a contradiction. Wanted: "variants of `std.json` are written `json.Array`",
+  with a fix.
+- `format_float(x, 2)` → E0309 with no help. Wanted: `x.to_fixed(2)`.
+- `pg query members` on the result of `json.parse(text)` answers "no variable or field
+  here" (reported by the agent in condition C): members of a call's result type would
+  have answered its question about `json.Object`.
+
 ## 2. Small diagnostic gaps seen while writing the task references
 
 - E0004 "unterminated string in interpolation" for `"{"` knows the fix (its help

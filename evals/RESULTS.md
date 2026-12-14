@@ -29,3 +29,30 @@ iterators, `std.json`).
 
 Caveats: one run per condition, one model family, 20 tasks; the condition-C agent
 reported writing its own tests for 5 of the 20 tasks only.
+
+## 2026-12-14, hard set, 20 tasks (`tasks_hard.py`), one run per condition
+
+| Condition | Model | Pass | Compile errors | Test failures |
+|---|---|---|---|---|
+| A. no documentation, no tools | Sonnet | 11/20 (55%) | 8 | 1 |
+| B. card, no tools | Sonnet | 18/20 (90%) | 2 | 0 |
+| B. card, no tools | Haiku | 19/20 (95%) | 1 | 0 |
+| C. card + compiler | Sonnet | 19/20 (95%) | 0 | 1 |
+
+The two test failures (A, C) are both `percent`, whose prompt was ambiguous ("reduced by
+p percent, rounded down" can round the discount or the price); the prompt now gives an
+example. Not counting it, C solved every task.
+
+Failures, by cause:
+
+| Cause | Conditions | Diagnostic today |
+|---|---|---|
+| `impl[T] Stack[T] { ... }` (Rust's generic impl syntax) | A, B-Sonnet, B-Haiku: all three | E0100 `expected type or trait name, found '['`, no help |
+| `Array(items)` in a match on `json.Json` | A, B-Sonnet (C fixed it after three errors) | E0344 `unknown variant 'Array'`, help lists `Array` among the variants (misleading: it must be written `json.Array`) |
+| `format_float(x, 2)`, `to_str(x)`, `parse_int(s)` as free functions | A | E0309 `unknown name ...`, no help |
+| `'c'` character literals | A | E0001 with a good help |
+| `split_whitespace` | A | E0333 with "PG calls this `words`" (good) |
+
+The condition-C agent also reported what it had to guess because neither the card nor
+the compiler said it: that `json.Object` holds `[(Str, Json)]`, that `chars()` gives
+`Str` values, the loop `invariant` syntax, tuple access, and which `Str` methods exist.
