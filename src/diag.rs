@@ -25,6 +25,9 @@ pub enum Fix {
     },
     /// insert `text` at `at`
     Insert { at: Span, text: String },
+    /// an integer literal at `at` that should be a `Float` literal: append `.0`, but only
+    /// when the literal is the whole expression (a delimiter or the line's end on each side)
+    FloatLiteral { at: Span },
 }
 
 /// One text edit: replace from (`line`, `col`) up to (`end_line`, `end_col`) (exclusive) by
@@ -147,6 +150,42 @@ pub fn fixes(d: &Diag, src: &str) -> Vec<FixEdits> {
                         end_line: at.line,
                         end_col: at.col,
                         text: text.clone(),
+                    }],
+                });
+            }
+        }
+        Some(Fix::FloatLiteral { at }) => {
+            let line = line_of(at.line);
+            let a = at.col.saturating_sub(1) as usize;
+            let mut i = a;
+            if line.get(i) == Some(&'-') {
+                i += 1;
+            }
+            let digits = i;
+            while i < line.len() && (line[i].is_ascii_digit() || line[i] == '_') {
+                i += 1;
+            }
+            // what surrounds the literal must end the expression on both sides
+            let after = line[i..].iter().find(|c| **c != ' ');
+            let before = line[..a].iter().rev().find(|c| **c != ' ');
+            let ends = after.is_none_or(|c| matches!(c, ')' | ',' | ']' | '}' | ';'));
+            let starts = before.is_none_or(|c| matches!(c, '(' | ',' | '[' | '{' | '=' | ':'))
+                || line[..a]
+                    .iter()
+                    .collect::<String>()
+                    .trim_end()
+                    .ends_with("return");
+            let is_int = i > digits && line[digits].is_ascii_digit();
+            if is_int && ends && starts {
+                let lit: String = line[a..i].iter().collect();
+                out.push(FixEdits {
+                    title: format!("write `{}.0`", lit),
+                    edits: vec![Edit {
+                        line: at.line,
+                        col: i as u32 + 1,
+                        end_line: at.line,
+                        end_col: i as u32 + 1,
+                        text: ".0".into(),
                     }],
                 });
             }

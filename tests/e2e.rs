@@ -616,6 +616,17 @@ fn fixes() {
         "{}",
         r
     );
+    // an integer literal where a Float is expected; not for a larger expression
+    let r = check(
+        "fn area(r: Float) -> Float {\n    r * r\n}\n\nfn main(io: Io) {\n    io.println(area(2).show())\n}\n",
+    );
+    assert!(
+        r.contains(r#"{"title":"write `2.0`","edits":[{"line":6,"col":22,"end_line":6,"end_col":22,"text":".0"}]}"#),
+        "{}",
+        r
+    );
+    let r = check("fn main(io: Io) {\n    let x: Float = 2 + 3\n    io.println(x.show())\n}\n");
+    assert!(r.contains("E0300") && r.contains(r#""fixes":[]"#), "{}", r);
     // no `&` is offered for an argument that is not a variable
     let r = check("fn bump(inout n: Int) {\n    n = n + 1\n}\n\nfn main() {\n    bump(1 + 2)\n}\n");
     assert!(r.contains("E0324") && r.contains(r#""fixes":[]"#), "{}", r);

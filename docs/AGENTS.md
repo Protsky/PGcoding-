@@ -51,7 +51,7 @@ the source says what the fix expects.
 ## 5. Apply mechanical fixes
 
 `pg fix` applies the first fix of each error and checks again until the file checks or no
-fix applies. Fixes are mechanical (`let` to `var`, a missing `&`, a misspelled name with one
+fix applies. Fixes are mechanical (`let` to `var`, a missing `&`, `2` to `2.0`, a misspelled name with one
 close match): they make the code compile and do not decide that it does what was meant.
 
 ## 6. Test

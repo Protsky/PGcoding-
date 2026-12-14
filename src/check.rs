@@ -2,7 +2,7 @@
 //! mutability and exclusivity rules, exhaustiveness, contracts, lambda lifting.
 
 use crate::ast::*;
-use crate::diag::{Diag, Result, err};
+use crate::diag::{Diag, Fix, Result, err};
 use crate::tir::*;
 use std::collections::{HashMap, HashSet};
 
@@ -1681,7 +1681,8 @@ impl Checker {
             );
             if e == Ty::Float && a == Ty::Int {
                 d = d
-                    .help("PG never converts numbers implicitly; use `.to_float()` or write `1.0`");
+                    .help("PG never converts numbers implicitly; use `.to_float()` or write `1.0`")
+                    .fix(Fix::FloatLiteral { at: span });
             } else if e == Ty::Int && a == Ty::Float {
                 d = d.help("use `.to_int()` (truncates toward zero) or `.round()`");
             } else if matches!(&e, Ty::Adt(n, _) if n == "std.Option")
@@ -2992,7 +2993,8 @@ impl Checker {
                             "E0300",
                             "expected a `Float`, found an integer literal",
                         )
-                        .help(format!("write `{}.0`", i)));
+                        .help(format!("write `{}.0`", i))
+                        .fix(Fix::FloatLiteral { at: span }));
                     }
                 }
                 Ok(self.mk(TExprKind::Int(*i), Ty::Int, span))
