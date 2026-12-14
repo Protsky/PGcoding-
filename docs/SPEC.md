@@ -31,6 +31,11 @@ the newline is not inside `(` or `[`. Two exceptions keep common layouts working
 - a line that starts with `.` continues the previous expression (method chains);
 - `}` followed by a newline and `else` continues the `if`.
 
+A line that starts with a binary operator does not continue the line above: break a long
+expression after the operator (`a + b -` then `c`). A line starting with `-` would read as
+a separate statement `-c`, so a statement that only combines values with operators and
+has no effect is an error (E0328).
+
 `pg fmt` produces the canonical layout: four-space indentation, one blank line at most
 between statements and items, one space around binary operators; a multi-line list keeps
 its line breaks and its trailing comma (or lack of one) as written.

@@ -1,0 +1,10 @@
+// error: E0328
+fn total(a: Int, b: Int, c: Int) -> Int {
+    let x = a + b
+        - c
+    x
+}
+
+fn main(io: Io) {
+    io.println("{total(1, 2, 3)}")
+}

@@ -807,6 +807,22 @@ fn main() {
 
 Return a `Result` from the function that can fail, or move the check into a `test` block.
 
+
+## E0328: statement with no effect
+
+A statement that only combines literals and variables with operators computes a value
+and drops it.
+
+```pg
+fn total(a: Int, b: Int, c: Int) -> Int {
+    let x = a + b
+        - c
+    x
+}
+```
+
+A line that starts with `-` begins a new statement, so `- c` is not part of `x`. End the
+line above with the operator (`a + b -`), or assign the value (`n = n + 1`).
 ## E0330: not callable
 
 A call targets something that is not a function.

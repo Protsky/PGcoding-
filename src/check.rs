@@ -3031,6 +3031,14 @@ impl Checker {
                 self.discard_next = true;
                 let te = self.check_expr(e, None)?;
                 self.not_ignored(&te)?;
+                if no_effect(&te) {
+                    let help = if matches!(te.kind, TExprKind::Unary(UnOp::Neg, _)) {
+                        "a line that starts with `-` begins a new statement; to continue the expression on the line above, end that line with the operator instead: `a + b -`"
+                    } else {
+                        "it computes a value and drops it; assign it (`x = ...`), return it, or remove the line"
+                    };
+                    return Err(err(te.span, "E0328", "this statement has no effect").help(help));
+                }
                 Ok(TStmt::Expr(te))
             }
             Stmt::While {
@@ -4617,6 +4625,20 @@ fn needs_index_hoist(target: &Expr) -> bool {
     match &target.kind {
         ExprKind::Index { base, index } => !pure_index(index) || needs_index_hoist(base),
         ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => needs_index_hoist(base),
+        _ => false,
+    }
+}
+
+/// A statement that computes a value without any effect: literals and variables
+/// combined by operators.
+fn no_effect(e: &TExpr) -> bool {
+    match &e.kind {
+        TExprKind::Int(_) | TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Str(_) => true,
+        TExprKind::Local(_) => true,
+        TExprKind::Unary(_, x) | TExprKind::Field(x, _) | TExprKind::TupleField(x, _) => {
+            no_effect(x)
+        }
+        TExprKind::Binary(_, a, b) => no_effect(a) && no_effect(b),
         _ => false,
     }
 }

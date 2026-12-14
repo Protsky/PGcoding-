@@ -1,0 +1,6 @@
+// error: E0328
+fn main(io: Io) {
+    var n = 1
+    n + 1
+    io.println(n)
+}
