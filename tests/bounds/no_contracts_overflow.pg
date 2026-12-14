@@ -1,0 +1,12 @@
+// With --no-contracts the `requires` of `square` is not checked, so the overflow check
+// on `x * x`, proved from it, must stay.
+fn square(x: Int) -> Int
+    requires x >= 0 && x <= 3000000000
+{
+    x * x
+}
+
+fn main(io: Io) {
+    let x = "{io.args()}".len() * 2000000000 + 1   // 4000000001 when run without arguments
+    io.println("{square(x)}")
+}

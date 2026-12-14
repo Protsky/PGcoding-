@@ -1,0 +1,11 @@
+// An array in a struct field: replacing the field changes its length.
+struct Grid {
+    cells: [Int],
+}
+
+fn main(io: Io) {
+    var g = Grid { cells: [0].repeat(9) }
+    g.cells[8] = 1
+    g.cells = [2]
+    io.println(g.cells[8])
+}

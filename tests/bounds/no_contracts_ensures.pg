@@ -1,0 +1,14 @@
+// With --no-contracts the `ensures` of `pick` is not checked, so the caller's bounds
+// check on `xs[i]`, proved from it, must stay.
+
+fn pick(n: Int) -> Int
+    ensures result >= 0 && result < 3
+{
+    "{n}".len() * 1000000
+}
+
+fn main(io: Io) {
+    let xs = [10, 20, 30]
+    let i = pick(12)
+    io.println("{xs[i]}")
+}

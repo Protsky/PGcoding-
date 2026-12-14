@@ -1,0 +1,13 @@
+// After a loop left by `break` the index is no longer within the range.
+fn main(io: Io) {
+    var a = [0].repeat(5)
+    var i = 0
+    while true {
+        if i == 5 {
+            break
+        }
+        a[i] = i
+        i += 1
+    }
+    io.println(a[i])
+}

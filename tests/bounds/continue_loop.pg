@@ -1,0 +1,13 @@
+// A loop with `continue`: nothing is inferred, the step makes the index pass the end.
+fn main(io: Io) {
+    var a = [0].repeat(6)
+    var i = 0
+    while i < 6 {
+        i += 2
+        if i == 4 {
+            continue
+        }
+        a[i] = 1
+    }
+    io.println(a[0])
+}

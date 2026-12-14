@@ -1,0 +1,12 @@
+// One branch keeps the length, the other replaces the array.
+fn main(io: Io) {
+    var a = [0].repeat(10)
+    for k in 0..3 {
+        if k == 2 {
+            a = [k]
+        } else {
+            a[k] = k
+        }
+    }
+    io.println(a[5])
+}

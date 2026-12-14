@@ -1,0 +1,15 @@
+// The step can be negative: the index only shrinks and passes 0.
+fn walk(step: Int) -> Int {
+    var a = [1].repeat(8)
+    var j = 7
+    var s = 0
+    while j < 8 {
+        s += a[j]
+        j += step
+    }
+    s
+}
+
+fn main(io: Io) {
+    io.println(walk(-3))
+}

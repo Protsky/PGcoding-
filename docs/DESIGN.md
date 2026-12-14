@@ -173,7 +173,11 @@ intent. Full dependent types are not ready to be the default for application cod
 **What PG does.** `requires` / `ensures` clauses (with `result`), loop `invariant`s
 and `forall` / `exists` over index ranges. The compiler proves what it can and keeps run
 time checks for the rest; `pg verify` shows which is which. `test` blocks live next to the code and run with `pg test`. Integer overflow and
-bounds are always checked.
+bounds are always checked: in release builds an operation or index the verifier proves
+safe on every path skips its check (debug builds keep every bounds check, as a check of
+the proofs). Simple loop invariants (a counter only grows, an array keeps its length) are
+inferred, so sieves and binary searches lose all their inner-loop checks without
+annotations.
 
 **Trade-offs.** A built-in verifier (see the roadmap) proves the common cases and
 removes their checks; the rest stay runtime checks rather than proof obligations, so a

@@ -1,0 +1,6 @@
+// Repeating an empty array gives an empty array.
+fn main(io: Io) {
+    let e: [Int] = []
+    let a = e.repeat(5)
+    io.println(a[0])
+}

@@ -1,0 +1,11 @@
+// `j <= n` with an array of length `n`: the last index is out of bounds.
+fn main(io: Io) {
+    let n = 50
+    var a = [false].repeat(n)
+    var j = 0
+    while j <= n {
+        a[j] = true
+        j += 5
+    }
+    io.println(a[49])
+}

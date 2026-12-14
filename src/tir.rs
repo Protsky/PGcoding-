@@ -577,6 +577,8 @@ pub struct Program {
     pub invariants_static: HashSet<(u32, u32, u32)>,
     /// `Int` `+ - *` (by function and position) proved not to overflow: no run-time check
     pub ops_static: HashSet<(String, u32, u32, u32)>,
+    /// array indexes (see `verify::IxKey`) proved in bounds: no run-time bounds check
+    pub ix_static: HashSet<crate::verify::IxKey>,
     /// every use of a struct field by name (access, assignment, literal): (span of the
     /// name, struct, field index), for references and rename
     pub field_uses: Vec<(crate::ast::Span, String, usize)>,

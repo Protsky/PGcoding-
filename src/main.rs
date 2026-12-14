@@ -124,7 +124,8 @@ options:
   --profile         run optimized and sample where the time goes: a table of functions
                     at exit and folded stacks for flame graphs in pg-profile.folded
                     ($PG_PROFILE_OUT); Linux and macOS
-  --no-contracts    do not check `requires`/`ensures` at run time
+  --no-contracts    do not check `requires`/`ensures` at run time (bounds and overflow
+                    checks the verifier removed stay in: their proofs may use contracts)
   --no-moves        always copy references (disable last-use moves and owned parameters)
   --cc CC           C compiler to use (default: $CC or cc)
   --link FILE       also compile/link a C source, object or library (-lNAME, -LDIR); repeatable
@@ -1032,6 +1033,19 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
             "{} integer overflow check{}",
             n_ops,
             if n_ops == 1 { "" } else { "s" }
+        ));
+    }
+    // array bounds checks proved unnecessary, outside the standard library
+    let n_ix = prog
+        .ix_static
+        .iter()
+        .filter(|k| !k.0.starts_with("std."))
+        .count();
+    if n_ix > 0 {
+        dropped.push(format!(
+            "{} array bounds check{}",
+            n_ix,
+            if n_ix == 1 { "" } else { "s" }
         ));
     }
     out.push_str(&format!(

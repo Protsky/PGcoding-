@@ -1,0 +1,15 @@
+// An inner loop that pops changes the length the outer loop relies on.
+fn main(io: Io) {
+    var a = [0].repeat(6)
+    var i = 0
+    while i < 6 {
+        var k = 0
+        while k < 1 {
+            let _ = a.pop()
+            k += 1
+        }
+        a[i] = 1
+        i += 1
+    }
+    io.println(a.len())
+}

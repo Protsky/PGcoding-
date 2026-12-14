@@ -1017,6 +1017,21 @@ static inline void *pg_arr_mut_ix(PgArr **slot, int64_t i, size_t sz, const char
     pg_arr_unique(slot);
     return pg_arr_ix(*slot, i, sz, loc);
 }
+/* An index the verifier proved within bounds on every path: optimized builds do not
+   check it; debug builds still do, as a check of the proof itself. */
+static inline void *pg_arr_ixu(PgArr *a, int64_t i, size_t sz, const char *loc) {
+#ifndef __OPTIMIZE__
+    if (sz != a->desc->size) pg_panic("internal error: element size mismatch", loc);
+    if (i < 0 || i >= a->len) pg_panic("internal error: an index proved in bounds is out of bounds", loc);
+#else
+    (void)loc;
+#endif
+    return a->data + (size_t)i * sz;
+}
+static inline void *pg_arr_mut_ixu(PgArr **slot, int64_t i, size_t sz, const char *loc) {
+    pg_arr_unique(slot);
+    return pg_arr_ixu(*slot, i, sz, loc);
+}
 static void pg_arr_reserve(PgArr *a, int64_t n) {
     PG_RT("array growth");
     if (n > a->cap) {

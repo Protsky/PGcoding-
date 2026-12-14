@@ -1,0 +1,30 @@
+// Indexes that are within bounds (proved or not) give the same result in every build.
+fn main(io: Io) {
+    let n = 1000
+    var sieve = [true].repeat(n + 1)
+    sieve[0] = false
+    sieve[1] = false
+    var i = 2
+    while i * i <= n {
+        if sieve[i] {
+            var j = i * i
+            while j <= n {
+                sieve[j] = false
+                j += i
+            }
+        }
+        i += 1
+    }
+    var count = 0
+    for p in sieve {
+        if p { count += 1 }
+    }
+    var xs = [3, 1, 4, 1, 5, 9, 2, 6]
+    var lo = 0
+    var hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < 4 { lo = mid + 1 } else { hi = mid }
+    }
+    io.println("{count} {lo}")
+}

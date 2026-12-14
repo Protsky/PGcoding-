@@ -1,0 +1,16 @@
+// With --no-contracts the `requires` of `get` is not checked, so the bounds check on
+// `xs[i]`, which the verifier proves from it, must stay: the index past the end panics.
+fn get(xs: [Int], i: Int) -> Int
+    requires i >= 0 && i < xs.len()
+{
+    xs[i]
+}
+
+fn main(io: Io) {
+    let xs = [1, 2, 3]
+    let big = "{io.args()}".len() * 1000000  // 2000000 when run without arguments
+    let small = "{io.args()}".len() * 5 % 7   // 3: just past the end
+    io.println("{get(xs, small)}")
+    let i = big
+    io.println("{get(xs, i)}")
+}

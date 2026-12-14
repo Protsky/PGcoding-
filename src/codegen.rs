@@ -2361,16 +2361,30 @@ impl<'a> Gen<'a> {
                     let ec = self.cty(&et);
                     let loc = self.loc(ix.span);
                     let first = std::ptr::eq(el, &p.path[0]);
+                    // proved in bounds by the verifier: no check (`u`)
+                    let u = if first
+                        && self.opts.contracts
+                        && self.p.ix_static.contains(&(
+                            self.cur_fn.clone(),
+                            ix.span.file,
+                            ix.span.line,
+                            ix.span.col,
+                            true,
+                        )) {
+                        "u"
+                    } else {
+                        ""
+                    };
                     ptr = if first && self.uniq.contains(&p.root) {
                         // made unique before the loop: no other reference can exist
                         format!(
-                            "(({}*)pg_arr_ix(*{}, {}, sizeof({}), {}))",
-                            ec, ptr, it, ec, loc
+                            "(({}*)pg_arr_ix{}(*{}, {}, sizeof({}), {}))",
+                            ec, u, ptr, it, ec, loc
                         )
                     } else {
                         format!(
-                            "(({}*)pg_arr_mut_ix({}, {}, sizeof({}), {}))",
-                            ec, ptr, it, ec, loc
+                            "(({}*)pg_arr_mut_ix{}({}, {}, sizeof({}), {}))",
+                            ec, u, ptr, it, ec, loc
                         )
                     };
                     ty = et;
@@ -2750,9 +2764,22 @@ impl<'a> Gen<'a> {
                 let vals = self.gen_seq(&[base, idx], false);
                 let ec = self.cty(&ty);
                 let loc = self.loc(e.span);
+                let key = (
+                    self.cur_fn.clone(),
+                    e.span.file,
+                    e.span.line,
+                    e.span.col,
+                    false,
+                );
+                // proved in bounds by the verifier: no check
+                let u = if self.opts.contracts && self.p.ix_static.contains(&key) {
+                    "u"
+                } else {
+                    ""
+                };
                 let code = format!(
-                    "(*({}*)pg_arr_ix({}, {}, sizeof({}), {}))",
-                    ec, vals[0].code, vals[1].code, ec, loc
+                    "(*({}*)pg_arr_ix{}({}, {}, sizeof({}), {}))",
+                    ec, u, vals[0].code, vals[1].code, ec, loc
                 );
                 if vals[0].owned {
                     let tmp = self.fresh();
@@ -3375,6 +3402,7 @@ impl<'a> Gen<'a> {
         let key = (self.cur_fn.clone(), span.file, span.line, span.col);
         if lt == Ty::Int
             && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+            && self.opts.contracts
             && self.p.ops_static.contains(&key)
         {
             // the verifier proved the result fits in 64 bits

@@ -1,0 +1,7 @@
+// After `push` the array is one longer, not two.
+fn main(io: Io) {
+    var a = [1, 2, 3]
+    a.push(4)
+    io.println(a[3])
+    io.println(a[4])
+}

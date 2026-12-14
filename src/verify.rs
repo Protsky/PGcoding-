@@ -585,7 +585,14 @@ pub struct Report {
     /// `Int` additions, subtractions and multiplications, by function and position, whose
     /// result was proved to fit in 64 bits on every path (no overflow check needed)
     pub ops_proved: HashSet<(String, u32, u32, u32)>,
+    /// array indexing proved in bounds on every path, by function, position and whether
+    /// it is an element place (`a[i] = ...`, at the index) or a read (`a[i]`, at the
+    /// expression): no bounds check needed
+    pub ix_proved: HashSet<IxKey>,
 }
+
+/// The key of an array index: function, file, line, column, element place.
+pub type IxKey = (String, u32, u32, u32, bool);
 
 struct Verifier<'a> {
     p: &'a Program,
@@ -615,7 +622,18 @@ struct Verifier<'a> {
     ops: HashMap<(String, u32, u32, u32), bool>,
     /// nesting of loop-invariant inference runs (see `infer_loop`)
     infer_depth: u32,
+    /// prover calls left for loop-invariant inference in the current function
+    infer_budget: u32,
+    /// bounds outcome of each array index, by `IxKey`: proved on every evaluation so far
+    ixs: HashMap<IxKey, bool>,
+    /// while `refine` evaluates the parts of a condition again
+    refining: bool,
 }
+
+/// Prover calls that loop-invariant inference may make in one function: a candidate that
+/// needs the prover once they are spent is dropped (deterministic, so builds are
+/// reproducible).
+const INFER_BUDGET: u32 = 24;
 
 /// A candidate loop invariant relating a variable at the head of an iteration to its
 /// value when the loop was entered (see `infer_loop`).
@@ -659,6 +677,12 @@ impl<'a> Verifier<'a> {
             self.axioms.push(F::Ge(l.clone()));
         }
         Some(l)
+    }
+
+    /// Whether the length of the value `v` already has an atom.
+    fn has_len(&self, v: &Val) -> bool {
+        self.val_key(v)
+            .is_some_and(|k| self.atoms.contains_key(&format!("len({})", k)))
     }
 
     fn fresh_val(&mut self, t: &Ty) -> Val {
@@ -715,18 +739,25 @@ impl<'a> Verifier<'a> {
         v
     }
 
-    /// Narrow the bounds of `Float` values from a condition known to be `holds`.
+    /// Narrow the bounds of `Float` values from a condition known to be `holds` (already
+    /// evaluated in `st`: its parts are evaluated again, quietly).
     fn refine(&mut self, c: &TExpr, holds: bool, st: &mut State) {
+        let saved = std::mem::replace(&mut self.refining, true);
+        self.refine_parts(c, holds, st);
+        self.refining = saved;
+    }
+
+    fn refine_parts(&mut self, c: &TExpr, holds: bool, st: &mut State) {
         match &c.kind {
             TExprKind::Binary(BinOp::And, a, b) if holds => {
-                self.refine(a, true, st);
-                self.refine(b, true, st);
+                self.refine_parts(a, true, st);
+                self.refine_parts(b, true, st);
             }
             TExprKind::Binary(BinOp::Or, a, b) if !holds => {
-                self.refine(a, false, st);
-                self.refine(b, false, st);
+                self.refine_parts(a, false, st);
+                self.refine_parts(b, false, st);
             }
-            TExprKind::Unary(UnOp::Not, x) => self.refine(x, !holds, st),
+            TExprKind::Unary(UnOp::Not, x) => self.refine_parts(x, !holds, st),
             TExprKind::Binary(op, l, r) if l.ty == Ty::Float => {
                 let Some(cmp) = cmp_of(*op) else { return };
                 let a = self.eval_quiet(l, st);
@@ -1054,7 +1085,10 @@ impl<'a> Verifier<'a> {
             ]))
         };
         let product = match (&self.last_ops, op) {
-            (Some((x, y)), BinOp::Mul) if x.as_const().is_none() && y.as_const().is_none() => {
+            // (not in a loop-inference run: its facts would only serve the candidates)
+            (Some((x, y)), BinOp::Mul)
+                if x.as_const().is_none() && y.as_const().is_none() && self.infer_depth == 0 =>
+            {
                 Some((x.clone(), y.clone()))
             }
             _ => None,
@@ -1096,6 +1130,35 @@ impl<'a> Verifier<'a> {
             let key = (self.cur.clone(), span.file, span.line, span.col);
             *self.ops.entry(key).or_insert(true) &= proved;
         }
+    }
+
+    /// Record whether index `i` is provably within the bounds of the array with value `a`
+    /// in state `st`, for the index at `span` (`place`: an element place).
+    /// An index evaluated where the generated code may evaluate it in other states (a
+    /// contract or measure translated quietly, an unfolded body) is recorded as not
+    /// proved; one evaluated again by `refine`, or in a loop-inference run (whose
+    /// assumptions are not yet proved), is not recorded.
+    fn bounds(&mut self, span: Span, place: bool, a: &Val, i: &Val, st: &State) {
+        if st.dead || self.refining || self.infer_depth > 0 {
+            return;
+        }
+        let key = (self.cur.clone(), span.file, span.line, span.col, place);
+        if self.quiet || self.unfolding {
+            self.ixs.insert(key, false);
+            return;
+        }
+        let goal = match (self.len_of(a), i) {
+            (Some(len), Val::Int(i)) => len
+                .sub(i)
+                .and_then(|d| d.add(&Lin::konst(-1)))
+                .map(|d| F::And(vec![F::Ge(i.clone()), F::Ge(d)])),
+            _ => None,
+        };
+        let proved = match goal {
+            Some(g) => self.lin_status(g, st) == Status::Proved,
+            None => false,
+        };
+        *self.ixs.entry(key).or_insert(true) &= proved;
     }
 
     /// The goal that `x + y`, `x - y` (or a product with a constant) with value `v` fits
@@ -1298,6 +1361,9 @@ impl<'a> Verifier<'a> {
                         self.terms.push(t.clone());
                     }
                 }
+                if matches!(a.ty, Ty::Array(_)) {
+                    self.bounds(e.span, false, &av, &iv, st);
+                }
                 let k = match (self.val_key(&av), self.val_key(&iv)) {
                     (Some(a), Some(i)) => Some(format!("({})[{}]", a, i)),
                     _ => None,
@@ -1429,7 +1495,20 @@ impl<'a> Verifier<'a> {
                 }
                 v
             }
-            TExprKind::Array(xs) | TExprKind::Variant { args: xs, .. } => {
+            TExprKind::Array(xs) => {
+                for x in xs {
+                    self.eval(x, st);
+                }
+                let v = self.fresh_val(&e.ty);
+                if let Some(d) = self
+                    .len_of(&v)
+                    .and_then(|l| l.sub(&Lin::konst(xs.len() as i128)))
+                {
+                    st.facts.push(F::Eq(d));
+                }
+                v
+            }
+            TExprKind::Variant { args: xs, .. } => {
                 for x in xs {
                     self.eval(x, st);
                 }
@@ -1561,6 +1640,23 @@ impl<'a> Verifier<'a> {
                         ])),
                     );
                 }
+                // an array or string whose length is known on a side: a new value with
+                // the length of each side's
+                (Some(a @ Val::Obj(_)), Some(b @ Val::Obj(_)))
+                    if self.has_len(a) || self.has_len(b) =>
+                {
+                    let (a, b) = (a.clone(), b.clone());
+                    let r = Val::Obj(self.fresh());
+                    if let (Some(lr), Some(la), Some(lb)) =
+                        (self.len_of(&r), self.len_of(&a), self.len_of(&b))
+                    {
+                        if let (Some(da), Some(db)) = (lr.sub(&la), lr.sub(&lb)) {
+                            side_t.push(F::Eq(da));
+                            side_e.push(F::Eq(db));
+                        }
+                    }
+                    st.env.insert(id, r);
+                }
                 _ => {
                     let mut one = HashSet::new();
                     one.insert(id);
@@ -1654,6 +1750,30 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Decide candidate `c` at the end of an iteration without the prover when its variable
+    /// changed by a constant `k` since the start `head` (where `c` is assumed): `>=` holds
+    /// when `k >= 0`, `<=` when `k <= 0`, and an unchanged array keeps its length. A
+    /// constant step the wrong way drops the candidate. Otherwise `None`.
+    fn cand_step(&self, c: &Cand, head: &State, end: &State) -> Option<bool> {
+        let id = match c {
+            Cand::Ge(id, _) | Cand::Le(id, _) | Cand::Len(id, _) => id,
+        };
+        match (c, head.env.get(id), end.env.get(id)) {
+            (Cand::Ge(..) | Cand::Le(..), Some(Val::Int(h)), Some(Val::Int(e))) => {
+                let k = e.sub(h)?.as_const()?;
+                Some(if matches!(c, Cand::Ge(..)) {
+                    k >= 0
+                } else {
+                    k <= 0
+                })
+            }
+            (Cand::Len(..), Some(h @ Val::Obj(_)), Some(e @ Val::Obj(_))) if same(h, e) => {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     /// Infer loop invariants among `cands` (Houdini): assume them all in `head`, the state
     /// at the start of an arbitrary iteration, run one iteration with `run`, and keep
     /// those that still hold at its end; repeat until none is dropped. What is left holds
@@ -1675,6 +1795,15 @@ impl<'a> Verifier<'a> {
         self.infer_depth += 1;
         let mut kept = vec![];
         for _ in 0..3 {
+            // what the run adds to the function-wide context (atoms, axioms, lemmas, index
+            // terms) is about its own values only: dropped after the round, so the
+            // context stays small (proofs slow down as it grows)
+            let snap = (
+                self.n,
+                self.axioms.len(),
+                self.lemmas.len(),
+                self.terms.len(),
+            );
             let mut s = head.clone();
             let mut live = vec![];
             for c in &cands {
@@ -1688,14 +1817,31 @@ impl<'a> Verifier<'a> {
             let mut keep = vec![];
             for c in &cands {
                 let holds = s.dead
-                    || match self.cand_formula(c, &s) {
-                        Some(f) => self.lin_status(f, &s) == Status::Proved,
-                        None => false,
+                    || match self.cand_step(c, head, &s) {
+                        Some(h) => h,
+                        None if self.infer_budget == 0 => false,
+                        None => match self.cand_formula(c, &s) {
+                            Some(f) => {
+                                // without the unfolded definitions (`st.defs`): the
+                                // retry with them is the costly part
+                                self.infer_budget -= 1;
+                                let facts = self.context(&s, &State::default());
+                                let lemmas = self.lemmas.clone();
+                                prove(&facts, &f, &lemmas) == Status::Proved
+                            }
+                            None => false,
+                        },
                     };
                 if holds {
                     keep.push(c.clone());
                 }
             }
+            let (n0, a0, l0, t0) = snap;
+            self.atoms.retain(|_, v| *v <= n0);
+            self.mono.retain(|k, _| *k <= n0);
+            self.axioms.truncate(a0);
+            self.lemmas.truncate(l0);
+            self.terms.truncate(t0);
             if keep.len() == cands.len() {
                 kept = keep;
                 break;
@@ -1942,6 +2088,14 @@ impl<'a> Verifier<'a> {
 
     fn builtin(&mut self, op: Builtin, args: &[TArg], ty: &Ty, st: &mut State) -> Val {
         let vals: Vec<Val> = args.iter().map(|a| self.eval(&a.expr, st)).collect();
+        // `xs.push(x)` on an array variable: one element longer
+        let pushed = match (op, args.first().and_then(|a| a.inout.as_ref())) {
+            (Builtin::ArrPush, Some(pl)) if pl.path.is_empty() => vals
+                .first()
+                .and_then(|v| self.len_of(v))
+                .map(|l| (pl.root, l)),
+            _ => None,
+        };
         // inout arguments (`xs.push(1)`) change their variable
         for a in args {
             if let Some(pl) = &a.inout {
@@ -1950,7 +2104,36 @@ impl<'a> Verifier<'a> {
                 self.havoc(st, &s);
             }
         }
+        if let Some((root, l0)) = pushed {
+            if let Some(nv) = st.env.get(&root).cloned() {
+                if let Some(d) = self
+                    .len_of(&nv)
+                    .and_then(|l1| l1.sub(&l0))
+                    .and_then(|d| d.add(&Lin::konst(-1)))
+                {
+                    st.facts.push(F::Eq(d));
+                }
+            }
+        }
         match op {
+            // `[x, ...].repeat(n)`: n times as long (it stops the program when n < 0)
+            Builtin::ArrRepeat => {
+                let r = self.fresh_val(ty);
+                let k = match args.first().map(|a| &a.expr.kind) {
+                    Some(TExprKind::Array(xs)) => Some(xs.len() as i128),
+                    _ => None,
+                };
+                if let (Some(k), Some(Val::Int(n))) = (k, vals.get(1)) {
+                    st.facts.push(F::Ge(n.clone()));
+                    if let Some(d) = n
+                        .scale(k)
+                        .and_then(|kn| self.len_of(&r).and_then(|l| l.sub(&kn)))
+                    {
+                        st.facts.push(F::Eq(d));
+                    }
+                }
+                r
+            }
             Builtin::Panic | Builtin::Todo => {
                 st.dead = true;
                 Val::Unknown
@@ -2219,9 +2402,26 @@ impl<'a> Verifier<'a> {
                     };
                     st.env.insert(pl.root, v);
                 } else {
+                    // an element place `a[i]...` of an array variable: the index is
+                    // evaluated after the value (as in the generated code), and the
+                    // array keeps its length
+                    let old = st.env.get(&pl.root).cloned();
+                    let elem = match (pl.path.first(), &old) {
+                        (Some(PlaceElem::Index(ix)), Some(av)) => {
+                            let iv = self.eval(ix, st);
+                            self.bounds(ix.span, true, av, &iv, st);
+                            self.len_of(av)
+                        }
+                        _ => None,
+                    };
                     let mut s = HashSet::new();
                     s.insert(pl.root);
                     self.havoc(st, &s);
+                    if let (Some(l0), Some(nv)) = (elem, st.env.get(&pl.root).cloned()) {
+                        if let Some(d) = self.len_of(&nv).and_then(|l1| l1.sub(&l0)) {
+                            st.facts.push(F::Eq(d));
+                        }
+                    }
                 }
             }
             TStmt::Expr(e) => {
@@ -2586,6 +2786,7 @@ impl<'a> Verifier<'a> {
         self.lemmas.clear();
         self.mono.clear();
         self.ensures_failed = false;
+        self.infer_budget = INFER_BUDGET;
         let mut st = State::default();
         for (id, l) in f.locals.iter().enumerate() {
             if l.is_param || l.is_capture {
@@ -2926,6 +3127,9 @@ pub fn verify(p: &Program) -> Report {
         last_ops: None,
         ops: HashMap::new(),
         infer_depth: 0,
+        infer_budget: 0,
+        ixs: HashMap::new(),
+        refining: false,
     };
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();
@@ -2934,6 +3138,7 @@ pub fn verify(p: &Program) -> Report {
         v.function(name, f);
     }
     let v_ops = std::mem::take(&mut v.ops);
+    let v_ixs = std::mem::take(&mut v.ixs);
     let mut rep = Report {
         obligations: v.out,
         ..Default::default()
@@ -2974,6 +3179,7 @@ pub fn verify(p: &Program) -> Report {
         }
     }
     rep.ops_proved = v_ops.into_iter().filter(|e| e.1).map(|e| e.0).collect();
+    rep.ix_proved = v_ixs.into_iter().filter(|e| e.1).map(|e| e.0).collect();
     rep
 }
 

@@ -308,7 +308,10 @@ panic at app.pg:11:18: precondition violated: requires n > 0 (required by `main.
 
 A call through a function value, which
 cannot pass its location, and a failed `ensures` are placed at the clause.
-`--no-contracts` removes the checks.
+`--no-contracts` removes the checks. Overflow and bounds checks are never removed with
+them: a build without contracts also keeps every overflow and bounds check the verifier
+proved unnecessary, since those proofs may rely on the `requires` and `ensures` it no
+longer checks.
 
 #### Static verification
 
@@ -373,6 +376,20 @@ fn a(i: Int, j: Int) -> Float
 functions with range preconditions at the ends of their ranges, in debug and release
 builds, and checks that each prints the exact value or stops with an overflow error
 exactly when the exact computation leaves 64 bits.
+
+**Bounds checks.** Every array index `a[i]` panics when `i < 0` or `i >= a.len()`. The
+verifier tracks array lengths (an array literal has its number of elements,
+`[x, ...].repeat(n)` has `n` times as many, `push` adds one, an element write `a[i] = v`
+keeps the length, an `if` keeps the length each branch leaves, and a loop keeps it when
+inference proves so; anything else, such as passing `&a` or assigning `a`, forgets it)
+and tries to prove `0 <= i < a.len()` for each read `a[i]` and each element place
+`a[i]...` of an array variable. An index proved this way everywhere the verifier reaches
+it skips the check in release builds; debug builds keep it, reporting "internal error"
+if a proved index were ever out of bounds, so the whole test suite also checks the
+proofs. Together with inferred loop invariants this removes every check from the inner
+loops of a sieve or a binary search. `pg verify` reports how many bounds checks it
+removed; `tests/bounds` holds programs, most of them out of bounds in ways close to
+provable ones, that must behave identically in debug and release builds.
 
 Loops keep the facts that their bodies do not touch; what they change is forgotten unless
 an **invariant** says otherwise:

@@ -1740,6 +1740,67 @@ fn struct_field_contracts() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "3 (2, 3) 4 2 2\n");
 }
 
+/// Array indexes the verifier proves in bounds lose their check in release builds (debug
+/// builds keep it, as a check of the proof). Every program in `tests/bounds` behaves the
+/// same in both builds: the out-of-bounds ones stop with the same panic, and no proof is
+/// ever contradicted at run time.
+#[test]
+fn proved_bounds_match_checked_builds() {
+    let mut files: Vec<_> = std::fs::read_dir("tests/bounds")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pg"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 10);
+    for f in &files {
+        let run = |release: bool, contracts: bool| {
+            let mut c = pg();
+            c.arg("run");
+            if release {
+                c.arg("--release");
+            }
+            if !contracts {
+                // checks proved from unchecked contracts must come back
+                c.arg("--no-contracts");
+            }
+            let o = c.arg(f).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).to_string();
+            assert!(
+                !err.contains("internal error"),
+                "{}: a proof failed at run time:\n{}",
+                f.display(),
+                err
+            );
+            (
+                String::from_utf8_lossy(&o.stdout).to_string(),
+                err.lines().next().unwrap_or("").to_string(),
+                o.status.code(),
+            )
+        };
+        assert_eq!(run(false, true), run(true, true), "{}", f.display());
+        assert_eq!(run(false, false), run(true, false), "{}", f.display());
+    }
+    // the sieve and the binary search in `within.pg` have all their indexes proved
+    let c = pg()
+        .args(["emit-c", "--release", "tests/bounds/within.pg"])
+        .output()
+        .unwrap();
+    let c = String::from_utf8_lossy(&c.stdout);
+    let at = |l: u32| format!("within.pg:{}:", l);
+    for l in [5, 6, 9, 12, 27] {
+        let line = c
+            .lines()
+            .find(|x| x.contains(&at(l)) && x.contains("pg_arr_"))
+            .unwrap_or_else(|| panic!("no index at line {}", l));
+        assert!(
+            line.contains("pg_arr_ixu") || line.contains("pg_arr_mut_ixu"),
+            "{}",
+            line
+        );
+    }
+}
+
 /// Loop invariants inferred by the verifier: a variable that only grows (or shrinks) stays
 /// on its side of its entry value; one that moves both ways is left to run time.
 #[test]

@@ -1,0 +1,11 @@
+// A call with `inout` may change the length.
+fn drop_all(inout xs: [Int]) {
+    xs = []
+}
+
+fn main(io: Io) {
+    var a = [0].repeat(4)
+    a[3] = 3
+    drop_all(&a)
+    io.println(a[3])
+}
