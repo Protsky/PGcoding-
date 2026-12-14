@@ -214,6 +214,10 @@ static int pg_prof_cmp(const void *a, const void *b) {
     if (x->total != y->total) return y->total - x->total;
     return y->self - x->self;
 }
+static void *pg_prof_need(void *p) {
+    if (!p) { fputs("profile: out of memory\n", stderr); exit(1); }
+    return p;
+}
 static int pg_prof_strcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static void pg_prof_report(void) {
     struct itimerval off = {{0, 0}, {0, 0}};
@@ -222,10 +226,10 @@ static void pg_prof_report(void) {
     if (n == 0) { fprintf(stderr, "profile: no samples (the program used less than a millisecond of CPU)\n"); return; }
     /* functions by name (a hash table); a recursive function counts once per sample in `total` */
     enum { SLOTS = 1 << 14 };
-    int *slot = malloc(SLOTS * sizeof *slot);
+    int *slot = pg_prof_need(malloc(SLOTS * sizeof *slot));
     for (int j = 0; j < SLOTS; j++) slot[j] = -1;
     int used = 0;
-    PgProfFn *fs = calloc(SLOTS, sizeof *fs);
+    PgProfFn *fs = pg_prof_need(calloc(SLOTS, sizeof *fs));
     for (int k = 0; k < n; k++) {
         PgSample *smp = &pg_prof_buf[k];
         int m = smp->n ? smp->n : 1;
@@ -263,12 +267,12 @@ static void pg_prof_report(void) {
     if (!path) path = "pg-profile.folded";
     FILE *out = fopen(path, "w");
     if (!out) { fprintf(stderr, "profile: cannot write %s\n", path); return; }
-    char **lines = malloc((size_t)n * sizeof *lines);
+    char **lines = pg_prof_need(malloc((size_t)n * sizeof *lines));
     for (int k = 0; k < n; k++) {
         PgSample *smp = &pg_prof_buf[k];
         size_t len = 16;
         for (int d = 0; d < smp->n; d++) len += strlen(smp->fn[d]) + 1;
-        char *l = malloc(len), *w = l;
+        char *l = pg_prof_need(malloc(len)), *w = l;
         if (smp->n == 0) w += sprintf(w, "(runtime)");
         for (int d = smp->n - 1; d >= 0; d--) w += sprintf(w, "%s%s", smp->fn[d], d ? ";" : "");
         lines[k] = l;
@@ -286,7 +290,7 @@ static void pg_prof_report(void) {
     fprintf(stderr, "folded stacks in %s (open it with speedscope.app or flamegraph.pl)\n", path);
 }
 static void pg_prof_start(void) {
-    pg_prof_buf = calloc(PG_PROF_MAX, sizeof(PgSample));
+    pg_prof_buf = pg_prof_need(calloc(PG_PROF_MAX, sizeof(PgSample)));
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = pg_prof_tick;
@@ -366,6 +370,16 @@ static void *pg_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) pg_panic("out of memory", "runtime");
     return p;
+}
+/* realloc that panics instead of returning NULL (which would leak the old block and crash later) */
+static void *pg_realloc(void *p, size_t n) {
+    void *q = realloc(p, n ? n : 1);
+    if (!q) pg_panic("out of memory", "runtime");
+    return q;
+}
+static char *pg_strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    return memcpy(pg_alloc(n), s, n);
 }
 
 /* Enum nodes (fixed sizes, allocated and freed in great numbers by trees and lists) come
@@ -1331,8 +1345,8 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     struct dirent *e;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (n == cap) { cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); }
-        names[n++] = strdup(e->d_name);
+        if (n == cap) { cap = cap ? cap * 2 : 16; names = pg_realloc(names, cap * sizeof *names); }
+        names[n++] = pg_strdup(e->d_name);
     }
     closedir(d);
     if (n) qsort(names, n, sizeof *names, pg_cmp_cstr);
@@ -1596,7 +1610,7 @@ static void pg_co_wait(int fd, short events, int64_t until) {
     co->until = until;
     if (s->nwait == s->capwait) {
         s->capwait = s->capwait ? s->capwait * 2 : 64;
-        s->wait = realloc(s->wait, s->capwait * sizeof *s->wait);
+        s->wait = pg_realloc(s->wait, s->capwait * sizeof *s->wait);
     }
     s->wait[s->nwait++] = co;
     pg_co_switch_out(co);
@@ -1746,7 +1760,7 @@ static void pg_loop_until(PgTaskGroup *g) {
         if (s->nwait == 0) pg_panic("deadlock: every task waits and none can proceed", "runtime");
         if (s->cappfd < s->nwait) {
             s->cappfd = s->nwait * 2;
-            s->pfd = realloc(s->pfd, s->cappfd * sizeof *s->pfd);
+            s->pfd = pg_realloc(s->pfd, s->cappfd * sizeof *s->pfd);
         }
         int64_t now = pg_now_ms(), next = -1;
         nfds_t n = 0;
@@ -1788,6 +1802,7 @@ static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx,
     if (n <= 0) return -1;
     if (!pg_sched) {
         pg_sched = calloc(1, sizeof *pg_sched);
+        if (!pg_sched) pg_panic("out of memory", "runtime");
 #ifdef PG_WIN
         pg_sched->loop_ctx = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(NULL);
 #endif
@@ -2090,7 +2105,7 @@ static DWORD WINAPI pg_pipe_reader(LPVOID arg) {
     char tmp[65536];
     DWORD got;
     while (ReadFile(p->h, tmp, sizeof tmp, &got, NULL) && got > 0) {
-        if (p->n + got > p->cap) { p->cap = (p->n + got) * 2 + 256; p->buf = realloc(p->buf, p->cap); }
+        if (p->n + got > p->cap) { p->cap = (p->n + got) * 2 + 256; p->buf = pg_realloc(p->buf, p->cap); }
         memcpy(p->buf + p->n, tmp, got);
         p->n += got;
     }
@@ -2106,7 +2121,7 @@ static DWORD WINAPI pg_pipe_writer(LPVOID arg) {
 }
 /* One argument, quoted the way the Microsoft C runtime parses command lines. */
 static void pg_win_quote(char **b, size_t *n, size_t *cap, const char *a) {
-    #define PG_PUT(c) do { if (*n + 2 > *cap) { *cap = *cap * 2 + 64; *b = realloc(*b, *cap); } (*b)[(*n)++] = (c); } while (0)
+    #define PG_PUT(c) do { if (*n + 2 > *cap) { *cap = *cap * 2 + 64; *b = pg_realloc(*b, *cap); } (*b)[(*n)++] = (c); } while (0)
     if (*n) PG_PUT(' ');
     if (*a && !strpbrk(a, " \t\"")) {
         while (*a) PG_PUT(*a++);
@@ -2137,7 +2152,7 @@ static PgStr *pg_win_err(const char *what, const char *subject) {
 }
 static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, PgStr **out, PgStr **errs, PgStr **err) {
     size_t n = 0, cap = 256;
-    char *line = malloc(cap);
+    char *line = pg_alloc(cap);
     line[0] = 0;
     pg_win_quote(&line, &n, &cap, cmd->data);
     for (int64_t i = 0; i < args->len; i++) pg_win_quote(&line, &n, &cap, ((PgStr **)args->data)[i]->data);
@@ -2194,7 +2209,7 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
 }
 #else
 static void pg_buf_add(char **b, size_t *n, size_t *cap, const char *src, size_t k) {
-    if (*n + k > *cap) { *cap = (*n + k) * 2 + 256; *b = realloc(*b, *cap); }
+    if (*n + k > *cap) { *cap = (*n + k) * 2 + 256; *b = pg_realloc(*b, *cap); }
     memcpy(*b + *n, src, k);
     *n += k;
 }
