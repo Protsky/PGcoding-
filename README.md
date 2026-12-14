@@ -631,3 +631,9 @@ strings, structs, callbacks and `inout` arrays, WebAssembly targets (WASI previe
 preview 2 components, threads), cached and parallel builds, and a registry with signed
 releases and yanks. The roadmap is in
 [`docs/DESIGN.md`](docs/DESIGN.md#roadmap).
+
+Memory safety and freedom from data races are properties of the design (outside
+`unsafe extern`), not a machine-checked proof: they hold only as far as the compiler and
+its C runtime are correct. Those are tested with AddressSanitizer, UndefinedBehaviorSanitizer,
+ThreadSanitizer, valgrind, fuzzing and randomized stress programs, which still find bugs
+(for example a heap overflow when an array was sorted and then grown, fixed in 0.5).
