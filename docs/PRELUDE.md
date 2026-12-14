@@ -1018,6 +1018,18 @@ fn contains(self, k: K) -> Bool
 fn set(inout self, k: K, v: V)
 ```
 
+### `HashMap.update`
+
+Set the value of `k` to `f(old)`, where `old` is its current value or `default` if
+`k` is absent. The key keeps its place in the iteration order. The old value is
+taken out of the map while `f` runs, so a closure that changes it, such as
+`m.update(k, [], fn(g) { var a = g; a.push(x); a })`, changes it in place instead of
+copying it.
+
+```pg
+fn update(inout self, k: K, default: V, f: fn(V) -> V)
+```
+
 ### `HashMap.remove`
 
 ```pg

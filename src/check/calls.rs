@@ -1740,6 +1740,9 @@ fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
         "indexOf" | "index" => ("find", ""),
         "has" | "includes" | "contains_key" => ("contains", ""),
         "put" | "insert" => ("set", ""),
+        "entry" | "or_insert" | "and_modify" | "setdefault" | "compute" | "merge" => {
+            ("update", ": `m.update(k, default, fn(v) { ... })`")
+        }
         _ => return None,
     };
     // sets add with `insert`

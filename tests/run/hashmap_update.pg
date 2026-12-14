@@ -1,0 +1,37 @@
+// HashMap.update: the value is taken out while the closure runs, so pushing onto it
+// does not copy it, and the key keeps its place in the iteration order.
+fn main(io: Io) {
+    var groups: HashMap[Str, [Int]] = HashMap.new()
+    let words = ["b", "a", "b", "c", "a", "b"]
+    for (i, w) in words.enumerate() {
+        groups.update(w, [], fn(g: [Int]) -> [Int] {
+            var a = g
+            a.push(i)
+            a
+        })
+    }
+    io.println("{groups.entries()}")
+
+    // counting, with a closure that does not consume its argument
+    var counts: HashMap[Str, Int] = HashMap.new()
+    for w in words {
+        counts.update(w, 0, fn(c: Int) -> Int { c + 1 })
+    }
+    io.println("{counts.entries()}")
+
+    // a value read before the update is not changed by it
+    let before = groups.get_or("b", [])
+    groups.update("b", [], fn(g: [Int]) -> [Int] { g + [99] })
+    io.println("{before} {groups.get_or("b", [])}")
+
+    // many updates of a few keys stay fast (in place)
+    var big: HashMap[Int, [Int]] = HashMap.new()
+    for i in 0..200000 {
+        big.update(i % 3, [], fn(g: [Int]) -> [Int] {
+            var a = g
+            a.push(i)
+            a
+        })
+    }
+    io.println("{big.get_or(2, []).len()} {big.keys()}")
+}

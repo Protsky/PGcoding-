@@ -2667,6 +2667,10 @@ fn habit_hints() {
             "let n = Int.LARGEST",
             "integer types have `Int.MIN` and `Int.MAX`",
         ),
+        (
+            "var m: HashMap[Str, Int] = HashMap.new()\n    m.entry(\"a\")",
+            "PG calls this `update`",
+        ),
     ];
     for (code, want) in cases {
         let f = dir.join("h.pg");

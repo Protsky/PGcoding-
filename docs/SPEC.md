@@ -234,7 +234,9 @@ how fast it runs:
 `--no-moves` turns these off; tests check that programs print the same either way.
 
 A value read out of a container is shared with the copy still in it, so changing it
-copies it. To change an array kept in a map, take it out first:
+copies it. To change an array kept in a `HashMap`, use `update`, which takes the value out
+while its closure runs (`groups.update(key, [], fn(g) { var a = g; a.push(item); a })`,
+4 ms for the grouping below, and the key keeps its place), or take it out yourself:
 
 ```pg
 // copies the group's array on every push: the map still holds it (quadratic)
@@ -851,7 +853,8 @@ sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_spa
 `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
-keys values entries iter`; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
+keys values entries iter`; `HashMap` also has `update(k, default, f)`, which sets `k` to
+`f(old)` without moving the key, taking the old value out of the map while `f` runs; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
 removed one's place), `Set[T: Hash]` (`new from
 insert remove contains len is_empty to_array iter union intersection difference is_subset`),
 `StrBuilder` (`new push push_line len to_str`: appends in amortized constant time), lazy
