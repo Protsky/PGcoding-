@@ -135,14 +135,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_query",
-        description: "Semantic navigation from the type-checked program: `symbols` (the file's declarations, nested), `hover` (type or signature and docs at a position), `definition` (where the name at a position is declared), `references` (every place naming the same symbol, across modules). Positions are 1-based `line` and `col`; results are JSON with `file`, `line`, `col`, `end_line`, `end_col`.",
+        description: "Semantic navigation from the type-checked program: `symbols` (the file's declarations, nested), `hover` (type or signature and docs at a position), `definition` (where the name at a position is declared), `references` (every place naming the same symbol, across modules), `calls` (callers and callees of the function named at or enclosing a position, and the tests that reach it through calls: the tests to run after changing it). Positions are 1-based `line` and `col`; results are JSON with `file`, `line`, `col`, `end_line`, `end_col`.",
         args: &[
             PATH,
             SOURCE,
             (
                 "query",
                 "string",
-                "`symbols`, `hover`, `definition` or `references`",
+                "`symbols`, `hover`, `definition`, `references` or `calls`",
                 true,
             ),
             ("line", "number", "1-based line (not for `symbols`)", false),
@@ -243,7 +243,7 @@ pub fn run() -> std::process::ExitCode {
                     (
                         "instructions",
                         s(
-                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
+                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
                         ),
                     ),
                 ]),

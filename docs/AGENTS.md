@@ -7,7 +7,7 @@ also works by hand.
 | Step | Command | MCP tool |
 |---|---|---|
 | 1. Snapshot | `pg facts FILE.pg > before.json` | `pg_facts` |
-| 2. Find your way | `pg query symbols/hover/definition/references FILE.pg [LINE COL]` | `pg_query` |
+| 2. Find your way | `pg query symbols/hover/definition/references/calls FILE.pg [LINE COL]` | `pg_query` |
 | 3. Rename | `pg query rename FILE.pg LINE COL NEW --write` | `pg_rename` |
 | 4. Edit, then check | `pg check --json FILE.pg` | `pg_check` |
 | 5. Apply mechanical fixes | `pg fix FILE.pg` | `pg_fix` |
@@ -26,6 +26,12 @@ many overflow checks the compiler proved unnecessary; plus the program's test bl
 `pg query` answers from the type-checked program, so `references` finds every use of
 *this* `x` (a local, a function across modules, or a field of one particular struct) and
 nothing else with the same name. Positions are 1-based `line` and `col`.
+
+`pg query calls FILE.pg LINE COL` shows who calls a function and what it calls, and lists
+the `tests` that reach it through calls: run those first after changing it (`pg test
+--filter`), then the whole suite. A user `eq`, `cmp` or `show` used only through an
+operator or string interpolation (`==`, `<`, `"{x}"`) is not followed, so the list can be
+incomplete; it is never a reason to skip the full run.
 
 ## 3. Rename with `pg query rename`, not with search and replace
 

@@ -90,7 +90,7 @@ doubled = [2, 4, 6], sum = 12
 | `pg test [FILE.pg] [--filter TEXT]` | run the file's `test` blocks (those whose name contains TEXT) |
 | `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
 | `pg fix [FILE.pg]` | apply the compiler's machine-applicable fixes until the file checks |
-| `pg query KIND FILE.pg ...` | symbols, hover, definition, references, checked rename, as JSON |
+| `pg query KIND FILE.pg ...` | symbols, hover, definition, references, calls (and the tests that reach a function), checked rename, as JSON |
 | `pg facts [FILE.pg] [--compare OLD.json]` | API, capabilities, contracts, proofs and tests as JSON; flags what a change weakened |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
 | `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
@@ -511,7 +511,7 @@ tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_t
 `release`, `stdin` and `max_output_bytes`). Diagnostics carry exact text edits for
 mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
 language server's quick fixes ([the recommended agent loop](docs/AGENTS.md)). `pg query` (and `pg_query`) gives symbols, types,
-definitions and references as JSON; `pg query rename` (and `pg_rename`) renames across
+definitions, references and call graphs (with the tests that reach a function) as JSON; `pg query rename` (and `pg_rename`) renames across
 modules and refuses a rename that would not type-check or would make a name refer to
 something else (shadowing). `pg facts` (and `pg_facts`) snapshots each function's
 signature, capabilities, contracts and proof status and the program's tests; compared

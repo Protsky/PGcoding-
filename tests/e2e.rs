@@ -508,6 +508,45 @@ fn language_server() {
     ));
     let r = recv();
     assert!(r.contains(": Int"), "{}", r);
+    // call hierarchy: `inc` is called by `main`, and `main` calls `inc`
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":14,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}}}}}}"#,
+        uri
+    ));
+    let r = recv();
+    assert!(
+        r.contains(r#""name":"inc""#) && r.contains(r#""func":"main.inc""#),
+        "{}",
+        r
+    );
+    let item = |func: &str, line: u32| {
+        format!(
+            r#"{{"name":"x","kind":12,"uri":"{}","range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":1}}}},"selectionRange":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":1}}}},"data":{{"func":"{}"}}}}"#,
+            uri, func
+        )
+    };
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":15,"method":"callHierarchy/incomingCalls","params":{{"item":{}}}}}"#,
+        item("main.inc", 1)
+    ));
+    let r = recv();
+    assert!(
+        r.contains(r#""from":{"#)
+            && r.contains(r#""func":"main.main""#)
+            && r.contains(r#""fromRanges":[{"end":{"character":19,"line":6},"start":{"character":16,"line":6}}]"#),
+        "{}",
+        r
+    );
+    send(format!(
+        r#"{{"jsonrpc":"2.0","id":16,"method":"callHierarchy/outgoingCalls","params":{{"item":{}}}}}"#,
+        item("main.main", 5)
+    ));
+    let r = recv();
+    assert!(
+        r.contains(r#""to":{"#) && r.contains(r#""func":"main.inc""#),
+        "{}",
+        r
+    );
     // a misspelled name gets a quick fix
     let typo = good_json.replace("{total}", "{totl}");
     send(format!(
@@ -604,6 +643,65 @@ fn fixes() {
     let o = pg().arg("fix").arg(&g).output().unwrap();
     assert!(!o.status.success());
     assert_eq!(std::fs::read_to_string(&g).unwrap(), bad);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `pg query calls`: callers, callees and the tests that reach a function, through trait
+/// objects, function values and lambdas.
+#[test]
+fn call_graph() {
+    let dir = std::env::temp_dir().join(format!("pg-calls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.pg");
+    std::fs::write(&main, "trait Shape {\n    fn area(self) -> Int\n}\n\nstruct Sq {\n    s: Int,\n}\n\nimpl Shape for Sq {\n    fn area(self) -> Int {\n        square(self.s)\n    }\n}\n\nfn square(x: Int) -> Int {\n    x * x\n}\n\nfn total(xs: [dyn Shape]) -> Int {\n    var t = 0\n    for x in xs {\n        t += x.area()\n    }\n    t\n}\n\nfn twice(f: fn(Int) -> Int, x: Int) -> Int {\n    f(f(x))\n}\n\nfn main(io: Io) {\n    let shapes: [dyn Shape] = [Sq { s: 2 }]\n    io.println(\"{total(shapes)} {twice(square, 3)}\")\n    let g = fn(y) { square(y) + 1 }\n    io.println(\"{g(2)}\")\n}\n\ntest \"area of a square\" {\n    assert(total([Sq { s: 3 }]) == 9)\n}\n\ntest \"twice\" {\n    assert(twice(fn(v) { v + 1 }, 0) == 2)\n}\n").unwrap();
+    let q = |line: &str, col: &str| -> (bool, String) {
+        let o = pg()
+            .arg("query")
+            .args(["calls", main.to_str().unwrap(), line, col])
+            .output()
+            .unwrap();
+        (o.status.success(), String::from_utf8(o.stdout).unwrap())
+    };
+    // `square` is called by the impl method, passed as a value and called in a lambda in
+    // `main`; the test reaches it through `total` and a `dyn Shape` call of `area`
+    let (ok, r) = q("15", "5");
+    assert!(ok, "{}", r);
+    assert!(
+        r.contains(r#""callers":[{"col":9,"file":"#)
+            && r.contains(r#""function":"main.Sq.area","line":11}"#)
+            && r.contains(r#""function":"main.main","line":33}"#)
+            && r.contains(r#""col":21,"#)
+            && r.contains(r#""function":"main.main","line":34}"#)
+            && r.contains(r#""tests":["test \"area of a square\""]"#),
+        "{}",
+        r
+    );
+    // the method is called through the trait object in `total`
+    let (_, r) = q("10", "8");
+    assert!(
+        r.contains(r#""function":"main.total","line":22}"#)
+            && r.contains(r#""callees":[{"col":9,"#),
+        "{}",
+        r
+    );
+    // inside a body: the enclosing function; `twice` is reached only by its own test
+    let (_, r) = q("28", "5");
+    assert!(
+        r.contains(r#""function":"main.twice","line":27"#)
+            && r.contains(r#""tests":["test \"twice\""]"#),
+        "{}",
+        r
+    );
+    let (_, r) = q("33", "10");
+    assert!(
+        r.contains(r#""callers":[]"#) && r.contains(r#""function":"main.main","line":31"#),
+        "{}",
+        r
+    );
+    // between declarations there is no function
+    let (ok, r) = q("4", "1");
+    assert!(!ok && r.contains("no function here"), "{}", r);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

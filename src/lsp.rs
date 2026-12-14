@@ -1,7 +1,7 @@
 //! `pg lsp`: a Language Server Protocol server over stdin/stdout.
 //!
 //! Diagnostics on open/change, hover (types and signatures), go to definition,
-//! find references, rename, inlay hints (inferred `let` types), code actions (quick fixes
+//! find references, call hierarchy, rename, inlay hints (inferred `let` types), code actions (quick fixes
 //! from diagnostics), completion (after `.`, and names in scope), document symbols,
 //! formatting. `pg query` answers the same queries as one-shot JSON commands, and renames
 //! are checked (`checked_rename`) in both.
@@ -56,6 +56,7 @@ pub fn run() -> std::process::ExitCode {
                         ("documentFormattingProvider", Json::Bool(true)),
                         ("documentSymbolProvider", Json::Bool(true)),
                         ("referencesProvider", Json::Bool(true)),
+                        ("callHierarchyProvider", Json::Bool(true)),
                         (
                             "renameProvider",
                             obj(vec![("prepareProvider", Json::Bool(true))]),
@@ -151,6 +152,14 @@ pub fn run() -> std::process::ExitCode {
                 Json::Null,
                 references_req,
             )),
+            "textDocument/prepareCallHierarchy" => Some(with_doc_and_files(
+                &params,
+                &docs,
+                Json::Null,
+                prepare_call_hierarchy,
+            )),
+            "callHierarchy/incomingCalls" => Some(call_hierarchy(&params, &docs, true)),
+            "callHierarchy/outgoingCalls" => Some(call_hierarchy(&params, &docs, false)),
             "textDocument/prepareRename" => Some(with_doc_and_files(
                 &params,
                 &docs,
@@ -749,6 +758,284 @@ fn target_at(c: &Ctx) -> Option<Target> {
         }
     }
     best.map(|(_, t)| t)
+}
+
+// ------------------------------------------------------------------ call graph
+
+/// The function a lifted lambda belongs to (`main.f.lambda0.lambda1` -> `main.f`).
+fn owner_of(name: &str) -> &str {
+    let mut n = name;
+    while let Some((head, last)) = n.rsplit_once('.') {
+        if last.starts_with("lambda") && last[6..].chars().all(|c| c.is_ascii_digit()) {
+            n = head;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+/// Every call or reference to a function: (calling function, called function, span of the
+/// call). Lambdas count as part of the function they are written in, and a reference to a
+/// function as a value counts as a call. A call of a trait method (through `dyn` or a
+/// bounded type parameter) is a call of every user implementation of it.
+fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
+    let mut out = vec![];
+    for f in p.fns.values() {
+        let owner = owner_of(&f.name).to_string();
+        let mut v = |e: &TExpr| {
+            if let TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } = &e.kind {
+                let impls = trait_impls_of(p, func);
+                if impls.is_empty() {
+                    out.push((owner.clone(), func.clone(), e.span));
+                }
+                for g in impls {
+                    out.push((owner.clone(), g, e.span));
+                }
+            }
+        };
+        walk_block(&f.body, &mut v);
+        for e in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(e, &mut v);
+        }
+    }
+    out
+}
+
+/// The user implementations of trait method `func` (`main.Shape.area`), or none when
+/// `func` is not a trait method.
+fn trait_impls_of(p: &Program, func: &str) -> Vec<String> {
+    if !p.trait_methods.contains(func) {
+        return vec![];
+    }
+    let Some((tq, m)) = func.rsplit_once('.') else {
+        return vec![];
+    };
+    let mut out: Vec<String> = p
+        .trait_impls
+        .keys()
+        .filter(|(t, _)| crate::tir::trait_qname(t) == tq)
+        .filter_map(|(_, ty)| p.methods.get(&(ty.clone(), m.to_string())).cloned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// How a function is shown in call results: tests by their name.
+fn fn_label(p: &Program, q: &str) -> String {
+    match p.fns.get(q).and_then(|f| f.test_name.as_ref()) {
+        Some(t) => format!("test \"{}\"", t),
+        None => q.to_string(),
+    }
+}
+
+/// The last line of a function's body (the closing brace is at most one line later).
+fn last_line(f: &crate::tir::TFn) -> u32 {
+    let mut last = f.span.line;
+    walk_block(&f.body, &mut |e: &TExpr| {
+        if e.span.file == f.span.file {
+            last = last.max(e.span.line);
+        }
+    });
+    last
+}
+
+/// The function named under the cursor, else the (non-lambda) function whose body holds it.
+fn function_at(c: &Ctx) -> Option<String> {
+    let p = c.a.prog.as_ref()?;
+    if let Some(Target::Func(f)) = target_at(c).or_else(|| decl_target(c)) {
+        return Some(f);
+    }
+    p.fns
+        .iter()
+        .filter(|(_, f)| {
+            !f.is_lambda
+                && f.span.file == c.a.fid
+                && f.span.line <= c.line
+                && c.line <= last_line(f) + 1
+        })
+        .max_by_key(|(q, f)| (f.span.line, f.span.col, (*q).clone()))
+        .map(|(q, _)| q.clone())
+}
+
+/// A call site as JSON: the calling or called function and where the call is.
+fn call_site(c: &Ctx, files: &Files, func: &str, at: Span, callee: &str) -> Json {
+    let p = c.a.prog.as_ref().unwrap();
+    let path = c.a.files.get(at.file as usize).cloned().unwrap_or_default();
+    let short = callee.rsplit('.').next().unwrap_or(callee);
+    let at = name_at(&files.text(&path), at, short).unwrap_or(at);
+    obj(vec![
+        ("function", s(fn_label(p, func))),
+        ("file", s(display_path(Path::new(&path)))),
+        ("line", n(at.line)),
+        ("col", n(at.col)),
+    ])
+}
+
+/// `pg query calls`: who calls the function at the cursor, what it calls, and which tests
+/// reach it through calls.
+fn calls(c: &Ctx, files: &Files) -> Result<Json, String> {
+    let p = c.a.prog.as_ref().ok_or("the program has errors")?;
+    let f = function_at(c).ok_or("no function here")?;
+    let tf = p.fns.get(&f).ok_or("no function here")?;
+    let edges = call_edges(p);
+    let mut callers: Vec<(Span, String)> = edges
+        .iter()
+        .filter(|(from, to, _)| to == &f && from != &f)
+        .map(|(from, _, sp)| (*sp, from.clone()))
+        .collect();
+    callers.sort_by_key(|(sp, q)| (sp.file, sp.line, sp.col, q.clone()));
+    callers.dedup();
+    let mut callees: Vec<(Span, String)> = edges
+        .iter()
+        .filter(|(from, _, _)| from == &f)
+        .map(|(_, to, sp)| (*sp, to.clone()))
+        .collect();
+    callees.sort_by_key(|(sp, q)| (sp.file, sp.line, sp.col, q.clone()));
+    callees.dedup();
+    // tests that reach `f`: walk the calls forward from each test
+    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (from, to, _) in &edges {
+        graph.entry(from.as_str()).or_default().push(to.as_str());
+    }
+    let mut tests = vec![];
+    for t in &p.tests {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut todo = vec![t.as_str()];
+        while let Some(x) = todo.pop() {
+            if seen.insert(x) {
+                todo.extend(graph.get(x).into_iter().flatten().copied());
+            }
+        }
+        if seen.contains(f.as_str()) && t != &f {
+            tests.push(s(fn_label(p, t)));
+        }
+    }
+    let path =
+        c.a.files
+            .get(tf.span.file as usize)
+            .cloned()
+            .unwrap_or_default();
+    let short = f.rsplit('.').next().unwrap_or(&f);
+    let at = name_at(&files.text(&path), tf.span, short).unwrap_or(tf.span);
+    Ok(obj(vec![
+        ("function", s(fn_label(p, &f))),
+        (
+            "signature",
+            match tf.test_name {
+                Some(_) => Json::Null,
+                None => fn_signature(p, &f).map(s).unwrap_or(Json::Null),
+            },
+        ),
+        ("file", s(display_path(Path::new(&path)))),
+        ("line", n(at.line)),
+        ("col", n(at.col)),
+        (
+            "callers",
+            Json::Arr(
+                callers
+                    .iter()
+                    .map(|(sp, q)| call_site(c, files, q, *sp, &f))
+                    .collect(),
+            ),
+        ),
+        (
+            "callees",
+            Json::Arr(
+                callees
+                    .iter()
+                    .map(|(sp, q)| call_site(c, files, q, *sp, q))
+                    .collect(),
+            ),
+        ),
+        ("tests", Json::Arr(tests)),
+    ]))
+}
+
+/// An LSP call hierarchy item for function `q` (`data.func` names it for later requests).
+fn fn_item(a: &Analysis, files: &Files, q: &str) -> Option<Json> {
+    let p = a.prog.as_ref()?;
+    let tf = p.fns.get(q)?;
+    let path = a.files.get(tf.span.file as usize).cloned()?;
+    let short = q.rsplit('.').next().unwrap_or(q);
+    let text = files.text(&path);
+    let r = match name_at(&text, tf.span, short) {
+        Some(at) => name_range(at, short),
+        None => span_range(&text, Span { file: 0, ..tf.span }),
+    };
+    Some(obj(vec![
+        ("name", s(fn_label(p, q).rsplit('.').next().unwrap_or(q))),
+        ("kind", n(12)),
+        ("detail", fn_signature(p, q).map(s).unwrap_or(s(""))),
+        ("uri", s(path_to_uri(&path))),
+        ("range", r.clone()),
+        ("selectionRange", r),
+        ("data", obj(vec![("func", s(q))])),
+    ]))
+}
+
+fn prepare_call_hierarchy(c: &Ctx, files: &Files, _params: &Json) -> Json {
+    match function_at(c).and_then(|f| fn_item(c.a, files, &f)) {
+        Some(item) => Json::Arr(vec![item]),
+        None => Json::Null,
+    }
+}
+
+/// `callHierarchy/incomingCalls` and `outgoingCalls`: calls grouped by the other function,
+/// with the ranges of the call sites (which are in the caller's file).
+fn call_hierarchy(params: &Json, docs: &HashMap<String, Doc>, incoming: bool) -> Json {
+    let uri = params.at("item.uri").str().unwrap_or("");
+    let Some(f) = params.at("item.data.func").str() else {
+        return Json::Null;
+    };
+    let a = analyze(uri, docs);
+    let Some(p) = a.prog.as_ref() else {
+        return Json::Null;
+    };
+    let files = Files { docs };
+    let mut groups: Vec<(String, Vec<Json>)> = vec![];
+    for (from, to, sp) in call_edges(p) {
+        let other = match (incoming, from == f, to == f) {
+            (true, false, true) => from,
+            (false, true, _) => to.clone(),
+            _ => continue,
+        };
+        let path = a.files.get(sp.file as usize).cloned().unwrap_or_default();
+        let short = to.rsplit('.').next().unwrap_or(&to).to_string();
+        let r = match name_at(&files.text(&path), sp, &short) {
+            Some(at) => name_range(at, &short),
+            None => span_range(&files.text(&path), Span { file: 0, ..sp }),
+        };
+        match groups.iter_mut().find(|(q, _)| *q == other) {
+            Some((_, rs)) => {
+                if !rs.contains(&r) {
+                    rs.push(r)
+                }
+            }
+            None => groups.push((other, vec![r])),
+        }
+    }
+    groups.sort_by(|x, y| x.0.cmp(&y.0));
+    let key = if incoming { "from" } else { "to" };
+    Json::Arr(
+        groups
+            .into_iter()
+            .map(|(q, rs)| {
+                let item = fn_item(&a, &files, &q).unwrap_or_else(|| {
+                    // a function without a body here (an extern or builtin trait method)
+                    obj(vec![
+                        ("name", s(q.rsplit('.').next().unwrap_or(&q))),
+                        ("kind", n(12)),
+                        ("uri", s(uri)),
+                        ("range", rs[0].clone()),
+                        ("selectionRange", rs[0].clone()),
+                        ("data", obj(vec![("func", s(q.as_str()))])),
+                    ])
+                });
+                obj(vec![(key, item), ("fromRanges", Json::Arr(rs))])
+            })
+            .collect(),
+    )
 }
 
 fn show_ty(t: &Ty) -> String {
@@ -1679,6 +1966,8 @@ const QUERY_USAGE: &str = "usage:
   pg query hover FILE.pg LINE COL               type or signature (and docs) at a position
   pg query definition FILE.pg LINE COL          where the name at a position is declared
   pg query references FILE.pg LINE COL          every place that names the same symbol
+  pg query calls FILE.pg LINE COL               callers and callees of the function named or
+                                                enclosing a position, and the tests reaching it
   pg query rename FILE.pg LINE COL NEW [--write]
                                                 rename the symbol, checked: refused when the
                                                 program would not check or a name would change
@@ -1746,6 +2035,10 @@ pub fn query(args: &[String]) -> std::process::ExitCode {
         "symbols" => kind_names(to_cli(&symbols(&c))),
         "definition" => to_cli(&definition(&c)),
         "references" => to_cli(&references_req(&c, &files, &Json::Null)),
+        "calls" => match calls(&c, &files) {
+            Ok(j) => j,
+            Err(e) => return fail(e.to_string()),
+        },
         "hover" => match hover(&c).at("contents.value").str() {
             Some(md) => obj(vec![("info", s(md))]),
             None => Json::Null,

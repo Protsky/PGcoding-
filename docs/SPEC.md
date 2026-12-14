@@ -1057,7 +1057,7 @@ Two more WASI targets:
   and its end, cut at line boundaries, and says how much was left out).
 - `pg lsp` speaks the Language Server Protocol over stdin/stdout (full document sync):
   diagnostics, hover (types, signatures, doc comments), go to definition, find
-  references, rename (locals, functions, methods and struct fields, across modules and
+  references, call hierarchy (incoming and outgoing calls, as `pg query calls`), rename (locals, functions, methods and struct fields, across modules and
   inside string interpolation; items of the standard library are refused; checked as
   `pg query rename` below), inlay hints with the inferred
   types of `let`/`var` bindings, code actions (the fixes of §13), completion (members after `.` and names in
@@ -1068,6 +1068,15 @@ Two more WASI targets:
   file's declarations, nested, with `kind` such as `function`, `struct`, `field`),
   `hover` (type or signature and doc comment), `definition` (the declaration's name) and
   `references` (every place naming the same symbol; fields are told apart by struct).
+  `calls` takes the function named at the position, or the one whose body holds it, and
+  gives its `callers` and `callees` (each the other function and the call site) and the
+  `tests` that reach it through calls, which are the tests to run after changing it. A
+  lambda's calls count as calls of the function it is written in, passing a function as a
+  value counts as calling it, and a trait method called through `dyn` or a bounded type
+  parameter counts as a call of every user implementation of it. An implementation used
+  only through an operator or string interpolation (`==`, `<`, `"{x}"` calling a user
+  `eq`, `cmp` or `show`) is not reached, so `tests` can miss a test that reaches a
+  function only that way.
   Positions are 1-based `line`/`col`, ranges end at `end_line`/`end_col` (exclusive).
   `rename` returns the edits of a rename and, with `--write`, applies them. A rename is
   checked before anything is written: the renamed program is type-checked again, and the
