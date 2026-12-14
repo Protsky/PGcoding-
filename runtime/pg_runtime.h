@@ -368,6 +368,41 @@ static void *pg_alloc(size_t n) {
     return p;
 }
 
+/* Enum nodes (fixed sizes, allocated and freed in great numbers by trees and lists) come
+ * from free lists by size class: a freed node is kept for the next one of its class
+ * instead of going back to malloc. Only in programs that run on one thread (no atomic
+ * reference counts), and not under sanitizers, which must see every allocation. Memory
+ * kept on the lists is not returned to the system before the program exits. */
+#if !defined(PG_ATOMIC_RC) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(__TINYC__)
+#define PG_NODE_POOL 1
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#undef PG_NODE_POOL
+#endif
+#endif
+#endif
+#ifdef PG_NODE_POOL
+#define PG_NODE_CLASSES 9 /* 16-byte classes up to 128 bytes */
+PG_STATE(void *pg_node_lists[PG_NODE_CLASSES], = {0});
+static inline void *pg_node_alloc(size_t n) {
+    size_t c = (n + 15) >> 4;
+    if (c < PG_NODE_CLASSES) {
+        void *p = pg_node_lists[c];
+        if (p) { pg_node_lists[c] = *(void **)p; return p; }
+        return pg_alloc(c << 4);
+    }
+    return pg_alloc(n);
+}
+static inline void pg_node_free(void *p, size_t n) {
+    size_t c = (n + 15) >> 4;
+    if (c < PG_NODE_CLASSES) { *(void **)p = pg_node_lists[c]; pg_node_lists[c] = p; return; }
+    free(p);
+}
+#else
+#define pg_node_alloc(n) pg_alloc(n)
+#define pg_node_free(p, n) free(p)
+#endif
+
 /* ------------------------------------------------------------------ checked integers */
 
 static inline int64_t pg_add_i(int64_t a, int64_t b, const char *loc) {

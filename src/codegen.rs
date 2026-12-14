@@ -1323,7 +1323,7 @@ impl<'a> Gen<'a> {
                         );
                         let _ = writeln!(
                             self.helpers,
-                            "static {name} mk_{m}_{i}({ps}) {{ {name} x = pg_alloc(sizeof(struct {name}_node)); x->rc = 1; x->tag = {i};{assigns} return x; }}"
+                            "static {name} mk_{m}_{i}({ps}) {{ {name} x = pg_node_alloc(sizeof(struct {name}_node)); x->rc = 1; x->tag = {i};{assigns} return x; }}"
                         );
                     }
                 }
@@ -1344,7 +1344,7 @@ impl<'a> Gen<'a> {
                 );
                 let _ = writeln!(
                     self.helpers,
-                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); free(x); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ if (a == b) return true; if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
+                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); pg_node_free(x, sizeof(struct {name}_node)); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ if (a == b) return true; if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
                 );
             }
             _ => {}

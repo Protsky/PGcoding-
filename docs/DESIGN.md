@@ -49,6 +49,14 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   such enums), such as `Option[Int]`, is not a node: it is a tag and a union copied like
   a struct, so making one allocates nothing. Recursive enums and enums carrying strings,
   arrays or closures stay reference-counted nodes.
+- A freed enum node goes on a free list for its size (16-byte classes up to 128 bytes)
+  and is handed to the next node of that size instead of going back to `malloc`. Trees
+  and lists allocate and free nodes of a few sizes in great numbers, and the list makes
+  that a pointer swap: binarytrees went from 1.27 s to 0.77 s (median of 10 interleaved
+  runs). The lists are per program and only used without threads (programs that use
+  `par`/`par_map`/`spawn` keep `malloc`, whose per-thread caches already do this) and
+  without sanitizers, which must see every allocation. Memory on a list is reused only
+  for nodes of the same size class and is not returned to the system until exit.
 - Closures capture by value and cannot mutate what they capture.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
