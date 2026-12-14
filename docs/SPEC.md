@@ -399,6 +399,27 @@ arbitrary iteration); after the loop it assumes the invariant and the negated co
 An invariant proved both ways loses its run-time check; one that can never hold on entry
 or is broken by every iteration is error E0362.
 
+Some invariants need no clause: the verifier **infers** them. For each integer variable
+a loop assigns it tries "at least its value on entry" and "at most its value on entry",
+and for each array variable "keeps its length on entry"; it keeps those that one
+iteration preserves when all of them are assumed at its start, and repeats until none is
+dropped. In
+
+```
+var lo = 0
+var hi = xs.len()
+while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if at(xs, mid) < t { lo = mid + 1 } else { hi = mid }
+}
+```
+
+it finds `lo >= 0` and `hi <= xs.len()`, so the precondition `i >= 0 && i < xs.len()` of
+`at(xs, i)` is proved at the call. Inference
+skips loops whose body can `continue` and loops nested more than two deep inside other
+loops (they get no inferred invariants, only what they leave untouched); it never adds a
+run-time check, and an inferred invariant is assumed only where it was proved.
+
 **Quantifiers** are Boolean expressions over integer ranges:
 `forall i in 0..xs.len(): xs[i] >= 0` and `exists i in lo..=hi: p(i)`. The body extends as
 far as possible, so parenthesize a quantifier inside a larger expression. At run time a

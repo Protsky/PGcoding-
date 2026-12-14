@@ -613,6 +613,20 @@ struct Verifier<'a> {
     /// overflow outcome of each `Int` `+ - *`, by (function, position): proved on every
     /// evaluation so far
     ops: HashMap<(String, u32, u32, u32), bool>,
+    /// nesting of loop-invariant inference runs (see `infer_loop`)
+    infer_depth: u32,
+}
+
+/// A candidate loop invariant relating a variable at the head of an iteration to its
+/// value when the loop was entered (see `infer_loop`).
+#[derive(Clone)]
+enum Cand {
+    /// the integer variable is at least its entry value
+    Ge(LocalId, Lin),
+    /// the integer variable is at most its entry value
+    Le(LocalId, Lin),
+    /// the array variable keeps its entry length
+    Len(LocalId, Lin),
 }
 
 impl<'a> Verifier<'a> {
@@ -635,6 +649,16 @@ impl<'a> Verifier<'a> {
             Val::Int(l) | Val::Obj(l) => Some(l.key()),
             _ => None,
         }
+    }
+
+    /// The length of the array or string with value `v` (an atom, `>= 0`).
+    fn len_of(&mut self, v: &Val) -> Option<Lin> {
+        let k = format!("len({})", self.val_key(v)?);
+        let (l, new) = self.atom(k);
+        if new {
+            self.axioms.push(F::Ge(l.clone()));
+        }
+        Some(l)
     }
 
     fn fresh_val(&mut self, t: &Ty) -> Val {
@@ -987,6 +1011,9 @@ impl<'a> Verifier<'a> {
         let TExprKind::Assert(c, text) = &inv.kind else {
             return;
         };
+        if self.quiet {
+            return;
+        }
         let mut est = st.clone();
         let status = if force_unknown {
             Status::Unknown
@@ -1579,6 +1606,116 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Candidate invariants for a loop that assigns `ids`, from the state `entry` before
+    /// it: each integer variable stays at least (and at most) its entry value, and each
+    /// array variable keeps its entry length. They hold on entry by construction;
+    /// `infer_loop` keeps those that every iteration preserves.
+    fn loop_cands(&mut self, entry: &State, ids: &HashSet<LocalId>) -> Vec<Cand> {
+        let Some(f) = self.p.fns.get(&self.cur) else {
+            return vec![];
+        };
+        let mut ids: Vec<LocalId> = ids.iter().copied().collect();
+        ids.sort();
+        let mut out = vec![];
+        for id in ids {
+            let is_arr = matches!(f.locals.get(id).map(|l| &l.ty), Some(Ty::Array(_)));
+            match entry.env.get(&id) {
+                Some(Val::Int(l)) => {
+                    out.push(Cand::Ge(id, l.clone()));
+                    out.push(Cand::Le(id, l.clone()));
+                }
+                Some(v @ Val::Obj(_)) if is_arr => {
+                    let v = v.clone();
+                    if let Some(l) = self.len_of(&v) {
+                        out.push(Cand::Len(id, l));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The formula of candidate `c` in state `st`.
+    fn cand_formula(&mut self, c: &Cand, st: &State) -> Option<F> {
+        match (
+            c,
+            st.env.get(match c {
+                Cand::Ge(id, _) | Cand::Le(id, _) | Cand::Len(id, _) => id,
+            }),
+        ) {
+            (Cand::Ge(_, e), Some(Val::Int(v))) => Some(F::Ge(v.sub(e)?)),
+            (Cand::Le(_, e), Some(Val::Int(v))) => Some(F::Ge(e.sub(v)?)),
+            (Cand::Len(_, e), Some(v @ Val::Obj(_))) => {
+                let v = v.clone();
+                Some(F::Eq(self.len_of(&v)?.sub(e)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Infer loop invariants among `cands` (Houdini): assume them all in `head`, the state
+    /// at the start of an arbitrary iteration, run one iteration with `run`, and keep
+    /// those that still hold at its end; repeat until none is dropped. What is left holds
+    /// on entry and is preserved by every iteration, so it holds at the start of each.
+    /// The runs record no obligation and no proved check (`quiet`). An iteration that
+    /// may `continue` is not modelled (its end is not the end of the body): nothing is
+    /// inferred for it. Inference does not nest more than two loops deep, which bounds
+    /// its cost; deeper loops just get no inferred invariants.
+    fn infer_loop(
+        &mut self,
+        mut cands: Vec<Cand>,
+        head: &State,
+        run: &mut dyn FnMut(&mut Self, &mut State),
+    ) -> Vec<F> {
+        if cands.is_empty() || self.infer_depth >= 2 || self.unfolding {
+            return vec![];
+        }
+        let saved = std::mem::replace(&mut self.quiet, true);
+        self.infer_depth += 1;
+        let mut kept = vec![];
+        for _ in 0..3 {
+            let mut s = head.clone();
+            let mut live = vec![];
+            for c in &cands {
+                if let Some(f) = self.cand_formula(c, &s) {
+                    s.facts.push(f);
+                    live.push(c.clone());
+                }
+            }
+            cands = live;
+            run(self, &mut s);
+            let mut keep = vec![];
+            for c in &cands {
+                let holds = s.dead
+                    || match self.cand_formula(c, &s) {
+                        Some(f) => self.lin_status(f, &s) == Status::Proved,
+                        None => false,
+                    };
+                if holds {
+                    keep.push(c.clone());
+                }
+            }
+            if keep.len() == cands.len() {
+                kept = keep;
+                break;
+            }
+            cands = keep;
+            if cands.is_empty() {
+                break;
+            }
+        }
+        self.infer_depth -= 1;
+        self.quiet = saved;
+        let mut out = vec![];
+        for c in &kept {
+            if let Some(f) = self.cand_formula(c, head) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
     fn bind_pattern(&mut self, p: &TPat, v: &Val, t: &Ty, st: &mut State) {
         match p {
             TPat::Int(k) => {
@@ -2111,12 +2248,25 @@ impl<'a> Verifier<'a> {
                 let mut assigned = HashSet::new();
                 assigned_block(body, &mut assigned);
                 assigned_expr(c, &mut assigned);
+                let entry = st.clone();
                 // the state at the head of an arbitrary iteration
                 self.havoc(st, &assigned);
                 for inv in &invs {
                     if let TExprKind::Assert(ic, _) = &inv.kind {
                         self.assume(ic, st);
                     }
+                }
+                if !has_jump(body, true) {
+                    let cands = self.loop_cands(&entry, &assigned);
+                    let inferred = self.infer_loop(cands, st, &mut |v, s| {
+                        let cv = v.eval(cond, s);
+                        if let Some(f) = v.formula(&cv) {
+                            s.facts.push(f);
+                        }
+                        v.refine(cond, true, s);
+                        v.block(body, s);
+                    });
+                    st.facts.extend(inferred);
                 }
                 let cv = self.eval(cond, st);
                 let cf = self.formula(&cv);
@@ -2221,6 +2371,17 @@ impl<'a> Verifier<'a> {
                 for iv in inv {
                     if let TExprKind::Assert(ic, _) = &iv.kind {
                         self.assume(ic, &mut sb);
+                    }
+                }
+                if !has_jump(body, true) {
+                    let cands = self.loop_cands(&pre, &assigned);
+                    let inferred = self.infer_loop(cands, &sb, &mut |v, s| {
+                        v.block(body, s);
+                    });
+                    sb.facts.extend(inferred.iter().cloned());
+                    // they also hold after the loop, unless it can stop with `break`
+                    if !has_jump(body, false) {
+                        st.facts.extend(inferred);
                     }
                 }
                 self.block(body, &mut sb);
@@ -2375,7 +2536,7 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_ensures(&mut self, v: Val, span: Span, st: &State) {
-        if st.dead {
+        if st.dead || self.quiet {
             return;
         }
         let Some(f) = self.p.fns.get(&self.cur) else {
@@ -2764,6 +2925,7 @@ pub fn verify(p: &Program) -> Report {
         unfoldable: HashMap::new(),
         last_ops: None,
         ops: HashMap::new(),
+        infer_depth: 0,
     };
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();

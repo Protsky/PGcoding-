@@ -1740,6 +1740,36 @@ fn struct_field_contracts() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "3 (2, 3) 4 2 2\n");
 }
 
+/// Loop invariants inferred by the verifier: a variable that only grows (or shrinks) stays
+/// on its side of its entry value; one that moves both ways is left to run time.
+#[test]
+fn inferred_loop_invariants() {
+    let out = pg()
+        .args(["verify", "tests/verify/loops.pg"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    for (line, status) in [
+        ("21:14", "proved"),
+        ("33:12", "proved"),
+        ("47:14", "runtime"),
+    ] {
+        assert!(
+            s.lines().any(|l| l.contains(&format!("loops.pg:{} ", line))
+                && l.trim_start().starts_with(status)),
+            "{} should be {} in:\n{}",
+            line,
+            status,
+            s
+        );
+    }
+    let run = pg()
+        .args(["run", "tests/verify/loops.pg"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "10 2 0\n");
+}
+
 /// Float contracts: proved from interval bounds, never when NaN or infinities break them.
 #[test]
 fn float_contracts() {
