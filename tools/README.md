@@ -36,6 +36,7 @@ Case studies in `../case_studies/`: `embedded/` (verified kernels against C) and
 |---|---|---|
 | `difftest` | 88 programs of `tests/run` and `examples` x 8 configurations | 0 failures |
 | `pgsmith` | 480 random programs (seeds 2, 5, 6 and earlier) x 8 configurations | 0 failures |
+| `emi` | 200 pgsmith programs (seed 21, size 40), 5611 mutations (aliases, local copies, dead branches, by-value and `inout` round trips, self-assignment) x 8 configurations | 0 failures |
 | `soundness` | 300 programs (seeds 100-399): 1200 `ensures` with known truth, plus bounds and overflow functions | 358 true claims proved, **0 false claims proved**; the 16 programs with E0361 refutations re-checked: every refuted claim is false on every input |
 | `soundness/arrays` | 100 programs, 500 array functions | 0 false proofs, 0 wrong refutations; 1 in 5 true claims proved (see `notes/FOR_COMPILER_SESSION.md` §7) |
 | `perfprobe` | 44 probes | 5 super-linear, each with a linear form that the card names: front pop through `[x, ..rest]`, grouping through `get_or`/`set` (two maps), copy-modify-store on an array element and on an `Option` field (`notes/FOR_COMPILER_SESSION.md` §8-§10) |
