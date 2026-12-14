@@ -1,0 +1,59 @@
+// AWFY Mandelbrot: a 500x500 grid, 50 iterations at most per point; expected 191
+fn mandelbrot(size: Int) -> Int {
+    var sum = 0
+    var byte_acc = 0
+    var bit_num = 0
+    let fs = size.to_float()
+    var y = 0
+    while y < size {
+        let ci = (2.0 * y.to_float() / fs) - 1.0
+        var x = 0
+        while x < size {
+            var zrzr = 0.0
+            var zi = 0.0
+            var zizi = 0.0
+            let cr = (2.0 * x.to_float() / fs) - 1.5
+            var z = 0
+            var not_done = true
+            var escape = 0
+            while not_done && z < 50 {
+                let zr = zrzr - zizi + cr
+                zi = 2.0 * zr * zi + ci
+                zrzr = zr * zr
+                zizi = zi * zi
+                if zrzr + zizi > 4.0 {
+                    not_done = false
+                    escape = 1
+                }
+                z += 1
+            }
+            byte_acc = (byte_acc << 1) + escape
+            bit_num += 1
+            if bit_num == 8 {
+                sum = sum ^ byte_acc
+                byte_acc = 0
+                bit_num = 0
+            } else if x == size - 1 {
+                byte_acc = byte_acc << (8 - bit_num)
+                sum = sum ^ byte_acc
+                byte_acc = 0
+                bit_num = 0
+            }
+            x += 1
+        }
+        y += 1
+    }
+    sum
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = mandelbrot(500)
+        if r != 191 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

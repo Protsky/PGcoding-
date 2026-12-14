@@ -1,0 +1,8 @@
+// `a/b.pg` and `a_b.pg` both get the module prefix `a_b` (src/main.rs joins the import
+// path with `_`), so the second import is taken as already loaded: `a_b.f()` silently
+// calls `a/b.pg`'s `f`. Expected output `1 2`; today `1 1`.
+import a.b as x
+import a_b
+fn main(io: Io) {
+    io.println("{x.f()} {a_b.f()}")
+}

@@ -35,10 +35,17 @@ fn card_in_instructions_and_resources() {
     ]);
     assert_eq!(r.len(), 4, "{:?}", r);
     assert!(r[0].contains(r#""resources":{}"#), "{}", r[0]);
-    assert!(r[0].contains("PG in one page"), "the card is in the instructions");
+    assert!(
+        r[0].contains("PG in one page"),
+        "the card is in the instructions"
+    );
     for uri in ["card", "agents", "spec", "prelude", "errors"] {
         assert!(r[1].contains(&format!("pg://docs/{}", uri)), "{}", r[1]);
     }
-    assert!(r[2].contains("Rules that differ from other languages"), "{}", r[2]);
+    assert!(
+        r[2].contains("Rules that differ from other languages"),
+        "{}",
+        r[2]
+    );
     assert!(r[3].contains(r#""code":-32002"#), "{}", r[3]);
 }

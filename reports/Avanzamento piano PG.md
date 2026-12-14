@@ -24,8 +24,9 @@ riproduttore:
 
 ## Prestazioni
 
-- **AWFY** (`bench/awfy/`, 8 benchmark a oggetti, C scritto a mano): PG è da 1.04x
-  (storage) a 4.46x (list) più lento del C. La causa principale è il reference counting
+- **AWFY** (`bench/awfy/`, 10 benchmark, C scritto a mano): sul calcolo in virgola mobile PG
+  è alla pari col C (mandelbrot 1.02x, nbody 1.06x). Sulle strutture collegate è da 1.17x
+  (storage) a 4.88x (list) più lento. La causa principale è il reference counting
   sulle strutture collegate (con callgrind: 5-6x istruzioni). Ho proposto la *borrow
   inference* e il "move out of place".
 - **perfprobe** (44 idiomi): 5 casi quadratici, tutti con una forma lineare equivalente.

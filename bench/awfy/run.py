@@ -27,6 +27,8 @@ BENCH = {
     "sieve": (30000, "Bool array writes"),
     "storage": (2000, "allocating a tree of arrays (5461 nodes per iteration)"),
     "towers": (10000, "linked stacks in an array: push and pop of enum nodes"),
+    "mandelbrot": (20, "Float arithmetic in a tight loop; shifts and xor"),
+    "nbody": (60, "Float fields of structs in an array, read and written in place"),
     "richards": (500, "an operating-system scheduler: six tasks, packet queues moved between them, a state machine"),
 }
 
@@ -42,7 +44,7 @@ def build(pg, d):
             if not shutil.which(cc):
                 continue
             out = pathlib.Path(d) / f"{cc}_{name}"
-            subprocess.run([cc, "-O2", str(HERE / "c" / f"{name}.c"), "-o", str(out)], check=True)
+            subprocess.run([cc, "-O2", str(HERE / "c" / f"{name}.c"), "-o", str(out), "-lm"], check=True)
             exes[(f"C ({cc})", name)] = out
     return exes
 

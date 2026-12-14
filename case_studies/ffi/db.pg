@@ -1,0 +1,39 @@
+// An in-memory SQLite database through the bindings `pg bindgen` writes for sqlite3.h
+import sqlite3
+
+fn exec(db: CPtr, sql: Str) -> Result[(), Str] {
+    var st = CPtr {}
+    var tail = CPtr {}
+    if sqlite3.sqlite3_prepare_v2(db, sql, -1, &st, &tail).to_int() != 0 {
+        return Err(sqlite3.sqlite3_errmsg(db))
+    }
+    let rc = sqlite3.sqlite3_step(st).to_int()
+    sqlite3.sqlite3_finalize(st)
+    if rc != sqlite3.SQLITE_DONE { return Err(sqlite3.sqlite3_errmsg(db)) }
+    Ok(())
+}
+
+fn main(io: Io) {
+    var db = CPtr {}
+    if sqlite3.sqlite3_open(":memory:", &db).to_int() != 0 { io.println("open failed")
+        return }
+    exec(db, "create table t (k integer, v integer)").unwrap()
+    var ins = CPtr {}
+    var tail = CPtr {}
+    sqlite3.sqlite3_prepare_v2(db, "insert into t values (?1, ?2)", -1, &ins, &tail)
+    for i in 0..1000 {
+        sqlite3.sqlite3_bind_int64(ins, 1, i)
+        sqlite3.sqlite3_bind_int64(ins, 2, i * i)
+        sqlite3.sqlite3_step(ins)
+        sqlite3.sqlite3_reset(ins)
+    }
+    sqlite3.sqlite3_finalize(ins)
+    var q = CPtr {}
+    sqlite3.sqlite3_prepare_v2(db, "select count(*), sum(v) from t where k % 3 = 0", -1, &q, &tail)
+    if sqlite3.sqlite3_step(q).to_int() == sqlite3.SQLITE_ROW {
+        io.println("count {sqlite3.sqlite3_column_int64(q, 0)} sum {sqlite3.sqlite3_column_int64(q, 1)}")
+    }
+    sqlite3.sqlite3_finalize(q)
+    io.println("sqlite {sqlite3.sqlite3_libversion()}")
+    sqlite3.sqlite3_close(db)
+}

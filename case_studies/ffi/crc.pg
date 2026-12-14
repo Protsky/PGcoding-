@@ -1,0 +1,35 @@
+// zlib's crc32 against a CRC-32 written in PG, over the same bytes
+import zlib
+
+fn crc32_table() -> [Int] {
+    var t: [Int] = []
+    for n in 0..256 {
+        var c = n
+        for k in 0..8 {
+            if c & 1 == 1 { c = 0xEDB88320 ^ (c >> 1) } else { c = c >> 1 }
+        }
+        t.push(c)
+    }
+    t
+}
+
+fn crc32_pg(table: [Int], bs: [UInt8]) -> Int {
+    var c = 0xFFFFFFFF
+    for b in bs {
+        c = table[(c ^ b.to_int()) & 255] ^ (c >> 8)
+    }
+    c ^ 0xFFFFFFFF
+}
+
+fn main(io: Io) {
+    let t = crc32_table()
+    var all_ok = true
+    for s in ["", "a", "abc", "The quick brown fox jumps over the lazy dog", "PG".repeat(1000)] {
+        let bs = s.bytes()
+        let want = zlib.crc32(0, bs)
+        let got = crc32_pg(t, bs)
+        if want != got { all_ok = false }
+        io.println("{s.len()} bytes: zlib {want} pg {got}")
+    }
+    io.println("zlib {zlib.zlibVersion()}: {if all_ok { "agree" } else { "DISAGREE" }}")
+}

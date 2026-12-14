@@ -1,0 +1,27 @@
+// Text in and out of SQLite: bound parameters (no SQL built from strings), through a
+// two-function C shim for what the generated bindings cannot express
+import sqlite3
+import sqlite_text
+
+fn main(io: Io) {
+    var db = CPtr {}
+    var tail = CPtr {}
+    sqlite3.sqlite3_open(":memory:", &db)
+    var st = CPtr {}
+    sqlite3.sqlite3_prepare_v2(db, "create table w (word text)", -1, &st, &tail)
+    sqlite3.sqlite3_step(st)
+    sqlite3.sqlite3_finalize(st)
+    sqlite3.sqlite3_prepare_v2(db, "insert into w values (?1)", -1, &st, &tail)
+    for w in "the cat and the dog and the bird; it's O'Brien's".split(" ") {
+        sqlite_text.pg_sqlite_bind_text(st, 1, w)
+        sqlite3.sqlite3_step(st)
+        sqlite3.sqlite3_reset(st)
+    }
+    sqlite3.sqlite3_finalize(st)
+    sqlite3.sqlite3_prepare_v2(db, "select word, count(*) from w group by word order by 2 desc, 1", -1, &st, &tail)
+    while sqlite3.sqlite3_step(st).to_int() == sqlite3.SQLITE_ROW {
+        io.println("{sqlite_text.pg_sqlite_column_text(st, 0)} {sqlite3.sqlite3_column_int64(st, 1)}")
+    }
+    sqlite3.sqlite3_finalize(st)
+    sqlite3.sqlite3_close(db)
+}

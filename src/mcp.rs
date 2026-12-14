@@ -17,12 +17,42 @@ const PROTOCOL: &str = "2025-06-18";
 /// reference measurably helps (evals/RESULTS.md).
 const CARD: &str = include_str!("../docs/CARD.md");
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
-    ("pg://docs/card", "PG in one page", "The language card: examples first, with the habits from other languages that PG rejects. Read it before writing PG.", CARD),
-    ("pg://docs/quickref", "PG quick reference", "The longer one-page reference that pg_guide returns: every example and habit tested.", include_str!("../docs/QUICKREF.md")),
-    ("pg://docs/agents", "Working on PG code as an agent", "The check, fix, test and review loop.", include_str!("../docs/AGENTS.md")),
-    ("pg://docs/spec", "PG language specification", "The full reference.", include_str!("../docs/SPEC.md")),
-    ("pg://docs/prelude", "PG prelude", "Every built-in function and type, with signatures.", include_str!("../docs/PRELUDE.md")),
-    ("pg://docs/errors", "PG error codes", "Every diagnostic code with an example and its fix.", include_str!("../docs/ERRORS.md")),
+    (
+        "pg://docs/card",
+        "PG in one page",
+        "The language card: examples first, with the habits from other languages that PG rejects. Read it before writing PG.",
+        CARD,
+    ),
+    (
+        "pg://docs/quickref",
+        "PG quick reference",
+        "The longer one-page reference that pg_guide returns: every example and habit tested.",
+        include_str!("../docs/QUICKREF.md"),
+    ),
+    (
+        "pg://docs/agents",
+        "Working on PG code as an agent",
+        "The check, fix, test and review loop.",
+        include_str!("../docs/AGENTS.md"),
+    ),
+    (
+        "pg://docs/spec",
+        "PG language specification",
+        "The full reference.",
+        include_str!("../docs/SPEC.md"),
+    ),
+    (
+        "pg://docs/prelude",
+        "PG prelude",
+        "Every built-in function and type, with signatures.",
+        include_str!("../docs/PRELUDE.md"),
+    ),
+    (
+        "pg://docs/errors",
+        "PG error codes",
+        "Every diagnostic code with an example and its fix.",
+        include_str!("../docs/ERRORS.md"),
+    ),
 ];
 
 struct Tool {

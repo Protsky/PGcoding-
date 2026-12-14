@@ -4,12 +4,14 @@ Found by the tools on branch `claude/elegant-maxwell-o8h1i8` (`evals/`, `tools/`
 They need changes in the parser, checker or diagnostics, which this branch does not
 touch. Each item gives the evidence; the reproducers are inline.
 
-No correctness bug was found (difftest, 330 random programs in 8 configurations,
-800 verifier oracles: no false proof). Everything below is about completeness, speed
-and diagnostics. Ordered by measured impact:
+One correctness bug was found, in module loading (§13, item 0 below). The code
+generator and verifier showed none (difftest, 480 random programs in 8 configurations,
+800 verifier oracles: no false proof). Everything else below is about completeness,
+speed and diagnostics. Ordered by measured impact:
 
 | # | Change | Evidence |
 |---|---|---|
+| 0 | Module prefixes collide: `a/b.pg` and `a_b.pg` are both `a_b`, the second import silently binds the first module (§13) | wrong output, no diagnostic: `notes/repros/module_prefix_collision/` |
 | 1 | Fix edits for the "PG calls this X" hints and the habits of §1 (`let mut`, `impl[T]`, `str(x)`, `Map()`, `json.Bool`) | `pg fix` recovered 0 tasks in every condition. The prototype `tools/habits/fix_habits.py`, which applies exactly these edits from the JSON diagnostics, takes the no-documentation condition from 2/20 to 20/20 (easy) and from 11/20 to 17/20 (hard): `evals/RESULTS.md`. On solutions written after the rules were frozen (Haiku, no documentation) it gives 2/20 -> 13/20 (hard) and 3/15 -> 14/15 (held-out). The misses need hints first: `Map::new()` (message names the rule, no edit), `format("{:.2}", x)` -> `x.to_fixed(2)`, `|x| e` -> `fn(x) { e }`, `xs[a..b]` -> `xs.slice(a, b)` (E0316 help names `range`), `ord(c)` -> `c.byte_at(0)`-style. Also: the existing fix for `Map()` offers `map`, a wrong edit |
 | 2 | Move out of a place that is overwritten before it is read again (§10) | 4 quadratic idioms (21-28x for 4x input); towers' `rc == 1` path never fires |
 | 3 | `ensures` over `inout` parameters and struct fields (§12.1) | never proved today, not even `x += 1`; blocks every stateful kernel |
@@ -307,3 +309,48 @@ Repros:
 The run-time cost of what stays unproved is also worth knowing: an unproved `forall`
 precondition is a loop over the array on every call, and an unproved invariant is
 evaluated on every iteration (with overflow-checked arithmetic).
+
+## 13. Module loading and `pg bindgen` (evidence: `case_studies/ffi/`)
+
+### 13.1 Module prefixes collide (a miscompilation)
+
+`src/main.rs` builds a module's prefix with `parts.join("_")`, so `import a.b` (file
+`a/b.pg`) and `import a_b` (file `a_b.pg`) both get `a_b`. The second is then taken as
+already loaded, and `a_b.f()` calls `a/b.pg`'s `f`:
+
+    notes/repros/module_prefix_collision/main.pg   # expected `1 2`, prints `1 1`
+
+The same holds across packages (dependency `a` with submodule `b` against a local
+`a_b.pg`). The smallest fix is a map from prefix to file path that rejects a second,
+different path with E0002 ("`a.b` and `a_b` map to the same C name; rename one"); an
+injective mangling (escape `_` in segments) removes the limit. `pg audit` shows the
+same lossy prefix: it prints module `my_mod` as `my.mod` (`replace('_', ".")` in
+`src/tools.rs`).
+
+### 13.2 `pg audit` called extern modules pure (changed on this branch)
+
+A module whose only items are `unsafe extern` functions was reported as
+"pure: cannot touch files, network, clock or console", although C code can do all of
+that (`unsafe extern fn c_remove(path: Str) -> Int32 = "remove"` deletes files). This
+branch changes the line for such modules in `src/tools.rs` and adds
+`tests/audit_ext.rs`. Worth checking `pg facts` and the change review for the same
+assumption.
+
+### 13.3 What `pg bindgen` cannot express on zlib, SQLite and math.h
+
+Counts and programs in `case_studies/ffi/README.md`. In order of what they unblock:
+
+1. `inout [UInt8]` (output byte buffers) is E0209; every API that fills a caller's
+   buffer (`compress`, `read`, `recv`) needs a C shim.
+2. `const unsigned char *` results (`sqlite3_column_text`) are `CPtr`, unreadable from
+   PG; `const char *` results are copied `Str`.
+3. A destructor callback with no `void *` context (`sqlite3_bind_text`'s
+   `SQLITE_TRANSIENT`) makes the function unbindable, which leaves building SQL strings
+   as the only way to pass text: an injection risk the language could avoid.
+4. `int *` out-parameters are `CPtr` (`inout` takes `Int`, not `Int32`).
+5. `pg bindgen math.h` writes constants only (the functions are in
+   `bits/mathcalls.h`) and says nothing about `--also`.
+
+Also seen: there is no `^=` (or `<<=`, `>>=`), and `x ^= 3` is the parse error
+"expected expression, found `=`" with no hint.
+

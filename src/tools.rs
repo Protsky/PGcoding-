@@ -300,9 +300,14 @@ pub fn audit(mods: &[ModuleSrc], names: &dyn Fn(u32) -> String) -> String {
             };
             out.push_str(&format!("  package: {} (granted: {})\n", m.package, caps));
         }
-        if io_fns.is_empty() {
+        if io_fns.is_empty() && externs.is_empty() {
             out.push_str(
                 "  capabilities: none (pure: cannot touch files, network, clock or console)\n",
+            );
+        } else if io_fns.is_empty() {
+            // C code is not bound by capabilities: an extern can open files or sockets
+            out.push_str(
+                "  capabilities: none through `Io`, but its unsafe extern functions run C code, which can do anything\n",
             );
         } else {
             out.push_str(&format!("  capabilities: {}\n", io_fns.join(", ")));
