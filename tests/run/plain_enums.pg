@@ -1,0 +1,94 @@
+// Enums whose payloads are plain values (Int, Float, Bool, plain structs and tuples) are
+// passed by value; the others stay boxed. Both must behave the same.
+struct P {
+    x: Int,
+    y: Float,
+}
+
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Int),
+    At(P, Bool),
+}
+
+enum Wrap {
+    Plain(Shape),
+    Named(Str, Shape),
+}
+
+enum Tree {
+    Leaf(Int),
+    Node(Tree, Tree),
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Dot => 0.0,
+        Circle(r) => 3.0 * r * r,
+        Rect(w, h) => (w * h).to_float(),
+        At(p, true) => p.y,
+        At(_, false) => -1.0,
+    }
+}
+
+fn half(n: Int) -> Result[Int, Int] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err(n) }
+}
+
+fn quarter(n: Int) -> Result[Int, Int] {
+    let h = half(n)?
+    half(h)
+}
+
+fn first_even(xs: [Int]) -> Option[Int] {
+    let i = xs.position(fn(x) { x % 2 == 0 })?
+    Some(xs[i])
+}
+
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf(n) => n,
+        Node(a, b) => sum(a) + sum(b),
+    }
+}
+
+fn main(io: Io) {
+    let shapes = [Dot, Circle(1.5), Rect(2, 3), At(P { x: 1, y: 2.5 }, true), At(P { x: 0, y: 0.0 }, false)]
+    var total = 0.0
+    for s in shapes {
+        total += area(s)
+    }
+    io.println("{shapes} {total}")
+    // copies are independent values
+    var a = shapes
+    a[1] = Circle(9.0)
+    io.println("{shapes[1]} {a[1]} {shapes[1] == Circle(1.5)} {a[1] == shapes[1]}")
+    // inside a boxed enum, with a string beside it
+    let ws = [Plain(Rect(1, 1)), Named("c", Circle(2.0)), Named("d", Dot)]
+    for w in ws {
+        match w {
+            Plain(s) => io.println("plain {s}"),
+            Named(n, s) => io.println("{n}: {s} {area(s)}"),
+        }
+    }
+    io.println("{quarter(12)} {quarter(6)} {quarter(7)}")
+    io.println("{first_even([1, 3, 8, 5])} {first_even([1, 3])}")
+    // as hash map keys and values
+    var m: HashMap[Shape, Option[Int]] = HashMap.new()
+    m.set(Rect(2, 3), Some(6))
+    m.set(Dot, None)
+    m.set(Rect(2, 3), Some(7))
+    io.println("{m.get(Rect(2, 3))} {m.get(Dot)} {m.get(Circle(0.0))} {m.len()}")
+    let t = Node(Leaf(1), Node(Leaf(2), Leaf(3)))
+    io.println("{sum(t)} {t}")
+    let opts: [Option[(Int, Bool)]] = [Some((1, true)), None, Some((2, false))]
+    var n = 0
+    for o in opts {
+        match o {
+            Some((k, true)) => n += k,
+            _ => {}
+        }
+    }
+    io.println("{opts} {n}")
+}

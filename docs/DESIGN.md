@@ -44,7 +44,11 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   `&x` at the call site. The *law of exclusivity* (no two `inout` arguments may share a
   root) is checked statically, which rules out aliasing bugs.
 - Sharing is an implementation detail: arrays and enum nodes are reference-counted and
-  copied on write, so passing a large value is O(1) until someone mutates it.
+  copied on write, so passing a large value is O(1) until someone mutates it. An enum
+  whose payloads are all plain values (numbers, `Bool`, structs and tuples of them, other
+  such enums), such as `Option[Int]`, is not a node: it is a tag and a union copied like
+  a struct, so making one allocates nothing. Recursive enums and enums carrying strings,
+  arrays or closures stay reference-counted nodes.
 - Closures capture by value and cannot mutate what they capture.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data

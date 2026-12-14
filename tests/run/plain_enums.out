@@ -1,0 +1,10 @@
+[Dot, Circle(1.5), Rect(2, 3), At(P { x: 1, y: 2.5 }, true), At(P { x: 0, y: 0.0 }, false)] 14.25
+Circle(1.5) Circle(9.0) true false
+plain Rect(1, 1)
+c: Circle(2.0) 12.0
+d: Dot 0.0
+Ok(3) Err(3) Err(7)
+Some(8) None
+Some(Some(7)) Some(None) None 2
+6 Node(Leaf(1), Node(Leaf(2), Leaf(3)))
+[Some((1, true)), None, Some((2, false))] 1

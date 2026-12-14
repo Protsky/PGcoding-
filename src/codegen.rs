@@ -268,6 +268,22 @@ impl<'a> Gen<'a> {
         matches!(t, Ty::Adt(n, _) if self.p.enums.contains_key(n))
     }
 
+    /// `->` for a boxed enum, `.` for one passed by value (see `managed`).
+    fn enum_arrow(&mut self, t: &Ty) -> &'static str {
+        if self.managed(t) { "->" } else { "." }
+    }
+
+    /// The value of payload-free variant `i` of enum `t`.
+    fn nullary(&mut self, t: &Ty, i: usize) -> String {
+        let c = self.cty(t);
+        let m = mangle(t);
+        if self.managed(t) {
+            format!("(({})&inst_{}_{})", c, m, i)
+        } else {
+            format!("mk_{}_{}()", m, i)
+        }
+    }
+
     fn param_owned(&self, f: &str, i: usize) -> bool {
         self.owned_params
             .get(f)
@@ -439,9 +455,10 @@ impl<'a> Gen<'a> {
                 let err_idx = self.variant_index(&rt, "Err");
                 let ect = self.cty(&err_ty);
                 let show = self.show_call("&b", "e", &err_ty, false);
+                let ar = self.enum_arrow(&rt);
                 let _ = write!(
                     main_c,
-                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r->tag == {err_idx}) {{\n        {ect} e = r->u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); return 1;\n    }}\n    return 0;\n}}\n"
+                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r{ar}tag == {err_idx}) {{\n        {ect} e = r{ar}u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); return 1;\n    }}\n    return 0;\n}}\n"
                 );
             } else {
                 let _ = write!(
@@ -506,7 +523,15 @@ impl<'a> Gen<'a> {
             Ty::Str | Ty::Array(_) | Ty::Fn(..) | Ty::Dyn(_) => true,
             Ty::Adt(n, args) => {
                 if self.p.enums.contains_key(n) {
-                    true
+                    // an enum whose payloads are all plain values is itself a plain value (a
+                    // tag and a union, copied); recursive enums stay boxed
+                    self.managed_cache.insert(t.clone(), true);
+                    let fts: Vec<Ty> = self
+                        .enum_variants(n, args)
+                        .into_iter()
+                        .flat_map(|(_, fs)| fs)
+                        .collect();
+                    fts.iter().any(|ft| self.managed(ft))
                 } else {
                     self.managed_cache.insert(t.clone(), false);
                     let fts = self.struct_fields(n, args);
@@ -656,9 +681,18 @@ impl<'a> Gen<'a> {
             Ty::Adt(n, args) => {
                 let name = format!("E_{}", m);
                 self.types.insert(t.clone(), name.clone());
-                let _ = writeln!(self.fwd, "typedef struct {0}_node *{0};", name);
+                let boxed = self.managed(t);
+                if boxed {
+                    let _ = writeln!(self.fwd, "typedef struct {0}_node *{0};", name);
+                } else {
+                    let _ = writeln!(self.fwd, "typedef struct {0} {0};", name);
+                }
                 let vs = self.enum_variants(n, args);
-                let mut def = format!("struct {}_node {{ int64_t rc; int32_t tag; union {{", name);
+                let mut def = if boxed {
+                    format!("struct {}_node {{ int64_t rc; int32_t tag; union {{", name)
+                } else {
+                    format!("struct {} {{ int32_t tag; union {{", name)
+                };
                 let mut any = false;
                 for (i, (_, fs)) in vs.iter().enumerate() {
                     if fs.is_empty() {
@@ -676,7 +710,12 @@ impl<'a> Gen<'a> {
                     def.push_str(" char _dummy;");
                 }
                 def.push_str(" } u; };\n");
-                self.enum_defs.push_str(&def);
+                if boxed {
+                    self.enum_defs.push_str(&def);
+                } else {
+                    // by value: defined in order with the structs that contain it
+                    self.struct_defs.push_str(&def);
+                }
                 self.gen_helpers(t, &name);
                 name
             }
@@ -1019,8 +1058,9 @@ impl<'a> Gen<'a> {
                     b
                 } else {
                     let vs = self.enum_variants(n, args);
-                    let mut b = String::from(
-                        "uint64_t h = pg_hash_mix((uint64_t)v->tag + 13); switch (v->tag) {",
+                    let ar = self.enum_arrow(t);
+                    let mut b = format!(
+                        "uint64_t h = pg_hash_mix((uint64_t)v{ar}tag + 13); switch (v{ar}tag) {{"
                     );
                     for (i, (_, fs)) in vs.iter().enumerate() {
                         if fs.is_empty() {
@@ -1029,8 +1069,11 @@ impl<'a> Gen<'a> {
                         let _ = write!(b, " case {}:", i);
                         for (k, ft) in fs.iter().enumerate() {
                             let hf = self.hash_fn(ft);
-                            let _ =
-                                write!(b, " h = pg_hash_combine(h, {}(v->u.v{}.f{}));", hf, i, k);
+                            let _ = write!(
+                                b,
+                                " h = pg_hash_combine(h, {}(v{}u.v{}.f{}));",
+                                hf, ar, i, k
+                            );
                         }
                         b.push_str(" break;");
                     }
@@ -1202,6 +1245,8 @@ impl<'a> Gen<'a> {
             }
             Ty::Adt(n, args) => {
                 let vs = self.enum_variants(n, args);
+                let boxed = self.managed(t);
+                let ar = if boxed { "->" } else { "." };
                 let mut rl_cases = String::new();
                 let mut eq_cases = String::new();
                 let mut sh_cases = String::new();
@@ -1217,15 +1262,15 @@ impl<'a> Gen<'a> {
                             let _ = write!(rel, " {};", s);
                         }
                         let e = self.eq_expr(
-                            &format!("a->u.v{}.f{}", i, k),
-                            &format!("b->u.v{}.f{}", i, k),
+                            &format!("a{}u.v{}.f{}", ar, i, k),
+                            &format!("b{}u.v{}.f{}", ar, i, k),
                             ft,
                         );
                         eqc = format!("{} && {}", eqc, e);
                         if k > 0 {
                             shc.push_str(" pg_buf_cstr(b, \", \");");
                         }
-                        let s = self.show_call("b", &format!("v->u.v{}.f{}", i, k), ft, false);
+                        let s = self.show_call("b", &format!("v{}u.v{}.f{}", ar, i, k), ft, false);
                         let _ = write!(shc, " {};", s);
                     }
                     if !fs.is_empty() {
@@ -1235,7 +1280,26 @@ impl<'a> Gen<'a> {
                     let _ = write!(eq_cases, " case {}: return {};", i, eqc);
                     let _ = write!(sh_cases, " case {}: {} break;", i, shc);
                     // constructor / static instance
-                    if fs.is_empty() {
+                    if !boxed {
+                        let mut params = Vec::new();
+                        let mut assigns = String::new();
+                        for (k, ft) in fs.iter().enumerate() {
+                            let c = self.cty(ft);
+                            params.push(format!("{} a{}", c, k));
+                            let _ = write!(assigns, " x.u.v{}.f{} = a{};", i, k, k);
+                        }
+                        let ps = if params.is_empty() {
+                            "void".to_string()
+                        } else {
+                            params.join(", ")
+                        };
+                        let _ =
+                            writeln!(self.helper_protos, "static inline {name} mk_{m}_{i}({ps});");
+                        let _ = writeln!(
+                            self.helpers,
+                            "static inline {name} mk_{m}_{i}({ps}) {{ {name} x; memset(&x, 0, sizeof x); x.tag = {i};{assigns} return x; }}"
+                        );
+                    } else if fs.is_empty() {
                         let _ = writeln!(
                             self.globals,
                             "static struct {name}_node inst_{m}_{i} = {{ -1, {i} }};"
@@ -1262,6 +1326,17 @@ impl<'a> Gen<'a> {
                             "static {name} mk_{m}_{i}({ps}) {{ {name} x = pg_alloc(sizeof(struct {name}_node)); x->rc = 1; x->tag = {i};{assigns} return x; }}"
                         );
                     }
+                }
+                if !boxed {
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
+                    );
+                    let _ = writeln!(
+                        self.helpers,
+                        "static bool eq_{m}({name} a, {name} b) {{ if (a.tag != b.tag) return false; switch (a.tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v.tag) {{{sh_cases} }} }}"
+                    );
+                    return;
                 }
                 let _ = writeln!(
                     self.helper_protos,
@@ -2248,7 +2323,8 @@ impl<'a> Gen<'a> {
                 let m = mangle(&ty);
                 let ct = self.cty(&ty);
                 if args.is_empty() {
-                    return b(format!("(({})&inst_{}_{})", ct, m, index));
+                    let _ = ct;
+                    return b(self.nullary(&ty, *index));
                 }
                 let es: Vec<&TExpr> = args.iter().collect();
                 let vals = self.gen_seq(&es, false);
@@ -3125,9 +3201,10 @@ impl<'a> Gen<'a> {
                     Ty::Adt(n, args) => self.enum_variants(n, args)[*idx].1.clone(),
                     _ => unreachable!(),
                 };
-                let mut conds = vec![format!("({})->tag == {}", v, idx)];
+                let ar = self.enum_arrow(t);
+                let mut conds = vec![format!("({}){}tag == {}", v, ar, idx)];
                 for (k, (p, ft)) in ps.iter().zip(fts.iter()).enumerate() {
-                    let c = self.pat_test(p, &format!("({})->u.v{}.f{}", v, idx, k), ft);
+                    let c = self.pat_test(p, &format!("({}){}u.v{}.f{}", v, ar, idx, k), ft);
                     if c != "1" {
                         conds.push(c);
                     }
@@ -3333,8 +3410,9 @@ impl<'a> Gen<'a> {
                     Ty::Adt(n, args) => self.enum_variants(n, args)[*idx].1.clone(),
                     _ => unreachable!(),
                 };
+                let ar = self.enum_arrow(t);
                 for (k, (p, ft)) in ps.iter().zip(fts.iter()).enumerate() {
-                    self.pat_bind(p, &format!("({})->u.v{}.f{}", v, idx, k), ft);
+                    self.pat_bind(p, &format!("({}){}u.v{}.f{}", v, ar, idx, k), ft);
                 }
             }
             _ => {}
@@ -3455,18 +3533,19 @@ impl<'a> Gen<'a> {
         };
         let rt = self.ret_ty.clone();
         let rc = self.cty(&rt);
-        self.emit(format!("if ({}->tag == {}) {{", t, fail_idx));
+        let ar = self.enum_arrow(&it);
+        self.emit(format!("if ({}{}tag == {}) {{", t, ar, fail_idx));
         self.indent += 1;
         let rv = if is_option {
             let none_idx = self.variant_index(&rt, "None");
-            format!("(({})&inst_{}_{})", rc, mangle(&rt), none_idx)
+            self.nullary(&rt, none_idx)
         } else {
             let err_idx = self.variant_index(&rt, "Err");
             let et = match &it {
                 Ty::Adt(_, a) => a[1].clone(),
                 _ => unreachable!(),
             };
-            let payload = format!("{}->u.v{}.f0", t, fail_idx);
+            let payload = format!("{}{}u.v{}.f0", t, ar, fail_idx);
             let err = match conv {
                 None | Some(ErrConv::Wrap(_)) => {
                     if let Some(r) = self.retain_stmt(payload.clone(), &et) {
@@ -3498,15 +3577,17 @@ impl<'a> Gen<'a> {
         };
         let r = self.fresh();
         self.emit(format!("{} {} = {};", rc, r, rv));
-        let rel = self.release_stmt(t.clone(), &it).unwrap();
-        self.emit(format!("{};", rel));
+        if let Some(rel) = self.release_stmt(t.clone(), &it) {
+            self.emit(format!("{};", rel));
+        }
         self.release_all();
         self.emit(format!("return {};", r));
         self.indent -= 1;
         self.emit("}");
         if Self::is_unitlike(ty) {
-            let rel = self.release_stmt(t, &it).unwrap();
-            self.emit(format!("{};", rel));
+            if let Some(rel) = self.release_stmt(t, &it) {
+                self.emit(format!("{};", rel));
+            }
             return Val {
                 code: "0".into(),
                 owned: false,
@@ -3514,12 +3595,13 @@ impl<'a> Gen<'a> {
         }
         let vc = self.cty(ty);
         let v = self.fresh();
-        self.emit(format!("{} {} = {}->u.v{}.f0;", vc, v, t, ok_idx));
+        self.emit(format!("{} {} = {}{}u.v{}.f0;", vc, v, t, ar, ok_idx));
         if let Some(r) = self.retain_stmt(v.clone(), ty) {
             self.emit(format!("{};", r));
         }
-        let rel = self.release_stmt(t, &it).unwrap();
-        self.emit(format!("{};", rel));
+        if let Some(rel) = self.release_stmt(t, &it) {
+            self.emit(format!("{};", rel));
+        }
         Val {
             code: v,
             owned: self.managed(ty),
@@ -3535,8 +3617,9 @@ impl<'a> Gen<'a> {
                 format!("mk_{}_{}({})", m, i, payload)
             }
             None => {
+                let _ = c;
                 let i = self.variant_index(opt_ty, "None");
-                format!("(({})&inst_{}_{})", c, m, i)
+                self.nullary(opt_ty, i)
             }
         }
     }
