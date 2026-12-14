@@ -495,6 +495,17 @@ impl<'a> Gen<'a> {
         c
     }
 
+    /// `file:line:col`, unquoted and unescaped
+    fn loc_text(&self, s: Span) -> String {
+        let f = self
+            .p
+            .file_names
+            .get(s.file as usize)
+            .cloned()
+            .unwrap_or_default();
+        format!("{}:{}:{}", f, s.line, s.col)
+    }
+
     fn loc(&self, s: Span) -> String {
         let f = self
             .p
@@ -1737,8 +1748,12 @@ impl<'a> Gen<'a> {
         if has_contracts {
             self.lines.clear();
             self.scopes = vec![vec![]];
+            // with preconditions, the checks take the caller's location: direct calls pass
+            // it to `NAME__at`; `NAME` itself (for function values) passes NULL, and the
+            // clause's own location is used
+            let at = !f.requires.is_empty() && !f.is_lambda;
             for r in &f.requires {
-                self.gen_contract(r, "precondition");
+                self.gen_contract_at(r, "precondition", at.then_some(name));
             }
             let args: Vec<String> = f
                 .params
@@ -1758,16 +1773,57 @@ impl<'a> Gen<'a> {
             } else {
                 self.emit(format!("return {};", call));
             }
-            let _ = writeln!(self.fn_protos, "static {} {}({});", ret_c, cname, params_s);
-            let mut out = format!("static {} {}({}) {{\n", ret_c, cname, params_s);
+            let (checked, checked_params) = if at {
+                let ps = if f.params.is_empty() {
+                    "const char *pg_at".to_string()
+                } else {
+                    format!("{}, const char *pg_at", params_s)
+                };
+                (format!("{}__at", cname), ps)
+            } else {
+                (cname.to_string(), params_s.clone())
+            };
+            let _ = writeln!(
+                self.fn_protos,
+                "static {} {}({});",
+                ret_c, checked, checked_params
+            );
+            let mut out = format!("static {} {}({}) {{\n", ret_c, checked, checked_params);
             for l in &self.lines {
                 out.push_str(l);
                 out.push('\n');
             }
             out.push_str("}\n\n");
             self.bodies.push_str(&out);
-            self.parts.push((cname.to_string(), out));
+            self.parts.push((checked.clone(), out));
+            if at {
+                let mut fwd: Vec<String> = args.clone();
+                fwd.push("NULL".into());
+                let _ = writeln!(self.fn_protos, "static {} {}({});", ret_c, cname, params_s);
+                let out = format!(
+                    "static {} {}({}) {{\n    return {}({});\n}}\n\n",
+                    ret_c,
+                    cname,
+                    params_s,
+                    checked,
+                    fwd.join(", ")
+                );
+                self.bodies.push_str(&out);
+                self.parts.push((cname.to_string(), out));
+            }
         }
+    }
+
+    /// Whether direct calls to `func` pass their location to `NAME__at` (it checks
+    /// preconditions at run time).
+    fn checks_at_call(&self, func: &str) -> bool {
+        self.opts.contracts
+            && !self.p.requires_static.contains(func)
+            && self
+                .p
+                .fns
+                .get(func)
+                .is_some_and(|f| !f.is_lambda && !f.requires.is_empty())
     }
 
     /// A run-time check of a loop invariant, unless it was proved statically.
@@ -1799,18 +1855,36 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_contract(&mut self, e: &TExpr, kind: &str) {
+        self.gen_contract_at(e, kind, None);
+    }
+
+    /// With `caller` (the function's name), the panic is placed at `pg_at`, the call's
+    /// location, when it is not NULL, and the message names where the clause is.
+    fn gen_contract_at(&mut self, e: &TExpr, kind: &str, caller: Option<&str>) {
         let (cond, text) = match &e.kind {
             TExprKind::Assert(c, t) => ((**c).clone(), t.clone()),
             _ => (e.clone(), String::from("condition")),
         };
         let v = self.gen_expr(&cond);
-        let msg = format!("{} violated: {}", kind, text);
         let loc = self.loc(e.span);
+        let (msg, at) = match caller {
+            Some(f) => (
+                format!(
+                    "{} violated: {} (required by `{}` at {})",
+                    kind,
+                    text,
+                    f,
+                    self.loc_text(e.span)
+                ),
+                format!("(pg_at ? pg_at : {})", loc),
+            ),
+            None => (format!("{} violated: {}", kind, text), loc),
+        };
         self.emit(format!(
             "if (!({})) pg_panic(\"{}\", {});",
             v.code,
             c_escape(&msg),
-            loc
+            at
         ));
     }
 
@@ -3056,9 +3130,14 @@ impl<'a> Gen<'a> {
         } else {
             let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
             let c = self.request_fn(func, &targs);
-            format!("{}({})", c, codes.join(", "))
+            if self.checks_at_call(func) {
+                let mut cs = codes.clone();
+                cs.push(self.loc(span));
+                format!("{}__at({})", c, cs.join(", "))
+            } else {
+                format!("{}({})", c, codes.join(", "))
+            }
         };
-        let _ = span;
         let res = if call == "0" {
             call
         } else {

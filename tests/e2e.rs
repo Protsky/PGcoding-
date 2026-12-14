@@ -1592,6 +1592,25 @@ stack trace (most recent call first):
             err
         );
     }
+    // a failed precondition is placed at the call, naming the clause; a call through a
+    // function value (`g(1)`, which passes) cannot pass its location
+    for mode in [None, Some("--release")] {
+        let mut cmd = pg();
+        cmd.arg("run");
+        if let Some(m) = mode {
+            cmd.arg(m);
+        }
+        let out = cmd.arg("tests/trace/precondition.pg").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{}", err);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+        assert!(
+            err.starts_with("panic at tests/trace/precondition.pg:11:18: precondition violated: requires n > 0 (required by `main.f` at tests/trace/precondition.pg:2:16)\n"),
+            "{:?}: {}",
+            mode,
+            err
+        );
+    }
     // a string slice must not cut a UTF-8 character
     let out = pg().args(["run", "tests/trace/slice.pg"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);

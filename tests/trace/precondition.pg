@@ -1,0 +1,12 @@
+fn f(n: Int) -> Int
+    requires n > 0
+{
+    n
+}
+
+fn main(io: Io) {
+    let k = io.args().len()
+    let g = f
+    io.println(g(1))
+    io.println("{f(k)}")
+}

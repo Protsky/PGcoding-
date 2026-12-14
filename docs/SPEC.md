@@ -265,8 +265,17 @@ pub fn clamp[T: Ord](x: T, lo: T, hi: T) -> T
 ### Contracts
 
 `requires` conditions are checked on entry; `ensures` conditions are checked on exit, with
-the return value bound to `result`. A failed check panics with the contract text and the
-location of the call. `--no-contracts` removes the checks.
+the return value bound to `result`. A failed check panics with the contract text. A failed
+`requires` is the caller's mistake, so the panic is placed at the call and names the
+clause, in release builds too:
+
+```
+panic at app.pg:11:18: precondition violated: requires n > 0 (required by `main.f` at app.pg:2:16)
+```
+
+A call through a function value, which
+cannot pass its location, and a failed `ensures` are placed at the clause.
+`--no-contracts` removes the checks.
 
 #### Static verification
 

@@ -1545,7 +1545,9 @@ pub fn __prop_rejected(r: Option[Str], pre: [Str]) -> Bool {
                 return false
             }
             for p in pre {
-                if msg.ends_with("(at {p})") {
+                // a refinement check is placed at the parameter; a `requires` names its
+                // clause, `(required by `f` at FILE:LINE:COL)`, and is placed at the call
+                if msg.ends_with("(at {p})") || msg.contains("` at {p})") {
                     return true
                 }
             }
