@@ -19,6 +19,10 @@ size = len(text.encode())
 if size > LIMIT:
     print(f"FAIL size {size} bytes > {LIMIT}")
     bad += 1
+skill = ROOT / "skills/pg/reference/CARD.md"
+if pathlib.Path(a.card).resolve() == (ROOT / "docs/CARD.md").resolve() and skill.read_text() != text:
+    print("FAIL skills/pg/reference/CARD.md differs from docs/CARD.md (copy it)")
+    bad += 1
 blocks = re.findall(r"```pg\n(.*?)```", text, re.S)
 with tempfile.TemporaryDirectory() as d:
     for i, b in enumerate(blocks):
