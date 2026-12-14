@@ -59,10 +59,36 @@ edit applicabili. Questo è il miglioramento più economico tra quelli misurati.
 - Uno skill per agenti (`skills/pg/`).
 - `tools/vacuity` trova contratti provati che non dicono nulla: 0 casi nel repo.
 
+## Solidità: tre programmi veri (`apps/`)
+
+Tre programmi scritti come li scriverebbe un utente, ognuno confrontato con un modello
+in Python che definisce l'output giusto.
+
+| Programma | Cosa fa | Correttezza | Velocità |
+|---|---|---|---|
+| `lisp` | interprete Scheme (closure, tail call, 43 builtin) | 4 programmi di test ok; errori chiari su tipi, arità, overflow | 2.8-6.9x più veloce dello stesso interprete in Python |
+| `ledger` | contabilità a partita doppia su SQLite (FFI) | 100k transazioni: saldi e report identici al modello; rollback su import fallito | import 100k: 818 ms contro 1203 ms di Python |
+| `logstat` | analisi di log web, sequenziale e parallela | 1M righe: output identico a Python e Rust | 1150 ms (740 ms in parallelo) contro 3180 Python e 600 Rust |
+
+Hanno trovato 9 problemi (`apps/FINDINGS.md`), uno corretto subito (ordine di link),
+più la collisione dei nomi dei moduli corretta prima (ora E0002). I più importanti per
+l'altra sessione: array `const` ricostruiti a ogni uso, verificatore che ignora le
+costanti ≥ 2^60 (`Int.MIN` non dimostrabile), `split` che copia ogni campo, `par_map`
+che scala solo 1.6x su 4 core. Sono in `notes/FOR_COMPILER_SESSION.md` §14.
+
+## Stabilità
+
+- `STABILITY.md` e `CHANGELOG.md`: **bozze da approvare** nella radice del repository.
+- E0002 ha due significati (carattere inatteso e import duplicato): va separato prima di
+  promettere che un codice d'errore non cambia mai.
+- Workflow notturno (`.github/workflows/nightly.yml`): difftest, pgsmith, EMI,
+  soundness, doctest, i tre programmi e perfci, con un seme nuovo ogni giorno.
+- `pgreduce` provato dall'inizio alla fine: 106 righe ridotte a 8 in 62 s.
+
 ## Cosa resta
 
+- Approvare (o correggere) STABILITY e CHANGELOG; scegliere la LICENSE.
 - Corpus verificato (stile MultiPL-T).
 - Doctest con marcatori: richiede di toccare la documentazione dell'altra sessione.
-- File di fiducia: CHANGELOG, STABILITY, SECURITY. LICENSE è una tua scelta.
-- Caso di studio di nicchia.
-- La CI GitHub è ferma per il billing dal 14 dicembre.
+- La CI GitHub è ferma per il billing dal 14 dicembre: finché non riparte, anche il
+  workflow notturno non gira.
