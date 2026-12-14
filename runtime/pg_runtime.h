@@ -1007,7 +1007,8 @@ static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
     size_t sz = a->desc->size;
     int64_t n = a->len;
     if (n < 2) return;
-    char *src = a->data, *dst = pg_alloc(sz * (size_t)n);
+    /* the scratch buffer may become the array's buffer, so it has the array's capacity */
+    char *src = a->data, *dst = pg_alloc(sz * (size_t)a->cap);
     for (int64_t w = 1; w < n; w *= 2) {
         for (int64_t lo = 0; lo < n; lo += 2 * w) {
             int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
@@ -1031,7 +1032,8 @@ static void pg_arr_sort_Int(PgArr **slot) {
     PgArr *a = *slot;
     int64_t n = a->len;
     if (n < 2) return;
-    int64_t *src = (int64_t *)a->data, *dst = pg_alloc(sizeof(int64_t) * (size_t)n);
+    /* the scratch buffer may become the array's buffer, so it has the array's capacity */
+    int64_t *src = (int64_t *)a->data, *dst = pg_alloc(sizeof(int64_t) * (size_t)a->cap);
     const int64_t run = 32;
     for (int64_t lo = 0; lo < n; lo += run) {
         int64_t hi = lo + run < n ? lo + run : n;

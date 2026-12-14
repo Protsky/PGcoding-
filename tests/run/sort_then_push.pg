@@ -1,0 +1,37 @@
+// Sorting may replace an array's buffer; pushes afterwards must still fit in it
+// (a heap overflow before the fix, caught by AddressSanitizer).
+fn main(io: Io) {
+    var xs: [Str] = []
+    for w in ["e", "d", "c", "b", "a"] {
+        xs.push(w)
+    }
+    xs.sort()
+    for w in ["z", "y", "x"] {
+        xs.push(w)
+    }
+    io.println(xs.show())
+    var ns: [Int] = []
+    for i in 0..5 {
+        ns.push(10 - i)
+    }
+    ns.sort()
+    for i in 1..4 {
+        ns.push(i)
+    }
+    io.println(ns.show())
+    var fs: [Float] = []
+    for i in 0..5 {
+        fs.push(5.5 - i.to_float())
+    }
+    fs.sort()
+    fs.push(0.25)
+    fs.push(9.0)
+    fs.push(1.0)
+    io.println(fs.show())
+    var ps = [(3, "c"), (1, "a"), (2, "b"), (5, "e"), (4, "d")]
+    ps.push((0, "z"))
+    ps.sort_by_key(fn(p: (Int, Str)) -> Int { p.0 })
+    ps.push((9, "y"))
+    ps.push((8, "x"))
+    io.println(ps.show())
+}
