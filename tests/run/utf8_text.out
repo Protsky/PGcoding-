@@ -1,0 +1,7 @@
+Some(Match { start: 3, end: 9, text: "città" })
+Some(Match { start: 2, end: 6, text: "àà" })
+["é", "è", "ì"]
+["ï", "é"]
+_5_ok
+2
+perché

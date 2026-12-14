@@ -273,7 +273,9 @@ pub fn parse_response(text: Str) -> Result[Response, Str] {
 }
 
 fn dechunk(text: Str) -> Result[Str, Str] {
-    var out = StrBuilder.new()
+    // a chunk boundary may fall inside a UTF-8 character, so chunks are joined as bytes
+    let raw = text.bytes()
+    var out: [UInt8] = []
     var i = 0
     while true {
         let rest = text.slice(i, text.len())
@@ -293,10 +295,15 @@ fn dechunk(text: Str) -> Result[Str, Str] {
         if data + size > text.len() {
             return Err("truncated chunked body")
         }
-        out.push(text.slice(data, data + size))
+        for k in data..data + size {
+            out.push(raw[k])
+        }
         i = data + size + 2
     }
-    Ok(out.to_str())
+    match out.utf8() {
+        Some(body) => Ok(body),
+        None => Err("chunked body is not valid UTF-8"),
+    }
 }
 
 fn parse_hex(s: Str) -> Option[Int] {

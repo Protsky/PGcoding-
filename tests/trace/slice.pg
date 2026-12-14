@@ -1,0 +1,6 @@
+fn main(io: Io) {
+    let s = "città"
+    io.println(s.slice(0, 4))
+    io.println(s.slice(0, 6))
+    io.println(s.slice(0, 5))
+}

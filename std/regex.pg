@@ -10,8 +10,9 @@
 // Syntax: literals, `.`, `[abc]`, `[^a-z]`, `\d \w \s \D \W \S`, `^`, `$`, `|`,
 // `(...)` capturing, `(?:...)` grouping, `* + ?` and `{m}`, `{m,}`, `{m,n}`, each
 // lazy with a trailing `?`. Escapes: `\\ \. \n \t` and any punctuation.
-// Matching works on bytes: `.` and classes match one byte, literals of any UTF-8
-// text match as written.
+// Matching works on characters (Unicode code points): `.`, `[^...]` and `\D \W \S` match
+// one whole character, and class ranges compare code points (`[à-ù]`). Match offsets are
+// byte offsets into the text, always on character boundaries.
 
 /// A compiled pattern.
 pub struct Regex {
@@ -40,8 +41,8 @@ enum Node {
 }
 
 enum Inst {
-    Byte(Int),
-    AnyByte,
+    Char(Int),
+    AnyChar,
     Class([(Int, Int)], Bool),
     Split(Int, Int),
     Jump(Int),
@@ -96,6 +97,13 @@ impl Parser {
 
     fn peek(self) -> Int {
         if self.i < self.s.len() { self.s.byte_at(self.i) } else { -1 }
+    }
+
+    // The character (code point) at the current position, moving past it.
+    fn next_char(inout self) -> Int {
+        let (c, width) = char_at(self.s, self.i)
+        self.i += width
+        c
     }
 
     fn alt(inout self, depth: Int) -> Result[Node, Str] {
@@ -214,7 +222,8 @@ impl Parser {
             self.i -= 1
             Err(self.fail("nothing to repeat"))
         } else {
-            Ok(Lit(c))
+            self.i -= 1
+            Ok(Lit(self.next_char()))
         }
     }
 
@@ -267,8 +276,7 @@ impl Parser {
                 return Ok(Cls(ranges, negated))
             }
             first = false
-            self.i += 1
-            var lo = c
+            var lo = self.next_char()
             if c == 92 {
                 match self.escaped(true)? {
                     Lit(b) => lo = b,
@@ -282,8 +290,7 @@ impl Parser {
             var hi = lo
             if self.peek() == 45 && self.i + 1 < self.s.len() && self.s.byte_at(self.i + 1) != 93 {
                 self.i += 1
-                hi = self.peek()
-                self.i += 1
+                hi = self.next_char()
                 if hi == 92 {
                     match self.escaped(true)? {
                         Lit(b) => hi = b,
@@ -299,14 +306,37 @@ impl Parser {
     }
 }
 
+// The code point starting at byte `i` of `s` and its length in bytes. A byte that does not
+// start a well-formed sequence counts as one character of its own value.
+fn char_at(s: Str, i: Int) -> (Int, Int) {
+    let b = s.byte_at(i)
+    let n = s.len()
+    if b < 192 {
+        return (b, 1)
+    }
+    let width = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if i + width > n {
+        return (b, 1)
+    }
+    var c = if width == 2 { b & 31 } else if width == 3 { b & 15 } else { b & 7 }
+    for k in 1..width {
+        let d = s.byte_at(i + k)
+        if d < 128 || d > 191 {
+            return (b, 1)
+        }
+        c = (c << 6) | (d & 63)
+    }
+    (c, width)
+}
+
 fn is_digit(c: Int) -> Bool {
     c >= 48 && c <= 57
 }
 
 fn emit(inout prog: [Inst], node: Node) {
     match node {
-        Lit(b) => prog.push(Byte(b)),
-        Dot => prog.push(AnyByte),
+        Lit(b) => prog.push(Char(b)),
+        Dot => prog.push(AnyChar),
         Cls(rs, neg) => prog.push(Class(rs, neg)),
         Bol => prog.push(AtStart),
         Eol => prog.push(AtEnd),
@@ -436,11 +466,11 @@ impl Vm {
             }
             self.stamp += 1
             var next: [Thread] = []
-            let b = if pos < n { self.text.byte_at(pos) } else { -1 }
+            let (b, width) = if pos < n { char_at(self.text, pos) } else { (-1, 1) }
             for t in current {
                 let step = match self.prog[t.pc] {
-                    Byte(want) => b == want,
-                    AnyByte => b >= 0 && b != 10,
+                    Char(want) => b == want,
+                    AnyChar => b >= 0 && b != 10,
                     Class(rs, neg) => b >= 0 && in_class(rs, neg, b),
                     Done => {
                         found = Some(t.caps)
@@ -449,11 +479,11 @@ impl Vm {
                     _ => false,
                 }
                 if step {
-                    self.add(&next, t.pc + 1, t.caps, pos + 1)
+                    self.add(&next, t.pc + 1, t.caps, pos + width)
                 }
             }
             current = next
-            pos += 1
+            pos += width
         }
         found
     }

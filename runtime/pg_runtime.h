@@ -632,6 +632,16 @@ static PgStr *pg_str_slice(PgStr *s, int64_t a, int64_t e, const char *loc) {
                  (long long)a, (long long)e, (long long)s->len);
         pg_panic(msg, loc);
     }
+    /* both ends must fall on a character boundary: never on a UTF-8 continuation byte */
+    #define PG_CONT(i) ((i) < s->len && ((unsigned char)s->data[i] & 0xC0) == 0x80)
+    if (PG_CONT(a) || PG_CONT(e)) {
+        char msg[192];
+        snprintf(msg, sizeof msg, "string slice [%lld, %lld) does not fall on character boundaries "
+                 "(byte %lld is inside a UTF-8 character)", (long long)a, (long long)e,
+                 (long long)(PG_CONT(a) ? a : e));
+        pg_panic(msg, loc);
+    }
+    #undef PG_CONT
     return pg_str_new(s->data + a, e - a);
 }
 static int64_t pg_str_find(PgStr *s, PgStr *n) {

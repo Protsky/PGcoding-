@@ -198,12 +198,16 @@ impl Spec {
             // short options: `-abc` flags, `-n value` or `-nvalue`
             var k = 1
             while k < a.len() {
-                let s = a.slice(k, k + 1)
+                // one whole character, which may take several bytes
+                let b = a.byte_at(k)
+                let width = if b < 192 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+                let e = if k + width < a.len() { k + width } else { a.len() }
+                let s = a.slice(k, e)
                 let o = match self.find_short(s) {
                     Some(o) => o,
                     None => return Err(self.fail("unknown option `-" + s + "`")),
                 }
-                k += 1
+                k = e
                 if !o.takes_value {
                     flags.push(o.long)
                     continue

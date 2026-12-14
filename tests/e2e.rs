@@ -1514,6 +1514,16 @@ fn stack_trace() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("stack trace"));
+    // a string slice must not cut a UTF-8 character
+    let out = pg().args(["run", "tests/trace/slice.pg"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{}", err);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "citt\ncittà\n");
+    assert!(
+        err.contains("panic at tests/trace/slice.pg:5:18: string slice [0, 5) does not fall on character boundaries"),
+        "{}",
+        err
+    );
 }
 
 #[test]

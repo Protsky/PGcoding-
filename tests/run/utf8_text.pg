@@ -1,0 +1,22 @@
+import std.regex
+import std.http
+
+fn main(io: Io) {
+    // regular expressions match whole characters
+    let dot = regex.compile("c.tt.").unwrap()
+    io.println(dot.find("la città è").show())
+    let plus = regex.compile("à+").unwrap()
+    io.println(plus.find("caàà!").show())
+    let range = regex.compile("[à-ù]+").unwrap()
+    io.println(range.find_all("perché è così").map(fn(m: regex.Match) -> Str { m.text }).show())
+    let neg = regex.compile("[^a-z ]").unwrap()
+    io.println(neg.find_all("naïve café").map(fn(m: regex.Match) -> Str { m.text }).show())
+    io.println(regex.compile("\\W").unwrap().replace_all("€5 ok", "_"))
+    io.println(regex.compile(".").unwrap().find_all("日本").len().show())
+    // chunk sizes count bytes
+    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nperc\r\n3\r\nhé\r\n0\r\n\r\n"
+    match http.parse_response(resp) {
+        Ok(r) => io.println(r.body),
+        Err(e) => io.println("error: {e}"),
+    }
+}

@@ -61,7 +61,8 @@ conversions are explicit and checked: `n.to_uint8()` panics if `n` is out of ran
 is a byte buffer: `s.bytes()` gives a string's UTF-8 bytes, `bs.utf8()` decodes them
 (`None` if they are not valid UTF-8), and `fs.read_bytes` / `fs.write_bytes` read and
 write binary files. They cross `extern` as the matching C types (`uint8_t`, `int32_t`,
-...). Strings cannot be indexed; use `chars()`, `byte_at(i)` or `slice(a, b)`.
+...). Strings cannot be indexed; use `chars()`, `byte_at(i)` or `slice(a, b)`
+(byte offsets, which must fall on character boundaries, so a slice is always valid UTF-8).
 
 ### Structs
 
@@ -659,8 +660,8 @@ On an `Option[T]` it returns `None` from a function returning an `Option`.
 ### Panics
 
 `panic("msg")`, `todo()`, failed `assert(cond)`, failed contracts, overflow, out-of-bounds
-indexing and `unwrap()` on `None`/`Err` stop the program with a message and the source
-location. Panics are for bugs; recoverable errors use `Result`.
+indexing, a string `slice` whose ends are not on character boundaries, and `unwrap()` on
+`None`/`Err` stop the program with a message and the source location. Panics are for bugs; recoverable errors use `Result`.
 
 Debug builds also print the PG call stack, most recent call first, and map the generated
 C to PG lines with `#line`, so gdb and lldb step through PG source:
