@@ -1235,7 +1235,10 @@ fn wasm_suite(target: &str, required_env: &str) {
     // test blocks: one process per test, same report as natively
     for f in files("tests/test") {
         // a WASI program cannot catch a panic, so `expect_panic` works natively only (SPEC §10)
-        if std::fs::read_to_string(&f).unwrap().contains("expect_panic(") {
+        if std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("expect_panic(")
+        {
             continue;
         }
         // property tests derived from contracts run natively only

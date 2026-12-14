@@ -1,0 +1,8 @@
+fn main(io: Io) {
+    let e = "caf\u{e9}"
+    io.println(e)
+    io.println(e.len())
+    io.println("\u{1F600} \u{41}\u{000042}")
+    io.println("x{1 + 1}\u{7B}y\u{7d}")
+    io.println("\u{263a}" == "☺")
+}

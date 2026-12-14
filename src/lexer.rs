@@ -573,6 +573,40 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `\u{X..}` after the `u`: 1 to 6 hex digits naming a Unicode scalar value.
+    fn unicode_escape(&mut self, esc_span: Span) -> Result<char> {
+        let bad = |msg: &str| {
+            err(esc_span, "E0005", msg.to_string())
+                .help("write a code point as `\\u{` 1 to 6 hex digits `}`, e.g. `\\u{e9}` or `\\u{1F600}`")
+        };
+        if self.peek() != b'{' {
+            return Err(bad("`\\u` must be followed by `{hex digits}`"));
+        }
+        self.bump();
+        let mut v: u32 = 0;
+        let mut n = 0;
+        while self.peek().is_ascii_hexdigit() {
+            let d = (self.bump() as char).to_digit(16).unwrap();
+            n += 1;
+            if n <= 6 {
+                v = v * 16 + d;
+            }
+        }
+        if self.peek() != b'}' {
+            return Err(bad("unterminated `\\u{...}` escape"));
+        }
+        self.bump();
+        if n == 0 || n > 6 {
+            return Err(bad("`\\u{...}` takes 1 to 6 hex digits"));
+        }
+        match char::from_u32(v) {
+            Some(c) => Ok(c),
+            None => Err(bad(&format!(
+                "`\\u{{{v:X}}}` is not a Unicode scalar value (surrogates and values above 10FFFF are not characters)"
+            ))),
+        }
+    }
+
     fn string(&mut self, span: Span) -> Result<Tok> {
         self.bump(); // opening quote
         let mut parts = Vec::new();
@@ -598,13 +632,18 @@ impl<'a> Lexer<'a> {
                         b'"' => cur.push(b'"'),
                         b'{' => cur.push(b'{'),
                         b'}' => cur.push(b'}'),
+                        b'u' => {
+                            let c = self.unicode_escape(esc_span)?;
+                            let mut buf = [0u8; 4];
+                            cur.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
                         _ => {
                             return Err(err(
                                 esc_span,
                                 "E0005",
                                 format!("unknown escape `\\{}`", e as char),
                             )
-                            .help("valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\}"));
+                            .help("valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\} \\u{1F600}"));
                         }
                     }
                 }

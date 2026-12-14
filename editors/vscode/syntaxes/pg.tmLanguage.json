@@ -48,7 +48,7 @@
       "patterns": [
         {
           "name": "constant.character.escape.pg",
-          "match": "\\\\(?:[nrt0\\\\\"{}]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+          "match": "\\\\(?:[nrt0\\\\\"{}]|u\\{[0-9a-fA-F]+\\})"
         },
         {
           "name": "meta.interpolation.pg",

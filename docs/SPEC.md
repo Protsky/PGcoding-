@@ -16,7 +16,8 @@ Where the implementation and this text disagree, it is a bug in one of them.
   true false _`.
 - Integer literals: `42`, `1_000_000`, `0xff`. Float literals: `3.14`, `1e9`, `2.5e-3`.
   A float literal always has a `.` or an exponent; integers never silently become floats.
-- String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}` and interpolation
+- String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}`, `\u{...}` (1 to 6 hex
+  digits naming a Unicode scalar value, written as UTF-8: `"caf\u{e9}"`), and interpolation
   `"{expr}"`. Any expression is allowed inside braces, including nested string literals.
   Interpolated values must implement `Show`. A string literal may span several lines; its
   newlines (and the following lines' indentation) are part of the string.

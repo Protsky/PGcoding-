@@ -69,7 +69,9 @@ A string contains a backslash followed by a character that is not an escape.
 let s = "a\qb"
 ```
 
-The escapes are `\n \t \r \0 \\ \" \{ \}`.
+The escapes are `\n \t \r \0 \\ \" \{ \}` and `\u{...}`: 1 to 6 hex digits naming a Unicode
+scalar value, such as `\u{e9}` or `\u{1F600}`. Surrogates (`D800` to `DFFF`) and values above
+`10FFFF` are not characters and are rejected with this error.
 
 ## E0100: syntax error
 
