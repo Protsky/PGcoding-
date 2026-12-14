@@ -7,4 +7,8 @@ needed to build or use PG; they look for bugs and measure.
 |---|---|
 | `difftest/difftest.py` | builds every program in `tests/run` and `examples` in debug and release, with gcc and clang, with moves off, in 4 C units, without contracts, and under AddressSanitizer + UBSan; all outputs must match the expected output |
 
+| `pgsmith/pgsmith.py`, `pgsmith/run.py` | generates random terminating programs that stress value semantics (aliasing, `inout`, last-use moves, slice patterns, copy-on-write, closures, `Map`) together with their expected output, computed by a reference interpreter; `run.py` checks them under every `difftest` configuration |
+| `soundness/soundness.py` | checks the verifier: generated postconditions whose truth is known (a false one must never be reported as proved), and array-bounds and overflow cases where the build that drops proved checks must behave like `--no-contracts`, which keeps every check, and like a release build under AddressSanitizer |
+| `card/check_card.py` | checks that `docs/CARD.md` fits in 8 KiB, that its examples compile, run and pass their tests, and that the claims of its table hold (`card/claims/`) |
+
 Run from the repository root after `cargo build --release`.
