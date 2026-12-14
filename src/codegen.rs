@@ -284,6 +284,39 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `PgFn.own` for lambda `func`: a bit for each consumed parameter of managed type.
+    fn own_mask(&mut self, func: &str, targs: &[Ty]) -> u32 {
+        let f = &self.p.fns[func];
+        let sub: HashMap<String, Ty> = f
+            .type_params
+            .iter()
+            .cloned()
+            .zip(targs.iter().cloned())
+            .collect();
+        let tys: Vec<Ty> = f
+            .params
+            .iter()
+            .map(|&p| f.locals[p].ty.subst(&sub))
+            .collect();
+        let mut m = 0u32;
+        for (i, t) in tys.iter().enumerate().take(32) {
+            if self.param_owned(func, i) && self.managed(t) {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
+    /// `if (f.own & bit) retain(code);` for a borrowed argument `code` of type `t` passed as
+    /// parameter `i` of function value `f`, or nothing if `t` is not reference-counted.
+    fn retain_if_owned(&mut self, f: &str, i: usize, code: &str, t: &Ty) -> Option<String> {
+        if i >= 32 {
+            return None;
+        }
+        let r = self.retain_stmt(code.to_string(), t)?;
+        Some(format!("if ({f}.own & {}u) {{ {r}; }}", 1u32 << i))
+    }
+
     fn param_owned(&self, f: &str, i: usize) -> bool {
         self.owned_params
             .get(f)
@@ -2421,7 +2454,51 @@ impl<'a> Gen<'a> {
                 for p in &ps {
                     pcs.push(self.cty(p));
                 }
-                let f = vals[0].code.clone();
+                let mut f = vals[0].code.clone();
+                let mut vals = vals;
+                // a parameter the function consumes (bit i of `own`) takes a reference:
+                // borrowed arguments are retained for it, and owned ones are released after
+                // the call only if it did not take them
+                let managed_args: Vec<bool> = ps.iter().map(|p| self.managed(p)).collect();
+                let mut handed_if_owned = vec![false; vals.len()];
+                if managed_args.iter().any(|m| *m) {
+                    let fv = self.fresh();
+                    self.emit(format!("PgFn {fv} = {f};"));
+                    f = fv;
+                    for (i, t) in ps.iter().enumerate() {
+                        if !managed_args[i] || i >= 32 {
+                            continue;
+                        }
+                        let v = std::mem::replace(
+                            &mut vals[i + 1],
+                            Val {
+                                code: String::new(),
+                                owned: false,
+                            },
+                        );
+                        let v = if !v.owned && self.move_cands.remove(&v.code) {
+                            // last use of an owned local: take its reference
+                            let c = self.cty(t);
+                            let tmp = self.fresh();
+                            self.emit(format!(
+                                "{} {} = {}; {} = ({}){{0}};",
+                                c, tmp, v.code, v.code, c
+                            ));
+                            Val {
+                                code: tmp,
+                                owned: true,
+                            }
+                        } else {
+                            v
+                        };
+                        if v.owned {
+                            handed_if_owned[i + 1] = true;
+                        } else if let Some(r) = self.retain_if_owned(&f, i, &v.code, t) {
+                            self.emit(r);
+                        }
+                        vals[i + 1] = v;
+                    }
+                }
                 let argv: Vec<String> = vals[1..].iter().map(|v| v.code.clone()).collect();
                 let mut call_args = vec![format!("{}.env", f)];
                 call_args.extend(argv);
@@ -2439,7 +2516,16 @@ impl<'a> Gen<'a> {
                     } else {
                         ps[i - 1].clone()
                     };
-                    self.drop_val(v, &t);
+                    if handed_if_owned[i] {
+                        if let Some(rel) = self.release_stmt(v.code.clone(), &t) {
+                            self.emit(format!(
+                                "if (!({f}.own & {}u)) {{ {rel}; }}",
+                                1u32 << (i - 1)
+                            ));
+                        }
+                    } else {
+                        self.drop_val(v, &t);
+                    }
                 }
                 Val {
                     code: res,
@@ -2458,8 +2544,9 @@ impl<'a> Gen<'a> {
             } => {
                 let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
                 let cname = self.request_fn(func, &targs);
+                let mask = self.own_mask(func, &targs);
                 if captures.is_empty() {
-                    return b(format!("((PgFn){{ (void*){}, NULL }})", cname));
+                    return b(format!("((PgFn){{ (void*){}, NULL, {}u }})", cname, mask));
                 }
                 let env_t = format!("Env_{}", cname);
                 let envv = self.fresh();
@@ -2473,7 +2560,7 @@ impl<'a> Gen<'a> {
                 }
                 let res = self.fresh();
                 self.emit(format!(
-                    "PgFn {res} = {{ (void*){cname}, (PgEnv*){envv} }};"
+                    "PgFn {res} = {{ (void*){cname}, (PgEnv*){envv}, {mask}u }};"
                 ));
                 Val {
                     code: res,
@@ -3060,10 +3147,20 @@ impl<'a> Gen<'a> {
                                 ps_c.iter().map(|c| format!(", {}", c)).collect::<String>()
                             );
                             let call = format!("(({}) f->fn)(f->env{})", fty, args);
+                            // arguments from C are borrowed: retained for a consumed parameter
+                            let mut keep = String::new();
+                            for (i, p) in ps.iter().enumerate() {
+                                if let Some(r) =
+                                    self.retain_if_owned("(*f)", i, &format!("a{i}"), p)
+                                {
+                                    keep.push_str(&r);
+                                    keep.push(' ');
+                                }
+                            }
                             let body = if **r == Ty::Unit {
-                                format!("{};", call)
+                                format!("{keep}{};", call)
                             } else {
-                                format!("return {};", call)
+                                format!("{keep}return {};", call)
                             };
                             let _ = writeln!(
                                 self.helpers,
@@ -4401,6 +4498,10 @@ impl<'a> Gen<'a> {
                 let ud = self.desc(&ut);
                 let m = format!("{}{}", mangle(&tys[fi]), if io { "_io" } else { "" });
                 if self.par_done.insert(format!("map_{}", m)) {
+                    // the element is borrowed from the input: retained if `f` consumes it
+                    let keep = self
+                        .retain_if_owned("c->f", if io { 1 } else { 0 }, "x", &et)
+                        .unwrap_or_default();
                     let (fsig, farg) = if io {
                         (format!("PgEnv*, pg_unit, {}", ec), "c->f.env, 0, x")
                     } else {
@@ -4416,7 +4517,7 @@ impl<'a> Gen<'a> {
                     );
                     let _ = writeln!(
                         self.helpers,
-                        "static void par_body_{m}(void *c_, int64_t i) {{ ParCtx_{m} *c = c_; {ec} x = (({ec}*)c->xs->data)[i]; (({uc}*)c->out->data)[i] = (({uc} (*)({fsig}))c->f.fn)({farg}); }}"
+                        "static void par_body_{m}(void *c_, int64_t i) {{ ParCtx_{m} *c = c_; {ec} x = (({ec}*)c->xs->data)[i]; {keep} (({uc}*)c->out->data)[i] = (({uc} (*)({fsig}))c->f.fn)({farg}); }}"
                     );
                 }
                 let out = self.fresh();

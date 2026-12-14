@@ -251,6 +251,10 @@ groups.set(key, g)
 Grouping 100,000 items under 10 keys takes 226 ms the first way and 4 ms the second
 (`--release`). `remove` and `set` change the key's place in a `HashMap`'s iteration order.
 
+Moves also reach closures: a lambda that consumes a parameter takes it owned, so a fold
+that pushes onto its accumulator (`xs.fold([], fn(acc, x) { var a = acc; a.push(x); a })`)
+grows one array in place instead of copying it at every step.
+
 ### `inout` parameters
 
 A parameter marked `inout` lets the callee mutate the caller's variable. The caller must

@@ -83,6 +83,18 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   instructions, and peak memory from 29 MB to 13 MB, since the lines are never all alive
   at once.
 - Closures capture by value and cannot mutate what they capture.
+- A parameter a function consumes (stores, returns or hands on) is passed owned: the
+  caller gives up its reference, moving the argument at its last use, and the callee
+  releases it; other parameters are borrowed. For a named function the code generator
+  knows the convention at every call. A lambda is only called through its function
+  value, so the value carries it: bit i of `PgFn.own` is set when the lambda consumes
+  parameter i. A call through a function value retains a borrowed argument for such a
+  parameter and releases an owned one afterwards only if the bit is clear (one test of a
+  bit per reference-counted argument). Before this, closures always borrowed, so
+  `xs.fold([], fn(acc, x) { var a = acc; a.push(x); a })` copied the accumulator at every
+  step: 80,000 elements took 3.8 s, and take 0.004 s now, the accumulator staying unique
+  and growing in place (`tests/run/closure_owned_params.pg`). A named function used as a
+  value is called through a wrapper and keeps borrowing.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
   races to check for. The calls are structured (fork-join, no detached tasks), in line

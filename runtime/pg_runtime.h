@@ -1364,9 +1364,13 @@ typedef struct PgEnv {
     void (*drop)(struct PgEnv *);
 } PgEnv;
 
+/* A function value. Bit i of `own` is set when the function consumes its parameter i:
+   the caller hands over a reference (retaining a borrowed argument) and the callee
+   releases it. Clear bits are borrowed parameters, as for every named function. */
 typedef struct {
     void *fn;
     PgEnv *env;
+    uint32_t own;
 } PgFn;
 
 static inline void pg_fn_retain(PgFn f) {

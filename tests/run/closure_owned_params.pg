@@ -1,0 +1,57 @@
+// Closures that consume a parameter take it owned (`PgFn.own`): a fold that pushes onto
+// its accumulator updates it in place, and borrowed arguments stay intact for the caller.
+fn apply_twice(f: fn([Int]) -> [Int], xs: [Int]) -> ([Int], [Int]) {
+    (f(xs), f(xs))
+}
+
+fn main(io: Io) {
+    // the accumulator is moved into the closure and pushed in place
+    let n = 100000
+    let big = range(0, n).fold([], fn(acc: [Int], x: Int) -> [Int] {
+        var a = acc
+        a.push(x)
+        a
+    })
+    io.println("{big.len()} {big[n - 1]}")
+
+    // a borrowed argument used again afterwards is not changed by the call
+    let base = [1, 2, 3]
+    let add9 = fn(v: [Int]) -> [Int] {
+        var w = v
+        w.push(9)
+        w
+    }
+    let (a, b) = apply_twice(add9, base)
+    io.println("{a} {b} {base}")
+    io.println("{add9([7])} {add9(base + [4])}")
+
+    // strings, captures, and a consumed parameter that is only dropped
+    let suffix = "!"
+    let shout = fn(s: Str) -> Str { s.to_upper() + suffix }
+    let names = ["ann", "bob"]
+    io.println("{names.map(shout)} {names}")
+    let ignore = fn(s: Str) -> Int {
+        let t = s
+        t.len()
+    }
+    io.println("{names.map(ignore)} {ignore("abc")}")
+
+    // par_map with a closure that consumes its element
+    let words = ["x", "yy", "zzz"]
+    let tagged = par_map(words, fn(w: Str) -> Str {
+        var t = w
+        t = t + "#"
+        t
+    })
+    io.println("{tagged} {words}")
+
+    // generic code passing values through a function value
+    let pairs = [("a", [1]), ("b", [2, 3])]
+    let grown = pairs.map(fn(p: (Str, [Int])) -> (Str, [Int]) {
+        let (k, v) = p
+        var w = v
+        w.push(0)
+        (k, w)
+    })
+    io.println("{grown} {pairs}")
+}

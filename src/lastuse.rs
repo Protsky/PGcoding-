@@ -553,10 +553,12 @@ pub fn analyze_program(
     }
     let eligible = |name: &str| {
         let f = &p.fns[name];
-        !f.is_lambda
-            && f.test_name.is_none()
+        // a lambda is only called through its function value, which carries the
+        // ownership of its parameters (`PgFn.own`); a named function used as a value is
+        // called through a wrapper that borrows, so it keeps borrowing everywhere
+        f.test_name.is_none()
             && f.ensures.is_empty()
-            && !escaping.contains(name)
+            && (f.is_lambda || !escaping.contains(name))
             && !p.trait_methods.contains(name)
     };
     let mut owned: HashMap<String, Vec<bool>> = HashMap::new();
@@ -571,7 +573,8 @@ pub fn analyze_program(
             }
             let f = &p.fns[name];
             for (i, &pid) in f.params.iter().enumerate() {
-                if owned[name][i] || f.locals[pid].inout {
+                // a function value's `own` mask has 32 bits
+                if owned[name][i] || f.locals[pid].inout || (f.is_lambda && i >= 32) {
                     continue;
                 }
                 let consumed = fm.sinks.iter().any(|(k, c)| {
