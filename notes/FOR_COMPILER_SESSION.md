@@ -193,3 +193,20 @@ offset (or `memmove` in place, which is still O(n) but allocation-free); or add 
 `Deque[T]` to the prelude and name it in the docs. `tools/perfprobe` now has the probe
 `queue_front_slice` (flagged SUPERLINEAR today). The index idiom
 (`var head = 0; while head < q.len() { let x = q[head]; head += 1 }`) is linear today.
+
+## 9. `var g = m.get_or(k, []); g.push(x); m.set(k, g)` is quadratic
+
+The usual way to group values in a map copies the group on every push, because the
+array returned by `get_or` is still held by the map:
+
+| probe (perfprobe) | n | 4n | growth |
+|---|---|---|---|
+| `hashmap_get_push_set` | 23.6 ms | 533 ms | 22.6x |
+| `map_get_push_set` (ordered `Map`) | 22.0 ms | 538 ms | 24.4x |
+| `hashmap_remove_push_set` (`m.remove(k).unwrap_or([])`, push, set) | 2.6 ms | 5.3 ms | 2.1x |
+| `hashmap_group_arrays` (`m.update(k, [], fn(g) { ... })`) | 7.4 ms | 24.5 ms | 3.3x |
+
+The card now steers agents to `update`. A compiler-side remedy: when a `var` is
+initialised from `m.get_or(k, ...)`/`m.get(k)` and the same block ends with
+`m.set(k, var)` with no other use of `m` between, take the value out of the map (as
+`remove` does) instead of sharing it; or a `pg check` hint that names `update`.

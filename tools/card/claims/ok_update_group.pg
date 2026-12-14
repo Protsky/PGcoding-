@@ -1,0 +1,9 @@
+// The card's form for growing an array kept in a map
+fn main(io: Io) {
+    var m: HashMap[Int, [Int]] = HashMap.new()
+    for x in 0..10 {
+        let k = x % 3
+        m.update(k, [], fn(g) { var a = g; a.push(x); a })
+    }
+    io.println("{m.get_or(0, [])}")
+}

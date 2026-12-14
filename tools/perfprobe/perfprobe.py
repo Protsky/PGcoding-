@@ -140,6 +140,46 @@ PROBES = {
         q = rest
     }
     io.println("{t}")"""),
+    "str_plus_assign": (200000, """
+    var s = ""
+    for i in 0..n { s += "x" }
+    io.println("{s.len()}")"""),
+    "hashmap_get_push_set": (20000, """
+    var m: HashMap[Int, [Int]] = HashMap.new()
+    for i in 0..n {
+        var g = m.get_or(i % 4, [])
+        g.push(i)
+        m.set(i % 4, g)
+    }
+    io.println("{m.get_or(1, []).len()}")"""),
+    "map_get_push_set": (20000, """
+    var m: Map[Int, [Int]] = Map.new()
+    for i in 0..n {
+        var g = m.get_or(i % 4, [])
+        g.push(i)
+        m.set(i % 4, g)
+    }
+    io.println("{m.get_or(1, []).len()}")"""),
+    "array_of_struct_field_push": (100000, """
+    var bs: [Bag] = [Bag { items: [], n: 0 }, Bag { items: [], n: 0 }]
+    for i in 0..n { bs[i % 2].items.push(i) }
+    io.println("{bs[0].items.len()}")"""),
+    "copy_then_push_struct": (20000, """
+    var b = Bag { items: [], n: 0 }
+    for i in 0..n {
+        var c = b
+        c.items.push(i)
+        b = c
+    }
+    io.println("{b.items.len()}")"""),
+    "hashmap_remove_push_set": (20000, """
+    var m: HashMap[Int, [Int]] = HashMap.new()
+    for i in 0..n {
+        var g = m.remove(i % 4).unwrap_or([])
+        g.push(i)
+        m.set(i % 4, g)
+    }
+    io.println("{m.get_or(1, []).len()}")"""),
     "pop_loop": (300000, """
     var st = range(0, n)
     var t = 0
