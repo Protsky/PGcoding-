@@ -290,23 +290,18 @@ struct Units {
     sole: HashSet<Key>,
     seen: HashMap<Key, usize>,
     sinks: Vec<(Key, Sink, Option<String>)>,
-    /// locals of scalar types (nothing to take out of a matched value)
-    plain: HashSet<LocalId>,
 }
 
 impl Units {
-    /// A `match` consumes its scrutinee only if an arm can use the reference: it binds a
-    /// value that is not a scalar (taken out of a unique scrutinee) or builds a variant in
-    /// tail position (which may reuse the scrutinee's cell). Otherwise the code generator
-    /// reads the scrutinee borrowed, and a parameter matched like this stays borrowed.
-    fn match_sink(&self, arms: &[TArm]) -> Sink {
-        let uses = arms.iter().any(|a| {
-            let mut ids = vec![];
-            pat_binds(&a.pat, &mut ids);
-            let mut tails = HashSet::new();
-            crate::codegen::tail_variants(&a.body, &mut tails);
-            a.guard.is_some() || ids.iter().any(|id| !self.plain.contains(id)) || !tails.is_empty()
-        });
+    /// A `match` consumes its scrutinee only if an arm has a guard or builds a value of the
+    /// scrutinee's type in tail position (which can reuse the matched cell). Otherwise the
+    /// scrutinee is read where it is: a match that only reads scalars borrows it, and so
+    /// does one on a borrowed parameter, whose bindings then borrow its fields (see
+    /// `Codegen::gen_match`). A parameter matched like this stays borrowed.
+    fn match_sink(&self, s: &TExpr, arms: &[TArm]) -> Sink {
+        let uses = arms
+            .iter()
+            .any(|a| a.guard.is_some() || tail_builds(&a.body, &s.ty));
         if uses { Sink::Direct } else { Sink::No }
     }
 
@@ -398,7 +393,7 @@ impl Units {
                 }
             }
             TExprKind::Match(s, arms) => {
-                let sk = self.match_sink(arms);
+                let sk = self.match_sink(s, arms);
                 self.collect(s, sk, None, out);
                 for a in arms {
                     if let Some(g) = &a.guard {
@@ -472,7 +467,7 @@ impl Units {
                 }
             }
             TExprKind::Match(s, arms) => {
-                let sk = self.match_sink(arms);
+                let sk = self.match_sink(s, arms);
                 self.unit(&[s], sk);
                 for a in arms {
                     if let Some(g) = &a.guard {
@@ -559,21 +554,7 @@ pub fn analyze(f: &TFn) -> FnMoves {
     };
     let mut live = exit;
     lv.block(&f.body, &mut live);
-    let mut u = Units {
-        plain: f
-            .locals
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                matches!(
-                    l.ty,
-                    Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never
-                )
-            })
-            .map(|(i, _)| i)
-            .collect(),
-        ..Default::default()
-    };
+    let mut u = Units::default();
     u.block_pos(&f.body);
     let movable: HashSet<Key> = lv
         .last
@@ -681,6 +662,20 @@ pub fn analyze_program(
         moves.insert(name, fm.movable);
     }
     (moves, owned, restores)
+}
+
+/// `e` builds a variant of type `ty` in tail position.
+fn tail_builds(e: &TExpr, ty: &Ty) -> bool {
+    match &e.kind {
+        TExprKind::Variant { args, .. } => !args.is_empty() && &e.ty == ty,
+        TExprKind::If(_, t, Some(el)) => {
+            t.tail.as_ref().is_some_and(|x| tail_builds(x, ty))
+                || el.tail.as_ref().is_some_and(|x| tail_builds(x, ty))
+        }
+        TExprKind::Block(b) => b.tail.as_ref().is_some_and(|x| tail_builds(x, ty)),
+        TExprKind::Match(_, arms) => arms.iter().any(|a| tail_builds(&a.body, ty)),
+        _ => false,
+    }
 }
 
 /// The variables a pattern binds.

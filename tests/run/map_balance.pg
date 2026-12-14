@@ -1,0 +1,47 @@
+// The tree behind Map keeps the AA invariants through random sets and removes.
+
+fn lvl(t: MapTree[Int, Int]) -> Int {
+    match t {
+        MapLeaf => 0,
+        MapBranch(lv, _, _, _, _) => lv,
+    }
+}
+
+fn check(t: MapTree[Int, Int]) -> Int {
+    match t {
+        MapLeaf => 0,
+        MapBranch(lv, l, _, _, r) => {
+            assert(lvl(l) == lv - 1)
+            assert(lvl(r) == lv || lvl(r) == lv - 1)
+            match r {
+                MapBranch(_, _, _, _, rr) => assert(lvl(rr) < lv),
+                MapLeaf => {},
+            }
+            if lv > 1 {
+                assert(lvl(l) > 0 && lvl(r) > 0)
+            }
+            1 + check(l) + check(r)
+        },
+    }
+}
+
+fn main(io: Io) {
+    var m: Map[Int, Int] = Map.new()
+    var seed = 7
+    var maxlv = 0
+    for step in 0..30000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = seed % 50000
+        if seed % 5 < 2 {
+            let _ = m.remove(k)
+        } else {
+            m.set(k, step)
+        }
+        if step % 3000 == 0 {
+            assert(check(m.root) == m.len())
+            maxlv = max(maxlv, lvl(m.root))
+        }
+    }
+    assert(check(m.root) == m.len())
+    io.println("balanced: {m.len()} keys, top level {maxlv}")
+}

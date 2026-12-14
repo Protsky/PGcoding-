@@ -99,13 +99,20 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   step: 80,000 elements took 3.8 s, and take 0.004 s now, the accumulator staying unique
   and growing in place (`tests/run/closure_owned_params.pg`). A named function used as a
   value is called through a wrapper and keeps borrowing.
-- A `match` consumes its scrutinee only when an arm can use the reference: it binds a
-  value that is not a scalar, has a guard, or builds a variant in tail position (which can
-  reuse the matched cell). A match that only reads scalars (`MapBranch(lv, _, _, _, _) =>
-  lv`) reads a borrowed scrutinee in place, with no retain or release, and does not make
-  the parameter it matches consumed. Arguments of a call with an `inout` argument are
-  evaluated into temporaries first; one at its last use is moved into its temporary
-  instead of retained, so `ins(l, k, &added)` hands over a unique subtree.
+- A `match` consumes its scrutinee only when an arm can use the reference: it has a guard
+  or builds a value of the scrutinee's type in tail position (which can reuse the matched
+  cell). Otherwise the scrutinee is read where it is, with no retain or release: when the
+  arms bind only scalars (`MapBranch(lv, _, _, _, _) => lv`), or when it is a borrowed
+  parameter, which lives through the call and cannot be reassigned, so the bindings borrow
+  its fields. A lookup that walks a tree (`Map.get`) then touches no reference counts.
+  Arguments of a call with an `inout` argument are evaluated into temporaries first; one
+  at its last use is moved into its temporary instead of retained, so `l.ins(k, v,
+  &added)` hands over a unique subtree. binarytrees runs 11% fewer instructions.
+- The prelude `Map` was a sorted array: `set` and `remove` moved half the entries, and
+  200,000 random-order keys took 3.7 s to insert and 3.5 s to remove. It is an AA tree
+  now (`MapTree`, rebuilt along the path with the matched cells reused): 0.1 s and 0.4
+  s. Small maps pay for it: a 64-key workload of sets, gets and iteration runs 35% more
+  instructions than with the array.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
   races to check for. The calls are structured (fork-join, no detached tasks), in line

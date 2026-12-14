@@ -877,12 +877,26 @@ fn empty_iter[T]() -> Iter[T]
 
 ## struct `Map[K, V]`
 
-An ordered map from keys to values (sorted array with binary search).
+An ordered map from keys to values: a balanced search tree (an AA tree), so `get`,
+`set` and `remove` take O(log n) steps. Iteration is in key order.
 
 ```pg
 struct Map[K, V] {
-    keys: [K],
-    vals: [V],
+    root: MapTree[K, V],
+    size: Int,
+}
+```
+
+## enum `MapTree[K, V]`
+
+A node of `Map`'s tree: `MapBranch(level, left, key, value, right)`. A left child is one
+level below its parent; a right child is on the same level or one below, and its own
+right child is below the parent.
+
+```pg
+enum MapTree[K, V] {
+    MapLeaf,
+    MapBranch(Int, MapTree[K, V], K, V, MapTree[K, V]),
 }
 ```
 
@@ -938,11 +952,15 @@ fn is_empty(self) -> Bool
 
 ### `Map.keys`
 
+The keys in order (O(n): the tree is walked).
+
 ```pg
 fn keys(self) -> [K]
 ```
 
 ### `Map.values`
+
+The values in key order (O(n)).
 
 ```pg
 fn values(self) -> [V]
@@ -956,7 +974,8 @@ fn entries(self) -> [(K, V)]
 
 ### `Map.iter`
 
-The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The entries are
+collected when the iterator is made, so later changes to the map do not affect it.
 
 ```pg
 fn iter(self) -> Iter[(K, V)]

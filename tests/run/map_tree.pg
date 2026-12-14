@@ -1,0 +1,88 @@
+// The ordered Map against a sorted-array model: random sets and removes, in key order.
+
+struct Model {
+    keys: [Int],
+    vals: [Int],
+}
+
+fn model_find(m: Model, k: Int) -> Int {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == k {
+            return i
+        }
+    }
+    -1
+}
+
+fn model_set(inout m: Model, k: Int, v: Int) {
+    let i = model_find(m, k)
+    if i >= 0 {
+        m.vals[i] = v
+        return
+    }
+    var j = 0
+    while j < m.keys.len() && m.keys[j] < k {
+        j += 1
+    }
+    m.keys.insert(j, k)
+    m.vals.insert(j, v)
+}
+
+fn model_remove(inout m: Model, k: Int) -> Option[Int] {
+    let i = model_find(m, k)
+    if i < 0 {
+        return None
+    }
+    m.keys.remove(i)
+    Some(m.vals.remove(i))
+}
+
+fn main(io: Io) {
+    var m: Map[Int, Int] = Map.new()
+    var model = Model { keys: [], vals: [] }
+    var seed = 12345
+    var bad = 0
+    for step in 0..6000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = seed % 500
+        if seed % 3 == 0 {
+            if m.remove(k) != model_remove(&model, k) {
+                bad += 1
+            }
+        } else {
+            m.set(k, step)
+            model_set(&model, k, step)
+        }
+        if step % 500 == 0 {
+            if m.keys() != model.keys || m.values() != model.vals || m.len() != model.keys.len() {
+                bad += 1
+            }
+        }
+    }
+    for k in 0..500 {
+        if m.get(k) != (if model_find(model, k) >= 0 { Some(model.vals[model_find(model, k)]) } else { None }) {
+            bad += 1
+        }
+    }
+    io.println("mismatches: {bad}, size {m.len()}")
+    // removing everything, in an order unrelated to insertion
+    for i in 0..500 {
+        let _ = m.remove((i * 211) % 500)
+    }
+    io.println("empty: {m.is_empty()} {m}")
+
+    var words: Map[Str, Int] = Map.new()
+    for w in ["pear", "apple", "fig", "apple", "kiwi", "fig", "apple"] {
+        words.set(w, words.get_or(w, 0) + 1)
+    }
+    io.println("{words}")
+    io.println("{words.entries()}")
+    let snapshot = words
+    words.set("banana", 9)
+    let _ = words.remove("pear")
+    io.println("{snapshot.keys()} {words.keys()}")
+    for (k, v) in words {
+        io.print("{k}={v} ")
+    }
+    io.println("")
+}

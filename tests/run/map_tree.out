@@ -1,0 +1,6 @@
+mismatches: 0, size 327
+empty: true {}
+{"apple": 3, "fig": 2, "kiwi": 1, "pear": 1}
+[("apple", 3), ("fig", 2), ("kiwi", 1), ("pear", 1)]
+["apple", "fig", "kiwi", "pear"] ["apple", "banana", "fig", "kiwi"]
+apple=3 banana=9 fig=2 kiwi=1 

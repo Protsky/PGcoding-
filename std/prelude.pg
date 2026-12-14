@@ -1075,92 +1075,294 @@ pub fn empty_iter[T]() -> Iter[T] {
 
 // ------------------------------------------------------------------ maps
 
-/// An ordered map from keys to values (sorted array with binary search).
+/// An ordered map from keys to values: a balanced search tree (an AA tree), so `get`,
+/// `set` and `remove` take O(log n) steps. Iteration is in key order.
 pub struct Map[K, V] {
-    keys: [K],
-    vals: [V],
+    root: MapTree[K, V],
+    size: Int,
+}
+
+/// A node of `Map`'s tree: `MapBranch(level, left, key, value, right)`. A left child is one
+/// level below its parent; a right child is on the same level or one below, and its own
+/// right child is below the parent.
+pub enum MapTree[K, V] {
+    MapLeaf,
+    MapBranch(Int, MapTree[K, V], K, V, MapTree[K, V]),
+}
+
+impl MapTree[K: Ord, V] {
+    fn level(self) -> Int {
+        match self {
+            MapLeaf => 0,
+            MapBranch(lv, _, _, _, _) => lv,
+        }
+    }
+
+    /// The level of the right child's right child.
+    fn level_rr(self) -> Int {
+        match self {
+            MapLeaf => 0,
+            MapBranch(_, _, _, _, r) => r.level(),
+        }
+    }
+
+    fn find(self, k: K) -> Option[V] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, l, xk, xv, r) => {
+                let c = k.cmp(xk)
+                if c < 0 { l.find(k) } else if c > 0 { r.find(k) } else { Some(xv) }
+            },
+        }
+    }
+
+    /// Rotate right: `self` is the left child of a node `(lv, _, yk, yv, c)`.
+    fn rot_right(self, lv: Int, yk: K, yv: V, c: MapTree[K, V]) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(_, a, xk, xv, b) => MapBranch(lv, a, xk, xv, MapBranch(lv, b, yk, yv, c)),
+        }
+    }
+
+    /// Rotate left and raise: `self` is the right child of a node `(lv, a, xk, xv, _)`.
+    fn rot_left(self, lv: Int, a: MapTree[K, V], xk: K, xv: V) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(rlv, b, yk, yv, c) => MapBranch(rlv + 1, MapBranch(lv, a, xk, xv, b), yk, yv, c),
+        }
+    }
+
+    /// Remove a left child on the same level.
+    fn skew(self) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => if l.level() == lv {
+                l.rot_right(lv, k, v, r)
+            } else {
+                MapBranch(lv, l, k, v, r)
+            },
+        }
+    }
+
+    /// Remove two right children on the same level.
+    fn split(self) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => if r.level_rr() == lv {
+                r.rot_left(lv, l, k, v)
+            } else {
+                MapBranch(lv, l, k, v, r)
+            },
+        }
+    }
+
+    fn ins(self, k: K, v: V, inout added: Bool) -> MapTree[K, V] {
+        match self {
+            MapLeaf => {
+                added = true
+                MapBranch(1, MapLeaf, k, v, MapLeaf)
+            },
+            MapBranch(lv, l, xk, xv, r) => {
+                let c = k.cmp(xk)
+                if c < 0 {
+                    let nl = l.ins(k, v, &added)
+                    if nl.level() == lv {
+                        nl.rot_right(lv, xk, xv, r).split()
+                    } else {
+                        MapBranch(lv, nl, xk, xv, r)
+                    }
+                } else if c > 0 {
+                    let nr = r.ins(k, v, &added)
+                    if nr.level_rr() == lv {
+                        nr.rot_left(lv, l, xk, xv)
+                    } else {
+                        MapBranch(lv, l, xk, xv, nr)
+                    }
+                } else {
+                    MapBranch(lv, l, xk, v, r)
+                }
+            },
+        }
+    }
+
+    fn first(self) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, MapLeaf, k, v, _) => Some((k, v)),
+            MapBranch(_, l, _, _, _) => l.first(),
+        }
+    }
+
+    fn last(self) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, _, k, v, MapLeaf) => Some((k, v)),
+            MapBranch(_, _, _, _, r) => r.last(),
+        }
+    }
+
+    fn with_level(self, n: Int) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(_, l, k, v, r) => MapBranch(n, l, k, v, r),
+        }
+    }
+
+    fn skew_right(self) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => MapBranch(lv, l, k, v, r.skew()),
+        }
+    }
+
+    fn skew_right2(self) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => MapBranch(lv, l, k, v, r.skew().skew_right()),
+        }
+    }
+
+    fn split_right(self) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => MapBranch(lv, l, k, v, r.split()),
+        }
+    }
+
+    /// Restore the levels after a removal below `self`.
+    fn rebalance(self) -> MapTree[K, V] {
+        let t = match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, k, v, r) => {
+                let should = min(l.level(), r.level()) + 1
+                if should < lv {
+                    let r2 = if should < r.level() { r.with_level(should) } else { r }
+                    MapBranch(should, l, k, v, r2)
+                } else {
+                    MapBranch(lv, l, k, v, r)
+                }
+            },
+        }
+        t.skew().skew_right2().split().split_right()
+    }
+
+    fn del(self, k: K, inout out: Option[V]) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(lv, l, xk, xv, r) => {
+                let c = k.cmp(xk)
+                if c < 0 {
+                    MapBranch(lv, l.del(k, &out), xk, xv, r).rebalance()
+                } else if c > 0 {
+                    MapBranch(lv, l, xk, xv, r.del(k, &out)).rebalance()
+                } else {
+                    out = Some(xv)
+                    var gone: Option[V] = None
+                    match r.first() {
+                        Some((sk, sv)) => MapBranch(lv, l, sk, sv, r.del(sk, &gone)).rebalance(),
+                        None => match l.last() {
+                            Some((pk, pv)) => MapBranch(lv, l.del(pk, &gone), pk, pv, r).rebalance(),
+                            None => MapLeaf,
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl MapTree[K, V] {
+    /// Append the entries in key order.
+    fn collect_all(self, inout ks: [K], inout vs: [V]) {
+        match self {
+            MapLeaf => {},
+            MapBranch(_, l, k, v, r) => {
+                l.collect_all(&ks, &vs)
+                ks.push(k)
+                vs.push(v)
+                r.collect_all(&ks, &vs)
+            },
+        }
+    }
 }
 
 impl Map[K: Ord, V] {
     pub fn new() -> Map[K, V] {
-        Map { keys: [], vals: [] }
-    }
-
-    /// Index of `k`, or the index where it would be inserted.
-    fn search(self, k: K) -> (Bool, Int) {
-        var lo = 0
-        var hi = self.keys.len()
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            let c = self.keys[mid].cmp(k)
-            if c == 0 {
-                return (true, mid)
-            }
-            if c < 0 {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        (false, lo)
+        Map { root: MapLeaf, size: 0 }
     }
 
     pub fn get(self, k: K) -> Option[V] {
-        let (found, i) = self.search(k)
-        if found { Some(self.vals[i]) } else { None }
+        self.root.find(k)
     }
 
     pub fn get_or(self, k: K, default: V) -> V {
-        let (found, i) = self.search(k)
-        if found { self.vals[i] } else { default }
+        self.root.find(k).unwrap_or(default)
     }
 
     pub fn contains(self, k: K) -> Bool {
-        self.search(k).0
+        self.root.find(k).is_some()
     }
 
     pub fn set(inout self, k: K, v: V) {
-        let (found, i) = self.search(k)
-        if found {
-            self.vals[i] = v
-        } else {
-            self.keys.insert(i, k)
-            self.vals.insert(i, v)
+        // take the tree out, so that a unique tree is changed in place
+        let t = self.root
+        self.root = MapLeaf
+        var added = false
+        self.root = t.ins(k, v, &added)
+        if added {
+            self.size += 1
         }
     }
 
     pub fn remove(inout self, k: K) -> Option[V] {
-        let (found, i) = self.search(k)
-        if !found {
-            return None
+        let t = self.root
+        self.root = MapLeaf
+        var out: Option[V] = None
+        self.root = t.del(k, &out)
+        if out.is_some() {
+            self.size -= 1
         }
-        self.keys.remove(i)
-        Some(self.vals.remove(i))
+        out
     }
 
     pub fn len(self) -> Int {
-        self.keys.len()
+        self.size
     }
 
     pub fn is_empty(self) -> Bool {
-        self.keys.len() == 0
+        self.size == 0
     }
 
+    /// The keys in order (O(n): the tree is walked).
     pub fn keys(self) -> [K] {
-        self.keys
+        var ks: [K] = []
+        var vs: [V] = []
+        self.root.collect_all(&ks, &vs)
+        ks
     }
 
+    /// The values in key order (O(n)).
     pub fn values(self) -> [V] {
-        self.vals
+        var ks: [K] = []
+        var vs: [V] = []
+        self.root.collect_all(&ks, &vs)
+        vs
     }
 
     pub fn entries(self) -> [(K, V)] {
-        zip(self.keys, self.vals)
+        var ks: [K] = []
+        var vs: [V] = []
+        self.root.collect_all(&ks, &vs)
+        zip(ks, vs)
     }
 
-    /// The `(key, value)` pairs, lazily: `for (k, v) in m { ... }`.
+    /// The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The entries are
+    /// collected when the iterator is made, so later changes to the map do not affect it.
     pub fn iter(self) -> Iter[(K, V)] {
-        range_iter(0, self.keys.len()).map(fn(i) { (self.keys[i], self.vals[i]) })
+        var ks: [K] = []
+        var vs: [V] = []
+        self.root.collect_all(&ks, &vs)
+        range_iter(0, ks.len()).map(fn(i) { (ks[i], vs[i]) })
     }
 }
 
@@ -1172,9 +1374,12 @@ pub fn show_nested[T: Show](x: T) -> Str {
 
 impl Show for Map[K: Show, V: Show] {
     fn show(self) -> Str {
+        var ks: [K] = []
+        var vs: [V] = []
+        self.root.collect_all(&ks, &vs)
         var parts = []
-        for i in 0..self.keys.len() {
-            parts.push(show_nested(self.keys[i]) + ": " + show_nested(self.vals[i]))
+        for i in 0..ks.len() {
+            parts.push(show_nested(ks[i]) + ": " + show_nested(vs[i]))
         }
         "\{" + parts.join(", ") + "\}"
     }

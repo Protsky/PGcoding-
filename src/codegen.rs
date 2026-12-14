@@ -73,6 +73,8 @@ pub struct Gen<'a> {
     /// arrays made unique before the enclosing loop (see `uniq.rs`): element writes skip
     /// the copy-on-write check
     uniq: HashSet<LocalId>,
+    /// borrowed parameters that are never reassigned: alive for the whole call
+    pinned: HashSet<LocalId>,
     /// the TIR function being generated (keys of `ops_static`)
     cur_fn: String,
     /// hidden locals of destructuring (`let (a, b) = ...`) and struct update (`..base`):
@@ -233,6 +235,7 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             uniq: HashSet::new(),
+            pinned: HashSet::new(),
             cur_fn: String::new(),
             hidden: vec![],
             in_frame: false,
@@ -1585,6 +1588,7 @@ impl<'a> Gen<'a> {
         self.indent = 1;
         self.locals = vec![None; f.locals.len()];
         self.uniq.clear();
+        self.pinned.clear();
         self.cur_fn = name.to_string();
         self.local_tys = f.locals.iter().map(|l| l.ty.subst(&self.subst)).collect();
         self.local_names = f
@@ -1638,6 +1642,9 @@ impl<'a> Gen<'a> {
             } else {
                 params.push(format!("{} {}", c, pname));
                 self.locals[pid] = Some(LKind::Borrowed(pname));
+                if !l.mutable {
+                    self.pinned.insert(pid);
+                }
             }
         }
         let params_s = if params.is_empty() {
@@ -3820,16 +3827,23 @@ impl<'a> Gen<'a> {
             self.emit(format!("{sc} {scr} = {c}; {c} = ({sc}){{0}};"));
         } else {
             let sv = self.gen_expr(s);
+            let no_guards = arms.iter().all(|a| a.guard.is_none());
             let scalar_binds = arms.iter().all(|a| {
                 let mut ids = vec![];
                 Self::pat_ids(&a.pat, &mut ids);
-                a.guard.is_none()
-                    && ids.iter().all(|id| {
-                        let t = self.local_tys[*id].clone();
-                        !self.managed(&t)
-                    })
+                ids.iter().all(|id| {
+                    let t = self.local_tys[*id].clone();
+                    !self.managed(&t)
+                })
             });
-            if scalar_binds && self.managed(&st) && !sv.owned && !self.move_cands.contains(&sv.code)
+            // a borrowed parameter lives through the call and cannot be reassigned, so
+            // bindings may borrow its fields too
+            let pinned = matches!(&s.kind, TExprKind::Local(id) if self.pinned.contains(id));
+            if no_guards
+                && (scalar_binds || pinned)
+                && self.managed(&st)
+                && !sv.owned
+                && !self.move_cands.contains(&sv.code)
             {
                 borrowed = true;
                 self.emit(format!("{} {} = {};", sc, scr, sv.code));
