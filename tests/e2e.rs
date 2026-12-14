@@ -708,6 +708,16 @@ fn fixes() {
     );
     let o = pg().arg("run").arg(&f).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout), "3\n");
+    // `{{x}}` in a string becomes `\{x\}`
+    let h = dir.join("braces.pg");
+    std::fs::write(
+        &h,
+        "fn main(io: Io) {\n    io.println(\"{{x}} é {{y}}\")\n}\n",
+    )
+    .unwrap();
+    assert!(pg().arg("fix").arg(&h).output().unwrap().status.success());
+    let o = pg().arg("run").arg(&h).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "{x} é {y}\n");
     // an error without a fix: the file is left as it is and pg fix fails
     let g = dir.join("c.pg");
     let bad = "fn main() {\n    let x: Int = \"a\"\n}\n";

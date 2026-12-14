@@ -648,7 +648,17 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'{' => {
+                    let brace_span = self.span();
                     self.bump();
+                    if self.peek() == b'{' {
+                        return Err(err(
+                            brace_span,
+                            "E0004",
+                            "`{{` is not an escape in PG strings: `{` starts an interpolation",
+                        )
+                        .help("write a literal brace as `\\{` (and `\\}`): `\"\\{x\\}\"`")
+                        .fix(crate::diag::Fix::DoubleBrace { at: brace_span }));
+                    }
                     let inner_span = self.span();
                     let start = self.pos;
                     let mut depth = 1;
@@ -695,6 +705,10 @@ impl<'a> Lexer<'a> {
                         self.bump();
                     }
                     let text = String::from_utf8_lossy(&self.src[start..self.pos]).to_string();
+                    if text.trim().is_empty() {
+                        return Err(err(brace_span, "E0004", "empty interpolation `{}`")
+                            .help("put an expression inside the braces, or write literal braces as `\\{\\}`"));
+                    }
                     self.bump(); // closing }
                     if !cur.is_empty() {
                         parts.push(RawPart::Lit(

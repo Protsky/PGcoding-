@@ -33,6 +33,8 @@ pub enum Fix {
     /// `inout` written after a parameter's colon, at `at`: `xs: inout [T]` becomes
     /// `inout xs: [T]`
     InoutParam { at: Span },
+    /// `{{` in a string literal, at `at`: becomes `\{`, and the next `}}` on the line `\}`
+    DoubleBrace { at: Span },
 }
 
 /// One text edit: replace from (`line`, `col`) up to (`end_line`, `end_col`) (exclusive) by
@@ -201,6 +203,29 @@ pub fn fixes(d: &Diag, src: &str) -> Vec<FixEdits> {
                         }
                     }
                 }
+            }
+        }
+        Some(Fix::DoubleBrace { at }) => {
+            let line = line_of(at.line);
+            let a = at.col.saturating_sub(1) as usize;
+            if line.get(a..a + 2) == Some(&['{', '{'][..]) {
+                let edit = |col: usize, text: &str| Edit {
+                    line: at.line,
+                    col: col as u32 + 1,
+                    end_line: at.line,
+                    end_col: col as u32 + 3,
+                    text: text.into(),
+                };
+                let mut edits = vec![edit(a, "\\{")];
+                if let Some(b) = (a + 2..line.len().saturating_sub(1))
+                    .find(|&i| line[i] == '}' && line[i + 1] == '}')
+                {
+                    edits.push(edit(b, "\\}"));
+                }
+                out.push(FixEdits {
+                    title: "write literal braces as `\\{` and `\\}`".into(),
+                    edits,
+                });
             }
         }
         Some(Fix::FloatLiteral { at }) => {

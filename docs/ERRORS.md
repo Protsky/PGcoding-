@@ -61,6 +61,9 @@ let s = "hello
 Close the string. A literal `{` in a string must be written `\{`, otherwise it starts an
 interpolation: `"\{\"key\": 1}"`.
 
+The same code reports `{{` (not an escape in PG: write `\{`, and `\}` for the closing
+brace; `pg fix` rewrites `"{{x}}"` to `"\{x\}"`) and an empty interpolation `{}`.
+
 ## E0005: unknown escape
 
 A string contains a backslash followed by a character that is not an escape.
