@@ -749,8 +749,15 @@ for (i, line) in text.lines().iter().enumerate() { ... }
 - An iterator is a value: consuming it twice computes it twice, and copying one is O(1).
 - `for x in v` works for any type whose `iter()` method returns an `Iter`. The loop
   calls `next()` until it returns `None`.
-- The eager array functions (`xs.map(f)`, `xs.filter(p)`) stay the fastest choice for
-  data that is already in an array. Each step of an iterator allocates a closure.
+- Each step of an iterator allocates a closure. A chain written in one expression from
+  `xs.iter()` on an array or `range_iter(lo, hi)`, through `map`, `filter`, `filter_map`
+  and `enumerate`, to `fold`, `count`,
+  `sum_by`, `to_array`, `each`, `any`, `all`, `find` or a `for` loop is compiled as one
+  loop over the array instead, with the same results and the same order of calls: the
+  array, then the functions given to the chain (each once, left to right), then for each
+  element the stages in order, stopping where the consumer stops. Such a chain allocates
+  no iterator; its stack trace shows the closures called from the loop's function. Other
+  chains (another source, `take`, `zip`, an `Iter` stored in a variable) stay lazy.
 
 `match` is an expression:
 

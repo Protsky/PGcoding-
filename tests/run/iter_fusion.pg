@@ -1,0 +1,56 @@
+// Iterator chains from an array to a consumer run as one loop (src/check/fuse.rs);
+// the output is the lazy iterators' output, checked against a compiler without fusion.
+struct P { x: Int, name: Str }
+
+fn double(x: Int) -> Int { x * 2 }
+
+fn evens(xs: [Int]) -> [Int] {
+    xs.iter().filter(fn(x: Int) -> Bool { x % 2 == 0 }).to_array()
+}
+
+fn main(io: Io) {
+    let xs = [5, 3, 8, 1, 9, 2, 7, 4, 6]
+    io.println(xs.iter().map(double).fold(0, fn(a: Int, x: Int) -> Int { a + x }))
+    io.println(xs.iter().count())
+    io.println(xs.iter().filter(fn(x) { x > 4 }).count())
+    io.println(xs.iter().sum_by(fn(x) { x * x }))
+    io.println(xs.iter().map(fn(x) { "<{x}>" }).to_array())
+    io.println(evens(xs))
+    io.println(xs.iter().any(fn(x) { x == 9 }))
+    io.println(xs.iter().any(fn(x) { x == 10 }))
+    io.println(xs.iter().all(fn(x) { x > 0 }))
+    io.println(xs.iter().all(fn(x) { x < 9 }))
+    io.println(xs.iter().find(fn(x) { x > 7 }))
+    io.println(xs.iter().find(fn(x) { x > 70 }))
+    io.println(xs.iter().filter_map(fn(x: Int) -> Option[Str] { if x % 3 == 0 { Some("t{x}") } else { None } }).to_array())
+    let ps = [P { x: 1, name: "a" }, P { x: 2, name: "bb" }, P { x: 3, name: "ccc" }]
+    io.println(ps.iter().map(fn(p: P) -> Str { p.name + "!" }).filter(fn(s: Str) -> Bool { s.len() > 2 }).to_array())
+    let k = 10
+    io.println(ps.iter().map(fn(p: P) -> Int { p.x + k }).fold("", fn(a: Str, x: Int) -> Str { a + "{x}," }))
+    var n = 0
+    for x in xs.iter().filter(fn(x) { x % 2 == 1 }).map(fn(x) { x * 10 }) {
+        if x == 30 { continue }
+        if x == 70 { break }
+        n += x
+        io.println("got {x}")
+    }
+    io.println(n)
+    for (i, s) in ps.iter().map(fn(p: P) -> (Int, Str) { (p.x, p.name) }) {
+        io.println("{i}:{s}")
+    }
+    for _ in xs.iter().filter(fn(x) { x > 7 }) { io.println("big") }
+    // nested chains and an empty array
+    let e: [Int] = []
+    io.println(e.iter().map(fn(x) { x + 1 }).to_array())
+    io.println(e.iter().find(fn(x) { x > 1 }))
+    io.println(xs.iter().map(fn(x) { [x].iter().map(fn(y) { y + 1 }).fold(0, fn(a: Int, b: Int) -> Int { a + b }) }).to_array())
+    // a source that is not an array keeps the lazy iterator
+    var m: Map[Str, Int] = Map.new()
+    m.set("a", 1)
+    m.set("b", 2)
+    io.println(m.iter().map(fn(kv: (Str, Int)) -> Int { kv.1 }).fold(0, fn(a: Int, x: Int) -> Int { a + x }))
+    for (key, v) in m.iter().filter(fn(kv: (Str, Int)) -> Bool { kv.1 > 1 }) { io.println("{key}={v}") }
+    // each
+    xs.iter().filter(fn(x) { x < 3 }).each(fn(x) { assert(x < 3) })
+    io.println(xs.iter().map(fn(x) { x }).fold(0, fn(a, x) { a * 2 + x }))
+}

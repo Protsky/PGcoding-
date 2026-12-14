@@ -1,0 +1,25 @@
+// Fused chains starting at range_iter and with enumerate stages; the output is that of
+// a compiler without fusion.
+fn sq(x: Int) -> Int { x * x }
+
+fn main(io: Io) {
+    io.println(range_iter(0, 10).map(sq).to_array())
+    io.println(range_iter(5, 2).count())
+    io.println(range_iter(-3, 3).filter(fn(x) { x != 0 }).fold(1, fn(a: Int, x: Int) -> Int { a * x }))
+    let xs = ["a", "b", "c", "d"]
+    io.println(xs.iter().enumerate().to_array())
+    io.println(xs.iter().filter(fn(s) { s != "b" }).enumerate().map(fn(p: (Int, Str)) -> Str { "{p.0}{p.1}" }).to_array())
+    io.println(xs.iter().enumerate().filter(fn(p: (Int, Str)) -> Bool { p.0 % 2 == 1 }).to_array())
+    for (i, s) in xs.iter().enumerate() {
+        if i == 1 { continue }
+        io.println("{i} {s}")
+    }
+    for (i, n) in range_iter(10, 14).enumerate().enumerate().map(fn(p: (Int, (Int, Int))) -> (Int, Int) { (p.0 + (p.1).0, (p.1).1) }) {
+        io.println("{i} {n}")
+    }
+    io.println(range_iter(0, 100).find(fn(x) { x * x > 50 }))
+    io.println(range_iter(0, 5).enumerate().all(fn(p: (Int, Int)) -> Bool { p.0 == p.1 }))
+    var total = 0
+    for x in range_iter(1, 4) { total += x }
+    io.println(total)
+}

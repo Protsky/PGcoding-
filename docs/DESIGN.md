@@ -113,6 +113,15 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   now (`MapTree`, rebuilt along the path with the matched cells reused): 0.1 s and 0.4
   s. Small maps pay for it: a 64-key workload of sets, gets and iteration runs 35% more
   instructions than with the array.
+- `Iter` is persistent (`next` returns the element and the rest), so each step of each
+  stage allocated a closure and a tuple: `xs.iter().map(f).filter(g).fold(0, h)` over 5M
+  integers, ten times, took 1.82 s against 0.10 s for the same loop written by hand. A
+  push-based iterator would avoid that, but needs closures that mutate captured state or
+  a field of polymorphic function type, and PG has neither. The checker therefore fuses
+  a chain written in one expression, from `.iter()` on an array to a consumer, into one
+  loop over the array (`src/check/fuse.rs`): 0.11 s. Intermediate iterators of such a
+  chain are never visible, and the loop evaluates everything in the order the lazy
+  version does; `tests/run/iter_fusion.pg` holds the output of a compiler without fusion.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
   races to check for. The calls are structured (fork-join, no detached tasks), in line
