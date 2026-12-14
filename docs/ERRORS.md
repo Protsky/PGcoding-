@@ -1015,6 +1015,44 @@ lemma circular(n: Int)
 }
 ```
 
+## E0368: refined field changed through a computed index
+
+A change to a struct field of refinement type, made through an array element whose index
+is computed, as in `rows[next(i)].items.push(x)` or a call that takes it `inout`. The
+field is checked again after the change, which would evaluate the index a second time.
+
+```pg
+type NonEmpty = [Int] where self.len() >= 1
+
+struct Row {
+    items: NonEmpty,
+}
+
+fn main() {
+    var rows = [Row { items: [1] }]
+    rows[0 + 0].items.push(2)
+}
+```
+
+Bind the index to a `let` first: `let k = next(i)`, then `rows[k].items.push(x)`.
+
+## E0369: refinement type inside another type
+
+A refinement type is checked where a value is bound with `let`, passed as a parameter,
+returned, or stored in a struct field. Inside another type (`[Nat]`, `Option[Nat]`,
+`(Nat, Int)`, `fn(Nat) -> Int`) nothing would check it, so it is refused.
+
+```pg
+type Nat = Int where self >= 0
+
+fn main() {
+    let xs: [Nat] = [1, 2]
+}
+```
+
+Write the underlying type (`[Int]`), or make the element a struct with a field of the
+refinement type, which is checked whenever the field is set.
+
 ## E0370: invalid constant
 
 A `const` initializer uses something the compiler cannot evaluate (a function call, a

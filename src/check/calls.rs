@@ -377,6 +377,108 @@ impl Checker {
         e
     }
 
+    /// The prefixes of place `p` that end in a struct field declared with a refinement type,
+    /// with the refinements and a description: writing through `p` must keep each true.
+    pub(super) fn place_refinements(&mut self, p: &TPlace) -> Vec<(TPlace, Vec<String>, String)> {
+        let mut out = Vec::new();
+        let mut ty = self.ctx().locals[p.root].ty.clone();
+        for (k, el) in p.path.iter().enumerate() {
+            let bt = self.resolve(&ty);
+            ty = match (el, &bt) {
+                (PlaceElem::Field(i), Ty::Adt(n, args)) => {
+                    let Some(s) = self.structs.get(n).cloned() else {
+                        break;
+                    };
+                    let sub: HashMap<String, Ty> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    let fname = s.fields[*i].0.clone();
+                    let ft = s.fields[*i].1.subst(&sub);
+                    if let Some(rs) = self.field_refine.get(&(n.clone(), fname.clone())).cloned() {
+                        let prefix = TPlace {
+                            root: p.root,
+                            path: p.path[..=k].to_vec(),
+                            ty: ft.clone(),
+                            span: p.span,
+                        };
+                        out.push((prefix, rs, format!("field `{}`", fname)));
+                    }
+                    ft
+                }
+                (PlaceElem::TupleField(i), Ty::Tuple(ts)) => ts[*i].clone(),
+                (PlaceElem::Index(_), Ty::Array(e)) => (**e).clone(),
+                _ => break,
+            };
+        }
+        out
+    }
+
+    /// `e`, followed by a check of every refined field it may have changed through an
+    /// `inout` place: `{ let $r = e; check(field); ...; $r }`.
+    pub(super) fn recheck_places(
+        &mut self,
+        e: TExpr,
+        places: &[TPlace],
+        span: Span,
+    ) -> Result<TExpr> {
+        let mut checks = Vec::new();
+        for p in places {
+            checks.extend(self.place_refinements(p));
+        }
+        if checks.is_empty() || e.ty == Ty::Never {
+            return Ok(e);
+        }
+        let ty = e.ty.clone();
+        self.push_scope();
+        self.decl_span = span;
+        let id = self.new_local("$changed", ty.clone(), false);
+        let mut stmts = vec![TStmt::Let(id, e)];
+        let r = self.refine_stmts(&checks, span, &mut stmts);
+        self.pop_scope();
+        r?;
+        let tail = self.mk(TExprKind::Local(id), ty.clone(), span);
+        Ok(self.mk(
+            TExprKind::Block(TBlock {
+                stmts,
+                tail: Some(Box::new(tail)),
+                ty: ty.clone(),
+            }),
+            ty,
+            span,
+        ))
+    }
+
+    /// Statements checking each refined place again after a write through it. An index on
+    /// the way to the field is evaluated a second time, so it must be a variable or a literal.
+    pub(super) fn refine_stmts(
+        &mut self,
+        checks: &[(TPlace, Vec<String>, String)],
+        span: Span,
+        stmts: &mut Vec<TStmt>,
+    ) -> Result<()> {
+        for (p, rs, subject) in checks {
+            for el in &p.path {
+                if let PlaceElem::Index(ix) = el {
+                    if !matches!(ix.kind, TExprKind::Local(_) | TExprKind::Int(_)) {
+                        return Err(err(
+                            ix.span,
+                            "E0368",
+                            format!("this changes {} of a refinement type through a computed index", subject),
+                        )
+                        .help("bind the index to a `let` first, so the field can be checked again after the change"));
+                    }
+                }
+            }
+            let read = self.place_expr(p);
+            let c = self.refine_value(rs, read, p.ty.clone(), span, subject)?;
+            stmts.push(TStmt::Expr(c));
+        }
+        Ok(())
+    }
+
     /// Convert an already-checked receiver expression into a mutable place.
     fn expr_to_place(&mut self, e: &TExpr) -> Result<TPlace> {
         match &e.kind {
@@ -605,14 +707,16 @@ impl Checker {
             )
             .help("without a measure, the recursive call would assume what the lemma is proving"));
         }
+        let changed: Vec<TPlace> = targ_list.iter().filter_map(|a| a.inout.clone()).collect();
         if self
             .ctxs
             .last()
             .is_some_and(|c| c.name == fq && !c.decreases.is_empty())
         {
-            return self.decreasing_call(fq, targs, targ_list, &sig, ret, span);
+            let call = self.decreasing_call(fq, targs, targ_list, &sig, ret, span)?;
+            return self.recheck_places(call, &changed, span);
         }
-        Ok(self.mk(
+        let call = self.mk(
             TExprKind::Call {
                 func: fq.to_string(),
                 targs,
@@ -620,7 +724,8 @@ impl Checker {
             },
             ret,
             span,
-        ))
+        );
+        self.recheck_places(call, &changed, span)
     }
 
     /// A recursive call of a function with `decreases m`: the arguments are bound to the
@@ -973,7 +1078,9 @@ impl Checker {
         for (t, b) in &sig.bounds {
             self.require_bound(t, b, span)?;
         }
-        Ok(self.mk(TExprKind::Builtin { op, args: out }, sig.ret, span))
+        let changed: Vec<TPlace> = out.iter().filter_map(|a| a.inout.clone()).collect();
+        let e = self.mk(TExprKind::Builtin { op, args: out }, sig.ret, span);
+        self.recheck_places(e, &changed, span)
     }
 
     fn builtin_sig(&mut self, op: Builtin, rt: &Ty) -> BSig {

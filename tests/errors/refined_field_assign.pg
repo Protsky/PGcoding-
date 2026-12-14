@@ -1,0 +1,12 @@
+// error: E0364
+type Pos = Int where self >= 1
+
+struct S {
+    n: Pos,
+}
+
+fn main(io: Io) {
+    var s = S { n: 3 }
+    s.n = 0 - 5
+    io.println(s.n.show())
+}

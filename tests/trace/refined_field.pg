@@ -1,0 +1,24 @@
+type Pos = Int where self >= 1
+type NonEmpty = [Int] where self.len() >= 1
+
+struct S {
+    n: Pos,
+    items: NonEmpty,
+}
+
+fn lower(inout k: Int, by: Int) {
+    k = k - by
+}
+
+fn main(io: Io) {
+    var s = S { n: 3, items: [1, 2] }
+    let by = io.args().len() + 1
+    s.n += by
+    lower(&s.n, by)
+    s.items[0] = 7
+    s.items.push(4)
+    s.items.pop()
+    io.println("{s.n} {s.items}")
+    s.items.clear()
+    io.println("not reached")
+}

@@ -136,6 +136,12 @@ written:
   implicit `ensures`;
 - `let x: Nat = e` and a **struct field** declared with a refinement check the value when
   it is bound or the struct is built (`var` bindings cannot have a refinement type, E0363).
+  A refined field is checked again whenever it changes: assigned (`s.n = e`, `s.n += 1`),
+  changed through an element (`s.items[0] = x`, `s.items.pop()`), or passed `inout`
+  (checked after the call). An index on the way to such a field must be a variable or a
+  literal (E0368), since the check reads the field again.
+- A refinement type is only checked as the whole type of a binding, parameter, result or
+  field; inside another type (`[Nat]`, `Option[Nat]`, `(Nat, Int)`) it is refused (E0369).
 
 Like contracts, these checks are first given to the verifier: proved ones are removed
 from the executable, impossible ones are compile errors (E0360 for an argument, E0364 for

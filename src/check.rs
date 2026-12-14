@@ -516,6 +516,33 @@ impl Checker {
         best.map(|b| b.1)
     }
 
+    /// Refinements are checked where a value is bound, passed, returned or stored in a field,
+    /// so a refinement type inside another type (`[Nat]`, `Option[Nat]`, `(Nat, Int)`)
+    /// would be a promise nothing keeps.
+    fn not_nested_refinement(&self, te: &TypeExpr) -> Result<()> {
+        if let Some(aq) = self.refinements(te).first() {
+            let base = self.aliases[aq]
+                .ty
+                .as_ref()
+                .map(|t| t.to_string())
+                .unwrap_or_default();
+            return Err(err(
+                te.span(),
+                "E0369",
+                format!(
+                    "refinement type `{}` cannot be part of another type",
+                    short(aq)
+                ),
+            )
+            .help(format!(
+                "write `{}` here; a refinement is only checked as the whole type of a binding, parameter, result or struct field (a struct with a `{}` field can be the element instead)",
+                base,
+                short(aq)
+            )));
+        }
+        Ok(())
+    }
+
     fn resolve_ty(&self, te: &TypeExpr, tparams: &[String]) -> Result<Ty> {
         match te {
             TypeExpr::Dyn(name, span) => {
@@ -549,8 +576,14 @@ impl Checker {
                 }
                 Ok(Ty::Dyn(k))
             }
-            TypeExpr::Array(inner, _) => Ok(Ty::Array(Box::new(self.resolve_ty(inner, tparams)?))),
+            TypeExpr::Array(inner, _) => {
+                self.not_nested_refinement(inner)?;
+                Ok(Ty::Array(Box::new(self.resolve_ty(inner, tparams)?)))
+            }
             TypeExpr::Tuple(elems, _) => {
+                for e in elems {
+                    self.not_nested_refinement(e)?;
+                }
                 if elems.is_empty() {
                     Ok(Ty::Unit)
                 } else {
@@ -562,12 +595,17 @@ impl Checker {
                     ))
                 }
             }
-            TypeExpr::Fn(ps, r, _) => Ok(Ty::Fn(
-                ps.iter()
-                    .map(|e| self.resolve_ty(e, tparams))
-                    .collect::<Result<_>>()?,
-                Box::new(self.resolve_ty(r, tparams)?),
-            )),
+            TypeExpr::Fn(ps, r, _) => {
+                for p in ps.iter().chain(std::iter::once(&**r)) {
+                    self.not_nested_refinement(p)?;
+                }
+                Ok(Ty::Fn(
+                    ps.iter()
+                        .map(|e| self.resolve_ty(e, tparams))
+                        .collect::<Result<_>>()?,
+                    Box::new(self.resolve_ty(r, tparams)?),
+                ))
+            }
             TypeExpr::Name(name, args, span) => {
                 let prim = match name.as_str() {
                     n if IntW::from_name(n).is_some() => IntW::from_name(n).map(Ty::IntN),
@@ -627,6 +665,9 @@ impl Checker {
                     }
                 }
                 let q = self.resolve_type_name(name, *span)?;
+                for a in args {
+                    self.not_nested_refinement(a)?;
+                }
                 let arity = if let Some(s) = self.structs.get(&q) {
                     s.type_params.len()
                 } else if let Some(e) = self.enums.get(&q) {
@@ -2591,7 +2632,34 @@ impl Checker {
                         v
                     }
                 };
-                Ok(TStmt::Assign(place, v))
+                // a refined field written directly is checked before the write; one changed
+                // further in (an element of a refined array field) is checked after it
+                let mut v = v;
+                let mut after = Vec::new();
+                for (p, rs, subject) in self.place_refinements(&place) {
+                    if p.path.len() == place.path.len() {
+                        v = self.refine_value(&rs, v, place.ty.clone(), value.span, &subject)?;
+                    } else {
+                        after.push((p, rs, subject));
+                    }
+                }
+                if after.is_empty() {
+                    return Ok(TStmt::Assign(place, v));
+                }
+                let mut stmts = vec![TStmt::Assign(place, v)];
+                self.push_scope();
+                let r = self.refine_stmts(&after, *span, &mut stmts);
+                self.pop_scope();
+                r?;
+                Ok(TStmt::Expr(self.mk(
+                    TExprKind::Block(TBlock {
+                        stmts,
+                        tail: None,
+                        ty: Ty::Unit,
+                    }),
+                    Ty::Unit,
+                    *span,
+                )))
             }
             Stmt::Expr(e) => {
                 let te = self.check_expr(e, None)?;

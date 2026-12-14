@@ -1,0 +1,10 @@
+// error: E0369
+type Nat = Int where self >= 0
+
+fn total(xs: [Nat]) -> Int {
+    xs.len()
+}
+
+fn main(io: Io) {
+    io.println(total([1]).show())
+}

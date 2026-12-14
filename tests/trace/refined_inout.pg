@@ -1,0 +1,12 @@
+type Pos = Int where self >= 1
+struct S {
+    n: Pos,
+}
+fn lower(inout k: Int) {
+    k = k - 5
+}
+fn main(io: Io) {
+    var s = S { n: 3 }
+    lower(&s.n)
+    io.println("not reached")
+}

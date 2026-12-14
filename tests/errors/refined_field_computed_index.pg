@@ -1,0 +1,16 @@
+// error: E0368
+type NonEmpty = [Int] where self.len() >= 1
+
+struct Row {
+    items: NonEmpty,
+}
+
+fn pick(n: Int) -> Int {
+    n % 1
+}
+
+fn main(io: Io) {
+    var rows = [Row { items: [1] }]
+    rows[pick(5)].items.push(2)
+    io.println(rows[0].items.show())
+}

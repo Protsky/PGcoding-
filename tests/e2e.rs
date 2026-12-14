@@ -1526,6 +1526,37 @@ fn stack_trace() {
     );
 }
 
+/// A struct field of refinement type is checked again whenever it changes: assigned,
+/// changed through an element, or passed `inout`.
+#[test]
+fn refined_fields_checked_on_change() {
+    let out = pg()
+        .args(["run", "tests/trace/refined_field.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{}", err);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3 [7, 2]\n");
+    assert!(
+        err.contains("panic at tests/trace/refined_field.pg:22:13: refinement violated: field `items` must be NonEmpty"),
+        "{}",
+        err
+    );
+    let out = pg()
+        .args(["run", "tests/trace/refined_inout.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{}", err);
+    assert!(
+        err.contains(
+            "panic at tests/trace/refined_inout.pg:10:5: refinement violated: field `n` must be Pos"
+        ),
+        "{}",
+        err
+    );
+}
+
 #[test]
 fn property_tests() {
     let out = pg()
