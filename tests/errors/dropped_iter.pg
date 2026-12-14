@@ -1,0 +1,5 @@
+// error: E0326
+fn main() {
+    let xs = [1, 2]
+    xs.iter().map(fn(x) { x * 2 })
+}

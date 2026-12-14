@@ -2503,18 +2503,60 @@ impl Checker {
             return Err(err(te.span, "E0325", "this `Result` is ignored")
                 .help("handle the error: `?` passes it on, `match` handles it, `.unwrap()` stops the program on it; `let _ = ...` ignores it on purpose"));
         }
-        // `xs.map(f)` for `f`'s effects alone (its results are `()`) is not a lost copy
-        let effects_only = matches!(self.resolve(&te.ty), Ty::Array(ref t) if **t == Ty::Unit);
-        if let Some(name) = copy_making(&te.kind).filter(|_| !effects_only) {
+        // a lazy iterator that nobody consumes runs nothing
+        if matches!(self.resolve(&te.ty), Ty::Adt(ref n, _) if n == "std.Iter") {
             return Err(err(
                 te.span,
                 "E0326",
-                format!("the result of `{}` is dropped, and nothing else changes", name),
+                "this `Iter` is dropped, so none of its steps run (iterators are lazy)",
             )
-            .help(format!(
-                "`{}` returns a new value and leaves its arguments as they were: assign it, e.g. `xs = xs.{}(...)`",
-                name, name
-            )));
+            .help("consume it: `.to_array()`, a `for` loop, `.each(f)` to run `f` on each element, or a fold such as `.count()`"));
+        }
+        // `xs.map(f)` for `f`'s effects alone (its results are `()`) is not a lost copy
+        let effects_only = matches!(self.resolve(&te.ty), Ty::Array(ref t) if **t == Ty::Unit);
+        if let Some(name) = copy_making(&te.kind).filter(|_| !effects_only) {
+            // the variable the copy was made from, if any: `xs = xs.sorted()`
+            let recv = match &te.kind {
+                TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                    args.first().map(|a| &a.expr)
+                }
+                TExprKind::Binary(_, a, _) => Some(&**a),
+                _ => None,
+            };
+            let var = match recv.map(|r| (&r.kind, &r.ty)) {
+                Some((TExprKind::Local(id), rt)) => Some((
+                    self.ctx().locals[*id].name.clone(),
+                    self.zonk(rt) == self.zonk(&te.ty),
+                )),
+                _ => None,
+            };
+            let help = match (name, var) {
+                ("+", Some((v, _))) if matches!(te.ty, Ty::Array(_)) => format!(
+                    "`+` makes a new value and leaves `{v}` as it was: assign it, `{v} = {v} + ...`, or append in place with `{v}.push(x)`"
+                ),
+                ("+", Some((v, _))) => format!(
+                    "`+` makes a new value and leaves `{v}` as it was: assign it, `{v} = {v} + ...`"
+                ),
+                ("+", None) => "`+` makes a new value: use the result, e.g. `let r = ...`".into(),
+                (_, Some((v, true))) => format!(
+                    "`{name}` returns a new value and leaves `{v}` as it was: assign it, `{v} = {v}.{name}(...)`, or use it, `let r = {v}.{name}(...)`"
+                ),
+                (_, Some((v, false))) => format!(
+                    "`{name}` returns a new value and leaves `{v}` as it was: use the result, e.g. `let r = {v}.{name}(...)`"
+                ),
+                (_, None) => format!(
+                    "`{name}` returns a new value and changes nothing else: use the result, e.g. `let r = ...`"
+                ),
+            };
+            return Err(err(
+                te.span,
+                "E0326",
+                format!(
+                    "the result of `{}` is dropped, and nothing else changes",
+                    name
+                ),
+            )
+            .help(help));
         }
         Ok(())
     }
@@ -2547,9 +2589,22 @@ impl Checker {
         self.block_discards = true;
         let tb = self.check_block(b, None)?;
         if let Some(t) = &tb.tail {
-            self.not_ignored(t)?;
+            self.not_ignored_report(t)?;
         }
         Ok(tb)
+    }
+
+    /// `not_ignored`, but the error is reported and checking goes on (so both branches of an
+    /// `if` statement are checked).
+    fn not_ignored_report(&mut self, te: &TExpr) -> Result<()> {
+        match self.not_ignored(te) {
+            Err(d) if self.recovered < MAX_RECOVERED => {
+                self.recovered += 1;
+                self.errors.push(d);
+                Ok(())
+            }
+            r => r,
+        }
     }
 
     fn check_block(&mut self, b: &Block, expected: Option<&Ty>) -> Result<TBlock> {
@@ -4358,8 +4413,16 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             "std.filter" => "filter",
             "std.pad_left" => "pad_left",
             "std.pad_right" => "pad_right",
+            "std.enumerate" => "enumerate",
+            "std.zip" => "zip",
+            "std.words" => "words",
             _ => return None,
         }),
+        TExprKind::Binary(crate::ast::BinOp::Add, a, _)
+            if matches!(a.ty, Ty::Array(_) | Ty::Str) =>
+        {
+            Some("+")
+        }
         TExprKind::Builtin { op, .. } => Some(match op {
             ArrSlice | StrSlice => "slice",
             ArrConcat => "concat",
@@ -4368,6 +4431,10 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             StrUpper => "to_upper",
             StrLower => "to_lower",
             StrReplace => "replace",
+            StrSplit => "split",
+            StrChars => "chars",
+            StrLines => "lines",
+            StrBytes => "bytes",
             _ => return None,
         }),
         _ => None,

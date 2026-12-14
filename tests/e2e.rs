@@ -609,6 +609,11 @@ fn fixes() {
         })
         .collect();
     assert_eq!(codes, ["E0300", "E0309", "E0310", "E0300"], "{}", r);
+    // both branches of an `if` statement drop a copy: two errors
+    let r = check(
+        "fn main(io: Io) {\n    var xs = [3, 1, 2]\n    if xs.len() > 1 { xs.sorted() } else { xs.reversed() }\n    io.println(\"{xs}\")\n}\n",
+    );
+    assert_eq!(r.matches("E0326").count(), 2, "{}", r);
     // a failed binding used in the block's last expression: no follow-on error
     let r = check(
         "struct CI {\n    s: Str,\n}\n\nimpl Eq for CI {\n    fn eq(self, other: CI) -> Bool {\n        self.s.to_lower() == other.s.to_lower()\n    }\n}\n\nfn main(io: Io) {\n    var m: HashMap[CI, Int] = HashMap.new()\n    io.println(\"{m.get(CI { s: \"a\" })}\")\n}\n",
