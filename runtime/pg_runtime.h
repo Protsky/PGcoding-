@@ -381,8 +381,8 @@ static void *pg_alloc(size_t n) {
 #endif
 #endif
 #endif
-#ifdef PG_NODE_POOL
 #define PG_NODE_CLASSES 9 /* 16-byte classes up to 128 bytes */
+#ifdef PG_NODE_POOL
 PG_STATE(void *pg_node_lists[PG_NODE_CLASSES], = {0});
 static inline void *pg_node_alloc(size_t n) {
     size_t c = (n + 15) >> 4;
@@ -469,15 +469,46 @@ typedef struct {
 static inline void pg_str_retain(PgStr *s) {
     if (s->rc >= 0) PG_INC(s->rc);
 }
+/* A string block with room for at least `cap` bytes of data. Small blocks come from the
+ * node free lists, rounded up to their size class, and `cap` records the whole room: a
+ * block's class is always computed back from `cap`, so every block on a list is as large
+ * as its class. */
+static PgStr *pg_str_block(int64_t cap) {
+    size_t n = sizeof(PgStr) + (size_t)cap;
+#ifdef PG_NODE_POOL
+    if (n <= (PG_NODE_CLASSES - 1) * 16) n = (n + 15) & ~(size_t)15;
+#endif
+    PgStr *s = pg_node_alloc(n);
+    s->cap = (int64_t)(n - sizeof(PgStr));
+    return s;
+}
+static inline void pg_str_free(PgStr *s) { pg_node_free(s, sizeof(PgStr) + (size_t)s->cap); }
+/* a block with room for `cap` bytes holding the `len` bytes of `s`, which is freed */
+static PgStr *pg_str_grow(PgStr *s, int64_t len, int64_t cap) {
+    size_t old = sizeof(PgStr) + (size_t)s->cap, want = sizeof(PgStr) + (size_t)cap;
+    if (old > (PG_NODE_CLASSES - 1) * 16 && want > (PG_NODE_CLASSES - 1) * 16) {
+        /* neither block is on a free list: realloc may extend it in place */
+        PgStr *g = realloc(s, want);
+        if (!g) pg_panic("out of memory", "runtime");
+        g->cap = cap;
+        return g;
+    }
+    PgStr *g = pg_str_block(cap);
+    g->rc = s->rc;
+    g->len = s->len;
+    memcpy(g->data, s->data, (size_t)len);
+    pg_str_free(s);
+    return g;
+}
+
 static inline void pg_str_release(PgStr *s) {
-    if (s && s->rc > 0 && PG_DEC(s->rc) == 0) free(s);
+    if (s && s->rc > 0 && PG_DEC(s->rc) == 0) pg_str_free(s);
 }
 
 static PgStr *pg_str_new(const char *data, int64_t len) {
-    PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)len + 1);
+    PgStr *s = pg_str_block(len + 1);
     s->rc = 1;
     s->len = len;
-    s->cap = len + 1;
     if (len) memcpy(s->data, data, (size_t)len);
     s->data[len] = 0;
     return s;
@@ -490,10 +521,9 @@ static struct { int64_t rc; int64_t len; int64_t cap; char d[1]; } pg_empty_str_
 static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_new(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
 static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
     PG_RT("string concatenation");
-    PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)(a->len + b->len) + 1);
+    PgStr *s = pg_str_block(a->len + b->len + 1);
     s->rc = 1;
     s->len = a->len + b->len;
-    s->cap = s->len + 1;
     memcpy(s->data, a->data, (size_t)a->len);
     memcpy(s->data + a->len, b->data, (size_t)b->len);
     s->data[s->len] = 0;
@@ -512,13 +542,7 @@ static PgStr *pg_str_append(PgStr *a, PgStr *b) {
     int64_t n = a->len + b->len;
     if (n + 1 > a->cap) {
         int64_t cap = a->cap * 2 > n + 1 ? a->cap * 2 : n + 1;
-        PgStr *g = realloc(a, sizeof(PgStr) + (size_t)cap);
-        if (!g) {
-            fprintf(stderr, "out of memory\n");
-            exit(1);
-        }
-        a = g;
-        a->cap = cap;
+        a = pg_str_grow(a, a->len, cap);
     }
     memcpy(a->data + a->len, b->data, (size_t)b->len);
     a->len = n;
@@ -560,18 +584,21 @@ typedef struct {
 #define PG_BUF_STR(b) ((PgStr *)(void *)((b)->data - offsetof(PgStr, data)))
 
 static void pg_buf_init(PgBuf *b) {
-    b->cap = 32;
+    PgStr *s = pg_str_block(32);
+    b->cap = s->cap;
     b->len = 0;
-    PgStr *s = pg_alloc(sizeof(PgStr) + (size_t)b->cap);
     b->data = s->data;
 }
-static void pg_buf_free(PgBuf *b) { free(PG_BUF_STR(b)); }
+static void pg_buf_free(PgBuf *b) { pg_str_free(PG_BUF_STR(b)); }
 static void pg_buf_bytes(PgBuf *b, const char *p, int64_t n) {
     PG_RT("string building");
     if (b->len + n + 1 > b->cap) {
-        while (b->len + n + 1 > b->cap) b->cap *= 2;
-        PgStr *s = realloc(PG_BUF_STR(b), sizeof(PgStr) + (size_t)b->cap);
-        if (!s) pg_panic("out of memory", "runtime");
+        int64_t cap = b->cap;
+        while (b->len + n + 1 > cap) cap *= 2;
+        PgStr *s = PG_BUF_STR(b);
+        s->cap = b->cap;
+        s = pg_str_grow(s, b->len, cap);
+        b->cap = s->cap;
         b->data = s->data;
     }
     memcpy(b->data + b->len, p, (size_t)n);

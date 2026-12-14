@@ -53,7 +53,9 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   and is handed to the next node of that size instead of going back to `malloc`. Trees
   and lists allocate and free nodes of a few sizes in great numbers, and the list makes
   that a pointer swap: binarytrees went from 1.27 s to 0.77 s (median of 10 interleaved
-  runs). The lists are per program and only used without threads (programs that use
+  runs). Strings up to about 100 bytes use the same lists (their capacity is rounded up to
+  the size class, so a block's class always follows from its capacity): the strings
+  benchmark, which splits 300,000 lines into fields, went from 0.061 s to 0.052 s. The lists are per program and only used without threads (programs that use
   `par`, `par_map`, `par_all`, `concurrently`, `race` or `timeout` keep `malloc`, whose per-thread caches already do this) and
   without sanitizers, which must see every allocation. Memory on a list is reused only
   for nodes of the same size class and is not returned to the system until exit.
