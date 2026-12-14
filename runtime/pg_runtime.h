@@ -939,6 +939,36 @@ static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
     }
     if (src != a->data) { free(a->data); a->data = src; } else free(dst);
 }
+/* [Int]: the same ascending order with typed comparisons and moves; runs of 32 are
+   insertion-sorted first, then merged bottom-up */
+static void pg_arr_sort_Int(PgArr **slot) {
+    PG_RT("sort");
+    pg_arr_unique(slot);
+    PgArr *a = *slot;
+    int64_t n = a->len;
+    if (n < 2) return;
+    int64_t *src = (int64_t *)a->data, *dst = pg_alloc(sizeof(int64_t) * (size_t)n);
+    const int64_t run = 32;
+    for (int64_t lo = 0; lo < n; lo += run) {
+        int64_t hi = lo + run < n ? lo + run : n;
+        for (int64_t i = lo + 1; i < hi; i++) {
+            int64_t x = src[i], j = i;
+            while (j > lo && src[j - 1] > x) { src[j] = src[j - 1]; j--; }
+            src[j] = x;
+        }
+    }
+    for (int64_t w = run; w < n; w *= 2) {
+        for (int64_t lo = 0; lo < n; lo += 2 * w) {
+            int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            int64_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) dst[k++] = src[j] < src[i] ? src[j++] : src[i++];
+            while (i < mid) dst[k++] = src[i++];
+            while (j < hi) dst[k++] = src[j++];
+        }
+        int64_t *t = src; src = dst; dst = t;
+    }
+    if ((char *)src != a->data) { free(a->data); a->data = (char *)src; } else free(dst);
+}
 static int pg_cmp_Int(const void *a, const void *b) {
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return x < y ? -1 : x > y;

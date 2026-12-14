@@ -1,0 +1,61 @@
+// `[Int].sort()` has its own typed implementation: compare it with a plain insertion sort
+// over sizes around its run length (32) and merge widths, with duplicates, negatives and
+// the extreme values.
+fn reference(xs: [Int]) -> [Int] {
+    var out = xs
+    var i = 1
+    while i < out.len() {
+        let x = out[i]
+        var j = i
+        while j > 0 && out[j - 1] > x {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = x
+        i += 1
+    }
+    out
+}
+
+fn main(io: Io) {
+    var seed = 12345
+    var failures = 0
+    var checked = 0
+    let sizes = [0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 200, 257, 1000, 1025]
+    for n in sizes {
+        for kind in 0..4 {
+            var xs: [Int] = []
+            for i in 0..n {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let v = if kind == 0 {
+                    seed
+                } else if kind == 1 {
+                    seed % 5 - 2
+                } else if kind == 2 {
+                    n - i
+                } else {
+                    match seed % 4 {
+                        0 => 9223372036854775807,
+                        1 => -9223372036854775807 - 1,
+                        2 => 0,
+                        _ => seed - 1073741824,
+                    }
+                }
+                xs.push(v)
+            }
+            var sorted = xs
+            sorted.sort()
+            if sorted != reference(xs) {
+                failures += 1
+                io.println("mismatch: n={n} kind={kind}")
+            }
+            checked += 1
+        }
+    }
+    // sorting a shared array leaves the other reference alone
+    let a = [3, 1, 2]
+    var b = a
+    b.sort()
+    io.println("{a} {b}")
+    io.println("{checked} cases, {failures} failures")
+}

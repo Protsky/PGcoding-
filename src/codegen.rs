@@ -3891,6 +3891,13 @@ impl<'a> Gen<'a> {
             }
             ArrSort => {
                 let et = slot_elem.clone().unwrap();
+                if et == Ty::Int {
+                    self.emit(format!("pg_arr_sort_Int({});", slot_code.clone().unwrap()));
+                    return Val {
+                        code: "0".into(),
+                        owned: false,
+                    };
+                }
                 let cmp = match et {
                     Ty::Int => "pg_cmp_Int".to_string(),
                     Ty::Float => "pg_cmp_Float".to_string(),
