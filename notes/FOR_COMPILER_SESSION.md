@@ -171,3 +171,25 @@ The pattern: Houdini does not seem to propose candidates that use the `forall` b
 templates (each bound of the `forall` times the index, and `0 <= acc <= i` for
 counters) would cover most of the table; every candidate is still checked, so this
 cannot make the verifier unsound.
+
+## 8. `while let [x, ..rest] = q { q = rest }` is quadratic (front pop copies)
+
+The slice-pattern buffer takeover makes popping from the back O(1)
+(`while let [..rest, top] = st { st = rest }`: perfprobe `stack_slice_pattern`, 2.4x for
+4x the input). Popping from the front copies the rest every time:
+
+| `q = range(0, n)`, `while let [x, ..rest] = q { t += x; q = rest }` | n = 20 000 | n = 80 000 |
+|---|---|---|
+| local `var q` | 46 ms | 654 ms (14x) |
+| field `s.items` | 52 ms | 616 ms (12x) |
+
+This is how a FIFO queue (BFS, a work list, a scheduler) comes out when written with
+patterns, and the prelude has no deque. It also dominates `bench/awfy` Richards
+(3.9x C): `pg_arr_slice` + `pg_arr_new` + `memcpy` + `pg_arr_release` are 35% of its
+instructions there, although its queues hold at most three packets: each dequeue
+allocates a new array. Suggestion: take the buffer over from the front as well, when
+the scrutinee is unique and `rest` replaces it: move the element out and advance a start
+offset (or `memmove` in place, which is still O(n) but allocation-free); or add a
+`Deque[T]` to the prelude and name it in the docs. `tools/perfprobe` now has the probe
+`queue_front_slice` (flagged SUPERLINEAR today). The index idiom
+(`var head = 0; while head < q.len() { let x = q[head]; head += 1 }`) is linear today.

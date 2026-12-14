@@ -132,6 +132,14 @@ PROBES = {
         t += top
     }
     io.println("{t}")"""),
+    "queue_front_slice": (20000, """
+    var q = range(0, n)
+    var t = 0
+    while let [x, ..rest] = q {
+        t += x
+        q = rest
+    }
+    io.println("{t}")"""),
     "pop_loop": (300000, """
     var st = range(0, n)
     var t = 0

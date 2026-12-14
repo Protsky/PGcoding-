@@ -27,6 +27,7 @@ BENCH = {
     "sieve": (30000, "Bool array writes"),
     "storage": (2000, "allocating a tree of arrays (5461 nodes per iteration)"),
     "towers": (10000, "linked stacks in an array: push and pop of enum nodes"),
+    "richards": (500, "an operating-system scheduler: six tasks, packet queues moved between them, a state machine"),
 }
 
 

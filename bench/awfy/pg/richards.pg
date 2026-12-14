@@ -1,0 +1,206 @@
+// AWFY Richards: an operating-system task scheduler (Martin Richards). Six tasks in an
+// array, linked by index in priority order; packet queues are arrays.
+// Expected: 23246 packets queued, 9297 holds.
+const I_IDLE: Int = 1
+const I_WORK: Int = 2
+const I_HANDLERA: Int = 3
+const I_HANDLERB: Int = 4
+const I_DEVA: Int = 5
+const I_DEVB: Int = 6
+const PKTBIT: Int = 1
+const WAITBIT: Int = 2
+const HOLDBIT: Int = 4
+const S_RUN: Int = 0
+const S_RUNPKT: Int = 1
+const S_WAIT: Int = 2
+const S_WAITPKT: Int = 3
+const K_DEV: Int = 1000
+const K_WORK: Int = 1001
+
+struct Packet { id: Int, kind: Int, a1: Int, a2: [Int] }
+
+enum Kind { Idle, Work, Handler, Device }
+
+struct Task {
+    pri: Int,
+    link: Int,
+    wkq: [Packet],
+    state: Int,
+    kind: Kind,
+    v1: Int,
+    v2: Int,
+    q1: [Packet],
+    q2: [Packet],
+}
+
+struct Sched { tasks: [Task], cur: Int, taskid: Int, qpkts: Int, holds: Int }
+
+fn packet(id: Int, kind: Int) -> Packet {
+    Packet { id: id, kind: kind, a1: 0, a2: [0, 0, 0, 0] }
+}
+
+fn wait(inout s: Sched) -> Int {
+    s.tasks[s.cur].state = s.tasks[s.cur].state | WAITBIT
+    s.cur
+}
+
+fn hold_self(inout s: Sched) -> Int {
+    s.holds += 1
+    s.tasks[s.cur].state = s.tasks[s.cur].state | HOLDBIT
+    s.tasks[s.cur].link
+}
+
+fn release(inout s: Sched, id: Int) -> Int {
+    s.tasks[id].state = s.tasks[id].state & 3
+    if s.tasks[id].pri > s.tasks[s.cur].pri { id } else { s.cur }
+}
+
+fn queue_packet(inout s: Sched, p: Packet) -> Int {
+    let t = p.id
+    if t < 1 || t > 6 { panic("bad task id {t}") }
+    s.qpkts += 1
+    var q = p
+    q.id = s.taskid
+    if s.tasks[t].wkq.len() == 0 {
+        s.tasks[t].wkq.push(q)
+        s.tasks[t].state = s.tasks[t].state | PKTBIT
+        if s.tasks[t].pri > s.tasks[s.cur].pri { return t }
+    } else {
+        s.tasks[t].wkq.push(q)
+    }
+    s.cur
+}
+
+fn idle_fn(inout s: Sched) -> Int {
+    let c = s.cur
+    s.tasks[c].v2 -= 1
+    if s.tasks[c].v2 == 0 { return hold_self(&s) }
+    let v1 = s.tasks[c].v1
+    if (v1 & 1) == 0 {
+        s.tasks[c].v1 = (v1 >> 1) & 32767
+        release(&s, I_DEVA)
+    } else {
+        s.tasks[c].v1 = ((v1 >> 1) & 32767) ^ 53256
+        release(&s, I_DEVB)
+    }
+}
+
+fn work_fn(inout s: Sched, pkt: Option[Packet]) -> Int {
+    match pkt {
+        None => wait(&s),
+        Some(p0) => {
+            let c = s.cur
+            var p = p0
+            s.tasks[c].v1 = I_HANDLERA + I_HANDLERB - s.tasks[c].v1
+            p.id = s.tasks[c].v1
+            p.a1 = 0
+            for i in 0..4 {
+                s.tasks[c].v2 += 1
+                if s.tasks[c].v2 > 26 { s.tasks[c].v2 = 1 }
+                p.a2[i] = s.tasks[c].v2
+            }
+            queue_packet(&s, p)
+        },
+    }
+}
+
+fn handler_fn(inout s: Sched, pkt: Option[Packet]) -> Int {
+    let c = s.cur
+    if let Some(p) = pkt {
+        if p.kind == K_WORK { s.tasks[c].q1.push(p) } else { s.tasks[c].q2.push(p) }
+    }
+    if let [w, ..wrest] = s.tasks[c].q1 {
+        let count = w.a1
+        if count > 3 {
+            s.tasks[c].q1 = wrest
+            return queue_packet(&s, w)
+        }
+        if let [d, ..drest] = s.tasks[c].q2 {
+            s.tasks[c].q2 = drest
+            var dev = d
+            dev.a1 = w.a2[count]
+            s.tasks[c].q1[0].a1 = count + 1
+            return queue_packet(&s, dev)
+        }
+    }
+    wait(&s)
+}
+
+fn device_fn(inout s: Sched, pkt: Option[Packet]) -> Int {
+    let c = s.cur
+    match pkt {
+        None => {
+            if let [held] = s.tasks[c].q1 {
+                s.tasks[c].q1 = []
+                queue_packet(&s, held)
+            } else {
+                wait(&s)
+            }
+        },
+        Some(p) => {
+            s.tasks[c].q1 = [p]
+            hold_self(&s)
+        },
+    }
+}
+
+fn schedule(inout s: Sched) {
+    while s.cur != 0 {
+        let t = s.cur
+        let st = s.tasks[t].state
+        if st == S_WAITPKT || st == S_RUN || st == S_RUNPKT {
+            var pkt: Option[Packet] = None
+            if st == S_WAITPKT {
+                if let [p, ..rest] = s.tasks[t].wkq {
+                    pkt = Some(p)
+                    s.tasks[t].wkq = rest
+                }
+                s.tasks[t].state = if s.tasks[t].wkq.len() == 0 { S_RUN } else { S_RUNPKT }
+            }
+            s.taskid = t
+            s.cur = match s.tasks[t].kind {
+                Idle => idle_fn(&s),
+                Work => work_fn(&s, pkt),
+                Handler => handler_fn(&s, pkt),
+                Device => device_fn(&s, pkt),
+            }
+        } else if st <= 7 {
+            s.cur = s.tasks[t].link
+        } else {
+            return
+        }
+    }
+}
+
+fn task(pri: Int, link: Int, wkq: [Packet], state: Int, kind: Kind, v1: Int, v2: Int) -> Task {
+    Task { pri: pri, link: link, wkq: wkq, state: state, kind: kind, v1: v1, v2: v2, q1: [], q2: [] }
+}
+
+fn benchmark() -> Int {
+    // index 0 is unused; `link` is the next task in the list (0: none), highest priority first
+    let none = task(0, 0, [], S_WAIT, Idle, 0, 0)
+    let tasks = [
+        none,
+        task(0, 0, [], S_RUN, Idle, 1, 10000),
+        task(1000, I_IDLE, [packet(0, K_WORK), packet(0, K_WORK)], S_WAITPKT, Work, I_HANDLERA, 0),
+        task(2000, I_WORK, [packet(I_DEVA, K_DEV), packet(I_DEVA, K_DEV), packet(I_DEVA, K_DEV)], S_WAITPKT, Handler, 0, 0),
+        task(3000, I_HANDLERA, [packet(I_DEVB, K_DEV), packet(I_DEVB, K_DEV), packet(I_DEVB, K_DEV)], S_WAITPKT, Handler, 0, 0),
+        task(4000, I_HANDLERB, [], S_WAIT, Device, 0, 0),
+        task(5000, I_DEVA, [], S_WAIT, Device, 0, 0),
+    ]
+    var s = Sched { tasks: tasks, cur: I_DEVB, taskid: 0, qpkts: 0, holds: 0 }
+    schedule(&s)
+    s.qpkts * 100000 + s.holds
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 2324609297 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}
