@@ -4,6 +4,23 @@ Found by the tools on branch `claude/elegant-maxwell-o8h1i8` (`evals/`, `tools/`
 They need changes in the parser, checker or diagnostics, which this branch does not
 touch. Each item gives the evidence; the reproducers are inline.
 
+No correctness bug was found (difftest, 300+180 random programs in 8 configurations,
+800 verifier oracles: no false proof). Everything below is about completeness, speed
+and diagnostics. Ordered by measured impact:
+
+| # | Change | Evidence |
+|---|---|---|
+| 1 | Fix edits for the "PG calls this X" hints and the habits of §1 (`let mut`, `impl[T]`, `str(x)`, `json.Bool`) | `pg fix` recovered 0 tasks in every condition; these would have solved ~16 of 18 failures of the easy set without docs |
+| 2 | Move out of a place that is overwritten before it is read again (§10) | 4 quadratic idioms (21-28x for 4x input); towers' `rc == 1` path never fires |
+| 3 | `ensures` over `inout` parameters and struct fields (§12.1) | never proved today, not even `x += 1`; blocks every stateful kernel |
+| 4 | Borrowed parameters for read-only walks (§6) | list 4.5x C, 56% of instructions are retain/release |
+| 5 | Congruence: `xs[a] == xs[b]` when `a == b`; substitute equalities into products (§11.2, §11.3) | max-of-array not provable; cost 2 of 15 PG-Vericoding tasks, forced workarounds for both models with tools |
+| 6 | Bool loop invariants (§11.1) | `invariant ok` never preserved |
+| 7 | Houdini candidates from `forall` bounds and the loop index (§7) | 1 in 5 true array claims proved |
+| 8 | Front pop through `[x, ..rest]` (§8) | quadratic; 35% of Richards |
+| 9 | `&`, `^`, `<<`, `min`, `max` in the verifier (§12.2, §12.3) | CRC and saturation kernels unprovable |
+| 10 | `Map.remove` rebalancing (§4), the `fib` row (§5), release pass in `run_programs` (§3) | small |
+
 ## 1. Diagnostics for habits from other languages (evidence: `evals/RESULTS.md`)
 
 An agent writing PG without documentation failed 18 of 20 tasks, 18 of them only
