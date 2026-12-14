@@ -1232,6 +1232,23 @@ static PgArr *pg_str_lines(PgStr *s) {
     }
     return a;
 }
+/* `for line in s.lines()` without building the array: the line of `s` that starts at
+ * *pos, cut exactly as pg_str_lines cuts it; *pos moves past it. false after the last. */
+static bool pg_str_next_line(PgStr *s, int64_t *pos, PgStr **out) {
+    int64_t start = *pos;
+    if (start >= s->len) return false;
+    const char *nl = memchr(s->data + start, '\n', (size_t)(s->len - start));
+    if (!nl) {
+        *out = pg_str_new(s->data + start, s->len - start);
+        *pos = s->len;
+        return true;
+    }
+    int64_t i = nl - s->data, e = i;
+    if (e > start && s->data[e - 1] == '\r') e--;
+    *out = pg_str_new(s->data + start, e - start);
+    *pos = i + 1;
+    return true;
+}
 static const PgTypeDesc pg_desc_u8 = {1, NULL, NULL};
 static PgArr *pg_str_bytes(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_u8, s->len);

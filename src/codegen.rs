@@ -2009,6 +2009,44 @@ impl<'a> Gen<'a> {
                     self.emit("}");
                 }
             }
+            TStmt::ForArray { var, arr, body } if Self::streams_lines(arr) => {
+                // `for line in s.lines()`: one line string per round instead of an array of
+                // all of them; the array would not be visible to the program
+                let hoisted = self.hoist_unique(crate::uniq::Loop {
+                    exprs: vec![arr],
+                    body,
+                });
+                let TExprKind::Builtin { args, .. } = &arr.kind else {
+                    unreachable!()
+                };
+                let sv = self.gen_expr(&args[0].expr);
+                let s = self.own(sv, &Ty::Str);
+                let snap = self.fresh();
+                self.emit(format!("PgStr *{} = {};", snap, s));
+                self.scopes.push(vec![(snap.clone(), Ty::Str)]);
+                let pos = self.fresh();
+                let v = self.local_names[*var].clone();
+                self.emit(format!("int64_t {} = 0;", pos));
+                self.emit(format!("PgStr *{};", v));
+                self.emit(format!(
+                    "while (pg_str_next_line({}, &{}, &{})) {{",
+                    snap, pos, v
+                ));
+                self.indent += 1;
+                self.locals[*var] = Some(LKind::Borrowed(v.clone()));
+                // `break`, `continue` and `return` release this round's line too
+                self.loop_marks.push((self.scopes.len(), self.live.len()));
+                self.scopes.push(vec![(v.clone(), Ty::Str)]);
+                self.gen_block_scoped(body, None);
+                self.scopes.pop();
+                self.loop_marks.pop();
+                self.emit(format!("pg_str_release({});", v));
+                self.indent -= 1;
+                self.emit("}");
+                self.scopes.pop();
+                self.emit(format!("pg_str_release({});", snap));
+                self.end_hoist(hoisted);
+            }
             TStmt::ForArray { var, arr, body } => {
                 let at = self.sub(&arr.ty);
                 let et = match &at {
@@ -2086,6 +2124,10 @@ impl<'a> Gen<'a> {
 
     /// Make unique, before a loop, the arrays the loop writes element-wise and cannot
     /// share (`uniq.rs`); returns them, for `end_hoist` after the loop.
+    fn streams_lines(arr: &TExpr) -> bool {
+        matches!(&arr.kind, TExprKind::Builtin { op: crate::tir::Builtin::StrLines, args } if args.len() == 1)
+    }
+
     fn hoist_unique(&mut self, lp: crate::uniq::Loop) -> Vec<LocalId> {
         if !self.opts.moves {
             return vec![];

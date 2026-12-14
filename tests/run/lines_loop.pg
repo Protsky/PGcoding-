@@ -1,0 +1,63 @@
+fn first_long(text: Str, n: Int) -> Option[Str] {
+    for line in text.lines() {
+        if line.len() >= n {
+            return Some(line)
+        }
+    }
+    None
+}
+
+fn count_until(text: Str, stop: Str) -> Int {
+    var k = 0
+    for line in text.lines() {
+        if line == stop {
+            break
+        }
+        if line.len() == 0 {
+            continue
+        }
+        k += 1
+    }
+    k
+}
+
+fn main(io: Io) {
+    let cases = ["", "\n", "a", "a\n", "a\nb", "a\r\nb\r\n", "\r\n", "x\r", "\n\nz\n\n", "one\ntwo\r\nthree"]
+    for c in cases {
+        var parts: [Str] = []
+        for line in c.lines() {
+            parts.push("[" + line + "]")
+        }
+        io.println("{c.lines().len()} {parts.len()} " + parts.join(","))
+    }
+    var text = "alpha\nbe\ngamma delta\n\nstop\nafter"
+    io.println(first_long(text, 6))
+    io.println(first_long(text, 60))
+    io.println(count_until(text, "stop"))
+    // changing the string inside the loop does not change what the loop sees
+    var seen: [Str] = []
+    for line in text.lines() {
+        text = text + "\nmore"
+        seen.push(line)
+    }
+    io.println("{seen.len()} {text.lines().len()}")
+    // lines kept in closures and arrays outlive their round
+    var fs: [fn() -> Str] = []
+    for line in "p\nq\nr".lines() {
+        fs.push(fn() -> Str { line + "!" })
+    }
+    for f in fs {
+        io.println(f())
+    }
+    // nested
+    var pairs = 0
+    for a in "1\n2\n3".lines() {
+        for b in "x\ny".lines() {
+            if b == "y" && a == "2" {
+                continue
+            }
+            pairs += 1
+        }
+    }
+    io.println(pairs)
+}

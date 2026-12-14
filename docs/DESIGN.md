@@ -73,6 +73,14 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   not used under sanitizers, which must see every allocation. Memory on a list is reused
   only for blocks of the same size class, and the main thread's lists are not returned to
   the system until exit.
+- `for line in s.lines()` does not build the array of lines, which the program could not
+  see: the loop cuts one line per round (`pg_str_next_line`, the same cuts as `lines()`)
+  and releases it at the end of the round, or at `break`, `continue` or `return`. The
+  string is held for the whole loop, so assigning to it inside the loop does not change
+  what the loop sees (`tests/run/lines_loop.pg`). On the strings benchmark (300,000 lines)
+  this went from 0.046 s to 0.030 s (median of 15 interleaved runs), 542 M to 464 M
+  instructions, and peak memory from 29 MB to 13 MB, since the lines are never all alive
+  at once.
 - Closures capture by value and cannot mutate what they capture.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
