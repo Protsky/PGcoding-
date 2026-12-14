@@ -147,6 +147,55 @@ fn f_vars(f: &F, out: &mut BTreeSet<usize>) {
     }
 }
 
+/// Whether `f` has a constant beyond ±2^62 (only there can 64-bit ranges matter).
+fn f_big_const(f: &F) -> bool {
+    match f {
+        F::True | F::False => false,
+        F::Ge(l) | F::Eq(l) => l.k.abs() >= 1 << 62,
+        F::And(fs) | F::Or(fs) => fs.iter().any(f_big_const),
+    }
+}
+
+/// The facts of `extra` about variables connected to the goal `g` through `facts`.
+fn relevant(extra: &[F], facts: &[F], g: &F) -> Vec<F> {
+    if extra.is_empty() {
+        return vec![];
+    }
+    let mut seen = BTreeSet::new();
+    f_vars(g, &mut seen);
+    let sets: Vec<BTreeSet<usize>> = facts
+        .iter()
+        .map(|f| {
+            let mut v = BTreeSet::new();
+            f_vars(f, &mut v);
+            v
+        })
+        .collect();
+    let mut used = vec![false; sets.len()];
+    loop {
+        let mut grew = false;
+        for (i, vs) in sets.iter().enumerate() {
+            if !used[i] && vs.iter().any(|v| seen.contains(v)) {
+                used[i] = true;
+                seen.extend(vs.iter().copied());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    extra
+        .iter()
+        .filter(|f| {
+            let mut v = BTreeSet::new();
+            f_vars(f, &mut v);
+            v.iter().any(|x| seen.contains(x))
+        })
+        .cloned()
+        .collect()
+}
+
 #[derive(Clone)]
 enum Atom {
     Ge(Lin),
@@ -645,6 +694,11 @@ struct Verifier<'a> {
     /// non-constants, call results): the procedure treats them as unknowns, so facts about
     /// them can be satisfiable for it and impossible for the program
     derived: HashSet<usize>,
+    /// the ranges of the integer values of the current function (`Int`: 64 bits, `UInt8`:
+    /// 0..=255, ...): used only when a goal fails without them, so proofs stay fast
+    tyax: Vec<F>,
+    /// the same for `Int` values (64 bits): only for goals with constants near 2^63
+    tyax_int: Vec<F>,
     /// string literals by the atom that stands for them: pure functions of their text
     /// (`char_count`, `len`) are evaluated, so `pad_left_with(3, "0")` proves its
     /// `requires char_count(fill) == 1`
@@ -721,9 +775,36 @@ impl<'a> Verifier<'a> {
             .is_some_and(|k| self.atoms.contains_key(&format!("len({})", k)))
     }
 
+    /// `lo <= l <= hi` for the range of the integer type `t` (nothing for other types).
+    fn ty_range(l: &Lin, t: &Ty) -> Option<F> {
+        let (lo, hi) = match t {
+            Ty::Int => (i64::MIN as i128, i64::MAX as i128),
+            Ty::IntN(w) => {
+                let (a, b) = w.range();
+                (a as i128, b as i128)
+            }
+            _ => return None,
+        };
+        let a = l.add(&Lin::konst(-lo))?;
+        let b = Lin::konst(hi).sub(l)?;
+        Some(F::And(vec![F::Ge(a), F::Ge(b)]))
+    }
+
+    /// Record the range of the type `t` for the new value `l`.
+    fn note_range(&mut self, l: &Lin, t: &Ty) {
+        if let Some(f) = Self::ty_range(l, t) {
+            if *t == Ty::Int {
+                self.tyax_int.push(f);
+            } else {
+                self.tyax.push(f);
+            }
+        }
+    }
+
     fn fresh_val(&mut self, t: &Ty) -> Val {
         let l = self.fresh();
         if matches!(t, Ty::Int | Ty::IntN(_)) {
+            self.note_range(&l, t);
             Val::Int(l)
         } else {
             Val::Obj(l)
@@ -731,11 +812,14 @@ impl<'a> Verifier<'a> {
     }
 
     fn opaque(&mut self, key: Option<String>, t: &Ty) -> Val {
-        let l = match key {
-            Some(k) => self.atom(k).0,
-            None => self.fresh(),
+        let (l, new) = match key {
+            Some(k) => self.atom(k),
+            None => (self.fresh(), true),
         };
         if matches!(t, Ty::Int | Ty::IntN(_)) {
+            if new {
+                self.note_range(&l, t);
+            }
             Val::Int(l)
         } else if *t == Ty::Bool {
             Val::Unknown
@@ -1045,15 +1129,26 @@ impl<'a> Verifier<'a> {
     fn prove_with_defs(&mut self, facts: Vec<F>, g: &F, st: &State, base: &State) -> Status {
         let lemmas = self.lemmas.clone();
         let s = prove(&facts, g, &lemmas);
-        if s == Status::Violated {
-            return self.confirm_violation(st, base);
-        }
-        if s != Status::Unknown || (st.defs.is_empty() && base.defs.is_empty()) {
+        if s == Status::Proved {
             return s;
         }
         let mut all = facts;
         all.extend(st.defs.iter().cloned());
         all.extend(base.defs.iter().cloned());
+        let mut ranges = relevant(&self.tyax, &all, g);
+        if f_big_const(g) {
+            ranges.extend(relevant(&self.tyax_int, &all, g));
+        }
+        if st.defs.is_empty() && base.defs.is_empty() && ranges.is_empty() {
+            return if s == Status::Violated {
+                self.confirm_violation(st, base)
+            } else {
+                s
+            };
+        }
+        // a violation found without the type ranges may be a model no value can reach
+        // (it is confirmed below with them); an unknown goal may follow from them
+        all.extend(ranges);
         match prove(&all, g, &lemmas) {
             Status::Violated => self.confirm_violation(st, base),
             s => s,
@@ -1869,6 +1964,8 @@ impl<'a> Verifier<'a> {
                 self.axioms.len(),
                 self.lemmas.len(),
                 self.terms.len(),
+                self.tyax.len(),
+                self.tyax_int.len(),
             );
             let mut s = head.clone();
             let mut live = vec![];
@@ -1902,7 +1999,9 @@ impl<'a> Verifier<'a> {
                     keep.push(c.clone());
                 }
             }
-            let (n0, a0, l0, t0) = snap;
+            let (n0, a0, l0, t0, y0, i0) = snap;
+            self.tyax.truncate(y0);
+            self.tyax_int.truncate(i0);
             self.atoms.retain(|_, v| *v <= n0);
             self.mono.retain(|k, _| *k <= n0);
             self.derived.retain(|k| *k <= n0);
@@ -1968,6 +2067,21 @@ impl<'a> Verifier<'a> {
     }
 
     fn binary(&mut self, op: BinOp, l: &TExpr, r: &TExpr, ty: &Ty, st: &mut State) -> Val {
+        let v = self.binary_val(op, l, r, ty, st);
+        // integer arithmetic panics outside its type's range: a result that exists fits
+        if let Val::Int(x) = &v {
+            if matches!(ty, Ty::IntN(_))
+                && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+            {
+                if let Some(f) = Self::ty_range(x, ty) {
+                    st.defs.push(f);
+                }
+            }
+        }
+        v
+    }
+
+    fn binary_val(&mut self, op: BinOp, l: &TExpr, r: &TExpr, ty: &Ty, st: &mut State) -> Val {
         if matches!(op, BinOp::And | BinOp::Or) {
             let a = self.eval(l, st);
             // the right side is evaluated only in some states: evaluate on a copy
@@ -2207,6 +2321,17 @@ impl<'a> Verifier<'a> {
             Builtin::Panic | Builtin::Todo => {
                 st.dead = true;
                 Val::Unknown
+            }
+            // widening keeps the value
+            Builtin::WToInt if matches!(vals.first(), Some(Val::Int(_))) => vals[0].clone(),
+            // checked narrowing: the same value, which is in range once the check passed
+            Builtin::IntToW(w) if matches!(vals.first(), Some(Val::Int(_))) => {
+                if let Some(Val::Int(x)) = vals.first() {
+                    if let Some(f) = Self::ty_range(x, &Ty::IntN(w)) {
+                        st.defs.push(f);
+                    }
+                }
+                vals[0].clone()
             }
             Builtin::StrLen if vals.first().and_then(|v| self.str_lit(v)).is_some() => {
                 let n = vals
@@ -2871,6 +2996,8 @@ impl<'a> Verifier<'a> {
         self.lemmas.clear();
         self.mono.clear();
         self.derived.clear();
+        self.tyax.clear();
+        self.tyax_int.clear();
         self.ensures_failed = false;
         self.infer_budget = INFER_BUDGET;
         let mut st = State::default();
@@ -2951,6 +3078,8 @@ fn fix_int_binds(v: &mut Verifier, p: &TPat, st: &mut State) {
                 .is_some_and(|l| matches!(l.ty, Ty::Int | Ty::IntN(_)))
             {
                 let l = v.fresh();
+                let t = f.locals[id].ty.clone();
+                v.note_range(&l, &t);
                 st.env.insert(id, Val::Int(l));
             }
         }
@@ -3209,6 +3338,8 @@ pub fn verify(p: &Program) -> Report {
         lemmas: vec![],
         mono: HashMap::new(),
         derived: HashSet::new(),
+        tyax: vec![],
+        tyax_int: vec![],
         str_lits: HashMap::new(),
         unfolding: false,
         unfoldable: HashMap::new(),

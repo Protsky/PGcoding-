@@ -38,6 +38,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   `Int.pow`, `char_count`, `pad_left`/`pad_right` and their `_with` forms, `words`,
   `sort_by`, `take`/`skip`, `expect_panic`, `Float.to_fixed`, `[UInt8].utf8_lossy`.
 - `std.json` keeps integers exact (`Integer` variant); `derive(Json)` round-trips `Int`.
+- Verifier: the ranges of integer types are known (`UInt8` is `0..=255`, `Int` is 64
+  bits, `x.to_uint8()` is in range once checked), so `x.to_int() * 1000` on a `UInt8`
+  needs no overflow check.
 - Verifier: constants up to 2^66 (so `Int.MIN`/`Int.MAX` in contracts can be proved);
   `char_count` and `len` of string literals are evaluated.
 - Verifier: array bounds are proved and release builds drop proved checks; monotonic loop

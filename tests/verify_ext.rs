@@ -63,3 +63,37 @@ fn string_literals_are_known() {
     );
     assert!(!ok && r.contains("E0360"), "{}", r);
 }
+
+#[test]
+fn integer_types_bound_their_values() {
+    let (ok, r) = verify(
+        "ranges",
+        "fn a(x: UInt8) -> Int ensures result <= 255 { x.to_int() }\n\
+         fn b(x: Int32) -> Int ensures result > -3000000000 { x.to_int() }\n\
+         fn c(x: Int) -> Bool ensures result { x <= Int.MAX }\n\
+         fn d(x: UInt16, y: UInt16) -> Int ensures result <= 65535 { (x + y).to_int() }\n\
+         fn e(x: Int, k: Bool) -> Int ensures result <= 255 {\n    if k { return x.to_uint8().to_int() }\n    0\n}\n\
+         fn bad1(x: UInt8) -> Int ensures result < 255 { x.to_int() }\n\
+         fn bad2(x: Int8) -> Int ensures result >= -127 { x.to_int() }\n\
+         fn bad3(x: Int, k: Bool) -> Int ensures result != 1000 {\n    var y = 0\n    if k { y = x.to_uint8().to_int() }\n    x\n}\n\
+         fn bad4(x: Int) -> Bool ensures result { x < Int.MAX }\n\
+         fn main(io: Io) {\n    io.println(\"{a(1.to_uint8())} {b(1.to_int32())} {c(1)} {d(1.to_uint16(), 2.to_uint16())} {e(3, true)}\")\n    io.println(\"{bad1(1.to_uint8())} {bad2(1.to_int8())} {bad3(1, false)} {bad4(1)}\")\n}\n",
+    );
+    assert!(ok, "{}", r);
+    for t in [
+        "ensures result <= 255 (return from a)",
+        "ensures result > -3000000000",
+        "ensures result (return from c)",
+        "ensures result <= 65535",
+    ] {
+        assert_eq!(status(&r, t), "proved", "{}: {}", t, r);
+    }
+    for t in [
+        "ensures result < 255",
+        "ensures result >= -127",
+        "ensures result != 1000",
+        "ensures result (return from bad4)",
+    ] {
+        assert_eq!(status(&r, t), "runtime", "{}: {}", t, r);
+    }
+}

@@ -427,4 +427,18 @@ All seven gaps of §14 are fixed or improved, each with a test; details and numb
 7. `checked_add/sub/mul/pow`; `main` runs on a 256 MiB stack (`PG_STACK_MB`, test
    `tests/deep_stack.rs`).
 
-Still open from §14: E0002's two meanings.
+E0002's two meanings are split: import errors are E0006 (`docs/ERRORS.md`,
+`tests/modules_ext.rs`).
+
+## 17. Toward 9/10 (2026-12-14)
+
+- Verifier: integer type ranges (`tyax` in `src/verify.rs`). Every integer value created
+  with a known type (parameters, opaque results, pattern bindings) gets `MIN..=MAX` of its
+  type; `x.to_uint8()` adds the range of its argument to `st.defs` (path-sensitive), and
+  fixed-width `+ - * /` add the result's range there too. Both are used only on the retry
+  after a goal fails, like unfolded definitions. Non-linear atoms (`x*y`) get no range:
+  that would "prove" their own overflow check. Tests in `tests/verify_ext.rs`.
+- Not done: string views for `split` (see §16.4). `PgStr` keeps its data inline and ~50
+  runtime functions rely on the NUL terminator (`strtod`, `fopen`, `%s`); a view type
+  would have to be copied to a terminated buffer at each of them. The cost/benefit was
+  not worth the risk now: `split` is ~25% faster already, and logstat `--par` beats Rust.

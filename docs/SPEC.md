@@ -385,7 +385,11 @@ to the plain C operation, without the check. Because a program stops at an overf
 the result of every operation is in range on the paths that continue, so a proved
 product also bounds what follows (a product whose factors are within ±B is known to be
 within ±B², for B up to 2^25), and `x / k` lies between 0 and `x`. In practice the
-ranges come from `requires`, conditions and loop bounds:
+ranges come from `requires`, conditions, loop bounds and the types themselves: an `Int` is
+within 64 bits and a fixed-width value within its type (`0..=255` for a `UInt8`, whether
+it is a parameter, an element read from an array or the result of `n.to_uint8()` once the
+check passed); like unfolded definitions, type ranges are used only when a goal fails
+without them:
 
 ```
 fn a(i: Int, j: Int) -> Float
