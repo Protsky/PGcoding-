@@ -1001,9 +1001,14 @@ impl HashMap[K: Hash, V] {
 
     /// (found, slot): the slot holding `k`, or the slot where it would go. The number of
     /// slots is a power of two, so `& mask` is the remainder (non-negative for any hash).
+    /// An occupied slot holds `tag << 32 | (index + 1)`, where `tag` is 31 high bits of the
+    /// key's hash: a probe compares tags before it reads `keys`, so a colliding slot rarely
+    /// costs a load from the key array. 0 is an empty slot, -1 a removed one.
     fn find(self, k: K) -> (Bool, Int) {
+        let h = k.hash()
+        let tag = (h >> 32) & 2147483647
         let mask = self.slots.len() - 1
-        var i = k.hash() & mask
+        var i = h & mask
         var free = -1
         while true {
             let s = self.slots[i]
@@ -1014,11 +1019,19 @@ impl HashMap[K: Hash, V] {
                 if free < 0 {
                     free = i
                 }
-            } else if self.keys[s - 1] == k {
+            } else if s >> 32 == tag && self.keys[(s & 4294967295) - 1] == k {
                 return (true, i)
             }
             i = (i + 1) & mask
         }
+    }
+
+    /// The slot value for the entry at `idx` with key `k` (see `find`).
+    fn slot_of(self, k: K, idx: Int) -> Int {
+        if idx >= 4294967295 {
+            panic("HashMap has too many entries")
+        }
+        (((k.hash() >> 32) & 2147483647) << 32) | (idx + 1)
     }
 
     /// `size` is a power of two (see `find`).
@@ -1027,18 +1040,18 @@ impl HashMap[K: Hash, V] {
         self.used = self.keys.len()
         for idx in 0..self.keys.len() {
             let (_, slot) = self.find(self.keys[idx])
-            self.slots[slot] = idx + 1
+            self.slots[slot] = self.slot_of(self.keys[idx], idx)
         }
     }
 
     pub fn get(self, k: K) -> Option[V] {
         let (found, slot) = self.find(k)
-        if found { Some(self.vals[self.slots[slot] - 1]) } else { None }
+        if found { Some(self.vals[(self.slots[slot] & 4294967295) - 1]) } else { None }
     }
 
     pub fn get_or(self, k: K, default: V) -> V {
         let (found, slot) = self.find(k)
-        if found { self.vals[self.slots[slot] - 1] } else { default }
+        if found { self.vals[(self.slots[slot] & 4294967295) - 1] } else { default }
     }
 
     pub fn contains(self, k: K) -> Bool {
@@ -1048,15 +1061,15 @@ impl HashMap[K: Hash, V] {
     pub fn set(inout self, k: K, v: V) {
         let (found, slot) = self.find(k)
         if found {
-            self.vals[self.slots[slot] - 1] = v
+            self.vals[(self.slots[slot] & 4294967295) - 1] = v
             return
         }
         if self.slots[slot] == 0 {
             self.used += 1
         }
+        self.slots[slot] = self.slot_of(k, self.keys.len())
         self.keys.push(k)
         self.vals.push(v)
-        self.slots[slot] = self.keys.len()
         if self.used * 3 >= self.slots.len() * 2 {
             var size = 8
             while size < self.keys.len() * 3 {
@@ -1071,12 +1084,12 @@ impl HashMap[K: Hash, V] {
         if !found {
             return None
         }
-        let idx = self.slots[slot] - 1
+        let idx = (self.slots[slot] & 4294967295) - 1
         self.slots[slot] = -1
         let last = self.keys.len() - 1
         if idx != last {
             let (_, moved) = self.find(self.keys[last])
-            self.slots[moved] = idx + 1
+            self.slots[moved] = self.slot_of(self.keys[last], idx)
             self.keys.swap(idx, last)
             self.vals.swap(idx, last)
         }
@@ -1235,7 +1248,7 @@ impl Eq for HashMap[K: Hash, V: Eq] {
         }
         for i in 0..self.keys.len() {
             let (found, slot) = other.find(self.keys[i])
-            if !found || other.vals[other.slots[slot] - 1] != self.vals[i] {
+            if !found || other.vals[(other.slots[slot] & 4294967295) - 1] != self.vals[i] {
                 return false
             }
         }

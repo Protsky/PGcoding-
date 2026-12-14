@@ -1,0 +1,99 @@
+// HashMap against a linear-search model: inserts, updates, removals (the last entry
+// moves into the hole), growth and re-insertion, with well-mixed, colliding and
+// negative hashes. Order, lengths and lookups must match after every step.
+struct Bad {
+    v: Int,
+}
+
+impl Eq for Bad {
+    fn eq(self, other: Bad) -> Bool {
+        self.v == other.v
+    }
+}
+
+// Few distinct hashes, some negative: probes collide and the high bits are equal.
+impl Hash for Bad {
+    fn hash(self) -> Int {
+        (self.v % 3) - 1
+    }
+}
+
+struct Model[K, V] {
+    keys: [K],
+    vals: [V],
+}
+
+impl Model[K: Eq, V] {
+    fn index(self, k: K) -> Int {
+        for i in 0..self.keys.len() {
+            if self.keys[i] == k {
+                return i
+            }
+        }
+        -1
+    }
+
+    fn set(inout self, k: K, v: V) {
+        let i = self.index(k)
+        if i >= 0 {
+            self.vals[i] = v
+        } else {
+            self.keys.push(k)
+            self.vals.push(v)
+        }
+    }
+
+    fn remove(inout self, k: K) {
+        let i = self.index(k)
+        if i >= 0 {
+            let last = self.keys.len() - 1
+            self.keys.swap(i, last)
+            self.vals.swap(i, last)
+            self.keys.pop()
+            self.vals.pop()
+        }
+    }
+}
+
+fn run[K: Hash, V: Eq](io: Io, name: Str, mk: fn(Int) -> K, mv: fn(Int) -> V, domain: Int, steps: Int) {
+    var m: HashMap[K, V] = HashMap.new()
+    var model: Model[K, V] = Model { keys: [], vals: [] }
+    var seed = 7
+    var bad = 0
+    for step in 0..steps {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = mk(seed % domain)
+        let op = (seed / 65536) % 10
+        if op < 6 {
+            m.set(k, mv(step))
+            model.set(k, mv(step))
+        } else if op < 9 {
+            let had = model.index(k) >= 0
+            let got = m.remove(k)
+            if got.is_some() != had {
+                bad += 1
+            }
+            model.remove(k)
+        } else if m.contains(k) != (model.index(k) >= 0) {
+            bad += 1
+        }
+        if m.len() != model.keys.len() || m.keys() != model.keys || m.values() != model.vals {
+            bad += 1
+        }
+    }
+    for d in 0..domain {
+        let k = mk(d)
+        let i = model.index(k)
+        match m.get(k) {
+            Some(v) => if i < 0 || model.vals[i] != v { bad += 1 },
+            None => if i >= 0 { bad += 1 },
+        }
+    }
+    io.println("{name}: {m.len()} entries, {bad} mismatches")
+}
+
+fn main(io: Io) {
+    run(io, "Int", fn(i) { i * 2654435761 - 1000000 }, fn(i) { i }, 300, 20000)
+    run(io, "Str", fn(i) { "k{i}" }, fn(i) { "v{i}" }, 200, 20000)
+    run(io, "colliding", fn(i) { Bad { v: i } }, fn(i) { i }, 60, 5000)
+}
