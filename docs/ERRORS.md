@@ -30,8 +30,7 @@ Use `//` on each line.
 
 ## E0002: unexpected character
 
-The lexer found a character that cannot start any token, or an `import std.NAME` names a
-standard module that does not exist.
+The lexer found a character that cannot start any token.
 
 ```pg
 let x = 1 $ 2
@@ -77,6 +76,21 @@ let s = "a\qb"
 The escapes are `\n \t \r \0 \\ \" \{ \}` and `\u{...}`: 1 to 6 hex digits naming a Unicode
 scalar value, such as `\u{e9}` or `\u{1F600}`. Surrogates (`D800` to `DFFF`) and values above
 `10FFFF` are not characters and are rejected with this error.
+
+## E0006: bad import
+
+An `import` cannot be resolved: the module file does not exist, `import std.NAME` names a
+standard module that does not exist, the same alias is imported twice, a module is named
+`main` or `std`, or two modules would share one internal name (`a/b.pg` and `a_b.pg` both
+become `a_b`).
+
+```pg
+import std.jsn
+```
+
+Check the spelling against the list in the message (`std` has a fixed set of modules; a local
+`import a.b` reads `src/a/b.pg`). Give a second import of the same module a different alias
+with `as`, and rename one of two files whose paths differ only in `/` versus `_`.
 
 ## E0100: syntax error
 

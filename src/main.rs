@@ -1108,7 +1108,7 @@ fn check_origin(
     match origin.get(prefix) {
         Some((f, first)) if *f != file => Err(vec![diag::err(
             imp.span,
-            "E0002",
+            "E0006",
             format!(
                 "modules `{}` and `{}` would share the internal name `{}` ({} and {}); rename one of the files",
                 first, name, prefix, f, file
@@ -1192,7 +1192,7 @@ fn load_modules(
                         let known: Vec<&str> = STD_MODULES.iter().map(|(n, _)| *n).collect();
                         return Err(vec![diag::err(
                             imp.span,
-                            "E0002",
+                            "E0006",
                             format!(
                                 "no module `{}` in the standard library (it has: {})",
                                 imp.path.join("."),
@@ -1205,7 +1205,7 @@ fn load_modules(
                     if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
                         return Err(vec![diag::err(
                             imp.span,
-                            "E0002",
+                            "E0006",
                             format!("`{}` is imported twice", imp.alias),
                         )]);
                     }
@@ -1235,7 +1235,7 @@ fn load_modules(
                 if mprefix == "main" || mprefix == "std" || mprefix.is_empty() && tp.is_root {
                     return Err(vec![diag::err(
                         imp.span,
-                        "E0002",
+                        "E0006",
                         "`main` and `std` are reserved module names",
                     )]);
                 }
@@ -1257,7 +1257,7 @@ fn load_modules(
                 if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
                     return Err(vec![diag::err(
                         imp.span,
-                        "E0002",
+                        "E0006",
                         format!("`{}` is imported twice", imp.alias),
                     )]);
                 }
@@ -1268,7 +1268,7 @@ fn load_modules(
                     let src = read_source(&path).map_err(|e| {
                         vec![diag::err(
                             imp.span,
-                            "E0002",
+                            "E0006",
                             format!(
                                 "cannot find module `{}` at {}: {}",
                                 imp.path.join("."),

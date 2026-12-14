@@ -20,8 +20,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - Passing a variable `inout` and reading it in the same call is rejected (E0323).
 - Refinements inside other types are refused; refined struct fields are checked on every
   change.
-- Two local modules whose paths join to the same internal name are rejected (E0002)
-  instead of miscompiling.
+- Two local modules whose paths join to the same internal name are rejected instead of
+  miscompiling.
+- Import errors (missing module, unknown `std` module, alias imported twice, reserved
+  name, internal-name clash) have their own code, E0006; E0002 is only the lexer's
+  unexpected character.
 
 ### Added
 

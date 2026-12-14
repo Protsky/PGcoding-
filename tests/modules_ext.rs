@@ -1,6 +1,6 @@
 //! Two different files must never become one module. `a/b.pg` and `a_b.pg` share the
 //! internal prefix `a_b`; importing both used to bind the second name to the first file
-//! silently (wrong output, no diagnostic). Now it is E0002.
+//! silently (wrong output, no diagnostic). Now it is E0006.
 
 use std::process::Command;
 
@@ -28,7 +28,7 @@ fn colliding_prefixes_are_rejected() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{}", err);
-    assert!(err.contains("E0002") && err.contains("a_b"), "{}", err);
+    assert!(err.contains("E0006") && err.contains("a_b"), "{}", err);
     let _ = std::fs::remove_dir_all(&d);
 }
 
