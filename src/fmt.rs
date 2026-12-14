@@ -73,13 +73,22 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
             });
         } else if c == b'"' {
             let s = i;
+            let start = Span {
+                file,
+                line,
+                col: src[src[..s].rfind('\n').map_or(0, |n| n + 1)..s]
+                    .chars()
+                    .count() as u32
+                    + 1,
+            };
             i += 1;
             let mut depth = 0;
             while i < b.len() {
                 match b[i] {
                     b'\\' => i += 1,
                     b'{' => depth += 1,
-                    b'}' => depth -= 1,
+                    // a lone `}` in a string is plain text
+                    b'}' => depth = (depth - 1).max(0),
                     b'"' if depth == 0 => break,
                     b'"' => {
                         // nested string inside interpolation
@@ -91,16 +100,14 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                             i += 1;
                         }
                     }
-                    b'\n' => {
-                        return Err(err(
-                            Span { file, line, col: 1 },
-                            "E0004",
-                            "unterminated string literal",
-                        ));
-                    }
+                    // a string may span lines: its text is kept as it is
+                    b'\n' => line += 1,
                     _ => {}
                 }
                 i += 1;
+            }
+            if i >= b.len() {
+                return Err(err(start, "E0004", "unterminated string literal"));
             }
             i += 1;
             out.push(T {

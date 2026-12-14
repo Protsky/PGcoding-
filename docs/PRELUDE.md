@@ -1108,8 +1108,9 @@ fn par[A, B](f: fn() -> A, g: fn() -> B) -> (A, B)
 
 ## fn `concurrently`
 
-Runs every task concurrently, each on its own thread (tasks may block on I/O), and
-returns their results in order once all have finished. If one panics, the others are
+Runs every task concurrently, as coroutines on this thread's event loop (a task that
+waits on I/O or a sleep lets the others run), and returns their results in order once
+all have finished. If one panics, the others are
 cancelled and the panic is re-raised here.
 
 ```pg
@@ -1119,8 +1120,8 @@ fn concurrently[T](io: Io, tasks: [fn(Io) -> T]) -> [T]
 ## fn `race`
 
 Runs the tasks concurrently and returns the result of the first to finish; the others
-are cancelled (their sleeps and socket reads end early with `Err("cancelled")`) and
-waited for before `race` returns.
+are cancelled (their sleeps end early, and socket reads and accepts return
+`Err("cancelled")`) and waited for before `race` returns.
 
 ```pg
 fn race[T](io: Io, tasks: [fn(Io) -> T]) -> T
@@ -1129,7 +1130,9 @@ fn race[T](io: Io, tasks: [fn(Io) -> T]) -> T
 ## fn `with_timeout`
 
 Runs `task` with a deadline: `Some(result)` if it finishes within `ms` milliseconds,
-otherwise it is cancelled, waited for, and the result is `None`.
+otherwise it is cancelled, waited for, and the result is `None`. The task always starts
+(with `ms` 0 too), and one that ends after the deadline gives `None` even if it was not
+interrupted; a negative `ms` means no deadline.
 
 ```pg
 fn with_timeout[T](io: Io, ms: Int, task: fn(Io) -> T) -> Option[T]

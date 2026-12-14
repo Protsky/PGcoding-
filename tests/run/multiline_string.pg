@@ -1,0 +1,11 @@
+// A string literal may span lines; pg fmt keeps its text as it is.
+fn main(io: Io) {
+    let poem = "roses are red
+  violets are blue
+done"
+    let lines = poem.lines()
+    io.println("{lines.len()} lines")
+    for l in lines {
+        io.println("[{l}]")
+    }
+}

@@ -18,11 +18,12 @@ Where the implementation and this text disagree, it is a bug in one of them.
   A float literal always has a `.` or an exponent; integers never silently become floats.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}` and interpolation
   `"{expr}"`. Any expression is allowed inside braces, including nested string literals.
-  Interpolated values must implement `Show`.
+  Interpolated values must implement `Show`. A string literal may span several lines; its
+  newlines (and the following lines' indentation) are part of the string.
 
 ### Automatic semicolons
 
-There are no semicolons. A newline ends a statement when the previous token can end an
+Semicolons are optional: `;` separates statements written on one line, and a newline ends a statement when the previous token can end an
 expression (an identifier, literal, `)`, `]`, `}`, `return`, `break`, `continue`), and
 the newline is not inside `(` or `[`. Two exceptions keep common layouts working:
 
@@ -748,7 +749,7 @@ clamp` from the prelude.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
 parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` builds a
-one-byte string.
+one-byte string. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is).
 **[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.
 
@@ -807,7 +808,7 @@ event loop and can be cancelled:
 |---|---|
 | `concurrently(io, tasks)` | run every `fn(Io) -> T` at once; results in order |
 | `race(io, tasks)` | the result of the first task to finish; the others are cancelled |
-| `with_timeout(io, ms, task)` | `Some(result)`, or `None` if the deadline passed (the task is cancelled) |
+| `with_timeout(io, ms, task)` | `Some(result)`, or `None` if the task ended after the deadline (it is cancelled at the deadline; it always starts, and a negative `ms` means no deadline) |
 | `io.cancelled()` | whether the current task has been cancelled |
 
 Like the parallel functions, these are structured: they return only after every task has

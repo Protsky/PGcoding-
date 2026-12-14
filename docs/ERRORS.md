@@ -51,7 +51,8 @@ Integers are 64-bit signed; use `Float` for larger magnitudes.
 
 ## E0004: unterminated string
 
-A string literal or an interpolation inside it is not closed on the same line.
+A string literal, or an interpolation inside it, is not closed before the end of the file
+(a string may span lines, so the error is reported where the string starts).
 
 ```pg
 let s = "hello

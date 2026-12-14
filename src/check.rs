@@ -2226,8 +2226,9 @@ impl Checker {
     fn zonk_fn(&self, f: &mut TFn) -> Result<()> {
         for l in f.locals.iter() {
             if contains_var(&l.ty) {
+                let sp = if l.span.line > 0 { l.span } else { f.span };
                 return Err(err(
-                    f.span,
+                    sp,
                     "E0303",
                     format!("cannot infer the type of `{}`", l.name),
                 )
