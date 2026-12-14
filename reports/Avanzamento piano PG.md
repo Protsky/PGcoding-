@@ -1,0 +1,67 @@
+# Avanzamento del piano PG, 14 dicembre 2026
+
+Tutto il lavoro è sul branch `claude/elegant-maxwell-o8h1i8`. Sta in cartelle nuove o in
+file che l'altra sessione non tocca. Le richieste per il compilatore sono in
+`notes/FOR_COMPILER_SESSION.md` (11 sezioni, con riproduttori in `notes/repros/`).
+
+## Correttezza del compilatore: nessun bug trovato
+
+| Strumento | Cosa controlla | Risultato |
+|---|---|---|
+| `tools/difftest` | 88 programmi del repo in 8 configurazioni (debug, release, clang, senza moves, 4 unità C, senza contratti, ASan+UBSan) | 0 differenze |
+| `tools/pgsmith` | programmi casuali con interprete di riferimento in Python (array, struct, mappe, slice pattern, iteratori fusi) | 300 programmi × 8 configurazioni, 0 differenze |
+| `tools/soundness` | prove del verificatore su interi, bound e overflow, con verità nota | 300 programmi, 358 claim veri provati, **0 claim falsi provati** |
+| `tools/soundness/arrays.py` | stessa cosa su array con `forall` e invarianti | 500 funzioni, 0 prove false |
+
+## Verificatore: corretto, ma incompleto in punti precisi
+
+Prova solo 1 claim vero su 5 sugli array. Ho individuato tre lacune, ognuna con un
+riproduttore:
+
+- invarianti `Bool` (`invariant ok`);
+- letture `xs[j]` e `xs[0]` con `j == 0`;
+- sostituzione di `i == n` in un prodotto all'uscita di un ciclo.
+
+## Prestazioni
+
+- **AWFY** (`bench/awfy/`, 8 benchmark a oggetti, C scritto a mano): PG è da 1.04x
+  (storage) a 4.46x (list) più lento del C. La causa principale è il reference counting
+  sulle strutture collegate (con callgrind: 5-6x istruzioni). Ho proposto la *borrow
+  inference* e il "move out of place".
+- **perfprobe** (44 idiomi): 5 casi quadratici, tutti con una forma lineare equivalente.
+  Sono in `docs/PERFORMANCE.md` e nella card:
+  - coda FIFO con `[x, ..rest]`;
+  - `get_or` + `push` + `set` sulle mappe;
+  - copia-modifica-riscrivi su un elemento di array;
+  - copia-modifica-riscrivi su un campo `Option`.
+- Il `fib` 0.09x di `bench/RESULTS.md` è un artefatto di GCC: con clang PG è più lento.
+- `Map.remove` è 5-8x più lento di `set`.
+
+## Agenti (PG-Eval)
+
+| Set | Senza documentazione | Con la card | Con card + compilatore |
+|---|---|---|---|
+| facile (20) | 2/20 | 20/20 | 20/20 |
+| difficile (20) | 11/20 | 18-19/20 | 19/20 |
+| held-out (15) | 12/15 | 14/15, **15/15** con la card attuale (Haiku) | |
+| Vericoding (15, prove obbligatorie) | | 11/15 (Sonnet) | **15/15** (Sonnet e Haiku) |
+
+`pg fix` non ha mai recuperato un task: i suggerimenti del compilatore non contengono
+edit applicabili. Questo è il miglioramento più economico tra quelli misurati.
+
+## Cose nuove per gli agenti
+
+- La card (`docs/CARD.md`, 7.1 KB) è verificata da `tools/card/check_card.py`.
+- `llms.txt`.
+- `pg mcp` serve la card e la documentazione come risorse e include la card nelle
+  istruzioni.
+- Uno skill per agenti (`skills/pg/`).
+- `tools/vacuity` trova contratti provati che non dicono nulla: 0 casi nel repo.
+
+## Cosa resta
+
+- Corpus verificato (stile MultiPL-T).
+- Doctest con marcatori: richiede di toccare la documentazione dell'altra sessione.
+- File di fiducia: CHANGELOG, STABILITY, SECURITY. LICENSE è una tua scelta.
+- Caso di studio di nicchia.
+- La CI GitHub è ferma per il billing dal 14 dicembre.
