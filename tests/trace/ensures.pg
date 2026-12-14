@@ -1,0 +1,13 @@
+fn half(x: Int) -> Int
+    ensures result >= 0
+{
+    x / 2
+}
+
+fn compute(v: Int) -> Int {
+    half(v) + 1
+}
+
+fn main(io: Io) {
+    io.println("{compute(-7)}")
+}

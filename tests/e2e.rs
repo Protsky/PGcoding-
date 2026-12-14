@@ -1683,6 +1683,17 @@ stack trace (most recent call first):
             err
         );
     }
+    // a failed postcondition is reported with the function's frame
+    let out = pg()
+        .args(["run", "tests/trace/ensures.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ensures result >= 0\nstack trace (most recent call first):\n  at main.half (tests/trace/ensures.pg:2)\n  at main.compute (tests/trace/ensures.pg:8)\n"),
+        "{}",
+        err
+    );
     // a panic in the prelude is placed in the caller's code; `unwrap` shows the error
     let out = pg()
         .args(["run", "tests/trace/unwrap_none.pg"])
