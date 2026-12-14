@@ -508,7 +508,7 @@ tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_t
 `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
 `release`, `stdin` and `max_output_bytes`). Diagnostics carry exact text edits for
 mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
-language server's quick fixes. `pg query` (and `pg_query`) gives symbols, types,
+language server's quick fixes ([the recommended agent loop](docs/AGENTS.md)). `pg query` (and `pg_query`) gives symbols, types,
 definitions and references as JSON; `pg query rename` (and `pg_rename`) renames across
 modules and refuses a rename that would not type-check or would make a name refer to
 something else (shadowing). `pg facts` (and `pg_facts`) snapshots each function's
@@ -557,19 +557,19 @@ output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on
 
 | Benchmark | PG | C | C++ | Rust | Zig | PG / C |
 |---|---|---|---|---|---|---|
-| fib | 0.001 | 0.015 | 0.015 | 0.021 | 0.020 | 0.09x |
-| sieve | 0.151 | 0.081 | 0.081 | 0.079 | 0.081 | 1.86x |
-| nbody | 0.238 | 0.209 | 0.210 | 0.156 | 0.162 | 1.14x |
-| spectral | 0.379 | 0.380 | 0.380 | 0.381 | 0.379 | 1.00x |
-| mandelbrot | 0.923 | 0.855 | 0.856 | 0.897 | 0.883 | 1.08x |
-| fannkuch | 0.243 | 0.184 | 0.182 | 0.178 | 0.205 | 1.32x |
-| binarytrees | 1.287 | 0.980 | 1.340 | 1.135 | 1.056 | 1.31x |
-| hashmap | 0.228 | 0.105 | 0.198 | 0.102 | 0.116 | 2.17x |
-| strings | 0.106 | 0.031 | 0.036 | 0.031 | 0.016 | 3.44x |
-| sort | 0.468 | 0.400 | 0.225 | 0.104 | 0.330 | 1.17x |
+| fib | 0.001 | 0.015 | 0.015 | 0.022 | 0.020 | 0.08x |
+| sieve | 0.105 | 0.084 | 0.112 | 0.111 | 0.106 | 1.25x |
+| nbody | 0.242 | 0.212 | 0.210 | 0.156 | 0.163 | 1.14x |
+| spectral | 0.383 | 0.379 | 0.380 | 0.382 | 0.381 | 1.01x |
+| mandelbrot | 0.929 | 0.855 | 0.846 | 0.893 | 0.891 | 1.09x |
+| fannkuch | 0.242 | 0.184 | 0.184 | 0.177 | 0.200 | 1.32x |
+| binarytrees | 1.269 | 1.010 | 1.317 | 1.133 | 1.123 | 1.26x |
+| hashmap | 0.210 | 0.121 | 0.293 | 0.139 | 0.117 | 1.74x |
+| strings | 0.063 | 0.031 | 0.035 | 0.031 | 0.017 | 2.07x |
+| sort | 0.463 | 0.400 | 0.226 | 0.106 | 0.337 | 1.16x |
 
-Apart from fib, PG ranges from as fast as C (spectral) to 3.4x slower (strings). It
-keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
+Apart from fib, PG ranges from as fast as C (spectral) to 2.1x slower (strings, where
+it allocates a string for every line and field). It keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
 ReleaseFast and the C versions check nothing), leaving out only the checks its verifier
 proves can never fail; there is no garbage collector and no runtime beyond a small C
 header. The fib row is GCC merging repeated calls of a pure function in the C that PG

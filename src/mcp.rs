@@ -237,7 +237,7 @@ pub fn run() -> std::process::ExitCode {
                     (
                         "instructions",
                         s(
-                            "Tools for the PG programming language. Check code with pg_check before running it; diagnostics carry stable codes that pg_explain explains. Source can be passed inline (`source`) or as a file `path`.",
+                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
                         ),
                     ),
                 ]),
