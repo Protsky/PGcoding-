@@ -1,0 +1,60 @@
+name: Nightly robustness
+
+# Long randomized campaigns that are too slow for every push. Seeds change every day,
+# so each night explores new programs; a failing seed is reproducible from the log.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  robustness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tools (tcc, z3, valgrind, sqlite)
+        run: sudo apt-get update && sudo apt-get install -y tcc z3 valgrind libsqlite3-dev
+      - name: Build
+        run: cargo build --release
+      - name: Seed of the day
+        run: echo "SEED=$(( $(date +%j) * 1000 ))" >> "$GITHUB_ENV"
+      - name: Differential testing (8 build configurations)
+        if: always()
+        run: python3 tools/difftest/difftest.py -j 4
+      - name: Random programs (pgsmith)
+        if: always()
+        run: python3 tools/pgsmith/run.py --seed "$SEED" -n 300 -j 4 --dir "$RUNNER_TEMP/pgsmith"
+      - name: Equivalence modulo inputs (EMI)
+        if: always()
+        run: python3 tools/emi/emi.py --seed "$SEED" -n 100 --size 40 --rate 0.7 --dir "$RUNNER_TEMP/emi" -j 4
+      - name: Verifier soundness (no false claim may be proved)
+        if: always()
+        run: python3 tools/soundness/soundness.py --seed "$SEED" -n 400 -j 4 --keep "$RUNNER_TEMP/soundness"
+      - name: Documentation code blocks
+        if: always()
+        run: python3 tools/doctest/doctest.py
+      - name: Real programs (apps/)
+        if: always()
+        run: |
+          apps/lisp/run_tests.sh
+          apps/logstat/run_tests.sh 50000
+          apps/ledger/run_tests.sh 20000
+      - name: Instruction counts (perfci)
+        if: always()
+        # Counts depend on the compiler and libc of the runner: the committed baseline was
+        # recorded elsewhere, so this step reports until a baseline from this runner image
+        # is committed (perfci.py --write tools/perfci/baseline.json).
+        continue-on-error: true
+        run: python3 tools/perfci/perfci.py --compare tools/perfci/baseline.json --threshold 2
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failing-cases
+          path: |
+            ${{ runner.temp }}/pgsmith
+            ${{ runner.temp }}/emi
+            ${{ runner.temp }}/soundness
+          if-no-files-found: ignore

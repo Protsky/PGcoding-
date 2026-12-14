@@ -3,6 +3,11 @@
 Testing and measurement tools that live outside the compiler. None of them is
 needed to build or use PG; they look for bugs and measure.
 
+`.github/workflows/nightly.yml` runs the long campaigns every night with a new seed each
+day: `difftest`, `pgsmith`, `emi`, `soundness`, `doctest`, the three programs in `apps/`
+against their Python models, and `perfci` (reporting only, until a baseline recorded on
+the runner image is committed). Failing cases are uploaded as an artifact.
+
 | Tool | What it does |
 |---|---|
 | `difftest/difftest.py` | builds every program in `tests/run` and `examples` in debug and release, with gcc and clang, with moves off, in 4 C units, without contracts, and under AddressSanitizer + UBSan; all outputs must match the expected output |

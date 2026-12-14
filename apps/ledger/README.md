@@ -17,6 +17,8 @@ quotes inside (`csv.pg`). SQLite is reached through the bindings `pg bindgen` wr
 
 ## Checks
 
+- `./run_tests.sh [N]`: all of the below in one step (unit tests, import of N generated
+  transactions, comparison with the Python model, audit).
 - `pg test src/journal.pg --link -lsqlite3`: unit tests of amounts, dates, postings, CSV.
 - `python3 tests/gen.py N PREFIX` writes a reproducible journal of N transactions (quoted
   memos, thousands separators, open postings) and the balances and March report
