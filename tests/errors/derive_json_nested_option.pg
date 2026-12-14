@@ -1,0 +1,12 @@
+// error: E0372
+import std.json
+
+// `Some(None)` and `None` would both be written as `null`.
+@derive(Json)
+struct Patch {
+    nickname: Option[Option[Str]],
+}
+
+fn main(io: Io) {
+    io.println(Patch { nickname: Some(None) }.to_json().stringify())
+}

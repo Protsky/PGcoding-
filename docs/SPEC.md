@@ -664,7 +664,8 @@ let newest = sorted(versions).last()
   written as `null` and may be missing when decoding. Unit variants become strings
   (`"Dot"`), variants with a payload single-member objects (`{"Rect": [2, 3]}`). Fields can
   be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and other
-  types that implement `json.Codec` (derived or by hand). Decoding errors say where they happened:
+  types that implement `json.Codec` (derived or by hand). An option of an option is E0372:
+  `Some(None)` and `None` would both be `null`. An `Option[json.Json]` decodes `null` as `None`. Decoding errors say where they happened:
   `User.tags[1]: expected a string, found an integer`. `Int` fields round-trip exactly (also
   beyond 2^53); a `Float` is written with its point (`2.0`). JSON has no NaN or infinity,
   so such a `Float` is written as `null` and does not decode. The module must `import std.json`.

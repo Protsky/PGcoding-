@@ -1181,6 +1181,11 @@ struct P {
 
 `Show`, `Eq` and `Hash` need no derive: every type has them automatically.
 
+`@derive(Json)` also reports a field whose type has no JSON form: a tuple, a function, a
+`dyn` type, a map or set, or an option of an option (`Some(None)` and `None` would both be
+written as `null`, so decoding could not tell them apart; use an enum with one variant per
+case).
+
 ## E0600: capability not granted to a package
 
 A dependency uses a capability that the depending `pg.toml` does not grant it.
