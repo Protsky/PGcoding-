@@ -1,0 +1,21 @@
+// Strings growing in place across every small size class and past it: appends to a
+// uniquely owned string, interpolation into a builder, and copies kept along the way.
+fn main(io: Io) {
+    var s = ""
+    var kept: [Str] = []
+    for i in 0..300 {
+        s = s + chr(97 + i % 26)
+        if i % 37 == 0 {
+            kept.push(s)
+        }
+    }
+    io.println("{s.len()} {s.slice(0, 30)} {s.slice(270, 300)}")
+    for k in kept {
+        io.println("{k.len()} {k.slice(k.len() - 1, k.len())}")
+    }
+    var lines = ""
+    for i in 0..40 {
+        lines = lines + "row {i}: {"x".repeat(i)}\n"
+    }
+    io.println("{lines.len()} {lines.lines().len()} {lines.lines()[39].len()}")
+}
