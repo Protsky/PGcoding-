@@ -252,6 +252,11 @@ fn send(j: &Json) {
 // ------------------------------------------------------------------ documents and analysis
 
 pub fn uri_to_path(uri: &str) -> PathBuf {
+    PathBuf::from(uri_to_path_str(uri))
+}
+
+/// `file:///home/a%20b/x.pg` -> `/home/a b/x.pg`; `file:///C:/x.pg` (or `C%3A`) -> `C:/x.pg`.
+fn uri_to_path_str(uri: &str) -> String {
     let p = uri.strip_prefix("file://").unwrap_or(uri);
     let mut out = Vec::new();
     let b = p.as_bytes();
@@ -267,15 +272,31 @@ pub fn uri_to_path(uri: &str) -> PathBuf {
         out.push(b[i]);
         i += 1;
     }
-    PathBuf::from(String::from_utf8_lossy(&out).to_string())
+    let s = String::from_utf8_lossy(&out).to_string();
+    // a Windows drive: `/C:/...`
+    let d = s.as_bytes();
+    if d.len() >= 3 && d[0] == b'/' && d[1].is_ascii_alphabetic() && d[2] == b':' {
+        return s[1..].to_string();
+    }
+    s
 }
 
 fn path_to_uri(p: &str) -> String {
     let abs = std::fs::canonicalize(p)
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or(p.to_string());
+    encode_path_uri(&abs)
+}
+
+/// A file URI for an absolute path, Unix or Windows (`C:\x`, or `\\?\C:\x` as
+/// `canonicalize` gives it there): `file:///C:/x`.
+fn encode_path_uri(abs: &str) -> String {
+    let mut path = abs.strip_prefix(r"\\?\").unwrap_or(abs).replace('\\', "/");
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
     let mut o = String::from("file://");
-    for c in abs.bytes() {
+    for c in path.bytes() {
         if c.is_ascii_alphanumeric() || b"/-_.~".contains(&c) {
             o.push(c as char);
         } else {
@@ -1775,4 +1796,26 @@ pub fn query(args: &[String]) -> std::process::ExitCode {
     };
     println!("{}", out);
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uris() {
+        assert_eq!(encode_path_uri("/home/a b/x.pg"), "file:///home/a%20b/x.pg");
+        assert_eq!(uri_to_path_str("file:///home/a%20b/x.pg"), "/home/a b/x.pg");
+        // Windows paths, as canonicalize returns them and as editors send them
+        assert_eq!(
+            encode_path_uri(r"\\?\C:\Users\me\x.pg"),
+            "file:///C%3A/Users/me/x.pg"
+        );
+        assert_eq!(encode_path_uri(r"C:\x.pg"), "file:///C%3A/x.pg");
+        assert_eq!(
+            uri_to_path_str("file:///C%3A/Users/me/x.pg"),
+            "C:/Users/me/x.pg"
+        );
+        assert_eq!(uri_to_path_str("file:///c:/x.pg"), "c:/x.pg");
+    }
 }
