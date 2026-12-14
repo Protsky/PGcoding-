@@ -261,3 +261,6 @@ either case; both leave the check at run time).
    at the loop exit (`i == hi`) the `ensures 2 * result == (hi - lo) * (lo + hi - 1)` is
    not. The same shape with a literal bound (`for i in 0..n + 1`, `sum_to`) is proved.
    It is the congruence of item 2 for multiplication: from `i == hi`, `i * x == hi * x`.
+   Measured cost (PG-Vericoding, `evals/RESULTS.md`): it failed 2 of 15 correct
+   solutions without tools, and Sonnet and Haiku with the compiler both had to rewrite
+   `sum_to` and `sum_odd` to count down to get the proof through.
