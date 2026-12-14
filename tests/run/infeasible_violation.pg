@@ -1,0 +1,11 @@
+// x * x % 7 is never 3 (squares mod 7 are 0, 1, 2, 4), so the first branch is dead. The
+// procedure cannot see that, so the return there is checked at run time, not an error.
+fn f(x: Int) -> Int
+    ensures result >= 0
+{
+    if x < 0 && x * x % 7 == 3 { x } else { x.abs() }
+}
+
+fn main(io: Io) {
+    io.println("{f(-3)}")
+}

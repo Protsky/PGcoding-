@@ -20,7 +20,7 @@ use crate::ast::Span;
 use crate::ast::{BinOp, UnOp};
 use crate::fiv::{Cmp, Iv};
 use crate::tir::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ====================================================================== linear arithmetic
 
@@ -131,6 +131,15 @@ impl F {
             F::And(fs) => F::Or(fs.iter().map(|f| f.not()).collect::<Option<_>>()?),
             F::Or(fs) => F::And(fs.iter().map(|f| f.not()).collect::<Option<_>>()?),
         })
+    }
+}
+
+/// The variables of a formula.
+fn f_vars(f: &F, out: &mut BTreeSet<usize>) {
+    match f {
+        F::True | F::False => {}
+        F::Ge(l) | F::Eq(l) => out.extend(l.c.keys().copied()),
+        F::And(fs) | F::Or(fs) => fs.iter().for_each(|f| f_vars(f, out)),
     }
 }
 
@@ -628,6 +637,10 @@ struct Verifier<'a> {
     ixs: HashMap<IxKey, bool>,
     /// while `refine` evaluates the parts of a condition again
     refining: bool,
+    /// atoms whose value is a function of other values (products, `/` and `%` of
+    /// non-constants, call results): the procedure treats them as unknowns, so facts about
+    /// them can be satisfiable for it and impossible for the program
+    derived: HashSet<usize>,
 }
 
 /// Prover calls that loop-invariant inference may make in one function: a candidate that
@@ -1009,13 +1022,35 @@ impl<'a> Verifier<'a> {
     fn prove_with_defs(&mut self, facts: Vec<F>, g: &F, st: &State, base: &State) -> Status {
         let lemmas = self.lemmas.clone();
         let s = prove(&facts, g, &lemmas);
+        if s == Status::Violated {
+            return self.confirm_violation(st, base);
+        }
         if s != Status::Unknown || (st.defs.is_empty() && base.defs.is_empty()) {
             return s;
         }
         let mut all = facts;
         all.extend(st.defs.iter().cloned());
         all.extend(base.defs.iter().cloned());
-        prove(&all, g, &lemmas)
+        match prove(&all, g, &lemmas) {
+            Status::Violated => self.confirm_violation(st, base),
+            s => s,
+        }
+    }
+
+    /// A goal that fails wherever the facts hold is broken only if the facts can hold: when
+    /// they say something about a derived atom (`x * x % 7 == 3`), the procedure's model
+    /// may be one the program can never reach, so the goal is only unknown (checked at run
+    /// time) instead of an error.
+    fn confirm_violation(&self, st: &State, base: &State) -> Status {
+        let mut vs = BTreeSet::new();
+        for f in st.facts.iter().chain(base.facts.iter()) {
+            f_vars(f, &mut vs);
+        }
+        if vs.iter().any(|v| self.derived.contains(v)) {
+            Status::Unknown
+        } else {
+            Status::Violated
+        }
     }
 
     /// Record a loop-termination obligation for the measure assert `e`.
@@ -1229,6 +1264,7 @@ impl<'a> Verifier<'a> {
         let (m, new) = self.atom(format!("mono{:?}", f));
         if new {
             let mv = *m.c.keys().next()?;
+            self.derived.insert(mv);
             self.mono.insert(mv, f.clone());
             let x = |i: usize| Lin::var(f[i]);
             let neg = |l: Lin| l.scale(-1).unwrap_or(Lin::konst(0));
@@ -1839,6 +1875,7 @@ impl<'a> Verifier<'a> {
             let (n0, a0, l0, t0) = snap;
             self.atoms.retain(|_, v| *v <= n0);
             self.mono.retain(|k, _| *k <= n0);
+            self.derived.retain(|k| *k <= n0);
             self.axioms.truncate(a0);
             self.lemmas.truncate(l0);
             self.terms.truncate(t0);
@@ -2018,6 +2055,9 @@ impl<'a> Verifier<'a> {
                     return self.opaque(Some(k), ty);
                 }
                 let (v, new) = self.atom(k);
+                if let Some(&id) = v.c.keys().next() {
+                    self.derived.insert(id);
+                }
                 // division and remainder by a positive constant (truncating, as in C)
                 if let (true, Some(kk)) = (new, y.as_const()) {
                     if kk > 0 && matches!(op, BinOp::Div | BinOp::Rem) {
@@ -2311,6 +2351,9 @@ impl<'a> Verifier<'a> {
                 .map(|ks| format!("{}({})", func, ks.join(","))),
             ty,
         );
+        if let Val::Int(l) | Val::Obj(l) = &res {
+            self.derived.extend(l.c.keys().copied());
+        }
         // a pure call equals the callee's body over the arguments (unfolded one level)
         if let (Some(f), Val::Int(r), true) = (callee, &res, pure && !self.unfolding) {
             if self.can_unfold(func, f) {
@@ -2785,6 +2828,7 @@ impl<'a> Verifier<'a> {
         self.terms.clear();
         self.lemmas.clear();
         self.mono.clear();
+        self.derived.clear();
         self.ensures_failed = false;
         self.infer_budget = INFER_BUDGET;
         let mut st = State::default();
@@ -3122,6 +3166,7 @@ pub fn verify(p: &Program) -> Report {
         terms: vec![],
         lemmas: vec![],
         mono: HashMap::new(),
+        derived: HashSet::new(),
         unfolding: false,
         unfoldable: HashMap::new(),
         last_ops: None,

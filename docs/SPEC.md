@@ -346,7 +346,9 @@ Each obligation ends up in one of three states:
   reached indirectly (passed as a value, through a trait or `dyn`, or `main`).
 - **violated**: the condition is false on some path. A call that can never satisfy a
   precondition is error E0360. A return value that can never satisfy the postcondition is
-  E0361.
+  E0361. Only when the path to it can be taken: if what is known on the path involves a
+  product, `/` or `%` of non-constants, or a call result (`x * x % 7 == 3`), the procedure
+  may accept a path the program never takes, so the obligation is left unknown instead.
 - **unknown**: the run-time check stays. Values read from effects, strings, and facts
   the procedure cannot derive fall here.
 
