@@ -1113,6 +1113,7 @@ impl Parser {
         let mut e = self.primary()?;
         loop {
             let span = self.span();
+            let type_app = self.at(&Tok::LBracket) && self.type_app_ahead(&e);
             match self.peek() {
                 Tok::LParen => {
                     let args = self.call_args()?;
@@ -1187,6 +1188,22 @@ impl Parser {
                             },
                         };
                     }
+                }
+                Tok::LBracket if type_app => {
+                    let ExprKind::Ident(name) = &e.kind else {
+                        unreachable!()
+                    };
+                    let name = name.clone();
+                    self.bump();
+                    let mut args = vec![self.type_expr()?];
+                    while self.eat(&Tok::Comma) {
+                        args.push(self.type_expr()?);
+                    }
+                    self.expect(&Tok::RBracket, "`]`")?;
+                    e = Expr {
+                        span,
+                        kind: ExprKind::TypeApp { name, args },
+                    };
                 }
                 Tok::LBracket => {
                     self.bump();
@@ -1482,6 +1499,36 @@ impl Parser {
                 if_let: true,
             },
         })
+    }
+
+    /// Whether `[` after `e` opens type arguments, as in `Page[User].from_json(j)`: `e` is a
+    /// capitalized name, the brackets hold types followed by `].name`, and they are not an
+    /// index (a comma, or a single argument that is capitalized or a type form).
+    fn type_app_ahead(&mut self, e: &Expr) -> bool {
+        let ExprKind::Ident(n) = &e.kind else {
+            return false;
+        };
+        if !n.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return false;
+        }
+        let start = self.pos;
+        self.bump();
+        let mut args = Vec::new();
+        let ok = loop {
+            match self.type_expr() {
+                Ok(t) => args.push(t),
+                Err(_) => break false,
+            }
+            if !self.eat(&Tok::Comma) {
+                break self.eat(&Tok::RBracket) && self.at(&Tok::Dot);
+            }
+        };
+        self.pos = start;
+        ok && (args.len() > 1
+            || match &args[0] {
+                TypeExpr::Name(t, ..) => t.starts_with(|c: char| c.is_ascii_uppercase()),
+                _ => true,
+            })
     }
 
     fn if_expr(&mut self) -> Result<Expr> {

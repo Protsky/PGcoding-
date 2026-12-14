@@ -493,7 +493,9 @@ impl Point {
 impl Map[K: Ord, V] { ... }   // generic impl with bounds
 ```
 
-Methods are called as `p.norm1()`; a static function as `Point.origin()`. Enum variants
+Methods are called as `p.norm1()`; a static function as `Point.origin()`. When the
+arguments do not determine a generic type's parameters, give them: `Box[Int].empty()`,
+`Page[User].from_json(j)` (E0202 for the wrong number of them). Enum variants
 can be written with their type, `Shape.Circle(1.0)` or `Tree.Leaf`, in expressions and
 patterns.
 

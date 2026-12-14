@@ -1,0 +1,14 @@
+// error: E0202
+struct B[T] {
+    v: T
+}
+
+impl B[T] {
+    fn mk(v: T) -> B[T] {
+        B { v: v }
+    }
+}
+
+fn main(io: Io) {
+    let b = B[Int, Str].mk(1)
+}

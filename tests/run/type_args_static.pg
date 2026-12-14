@@ -1,0 +1,53 @@
+import std.json
+
+struct Box1[T] {
+    v: T
+}
+
+impl Box1[T: Default] {
+    fn make() -> Box1[T] {
+        Box1 { v: T.default() }
+    }
+}
+
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+impl Pair[A: Default, B: Default] {
+    fn make() -> Pair[A, B] {
+        Pair { a: A.default(), b: B.default() }
+    }
+}
+
+@derive(Json)
+struct User {
+    name: Str
+}
+
+@derive(Json)
+struct Page[T] {
+    items: [T]
+}
+
+const TABLE: [Int] = [10, 20, 30]
+const K: Int = 2
+
+fn wrap[T: Default]() -> Box1[T] {
+    Box1[T].make()
+}
+
+fn main(io: Io) {
+    let b = Box1[Int].make()
+    let p = Pair[Str, Float].make()
+    io.println("{b.v} {p.a.len()} {p.b}")
+    let w: Box1[Str] = wrap()
+    io.println("[{w.v}]")
+    match json.parse("\{\"items\": [\{\"name\": \"ada\"}]}") {
+        Ok(j) => io.println(Page[User].from_json(j)),
+        Err(e) => io.println(e),
+    }
+    let Xs = [1, 2, 3]
+    io.println("{TABLE[K]} {TABLE[K].to_str()} {Xs[K].to_str()}")
+}

@@ -607,6 +607,13 @@ impl Checker {
                 self.unify(&v, &st);
             }
         }
+        // `Type[A, B].f()`: the impl's type parameters come first
+        if let Some(tys) = self.force_targs.take() {
+            for ((n, _), t) in sig.type_params.iter().zip(tys) {
+                let v = sub[n].clone();
+                self.unify(&v, &t);
+            }
+        }
         let targs: Vec<Ty> = sig
             .type_params
             .iter()
@@ -906,6 +913,48 @@ impl Checker {
                 {
                     return self.call_sig(&fq, None, args, span, expected);
                 }
+            }
+        }
+        // static method with explicit type arguments: `Page[User].from_json(j)`
+        if let ExprKind::TypeApp {
+            name: tname,
+            args: targs,
+        } = &recv.kind
+        {
+            let value = self.lookup_var(tname).is_some() || self.consts_has(tname);
+            if !value {
+                let Some(tq) = self.resolve_name(tname, &|q| self.typedefs.contains_key(q)) else {
+                    return Err(err(span, "E0309", format!("unknown type `{}`", tname)));
+                };
+                let want = self.type_param_count(&tq);
+                if targs.len() != want {
+                    return Err(err(
+                        span,
+                        "E0202",
+                        format!(
+                            "type `{}` takes {} type argument(s), {} given",
+                            tname,
+                            want,
+                            targs.len()
+                        ),
+                    ));
+                }
+                let tps = self.cur_type_params();
+                let tys = targs
+                    .iter()
+                    .map(|t| self.resolve_ty(t, &tps))
+                    .collect::<Result<Vec<_>>>()?;
+                let Some(fq) = self.methods.get(&(tq.clone(), name.to_string())).cloned() else {
+                    return Err(err(
+                        span,
+                        "E0333",
+                        format!("type `{}` has no function `{}`", tname, name),
+                    ));
+                };
+                self.force_targs = Some(tys);
+                let r = self.call_sig(&fq, None, args, span, expected);
+                self.force_targs = None;
+                return r;
             }
         }
         // static method: `Type.func(args)`

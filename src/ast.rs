@@ -368,6 +368,11 @@ pub enum ExprKind {
     },
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
+    /// `Type[Args]` before a static call: `Page[User].from_json(j)`
+    TypeApp {
+        name: String,
+        args: Vec<TypeExpr>,
+    },
     If {
         cond: Box<Expr>,
         then: Block,

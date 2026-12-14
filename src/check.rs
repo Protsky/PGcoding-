@@ -116,6 +116,8 @@ pub struct Checker {
     self_alias: Option<Ty>,
     /// `Self` of the next `call_sig`, for a static trait method called as `T.f(...)`.
     force_self: Option<Ty>,
+    /// explicit type arguments of `Type[A, B].f()`, for the impl's type parameters
+    force_targs: Option<Vec<Ty>>,
     /// qualified names of `lemma` functions
     lemma_fns: HashSet<String>,
     /// declaration site recorded for the next local
@@ -194,6 +196,7 @@ pub fn check_program(
         iter_counter: 0,
         self_alias: None,
         force_self: None,
+        force_targs: None,
         lemma_fns: HashSet::new(),
         decl_span: Span::default(),
         or_reuse: None,
@@ -3248,6 +3251,27 @@ impl Checker {
         Ok(te)
     }
 
+    fn consts_has(&self, name: &str) -> bool {
+        self.resolve_const(name).is_some()
+    }
+
+    /// how many type parameters the struct or enum `tq` has
+    fn type_param_count(&self, tq: &str) -> usize {
+        self.structs
+            .get(tq)
+            .map(|s| s.type_params.len())
+            .or_else(|| self.enums.get(tq).map(|e| e.type_params.len()))
+            .unwrap_or(0)
+    }
+
+    /// the names of the type parameters in scope
+    fn cur_type_params(&self) -> Vec<String> {
+        self.ctxs
+            .last()
+            .map(|c| c.type_params.iter().map(|(n, _)| n.clone()).collect())
+            .unwrap_or_default()
+    }
+
     fn check_expr_inner(&mut self, e: &Expr, expected: Option<&Ty>) -> Result<TExpr> {
         let span = e.span;
         let discard = std::mem::take(&mut self.discard_next);
@@ -3436,6 +3460,40 @@ impl Checker {
                 arms,
                 if_let,
             } => self.check_match(scrut, arms, span, expected, discard, *if_let),
+            ExprKind::TypeApp { name, args } => {
+                // not before a static call: an index into a value with a capitalized name
+                if let [TypeExpr::Name(i, a, isp)] = args.as_slice() {
+                    if a.is_empty() && (self.lookup_var(name).is_some() || self.consts_has(name)) {
+                        let ix = Expr {
+                            span,
+                            kind: ExprKind::Index {
+                                base: Box::new(Expr {
+                                    span,
+                                    kind: ExprKind::Ident(name.clone()),
+                                }),
+                                index: Box::new(Expr {
+                                    span: *isp,
+                                    kind: ExprKind::Ident(i.clone()),
+                                }),
+                            },
+                        };
+                        self.discard_next = discard;
+                        return self.check_expr_inner(&ix, expected);
+                    }
+                }
+                Err(err(
+                    span,
+                    "E0100",
+                    format!(
+                        "type arguments `{}[...]` can only come before a static function call",
+                        name
+                    ),
+                )
+                .help(format!(
+                    "for example `{}[...].new()`; or annotate the variable's type",
+                    name
+                )))
+            }
             ExprKind::Block(b) => {
                 self.block_discards = discard;
                 let tb = self.check_block(b, expected)?;
