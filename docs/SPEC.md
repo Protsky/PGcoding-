@@ -194,6 +194,10 @@ y += x
 let (a, b) = (1, "one")
 ```
 
+A compound assignment `p op= v` is `p = p op v` with the place `p` evaluated once: in
+`xs[f()] += 1` the index `f()` runs once, before `v`, and the read and the write use the
+same element.
+
 ### Value semantics
 
 Every variable holds its own value. Assigning or passing a value never creates an alias:

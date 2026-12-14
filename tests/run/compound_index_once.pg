@@ -1,0 +1,39 @@
+// `xs[e] op= v` evaluates the index `e` once: its effects run once and the read and
+// the write use the same element.
+fn next(inout c: Int) -> Int {
+    c += 1
+    c
+}
+
+fn idx(io: Io, i: Int) -> Int {
+    io.println("computing index {i}")
+    i
+}
+
+fn main(io: Io) {
+    var xs = [0, 0, 0, 0]
+    xs[idx(io, 1)] += 5
+    io.println("{xs}")
+
+    var j = 0
+    var ys = [100, 200, 300, 400]
+    ys[next(&j)] += 1
+    io.println("{ys} j={j}")
+
+    struct_case(io)
+
+    // nested indexes, each once, outer first
+    var g = [[1, 2], [3, 4]]
+    g[idx(io, 1)][idx(io, 0)] *= 10
+    io.println("{g}")
+}
+
+struct Acc { totals: [Int] }
+
+fn struct_case(io: Io) {
+    var a = Acc { totals: [0, 0, 0] }
+    var k = -1
+    a.totals[next(&k)] *= 7
+    a.totals[next(&k)] -= 1
+    io.println("{a.totals} k={k}")
+}

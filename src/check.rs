@@ -2821,6 +2821,45 @@ impl Checker {
         }))
     }
 
+    /// `target` with every index that `needs_index_hoist` replaced by a temporary, whose
+    /// `let` is added to `lets` (outermost first, so indexes run left to right).
+    fn hoist_indexes(&mut self, target: &Expr, lets: &mut Vec<Stmt>) -> Expr {
+        let span = target.span;
+        let kind = match &target.kind {
+            ExprKind::Index { base, index } => {
+                let base = Box::new(self.hoist_indexes(base, lets));
+                let index = if pure_index(index) {
+                    index.clone()
+                } else {
+                    self.iter_counter += 1;
+                    let name = format!("$ix{}", self.iter_counter);
+                    lets.push(Stmt::Let {
+                        name: name.clone(),
+                        mutable: false,
+                        ty: None,
+                        value: (**index).clone(),
+                        span: index.span,
+                    });
+                    Box::new(Expr {
+                        kind: ExprKind::Ident(name),
+                        span: index.span,
+                    })
+                };
+                ExprKind::Index { base, index }
+            }
+            ExprKind::Field { base, name } => ExprKind::Field {
+                base: Box::new(self.hoist_indexes(base, lets)),
+                name: name.clone(),
+            },
+            ExprKind::TupleField { base, index } => ExprKind::TupleField {
+                base: Box::new(self.hoist_indexes(base, lets)),
+                index: *index,
+            },
+            k => k.clone(),
+        };
+        Expr { kind, span }
+    }
+
     fn check_stmt(&mut self, s: &Stmt) -> Result<TStmt> {
         match s {
             Stmt::Let {
@@ -2890,6 +2929,42 @@ impl Checker {
                 self.decl_span = *span;
                 let id = self.new_local(name, t, *mutable);
                 Ok(TStmt::Let(id, v))
+            }
+            Stmt::Assign {
+                target,
+                op: Some(op),
+                value,
+                span,
+            } if needs_index_hoist(target) => {
+                // `xs[e] op= v` reads and writes the same element: an index that may have
+                // effects is evaluated once, first, into a temporary
+                let mut lets = Vec::new();
+                let target = self.hoist_indexes(target, &mut lets);
+                self.push_scope();
+                let r = (|| {
+                    let mut stmts = Vec::new();
+                    for l in &lets {
+                        stmts.push(self.check_stmt(l)?);
+                    }
+                    stmts.push(self.check_stmt(&Stmt::Assign {
+                        target,
+                        op: Some(*op),
+                        value: value.clone(),
+                        span: *span,
+                    })?);
+                    Ok(stmts)
+                })();
+                self.pop_scope();
+                let stmts = r?;
+                Ok(TStmt::Expr(self.mk(
+                    TExprKind::Block(TBlock {
+                        stmts,
+                        tail: None,
+                        ty: Ty::Unit,
+                    }),
+                    Ty::Unit,
+                    *span,
+                )))
             }
             Stmt::Assign {
                 target,
@@ -4482,5 +4557,27 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             _ => return None,
         }),
         _ => None,
+    }
+}
+
+/// An index expression that can be evaluated twice with the same result and no effect:
+/// names, literals and arithmetic on them.
+fn pure_index(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Ident(_) | ExprKind::Bool(_) => true,
+        ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => pure_index(base),
+        ExprKind::Unary(_, x) => pure_index(x),
+        ExprKind::Binary(_, a, b) => pure_index(a) && pure_index(b),
+        _ => false,
+    }
+}
+
+/// Whether the place `target` of a compound assignment has an index that is not
+/// `pure_index` (it would be evaluated twice: to read and to write).
+fn needs_index_hoist(target: &Expr) -> bool {
+    match &target.kind {
+        ExprKind::Index { base, index } => !pure_index(index) || needs_index_hoist(base),
+        ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => needs_index_hoist(base),
+        _ => false,
     }
 }
