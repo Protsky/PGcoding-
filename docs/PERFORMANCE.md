@@ -42,8 +42,8 @@ binary trees, hashing, sorting, pipelines) PG runs at 0.64x-1.31x the time of C 
 
 `bench/awfy/` also has idiomatic safe Rust ports (`rustc -C opt-level=3`, overflow checks
 off). Instructions executed per iteration (callgrind, deterministic; 2026-12-14), PG / Rust:
-`sieve` 0.96x, `mandelbrot` 0.90x, `storage` 1.06x, `list` 1.28x, `permute` 1.30x,
-`towers` 1.54x, `bounce` 1.34x, `nbody` 1.48x (PG equals C there: the Rust port is
+`sieve` 0.96x, `mandelbrot` 0.90x, `storage` 1.06x, `list` 1.21x, `towers` 1.24x,
+`permute` 1.30x, `bounce` 1.34x, `nbody` 1.48x (PG equals C there: the Rust port is
 compiled better by LLVM), `queens` 1.73x, `richards` 2.5x. What remains:
 
 - overflow checks, which PG keeps in release builds and Rust drops (`c + r` in `queens`,

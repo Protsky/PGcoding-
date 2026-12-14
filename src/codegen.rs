@@ -1854,7 +1854,7 @@ impl<'a> Gen<'a> {
                 .iter()
                 .filter(|l| !matches!(l.trim(), "{" | "}" | "else" | "else {"))
                 .count()
-                <= 12
+                <= 40
             && !self.lines.iter().any(|l| l.contains("while (") || l.contains("for ("));
         let inl = if small { "inline " } else { "" };
         put(
@@ -4253,6 +4253,46 @@ impl<'a> Gen<'a> {
                 for (j, p) in suf.iter().enumerate() {
                     let idx = format!("({})->len - {}", v, suf.len() - j);
                     self.pat_bind(p, &format!("(({}*)({})->data)[{}]", ec, v, idx), &et);
+                }
+                let managed_el = self.managed(&et);
+                if rest.is_none()
+                    && managed_el
+                    && !pre.is_empty()
+                    && suf.is_empty()
+                    && self.take_slice_of.as_deref() == Some(v)
+                    && pre
+                        .iter()
+                        .all(|p| matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_)))
+                {
+                    // `[x, y]` on a unique scrutinee: the variables take the elements over
+                    // and the array, emptied, frees only its buffer
+                    self.emit(format!("if (PG_GET({v}->rc) == 1) {{"));
+                    for (i, p) in pre.iter().enumerate() {
+                        if !matches!(p, TPat::Bind(_)) {
+                            let el = format!("(({}*)({})->data)[{}]", ec, v, i);
+                            if let Some(r) = self.release_stmt(el, &et) {
+                                self.emit(format!("    {};", r));
+                            }
+                        }
+                    }
+                    self.emit(format!("    {v}->len = 0;"));
+                    self.emit("} else {".to_string());
+                    for p in pre {
+                        if let TPat::Bind(id) = p {
+                            let n = self.local_names[*id].clone();
+                            if let Some(r) = self.retain_stmt(n, &et) {
+                                self.emit(format!("    {};", r));
+                            }
+                        }
+                    }
+                    self.emit("}".to_string());
+                    for p in pre {
+                        if let TPat::Bind(id) = p {
+                            let n = self.local_names[*id].clone();
+                            self.locals[*id] = Some(LKind::Owned(n.clone()));
+                            self.scopes.last_mut().unwrap().push((n, et.clone()));
+                        }
+                    }
                 }
                 if let Some(Some(id)) = rest {
                     let name = self.local_names[*id].clone();

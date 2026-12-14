@@ -86,12 +86,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - `match` without guards is an `if`/`else` chain; releasing an enum node inlines the
   count test and calls the free path out of line; a slot taken by `match` is written back
   through the same pointer; a matched unique node whose fields are all bound is freed at
-  once (towers 1.16M -> 0.71M instructions per iteration).
+  once (towers 1.16M -> 0.57M instructions per iteration).
 - Copy-on-write and free-list misses run out of line (no saved registers on the common
   path); `push` is inlined with the element size known (iterator pipeline -26%); array
   headers use a counter type distinct from `Int`, so element stores do not force their
   reload; small functions are marked `inline`; an `inout` array written more than once is
-  made unique once on entry.
+  made unique once on entry; an exact slice pattern (`[x]`, `[a, b]`) on a unique array
+  takes its elements over instead of copying them.
 - `[Int]` sorts of 1024 elements or more use an LSD radix sort that skips constant bytes
   (sort benchmark 0.33 s -> 0.15 s, below Rust's `sort` in instructions).
 

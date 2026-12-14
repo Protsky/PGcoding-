@@ -452,11 +452,10 @@ AWFY programs; `bench/awfy/run.py` has a Rust column.
 Done (see the changelog for the list): borrowed cursors; `match` as an `if` chain; inline
 release fast path; slot pointer reuse; drop specialization; cold copy-on-write and
 free-list paths; typed inline `push`; `pg_hdr_int` (array header counts that `Int` stores
-cannot alias); `inline` for small functions (up to 12 statements, no loop); uniqueness
-through `inout` (`src/uniqfn.rs`); owned parameters for consumed match bindings; radix
-sort for `[Int]`. Measured and next: an `inline` limit of 40 statements (towers 1.54x ->
-1.24x of Rust, list 1.28x -> 1.21x) and exact slice patterns (`[x]`) that take the
-elements of a unique array over.
+cannot alias); `inline` for small functions (up to 40 statements, no loop: towers 1.54x -> 1.24x of
+Rust, list 1.28x -> 1.21x); uniqueness through `inout` (`src/uniqfn.rs`); owned
+parameters for consumed match bindings; exact slice patterns (`[x]`) that take the
+elements of a unique array over; radix sort for `[Int]`.
 
 Tried and dropped:
 
@@ -476,5 +475,5 @@ Tried and dropped:
 What remains (PG / Rust): `richards` 2.5x (packet queues as arrays matched with
 `[x, ..rest]` while the array stays in place: retain, slice, copy-on-write copy; a
 `Deque` or a lazily built `rest` would remove it), `queens` 1.7x (overflow checks on
-`c + r`, which Rust does not do), `towers` 1.5x, `nbody` 1.5x (LLVM), `bounce` 1.3x,
-`permute` 1.3x, `list` 1.3x.
+`c + r`, which Rust does not do), `nbody` 1.5x (LLVM), `bounce` 1.3x, `permute` 1.3x,
+`towers` 1.2x, `list` 1.2x.

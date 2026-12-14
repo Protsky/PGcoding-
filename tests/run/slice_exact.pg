@@ -1,0 +1,37 @@
+// Exact slice patterns on arrays of managed values: on a unique array the variables take
+// the elements over; on a shared one they copy them. Both must leave every value intact.
+struct P { id: Int, xs: [Int] }
+
+fn one(q: [P]) -> Int {
+    match q {
+        [p] => p.xs.len() + p.id,
+        [a, b] => a.id + b.id,
+        [_, b, _] => b.xs[0],
+        _ => -1,
+    }
+}
+
+fn take(inout q: [P]) -> Int {
+    if let [held] = q {
+        q = []
+        var h = held
+        h.xs[0] = 99
+        return h.xs[0] + held.xs[0]
+    }
+    0
+}
+
+fn main(io: Io) {
+    let a = P { id: 1, xs: [5, 6] }
+    let b = P { id: 2, xs: [7] }
+    io.println("{one([a])} {one([a, b])} {one([a, b, a])} {one([])}")
+    let shared = [a]
+    io.println("{one(shared)} {shared[0].xs}")
+    var q = [b]
+    let r = take(&q)
+    io.println("{r} {q.len()} {b.xs}")
+    var q2 = [P { id: 3, xs: [1, 2] }]
+    let keep = q2
+    let r2 = take(&q2)
+    io.println("{r2} {q2.len()} {keep[0].xs}")
+}
