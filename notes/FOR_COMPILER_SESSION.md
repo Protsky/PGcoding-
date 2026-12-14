@@ -4,7 +4,7 @@ Found by the tools on branch `claude/elegant-maxwell-o8h1i8` (`evals/`, `tools/`
 They need changes in the parser, checker or diagnostics, which this branch does not
 touch. Each item gives the evidence; the reproducers are inline.
 
-No correctness bug was found (difftest, 300+180 random programs in 8 configurations,
+No correctness bug was found (difftest, 330 random programs in 8 configurations,
 800 verifier oracles: no false proof). Everything below is about completeness, speed
 and diagnostics. Ordered by measured impact:
 
