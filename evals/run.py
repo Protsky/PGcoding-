@@ -41,7 +41,12 @@ def all_proved(out, name):
         any(" ensures " in l for l in mine)
 
 
-def run_tests(pg, code, tests, verify=None, fix=False, spec=None):
+def run_tests(pg, code, tests, verify=None, fix=False, spec=None, habits=False):
+    if habits:
+        # condition "+ habits": tools/habits/fix_habits.py (prototype fix edits), no agent
+        sys.path.insert(0, str(ROOT / "tools/habits"))
+        import fix_habits
+        code, _ = fix_habits.fix(code, pg)
     if spec and not spec_kept(code, spec):
         return "spec_changed", [], ""
     with tempfile.TemporaryDirectory() as d:
@@ -113,7 +118,7 @@ def cmd_score(a):
             res[t["id"]] = dict(status="missing", codes=[])
             continue
         st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"), a.fix,
-                                   spec=t["signature"] if t.get("spec") else None)
+                                   spec=t["signature"] if t.get("spec") else None, habits=a.habits)
         res[t["id"]] = dict(status=st, codes=codes, log=log)
     n = len(TASKS)
     p = sum(r["status"] == "pass" for r in res.values())
@@ -142,6 +147,7 @@ def main():
     sp.add_argument("dir")
     sp.add_argument("--json")
     sp.add_argument("--fix", action="store_true", help="apply `pg fix` to each solution first")
+    sp.add_argument("--habits", action="store_true", help="apply tools/habits/fix_habits.py to each solution first")
     a = ap.parse_args()
     global TASKS
     TASKS = SETS[a.set]

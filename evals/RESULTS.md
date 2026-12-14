@@ -111,3 +111,41 @@ verifier does not interpret.
 With `pg verify` in the loop, specification-given proofs of this size are within reach
 of a small model. The cost is a workaround for one verifier gap, which a person would
 have to know about.
+
+## 2026-12-14, the fix edits `pg fix` lacks: `tools/habits/fix_habits.py`
+
+`fix_habits.py` is a prototype of the fix edits proposed for the compiler. It reads the
+JSON diagnostics and applies the rewrite that each one's own message or help points
+to:
+
+- `let mut` becomes `var`;
+- `impl[T]` becomes `impl`;
+- `str(x)` becomes `x.to_str()`, and likewise `parse_int`, `sqrt` and `format_float`;
+- `Map()` becomes `Map.new()`;
+- the method named by "PG calls this `m`" replaces the one written;
+- `json.Bool` becomes `json.Boolean` (the closest variant);
+- `'a'` becomes `"a"`.
+
+The table re-scores the same saved solutions, with no agent in the loop:
+
+| Set | Condition | Model | As written | + `pg fix` | + `fix_habits` |
+|---|---|---|---|---|---|
+| easy | A. no documentation | Sonnet | 2/20 | 2/20 | **20/20** |
+| easy | B, C | Sonnet | 20/20 | 20/20 | 20/20 |
+| hard | A. no documentation | Sonnet | 11/20 | 11/20 | **17/20** |
+| hard | B. card | Sonnet | 18/20 | 18/20 | 19/20 |
+| hard | B. card | Haiku | 19/20 | 19/20 | 20/20 |
+| hard | C. card + compiler | Sonnet | 19/20 | 19/20 | 19/20 |
+| held-out | A. no documentation | Sonnet | 12/15 | 12/15 | 14/15 |
+| held-out | B. old card | Sonnet | 13/15 | 13/15 | 14/15 |
+| held-out | B, the three later cards and the skill | Sonnet, Haiku | 14, 14, 14, 15 /15 | same | 15/15 each |
+
+Caveat: the rules were written by looking at these failures, so the numbers are an
+upper bound for what such fix edits buy on new tasks. Each rule fires only on a
+diagnostic, and most rewrite exactly what the diagnostic's help already names. With
+them, an agent without any documentation writes compiling PG for every easy task.
+What remains on the hard set without documentation:
+
+- one ambiguous task (`percent`);
+- `json_names`, a type error after the variant fix;
+- `tokenize`, a parse error from a `match` on characters.

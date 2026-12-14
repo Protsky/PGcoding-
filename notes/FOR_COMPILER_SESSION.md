@@ -10,7 +10,7 @@ and diagnostics. Ordered by measured impact:
 
 | # | Change | Evidence |
 |---|---|---|
-| 1 | Fix edits for the "PG calls this X" hints and the habits of §1 (`let mut`, `impl[T]`, `str(x)`, `json.Bool`) | `pg fix` recovered 0 tasks in every condition; these would have solved ~16 of 18 failures of the easy set without docs |
+| 1 | Fix edits for the "PG calls this X" hints and the habits of §1 (`let mut`, `impl[T]`, `str(x)`, `Map()`, `json.Bool`) | `pg fix` recovered 0 tasks in every condition. The prototype `tools/habits/fix_habits.py`, which applies exactly these edits from the JSON diagnostics, takes the no-documentation condition from 2/20 to 20/20 (easy) and from 11/20 to 17/20 (hard): `evals/RESULTS.md`. Also: the existing fix for `Map()` offers `map`, a wrong edit |
 | 2 | Move out of a place that is overwritten before it is read again (§10) | 4 quadratic idioms (21-28x for 4x input); towers' `rc == 1` path never fires |
 | 3 | `ensures` over `inout` parameters and struct fields (§12.1) | never proved today, not even `x += 1`; blocks every stateful kernel |
 | 4 | Borrowed parameters for read-only walks (§6) | list 4.5x C, 56% of instructions are retain/release |
