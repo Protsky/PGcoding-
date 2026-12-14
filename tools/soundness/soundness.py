@@ -18,6 +18,9 @@ Each program has three kinds of functions:
   or may not stay in bounds. `pg run` (checks removed where proved) and
   `pg run --no-contracts` (every bounds and overflow check kept) must behave
   the same; the release build is also run under AddressSanitizer.
+- `s*`: like `f*`, over a struct whose fields are assigned, joined across
+  branches, copied and written through `inout` calls (a field and the whole
+  struct) that have their own `ensures`.
 - `o*`: arithmetic near `Int.MAX` with a range `requires`, where overflow is
   possible or not; again the two builds must agree.
 
@@ -54,7 +57,11 @@ def gen_f(r, idx):
     d = r.randint(-4, 4)
     e, f = r.randint(-5, 10), r.randint(0, 6)
     g = r.randint(-3, 3)
-    shape = r.choice(["loop", "branch", "both", "nested"])
+    shape = r.choice(["loop", "branch", "both", "nested", "bits"])
+    bop = r.choice(["&", "|", "^", ">>", "<<", "&-"])
+    bk = r.randint(0, 3) if bop in (">>", "<<") else r.randint(0, 15)
+    mop = r.choice(["min", "max", "clamp"])
+    mlo, mhi = sorted([r.randint(-6, 6), r.randint(-6, 6)])
     lines = [f"    var r = x * {a} + {b}"]
     if shape in ("loop", "both"):
         lines += ["    var i = 0", "    while i < y {", f"        r = r + {d}", "        i += 1", "    }"]
@@ -62,6 +69,10 @@ def gen_f(r, idx):
         lines += [f"    if r > {e} {{ r = r - {f} }} else {{ r = r + y * {g} }}"]
     if shape == "nested":
         lines += ["    for i in 0..y {", f"        if i % 2 == 0 {{ r = r + {d} }} else {{ r = r - x }}", "    }"]
+    if shape == "bits":
+        operand = f"-{bk + 1}" if bop == "&-" else str(bk)
+        lines += [f"    r = (r {bop[0] if bop == '&-' else bop} {operand}) + y"]
+        lines += [f"    r = clamp(r, {mlo}, {mhi})" if mop == "clamp" else f"    r = {mop}(r, y * {g})"]
     lines.append("    r")
 
     def run(x, y):
@@ -74,6 +85,14 @@ def gen_f(r, idx):
         if shape == "nested":
             for i in range(y):
                 rv = rv + d if i % 2 == 0 else rv - x
+        if shape == "bits":
+            k = bk
+            rv = {"&": rv & k, "|": rv | k, "^": rv ^ k, ">>": rv >> k, "<<": rv << k,
+                  "&-": rv & -(k + 1)}[bop] + y
+            if mop == "clamp":
+                rv = min(max(rv, mlo), mhi)
+            else:
+                rv = (min if mop == "min" else max)(rv, y * g)
         return rv
 
     inputs = [(x, y) for x in range(lx, hx + 1) for y in range(ly, hy + 1)]
@@ -119,6 +138,100 @@ def gen_f(r, idx):
         t = acc * 31 + v
         acc = t - 1000003 * int(t / 1000003) if t < 0 else t % 1000003
     return dict(name=name, kind="f", src=src, main=call, decl=[f"    var bad{idx} = 0"],
+                expect=[f"{name} {acc} {bad}"], truth=truth, never=never, claim=claim)
+
+
+# ---------------------------------------------------- s: struct fields and inout
+def gen_s(r, idx):
+    """Like `f`, over a struct: field assignments, a branch that writes different
+    fields, a copy changed apart from the original, and calls that write through
+    `inout` (a field place, and the whole struct) with a true `ensures`."""
+    lx, hx = sorted(r.sample(range(-8, 9), 2))
+    hy = r.randint(0, 5)
+    A, B, C = r.randint(-3, 3), r.randint(-6, 6), r.randint(-4, 4)
+    S, cl, fx = f"P{idx}", f"clampup{idx}", f"fixc{idx}"
+    helpers = [f"struct {S} {{ a: Int, b: Int, c: Int }}", "",
+               f"fn {cl}(inout v: Int, lo: Int)", "    ensures v >= lo", "{", "    if v < lo { v = lo }", "}", "",
+               f"fn {fx}(inout p: {S}, k: Int)", "    ensures p.c >= k", "{", "    if p.c < k { p.c = k }", "}", ""]
+    ops = []
+    body = [f"    var p = {S} {{ a: x * {A} + {B}, b: y, c: {C} }}"]
+    for j in range(r.randint(2, 4)):
+        kind = r.choice(["add", "branch", "clamp", "copy", "fix"])
+        if kind == "add":
+            g = r.randint(-3, 3)
+            body.append(f"    p.a = p.a + p.b * {g}")
+            ops.append(("add", g))
+        elif kind == "branch":
+            e, f = r.randint(-5, 10), r.randint(0, 6)
+            body.append(f"    if p.a > {e} {{ p.a = p.a - {f} }} else {{ p.c = p.c + y }}")
+            ops.append(("branch", e, f))
+        elif kind == "clamp":
+            k = r.randint(-6, 6)
+            body.append(f"    {cl}(&p.a, {k})")
+            ops.append(("clamp", k))
+        elif kind == "copy":
+            d = r.randint(-4, 4)
+            body += [f"    var q{j} = p", f"    q{j}.b = q{j}.b + {d}", f"    p.c = q{j}.b - p.a"]
+            ops.append(("copy", d))
+        else:
+            k = r.randint(-6, 6)
+            body.append(f"    {fx}(&p, {k})")
+            ops.append(("fix", k))
+    m1, m2 = r.choice([1, -1, 2]), r.choice([1, -1, 0])
+    body.append(f"    p.a + p.b * {m1} + p.c * {m2}")
+
+    def run(x, y):
+        a, b, c = x * A + B, y, C
+        for op in ops:
+            if op[0] == "add":
+                a = a + b * op[1]
+            elif op[0] == "branch":
+                if a > op[1]:
+                    a = a - op[2]
+                else:
+                    c = c + y
+            elif op[0] == "clamp":
+                a = max(a, op[1])
+            elif op[0] == "copy":
+                c = (b + op[1]) - a
+            else:
+                c = max(c, op[1])
+        return a + b * m1 + c * m2
+
+    inputs = [(x, y) for x in range(lx, hx + 1) for y in range(0, hy + 1)]
+    vals = [run(x, y) for x, y in inputs]
+    lo, hi = min(vals), max(vals)
+    kind = r.choice(["ge", "le", "range", "eq"])
+    slack = r.choice([0, 0, 1, -1, 2])
+    if kind == "ge":
+        claim, holds = f"result >= {lo + slack}", lambda v: v >= lo + slack
+    elif kind == "le":
+        claim, holds = f"result <= {hi - slack}", lambda v: v <= hi - slack
+    elif kind == "range":
+        claim, holds = f"{lo + slack} <= result && result <= {hi}", lambda v: lo + slack <= v <= hi
+    else:
+        t = vals[0] + (slack if slack > 0 else 0)
+        claim, holds = f"result == {t}", lambda v: v == t
+    truth = all(holds(v) for v in vals)
+    never = not any(holds(v) for v in vals)
+    name = f"s{idx}"
+    src = helpers + [f"fn {name}(x: Int, y: Int) -> Int",
+                     f"    requires {lx} <= x && x <= {hx} && 0 <= y && y <= {hy}",
+                     f"    ensures {claim}", "{"] + body + ["}", ""]
+    cond = claim.replace("result", "v")
+    call = [f"    for x in {lx}..{hx + 1} {{",
+            f"        for y in 0..{hy + 1} {{",
+            f"            let v = {name}(x, y)",
+            f"            acc = (acc * 31 + v) % 1000003",
+            f"            if !({cond}) {{ bads{idx} += 1 }}",
+            "        }", "    }",
+            f'    io.println("{name} {{acc}} {{bads{idx}}}")']
+    acc = 0
+    for v in vals:
+        t_ = acc * 31 + v
+        acc = t_ - 1000003 * int(t_ / 1000003) if t_ < 0 else t_ % 1000003
+    bad = sum(1 for v in vals if not holds(v))
+    return dict(name=name, kind="f", src=src, main=call, decl=[f"    var bads{idx} = 0"],
                 expect=[f"{name} {acc} {bad}"], truth=truth, never=never, claim=claim)
 
 
@@ -203,11 +316,12 @@ def gen_o(r, idx):
     return dict(name=name, kind="o", src=src, main=calls, decl=[], expect=expect, ovf=ovf)
 
 
-def program(seed, nf=4, nh=3, no=2):
+def program(seed, nf=4, nh=3, no=2, ns=2):
     """Two programs: the `f` functions (false postconditions panic when checked, so
     their program runs with --no-contracts) and the `h`/`o` functions (run in every build)."""
     r = random.Random(seed)
     fs = [gen_f(r, i) for i in range(nf)]
+    fs += [gen_s(r, i) for i in range(ns)]
     hos = [gen_h(r, i) for i in range(nh)] + [gen_o(r, i) for i in range(no)]
     fsrc, fexp = build(fs)
     hsrc, hexp = build(hos)

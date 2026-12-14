@@ -1,4 +1,5 @@
-// pg verify: no ensures is proved today; the run-time checks pass (they read the final values)
+// pg verify: all proved (0.6.0); before, no ensures over an inout parameter or a struct
+// field was
 fn g1(inout x: Int)
     requires x >= 0
     ensures x >= 1

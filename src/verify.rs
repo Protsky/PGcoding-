@@ -699,6 +699,10 @@ struct Verifier<'a> {
     tyax: Vec<F>,
     /// the same for `Int` values (64 bits): only for goals with constants near 2^63
     tyax_int: Vec<F>,
+    /// integer element reads `a[i]` of this function: (array key, index, value)
+    reads: Vec<(String, Lin, Lin)>,
+    /// arrays made by `a[i] = v`: new array key -> (old array, index, value)
+    stores: HashMap<String, (Val, Lin, Lin)>,
     /// string literals by the atom that stands for them: pure functions of their text
     /// (`char_count`, `len`) are evaluated, so `pad_left_with(3, "0")` proves its
     /// `requires char_count(fill) == 1`
@@ -799,6 +803,267 @@ impl<'a> Verifier<'a> {
                 self.tyax.push(f);
             }
         }
+    }
+
+    /// `r` is `min(a, b)` (or `max`): `b` when it is strictly smaller (larger), else `a`.
+    fn min_max(is_min: bool, a: &Lin, b: &Lin, r: &Lin) -> Option<F> {
+        let (lt, ge) = if is_min {
+            (a.sub(b)?.add(&Lin::konst(-1))?, b.sub(a)?)
+        } else {
+            (b.sub(a)?.add(&Lin::konst(-1))?, a.sub(b)?)
+        };
+        Some(F::Or(vec![
+            F::And(vec![F::Ge(lt), F::Eq(r.sub(b)?)]),
+            F::And(vec![F::Ge(ge), F::Eq(r.sub(a)?)]),
+        ]))
+    }
+
+    /// What `&`, `|`, `^` and `>>` (with a constant shift) give, as lemmas on the result
+    /// `v` of `x op y`, for 64-bit two's complement values.
+    fn bit_lemmas(&mut self, op: BinOp, x: &Lin, y: &Lin, v: &Lin) {
+        let ge = |a: &Lin, b: &Lin| a.sub(b).map(F::Ge);
+        let nonneg = |a: &Lin| F::Ge(a.clone());
+        let mut add = |c: F, d: Option<F>| {
+            if let Some(d) = d {
+                self.lemmas.push((c, d));
+            }
+        };
+        match op {
+            BinOp::BitAnd => {
+                // a non-negative operand clears the sign bit and keeps a subset of its bits
+                for (a, b) in [(x, y), (y, x)] {
+                    let _ = b;
+                    add(
+                        nonneg(a),
+                        ge(a, v).map(|hi| F::And(vec![nonneg(v), hi])),
+                    );
+                }
+                // two negative operands: the result is negative and at most each
+                let neg = |a: &Lin| a.scale(-1).and_then(|n| n.add(&Lin::konst(-1))).map(F::Ge);
+                if let (Some(nx), Some(ny), Some(nv)) = (neg(x), neg(y), neg(v)) {
+                    add(
+                        F::And(vec![nx, ny]),
+                        ge(x, v).and_then(|a| Some(F::And(vec![nv, a, ge(y, v)?]))),
+                    );
+                }
+            }
+            BinOp::BitOr | BinOp::BitXor => {
+                // two non-negative operands: non-negative, at most their sum, and below
+                // the power of two above both
+                let both = F::And(vec![nonneg(x), nonneg(y)]);
+                let sum = x.add(y).and_then(|s| ge(&s, v));
+                let mut c = vec![nonneg(v)];
+                c.extend(sum);
+                if op == BinOp::BitOr {
+                    c.extend(ge(v, x));
+                    c.extend(ge(v, y));
+                }
+                add(both.clone(), Some(F::And(c)));
+                for k in [1u32, 2, 4, 7, 8, 15, 16, 31, 32] {
+                    let m = Lin::konst((1i128 << k) - 1);
+                    let (Some(cx), Some(cy), Some(cv)) = (ge(&m, x), ge(&m, y), ge(&m, v)) else {
+                        continue;
+                    };
+                    add(F::And(vec![both.clone(), cx, cy]), Some(cv));
+                }
+            }
+            BinOp::Shr => {
+                // arithmetic shift by a constant: floor(x / 2^k)
+                if let Some(k) = y.as_const().filter(|k| (0..=62).contains(k)) {
+                    let p = 1i128 << k;
+                    let kv = v.scale(p);
+                    let lo = kv.as_ref().and_then(|kv| ge(x, kv));
+                    let hi = kv
+                        .and_then(|kv| kv.add(&Lin::konst(p - 1)))
+                        .and_then(|t| ge(&t, x));
+                    if let (Some(lo), Some(hi)) = (lo, hi) {
+                        add(F::True, Some(F::And(vec![lo, hi])));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The element `a[i]` (of type `t`): the same term for the same array and index
+    /// expression, equal to any other read of `a` at an equal index, and after
+    /// `a = old` with `[j] = v`, equal to `v` at `j` and to `old[i]` elsewhere.
+    fn read_elem(&mut self, av: &Val, iv: &Val, t: &Ty, depth: u32) -> Val {
+        let (Some(ak), Some(ik)) = (self.val_key(av), self.val_key(iv)) else {
+            return self.opaque(None, t);
+        };
+        let k = format!("({})[{}]", ak, ik);
+        let new = !self.atoms.contains_key(&k);
+        let v = self.opaque(Some(k), t);
+        let (true, Val::Int(i), Val::Int(x)) = (new, iv, &v) else {
+            return v;
+        };
+        let same_arr = self.reads.iter().filter(|r| r.0 == ak).count();
+        if same_arr < 32 {
+            let others: Vec<(Lin, Lin)> = self
+                .reads
+                .iter()
+                .filter(|r| r.0 == ak)
+                .map(|r| (r.1.clone(), r.2.clone()))
+                .collect();
+            for (j, y) in others {
+                if let (Some(dij), Some(dxy)) = (i.sub(&j), x.sub(&y)) {
+                    self.lemmas.push((F::Eq(dij), F::Eq(dxy)));
+                }
+            }
+        }
+        self.reads.push((ak.clone(), i.clone(), x.clone()));
+        if depth < 4 {
+            if let Some((old, j, sv)) = self.stores.get(&ak).cloned() {
+                if let (Some(dij), Some(dxv)) = (i.sub(&j), x.sub(&sv)) {
+                    self.lemmas.push((F::Eq(dij.clone()), F::Eq(dxv)));
+                    if let (Some(ne), Val::Int(ox)) =
+                        (F::Eq(dij).not(), self.read_elem(&old, iv, t, depth + 1))
+                    {
+                        if let Some(d) = x.sub(&ox) {
+                            self.lemmas.push((ne, F::Eq(d)));
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// The field types of the struct type `t`.
+    fn struct_fields(&self, t: &Ty) -> Option<Vec<Ty>> {
+        let Ty::Adt(n, targs) = t else { return None };
+        let si = self.p.structs.get(n)?;
+        let sub: HashMap<String, Ty> = si
+            .type_params
+            .iter()
+            .cloned()
+            .zip(targs.iter().cloned())
+            .collect();
+        Some(si.fields.iter().map(|(_, ft)| ft.subst(&sub)).collect())
+    }
+
+    /// Field `i` (of type `t`) of the struct value `v`.
+    fn field_of(&mut self, v: &Val, i: usize, t: &Ty) -> Val {
+        let k = self.val_key(v).map(|k| format!("({}).f{}", k, i));
+        self.opaque(k, t)
+    }
+
+    /// Make field `i` of the new struct value `nv` the value `fv`: the same atom when
+    /// `fv` is one, else an equation on this path.
+    fn set_field(&mut self, nv: &Val, i: usize, fv: &Val, st: &mut State) {
+        let Some(k) = self.val_key(nv).map(|k| format!("({}).f{}", k, i)) else {
+            return;
+        };
+        match fv {
+            Val::Int(l) | Val::Obj(l) if l.k == 0 && l.c.len() == 1 => {
+                let (&id, &a) = l.c.iter().next().unwrap();
+                if a == 1 && !self.atoms.contains_key(&k) {
+                    self.atoms.insert(k, id);
+                    return;
+                }
+                if let (Val::Int(_), Some(&old)) = (fv, self.atoms.get(&k)) {
+                    if let Some(d) = Lin::var(old).sub(l) {
+                        st.facts.push(F::Eq(d));
+                    }
+                }
+            }
+            Val::Int(l) => {
+                let (a, _) = self.atom(k);
+                if let Some(d) = a.sub(l) {
+                    st.facts.push(F::Eq(d));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The struct value `old` (of type `t`) with the field at `path` set to `v`: a new
+    /// identity whose other fields are those of `old`. `None` when `t` is no struct.
+    fn with_field(
+        &mut self,
+        old: &Val,
+        t: &Ty,
+        path: &[usize],
+        v: &Val,
+        st: &mut State,
+    ) -> Option<Val> {
+        let fts = self.struct_fields(t)?;
+        let (&i, rest) = path.split_first()?;
+        let ft = fts.get(i)?.clone();
+        let nv = Val::Obj(self.fresh());
+        for (j, fty) in fts.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            if matches!(old, Val::Obj(_)) && !matches!(fty, Ty::Bool) {
+                let fv = self.field_of(old, j, fty);
+                self.set_field(&nv, j, &fv, st);
+            }
+        }
+        let fv = if rest.is_empty() {
+            v.clone()
+        } else {
+            let sub = match old {
+                Val::Obj(_) => self.field_of(old, i, &ft),
+                _ => Val::Unknown,
+            };
+            self.with_field(&sub, &ft, rest, v, st)
+                .unwrap_or(Val::Unknown)
+        };
+        self.set_field(&nv, i, &fv, st);
+        Some(nv)
+    }
+
+    /// A new struct value (of type `t`) whose integer fields are those of `a` under the
+    /// facts `side_a` and those of `b` under `side_b`.
+    fn join_struct(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        t: &Ty,
+        side_a: &mut Vec<F>,
+        side_b: &mut Vec<F>,
+        depth: u32,
+    ) -> Option<Val> {
+        if depth > 2 {
+            return None;
+        }
+        let fts = self.struct_fields(t)?;
+        let r = Val::Obj(self.fresh());
+        for (j, ft) in fts.iter().enumerate() {
+            match ft {
+                Ty::Int | Ty::IntN(_) => {
+                    let (fa, fb) = (self.field_of(a, j, ft), self.field_of(b, j, ft));
+                    if let (Val::Int(la), Val::Int(lb)) = (&fa, &fb) {
+                        if la == lb {
+                            let mut tmp = State::default();
+                            self.set_field(&r, j, &fa, &mut tmp);
+                            continue;
+                        }
+                        let Val::Int(lr) = self.field_of(&r, j, ft) else { continue };
+                        if let (Some(da), Some(db)) = (lr.sub(la), lr.sub(lb)) {
+                            side_a.push(F::Eq(da));
+                            side_b.push(F::Eq(db));
+                        }
+                    }
+                }
+                Ty::Adt(..) => {
+                    let (fa, fb) = (self.field_of(a, j, ft), self.field_of(b, j, ft));
+                    if same(&fa, &fb) {
+                        let mut tmp = State::default();
+                        self.set_field(&r, j, &fa, &mut tmp);
+                    } else if let Some(fr) =
+                        self.join_struct(&fa, &fb, ft, side_a, side_b, depth + 1)
+                    {
+                        let mut tmp = State::default();
+                        self.set_field(&r, j, &fr, &mut tmp);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(r)
     }
 
     fn fresh_val(&mut self, t: &Ty) -> Val {
@@ -1066,10 +1331,26 @@ impl<'a> Verifier<'a> {
                 }));
                 e2.env.insert(*var, Val::Int(i));
                 match self.goal(body, &mut e2, base) {
-                    Status::Proved => Status::Proved,
+                    Status::Proved => return Status::Proved,
                     // the range may be empty in some states
-                    _ => Status::Unknown,
+                    _ => {}
                 }
+                // a small constant range: each index in turn
+                let (Some(lc), Some(hc)) = (l.as_const(), h.as_const()) else {
+                    return Status::Unknown;
+                };
+                let hc = if *inclusive { hc } else { hc - 1 };
+                if hc < lc || hc - lc >= 8 {
+                    return Status::Unknown;
+                }
+                for k in lc..=hc {
+                    let mut e3 = est.clone();
+                    e3.env.insert(*var, Val::Int(Lin::konst(k)));
+                    if self.goal(body, &mut e3, base) != Status::Proved {
+                        return Status::Unknown;
+                    }
+                }
+                Status::Proved
             }
             _ => {
                 let gv = self.eval_quiet(c, est);
@@ -1383,6 +1664,34 @@ impl<'a> Verifier<'a> {
         if new {
             let mv = *m.c.keys().next()?;
             self.derived.insert(mv);
+            // congruence: a monomial that differs from this one only in the variable
+            // of some factors (`a` here, `b` there, as often) is equal when `a == b`
+            if self.mono.len() < 64 {
+                let others: Vec<(usize, Vec<usize>)> = self
+                    .mono
+                    .iter()
+                    .filter(|(_, g)| g.len() == f.len())
+                    .map(|(k, g)| (*k, g.clone()))
+                    .collect();
+                for (k, g) in others {
+                    let (mut a, mut b) = (f.clone(), g.clone());
+                    for x in &f {
+                        if let Some(p) = b.iter().position(|y| y == x) {
+                            b.remove(p);
+                            a.remove(a.iter().position(|y| y == x).unwrap());
+                        }
+                    }
+                    let one = |xs: &[usize]| xs.iter().all(|x| *x == xs[0]);
+                    if a.is_empty() || !one(&a) || !one(&b) {
+                        continue;
+                    }
+                    if let (Some(d), Some(dm)) =
+                        (Lin::var(a[0]).sub(&Lin::var(b[0])), m.sub(&Lin::var(k)))
+                    {
+                        self.lemmas.push((F::Eq(d), F::Eq(dm)));
+                    }
+                }
+            }
             self.mono.insert(mv, f.clone());
             let x = |i: usize| Lin::var(f[i]);
             let neg = |l: Lin| l.scale(-1).unwrap_or(Lin::konst(0));
@@ -1525,11 +1834,7 @@ impl<'a> Verifier<'a> {
                 if matches!(a.ty, Ty::Array(_)) {
                     self.bounds(e.span, false, &av, &iv, st);
                 }
-                let k = match (self.val_key(&av), self.val_key(&iv)) {
-                    (Some(a), Some(i)) => Some(format!("({})[{}]", a, i)),
-                    _ => None,
-                };
-                self.opaque(k, &e.ty)
+                self.read_elem(&av, &iv, &e.ty, 0)
             }
             TExprKind::Assert(c, text) => {
                 self.eval(c, st);
@@ -1646,7 +1951,9 @@ impl<'a> Verifier<'a> {
                         "f"
                     };
                     for (i, fv) in vals.iter().enumerate() {
-                        if let Val::Int(x) = fv {
+                        if tag == "f" {
+                            self.set_field(&v, i, fv, st);
+                        } else if let Val::Int(x) = fv {
                             let (a, _) = self.atom(format!("({}).{}{}", l.key(), tag, i));
                             if let Some(d) = a.sub(x) {
                                 st.facts.push(F::Eq(d));
@@ -1818,6 +2125,27 @@ impl<'a> Verifier<'a> {
                     }
                     st.env.insert(id, r);
                 }
+                (Some(a @ Val::Obj(_)), Some(b @ Val::Obj(_))) => {
+                    let (a, b) = (a.clone(), b.clone());
+                    let lt = self
+                        .p
+                        .fns
+                        .get(&self.cur)
+                        .and_then(|f| f.locals.get(id))
+                        .map(|l| l.ty.clone());
+                    match lt.and_then(|lt| {
+                        self.join_struct(&a, &b, &lt, &mut side_t, &mut side_e, 0)
+                    }) {
+                        Some(r) => {
+                            st.env.insert(id, r);
+                        }
+                        None => {
+                            let mut one = HashSet::new();
+                            one.insert(id);
+                            self.havoc(st, &one);
+                        }
+                    }
+                }
                 _ => {
                     let mut one = HashSet::new();
                     one.insert(id);
@@ -1842,6 +2170,10 @@ impl<'a> Verifier<'a> {
                 let iv = self.fget(&a, &t).hull(&self.fget(&b, &el));
                 self.fval(iv, st)
             }
+            (a @ Val::Obj(_), b @ Val::Obj(_)) if same(&a, &b) => a,
+            (a @ Val::Obj(_), b @ Val::Obj(_)) => self
+                .join_struct(&a, &b, ty, &mut side_t, &mut side_e, 0)
+                .unwrap_or_else(|| self.fresh_val(ty)),
             _ => self.fresh_val(ty),
         };
         if side_t.len() + side_e.len() > 0 {
@@ -1856,6 +2188,8 @@ impl<'a> Verifier<'a> {
                 let nv = match v {
                     Val::Int(_) => Val::Int(self.fresh()),
                     Val::Obj(_) => Val::Obj(self.fresh()),
+                    // an arbitrary truth value: `b >= 0` for a new unknown `b`
+                    Val::Bool(_) => Val::Bool(F::Ge(self.fresh())),
                     _ => Val::Unknown,
                 };
                 st.env.insert(*id, nv);
@@ -2185,7 +2519,12 @@ impl<'a> Verifier<'a> {
                 BinOp::Gt => Val::Bool(F::Ge(x.sub(&y)?.add(&Lin::konst(-1))?)),
                 BinOp::Lt => Val::Bool(F::Ge(y.sub(&x)?.add(&Lin::konst(-1))?)),
                 BinOp::And | BinOp::Or => unreachable!(),
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                // `<<` panics unless the result is exact: `a << k` is `a * 2^k`
+                BinOp::Shl => match y.as_const() {
+                    Some(k) if (0..=62).contains(&k) => Val::Int(x.scale(1i128 << k)?),
+                    _ => return None,
+                },
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shr => {
                     return None;
                 }
             })
@@ -2243,6 +2582,9 @@ impl<'a> Verifier<'a> {
                             self.lemmas.push((nonpos, c));
                         }
                     }
+                }
+                if new {
+                    self.bit_lemmas(op, &x, &y, &v);
                 }
                 // remainder by a positive variable: |r| < y, with the sign of x
                 if new && op == BinOp::Rem && y.as_const().is_none() {
@@ -2468,6 +2810,17 @@ impl<'a> Verifier<'a> {
                 return Val::Int(Lin::konst(t.chars().count() as i128));
             }
         }
+        // `min` / `max` of integers: one of the two, on the right side of the other
+        if let ("std.min" | "std.max", [Val::Int(a), Val::Int(b)]) = (func, vals.as_slice()) {
+            let r = self.fresh();
+            if let Some(f) = Self::min_max(func == "std.min", a, b, &r) {
+                st.facts.push(f);
+            }
+            if let Ty::IntN(_) = ty {
+                self.note_range(&r, ty);
+            }
+            return Val::Int(r);
+        }
         let has_inout = args.iter().any(|a| a.inout.is_some());
         let callee = self.p.fns.get(func);
         // the precondition at this call site
@@ -2498,11 +2851,55 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        for a in args {
-            if let Some(pl) = &a.inout {
-                let mut s = HashSet::new();
-                s.insert(pl.root);
-                self.havoc(st, &s);
+        // each `inout` argument gets a new value; the values the callee's parameters end
+        // with are those (`None` for a place the model cannot follow)
+        let mut post: Option<Vec<Val>> = Some(vec![]);
+        for (a, v) in args.iter().zip(vals.iter()) {
+            let Some(pl) = &a.inout else {
+                if let Some(p) = &mut post {
+                    p.push(v.clone());
+                }
+                continue;
+            };
+            let fpath: Option<Vec<usize>> = pl
+                .path
+                .iter()
+                .map(|e| match e {
+                    PlaceElem::Field(i) => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            let rt = self
+                .p
+                .fns
+                .get(&self.cur)
+                .and_then(|f| f.locals.get(pl.root))
+                .map(|l| l.ty.clone());
+            let mut done = None;
+            if let (Some(fp), Some(rt)) = (fpath, rt) {
+                let nv = self.fresh_val(&a.expr.ty);
+                if fp.is_empty() {
+                    st.env.insert(pl.root, nv.clone());
+                    done = Some(nv);
+                } else if let Some(old) = st.env.get(&pl.root).cloned() {
+                    if let Some(r) = self.with_field(&old, &rt, &fp, &nv, st) {
+                        st.env.insert(pl.root, r);
+                        done = Some(nv);
+                    }
+                }
+            }
+            match done {
+                Some(nv) => {
+                    if let Some(p) = &mut post {
+                        p.push(nv);
+                    }
+                }
+                None => {
+                    let mut s = HashSet::new();
+                    s.insert(pl.root);
+                    self.havoc(st, &s);
+                    post = None;
+                }
             }
         }
         if *ty == Ty::Never {
@@ -2549,14 +2946,29 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        // `clamp(x, lo, hi)` (its `requires lo <= hi` checked above) is
+        // `min(max(x, lo), hi)`
+        if let ("std.clamp", [Val::Int(x), Val::Int(lo), Val::Int(hi)], Val::Int(r)) =
+            (func, vals.as_slice(), &res)
+        {
+            let m = self.fresh();
+            if let (Some(f1), Some(f2)) = (
+                Self::min_max(false, x, lo, &m),
+                Self::min_max(true, &m, hi, r),
+            ) {
+                st.facts.push(f1);
+                st.facts.push(f2);
+            }
+        }
         // the callee's postcondition holds for the result
         if let Some(f) = callee {
-            if !f.ensures.is_empty() && !has_inout {
+            let post = if has_inout { post } else { Some(vals.clone()) };
+            if let (false, Some(post)) = (f.ensures.is_empty(), post) {
                 let mut cst = State {
                     fiv: std::mem::take(&mut st.fiv),
                     ..State::default()
                 };
-                for (pid, v) in f.params.iter().zip(vals.iter()) {
+                for (pid, v) in f.params.iter().zip(post.iter()) {
                     cst.env.insert(*pid, v.clone());
                 }
                 if let Some(rid) = f.result_local {
@@ -2611,15 +3023,94 @@ impl<'a> Verifier<'a> {
                         v => v,
                     };
                     st.env.insert(pl.root, v);
+                } else if let Some(path) = pl
+                    .path
+                    .iter()
+                    .map(|e| match e {
+                        PlaceElem::Field(i) => Some(*i),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<usize>>>()
+                {
+                    // a field place `s.a.b` of a struct variable: a new struct value whose
+                    // other fields are the old ones
+                    let old = st.env.get(&pl.root).cloned().unwrap_or(Val::Unknown);
+                    let rt = self
+                        .p
+                        .fns
+                        .get(&self.cur)
+                        .and_then(|f| f.locals.get(pl.root))
+                        .map(|l| l.ty.clone());
+                    let nv = rt.and_then(|rt| self.with_field(&old, &rt, &path, &v, st));
+                    match nv {
+                        Some(nv) => {
+                            st.env.insert(pl.root, nv);
+                        }
+                        None => {
+                            let mut s = HashSet::new();
+                            s.insert(pl.root);
+                            self.havoc(st, &s);
+                        }
+                    }
+                } else if let Some((fp, ix)) = field_then_index(&pl.path) {
+                    // `s.f.g[i] = v`: the array in the field gets a new value of the same
+                    // length (with the store remembered), and the struct a new value with
+                    // that array
+                    let old = st.env.get(&pl.root).cloned().unwrap_or(Val::Unknown);
+                    let iv = self.eval(ix, st);
+                    let rt = self
+                        .p
+                        .fns
+                        .get(&self.cur)
+                        .and_then(|f| f.locals.get(pl.root))
+                        .map(|l| l.ty.clone());
+                    let mut arr = old.clone();
+                    let mut t = rt.clone();
+                    for &i in &fp {
+                        let ft = t
+                            .as_ref()
+                            .and_then(|t| self.struct_fields(t))
+                            .and_then(|fs| fs.get(i).cloned());
+                        arr = match (&arr, &ft) {
+                            (Val::Obj(_), Some(ft)) => self.field_of(&arr, i, ft),
+                            _ => Val::Unknown,
+                        };
+                        t = ft;
+                    }
+                    let na = Val::Obj(self.fresh());
+                    if let (Val::Obj(_), Some(Ty::Array(_))) = (&arr, &t) {
+                        if let (Some(l0), Some(l1)) = (self.len_of(&arr), self.len_of(&na)) {
+                            if let Some(d) = l1.sub(&l0) {
+                                st.facts.push(F::Eq(d));
+                            }
+                        }
+                        if let (Val::Int(sv), Val::Int(il), Val::Obj(nl)) = (&v, &iv, &na) {
+                            self.stores
+                                .insert(nl.key(), (arr.clone(), il.clone(), sv.clone()));
+                        }
+                    }
+                    let nv = rt.and_then(|rt| self.with_field(&old, &rt, &fp, &na, st));
+                    match nv {
+                        Some(nv) => {
+                            st.env.insert(pl.root, nv);
+                        }
+                        None => {
+                            let mut s = HashSet::new();
+                            s.insert(pl.root);
+                            self.havoc(st, &s);
+                        }
+                    }
                 } else {
                     // an element place `a[i]...` of an array variable: the index is
                     // evaluated after the value (as in the generated code), and the
                     // array keeps its length
                     let old = st.env.get(&pl.root).cloned();
+                    let mut ixv = Val::Unknown;
                     let elem = match (pl.path.first(), &old) {
                         (Some(PlaceElem::Index(ix)), Some(av)) => {
                             let iv = self.eval(ix, st);
                             self.bounds(ix.span, true, av, &iv, st);
+                            ixv = iv;
                             self.len_of(av)
                         }
                         _ => None,
@@ -2627,6 +3118,18 @@ impl<'a> Verifier<'a> {
                     let mut s = HashSet::new();
                     s.insert(pl.root);
                     self.havoc(st, &s);
+                    // `a[i] = v` on an array of integers: remember the store
+                    if let (
+                        [PlaceElem::Index(_)],
+                        Some(o @ Val::Obj(_)),
+                        Val::Int(sv),
+                        Val::Int(il),
+                        Some(Val::Obj(nl)),
+                    ) = (pl.path.as_slice(), &old, &v, &ixv, st.env.get(&pl.root))
+                    {
+                        self.stores
+                            .insert(nl.key(), (o.clone(), il.clone(), sv.clone()));
+                    }
                     if let (Some(l0), Some(nv)) = (elem, st.env.get(&pl.root).cloned()) {
                         if let Some(d) = self.len_of(&nv).and_then(|l1| l1.sub(&l0)) {
                             st.facts.push(F::Eq(d));
@@ -2994,6 +3497,8 @@ impl<'a> Verifier<'a> {
         self.axioms.clear();
         self.terms.clear();
         self.lemmas.clear();
+        self.reads.clear();
+        self.stores.clear();
         self.mono.clear();
         self.derived.clear();
         self.tyax.clear();
@@ -3015,10 +3520,9 @@ impl<'a> Verifier<'a> {
                 self.quiet = saved;
             }
         }
-        let has_inout = f.params.iter().any(|&p| f.locals[p].inout);
         let start = self.out.len();
         self.block_tail(&f.body, &mut st, f.span);
-        if self.ensures_failed || has_inout {
+        if self.ensures_failed {
             for o in &mut self.out[start..] {
                 if !o.is_requires && o.invariant.is_none() {
                     o.status = Status::Unknown;
@@ -3026,6 +3530,25 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+}
+
+/// A place path of one or more fields and then an index (`.f.g[i]`).
+fn field_then_index(path: &[PlaceElem]) -> Option<(Vec<usize>, &TExpr)> {
+    let (last, fields) = path.split_last()?;
+    let PlaceElem::Index(ix) = last else {
+        return None;
+    };
+    if fields.is_empty() {
+        return None;
+    }
+    let fp = fields
+        .iter()
+        .map(|e| match e {
+            PlaceElem::Field(i) => Some(*i),
+            _ => None,
+        })
+        .collect::<Option<Vec<usize>>>()?;
+    Some((fp, ix))
 }
 
 fn same(a: &Val, b: &Val) -> bool {
@@ -3340,6 +3863,8 @@ pub fn verify(p: &Program) -> Report {
         derived: HashSet::new(),
         tyax: vec![],
         tyax_int: vec![],
+        reads: vec![],
+        stores: HashMap::new(),
         str_lits: HashMap::new(),
         unfolding: false,
         unfoldable: HashMap::new(),

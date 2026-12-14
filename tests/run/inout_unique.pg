@@ -1,0 +1,88 @@
+// Arrays reached through inout parameters that preserve uniqueness are made unique once
+// (at entry or before the call); copy-on-write must still separate every shared copy.
+struct B { a: [Int], n: Int }
+
+struct W { b: B, m: [Int] }
+
+fn bump(inout b: B, i: Int) {
+    b.a[i] += 1
+    b.n += 1
+}
+
+fn rec(inout b: B, d: Int) {
+    if d > 0 {
+        b.a[d % 3] += d
+        rec(&b, d - 1)
+        b.a[0] += 1
+    }
+}
+
+fn wbump(inout w: W) {
+    bump(&w.b, 0)
+    w.m[0] = 9
+}
+
+fn swap(inout v: [Int], i: Int, j: Int) {
+    let t = v[i]
+    v[i] = v[j]
+    v[j] = t
+}
+
+fn peek(b: B) -> Int {
+    b.a[0]
+}
+
+fn p2(inout b: B) {
+    b.a[0] = peek(b) + 1
+}
+
+fn leak(b: B) -> [Int] {
+    b.a
+}
+
+fn p3(inout b: B) -> Int {
+    let z = leak(b)
+    b.a[0] = 7
+    z[0]
+}
+
+fn steal(inout b: B) -> Int {
+    let c = b.a
+    b.a[0] = 100
+    c[0]
+}
+
+fn grow(inout b: B) {
+    b.a.push(b.n)
+    b.a[0] = b.a.len()
+}
+
+fn main(io: Io) {
+    var x = B { a: [1, 2, 3], n: 0 }
+    let snap = x.a
+    bump(&x, 0)
+    io.println("{snap} {x.a} {x.n}")
+    var y = x
+    bump(&y, 1)
+    io.println("{x.a} {y.a}")
+    rec(&y, 5)
+    io.println("{x.a} {y.a}")
+    var bs = [x, x]
+    bump(&bs[0], 2)
+    io.println("{x.a} {bs[0].a} {bs[1].a}")
+    var w = W { b: x, m: snap }
+    wbump(&w)
+    io.println("{x.a} {snap} {w.b.a} {w.m}")
+    var v = snap
+    swap(&v, 0, 2)
+    io.println("{snap} {v}")
+    p2(&x)
+    let old = x.a
+    let r3 = p3(&x)
+    io.println("{old} {x.a} {r3}")
+    let r4 = steal(&x)
+    io.println("{old} {x.a} {r4}")
+    let before = x.a
+    grow(&x)
+    io.println("{before} {x.a}")
+}

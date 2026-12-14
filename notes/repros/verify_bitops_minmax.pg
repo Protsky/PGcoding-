@@ -1,4 +1,5 @@
-// pg verify: every ensures here should be proved; only m1 (%) and d1 (/) are today
+// pg verify: every ensures here is proved (bit operations, min/max, inout and struct
+// fields, 0.6.0); before, only m1 (%) and d1 (/) were
 fn m1(a: Int, n: Int) -> Int
     requires a >= 0 && n >= 1
     ensures 0 <= result && result < n

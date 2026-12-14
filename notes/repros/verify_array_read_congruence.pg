@@ -1,4 +1,5 @@
-// pg verify: all three should be proved (xs[j] with j == 0 is not known to equal xs[0] today)
+// pg verify: all three are proved (array-read congruence and small constant `forall`
+// ranges, 0.6.0); before, xs[j] with j == 0 was not known to equal xs[0]
 fn f1(xs: [Int]) -> Int
     requires xs.len() >= 1
     ensures forall j in 0..1: xs[j] <= result

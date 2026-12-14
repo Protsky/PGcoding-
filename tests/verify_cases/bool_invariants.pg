@@ -1,0 +1,33 @@
+// k1: the invariant is false after an iteration (a run-time check), so its ensures,
+// which follows from the invariant, is proved.
+fn k1(n: Int) -> Bool requires n >= 0 ensures result {
+    var ok = true
+    for i in 0..n invariant ok { if i == 3 { ok = false } }
+    ok
+}
+fn f2(n: Int) -> Bool requires n >= 0 ensures result {
+    var ok = true
+    for i in 0..n { if i == 3 { ok = false } }
+    ok
+}
+fn f3(n: Int) -> Bool requires n >= 0 ensures !result {
+    var ok = true
+    var i = 0
+    while i < n { ok = !ok; i += 1 }
+    ok
+}
+fn t4(n: Int) -> Bool requires n >= 0 ensures result {
+    var ok = true
+    var seen = false
+    var i = 0
+    while i < n invariant ok && (seen || i == 0) { seen = true; i += 1 }
+    ok
+}
+fn f4(n: Int) -> Bool requires n >= 0 ensures result {
+    var ok = true
+    var seen = false
+    var i = 0
+    while i < n invariant ok { seen = true; i += 1 }
+    seen
+}
+fn main(io: Io) { io.println("{k1(5)} {f2(5)} {f3(2)} {t4(3)} {f4(0)}") }

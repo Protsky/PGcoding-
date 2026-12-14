@@ -442,3 +442,39 @@ E0002's two meanings are split: import errors are E0006 (`docs/ERRORS.md`,
   runtime functions rely on the NUL terminator (`strtod`, `fopen`, `%s`); a view type
   would have to be copied to a terminated buffer at each of them. The cost/benefit was
   not worth the risk now: `split` is ~25% faster already, and logstat `--par` beats Rust.
+
+## 18. Performance cycles against Rust (2026-12-14)
+
+Measured in instructions per iteration (callgrind; the machine's wall clock varies by
+more than the differences). `bench/awfy/rust/` holds idiomatic safe Rust ports of all ten
+AWFY programs; `bench/awfy/run.py` has a Rust column.
+
+Done (see the changelog for the list): borrowed cursors; `match` as an `if` chain; inline
+release fast path; slot pointer reuse; drop specialization; cold copy-on-write and
+free-list paths; typed inline `push`; `pg_hdr_int` (array header counts that `Int` stores
+cannot alias); `inline` for small functions (up to 12 statements, no loop); uniqueness
+through `inout` (`src/uniqfn.rs`); owned parameters for consumed match bindings; radix
+sort for `[Int]`. Measured and next: an `inline` limit of 40 statements (towers 1.54x ->
+1.24x of Rust, list 1.28x -> 1.21x) and exact slice patterns (`[x]`) that take the
+elements of a unique array over.
+
+Tried and dropped:
+
+- Houdini preconditions (Flanagan and Leino, FME 2001): candidate bounds on the `Int`
+  parameters of directly called functions, dropped until every call satisfies them, so
+  overflow checks on parameters can be proved. Sound as built (every evaluation of a
+  call checks the candidates, quiet ones included; functions called from contracts and
+  quantifiers excluded), but: permute -3%, towers -1%, queens +9% (GCC allocates the loop
+  differently once the checks go), and `pg check` on `apps/lisp` 5.6x slower (the
+  verifier runs up to six times). Worth revisiting with a cheaper interval analysis for
+  the candidates instead of whole verifier runs.
+- clang instead of gcc for release builds: towers -9%, list -13%, permute -8%, but queens
+  +43%; no clear win.
+- `-fno-math-errno`: nbody -1.6%; PG already equals C on nbody (the Rust port is better
+  compiled by LLVM).
+
+What remains (PG / Rust): `richards` 2.5x (packet queues as arrays matched with
+`[x, ..rest]` while the array stays in place: retain, slice, copy-on-write copy; a
+`Deque` or a lazily built `rest` would remove it), `queens` 1.7x (overflow checks on
+`c + r`, which Rust does not do), `towers` 1.5x, `nbody` 1.5x (LLVM), `bounce` 1.3x,
+`permute` 1.3x, `list` 1.3x.

@@ -1,0 +1,22 @@
+fn t1(a: Int) -> Int ensures result >= 0 && result <= 255 { a & 255 }
+fn f1(a: Int) -> Int ensures result >= 1 { a & 255 }
+fn f1b(a: Int) -> Int ensures result <= 254 { a & 255 }
+fn t2(a: Int) -> Int requires a >= 0 && a <= 100 ensures result <= a { a & 77 }
+fn f2(a: Int, b: Int) -> Int ensures result >= 0 { a & b }
+fn t3(a: Int, b: Int) -> Int requires a < 0 && b < 0 ensures result < 0 { a & b }
+fn t4(a: Int, b: Int) -> Int requires 0 <= a && a <= 255 && 0 <= b && b <= 255 ensures result >= a && result <= 255 { a | b }
+fn f4(a: Int, b: Int) -> Int requires 0 <= a && a <= 255 && 0 <= b && b <= 255 ensures result <= 254 { a | b }
+fn f4b(a: Int, b: Int) -> Int requires 0 <= a && a <= 255 && 0 <= b && b <= 255 ensures result >= a { a ^ b }
+fn t5(a: Int) -> Int requires -1000 <= a && a <= 1000 ensures result >= -4 && result <= 3 { a >> 8 }
+fn f5(a: Int) -> Int requires -1000 <= a && a <= 1000 ensures result >= -3 { a >> 8 }
+fn f5b(a: Int) -> Int requires -1000 <= a && a <= 1000 ensures result <= 2 { a >> 8 }
+fn t6(a: Int) -> Int requires 0 <= a && a <= 3 ensures result == a * 4 { a << 2 }
+fn f6(a: Int) -> Int requires 0 <= a && a <= 3 ensures result <= 11 { a << 2 }
+fn t7(a: Int, b: Int) -> Int ensures result <= a && result <= b { min(a, b) }
+fn f7(a: Int, b: Int) -> Int ensures result == a { min(a, b) }
+fn t8(a: Int) -> Int ensures result >= 0 && result <= 10 { clamp(a, 0, 10) }
+fn f8(a: Int) -> Int ensures result >= 1 { clamp(a, 0, 10) }
+fn t9(a: Int) -> Int requires a >= 0 && a <= 10 ensures result == a { clamp(a, 0, 10) }
+fn f9(a: Int) -> Int requires a >= 0 && a <= 10 ensures result == a { clamp(a, 0, 9) }
+fn x10(a: UInt8, b: UInt8) -> UInt8 ensures result <= 255 { a ^ b }
+fn main(io: Io) { io.println("{t1(-1)} {f1(256)} {f1b(255)} {t2(50)} {f2(-1, -2)} {t3(-1,-2)} {t4(1,2)} {f4(255,0)} {f4b(3,1)} {t5(-1000)} {f5(-1000)} {f5b(1000)} {t6(3)} {f6(3)} {t7(1,2)} {f7(2,1)} {t8(50)} {f8(-1)} {t9(4)} {f9(10)}") }

@@ -536,6 +536,78 @@ pub struct FnMoves {
     pub restores: HashMap<Key, Vec<bool>>,
     /// movable reads in a sink: (read, consuming call and argument index if any)
     sinks: Vec<(Key, Option<(String, usize)>)>,
+    /// matches on a parameter: (the scrutinee read, the parameter, the managed bindings)
+    param_matches: Vec<(Key, LocalId, Vec<LocalId>)>,
+}
+
+/// Matches whose scrutinee is a parameter, with the bindings of their patterns that may
+/// hold heap values. When such a match is the parameter's last use and a binding is then
+/// consumed (`Some(p0) => { var p = p0; p.a[i] = 1 }`), owning the parameter lets the
+/// match hand its fields over to the bindings instead of sharing them, so the binding is
+/// unique and the write needs no copy.
+fn param_matches(f: &TFn) -> Vec<(Key, LocalId, Vec<LocalId>)> {
+    fn heapy(t: &Ty) -> bool {
+        !matches!(t, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never)
+    }
+    fn ex(f: &TFn, e: &TExpr, out: &mut Vec<(Key, LocalId, Vec<LocalId>)>) {
+        match &e.kind {
+            TExprKind::Match(sc, arms) => {
+                if let TExprKind::Local(id) = sc.kind {
+                    if f.params.contains(&id) {
+                        let mut binds = vec![];
+                        for a in arms {
+                            pat_binds(&a.pat, &mut binds);
+                        }
+                        binds.retain(|b| heapy(&f.locals[*b].ty));
+                        if !binds.is_empty() {
+                            out.push((key(sc, id), id, binds));
+                        }
+                    }
+                }
+                ex(f, sc, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        ex(f, g, out);
+                    }
+                    ex(f, &a.body, out);
+                }
+            }
+            TExprKind::If(c, t, el) => {
+                ex(f, c, out);
+                blk(f, t, out);
+                if let Some(b) = el {
+                    blk(f, b, out);
+                }
+            }
+            TExprKind::Block(b) => blk(f, b, out),
+            TExprKind::Unary(_, a) => ex(f, a, out),
+            TExprKind::Binary(_, a, b) => {
+                ex(f, a, out);
+                ex(f, b, out);
+            }
+            _ => {}
+        }
+    }
+    fn blk(f: &TFn, b: &TBlock, out: &mut Vec<(Key, LocalId, Vec<LocalId>)>) {
+        for s in &b.stmts {
+            match s {
+                TStmt::Let(_, e) | TStmt::Expr(e) | TStmt::Assign(_, e) => ex(f, e, out),
+                TStmt::Return(Some(e), _) => ex(f, e, out),
+                TStmt::While(c, body) => {
+                    ex(f, c, out);
+                    blk(f, body, out);
+                }
+                TStmt::ForRange { body, .. } | TStmt::ForArray { body, .. } => blk(f, body, out),
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            ex(f, t, out);
+        }
+    }
+    let mut out = vec![];
+    blk(f, &f.body, &mut out);
+    out
 }
 
 pub fn analyze(f: &TFn) -> FnMoves {
@@ -592,7 +664,184 @@ pub fn analyze(f: &TFn) -> FnMoves {
         movable,
         restores,
         sinks,
+        param_matches: param_matches(f),
     }
+}
+
+/// Borrowed cursors of a function: locals of a (boxed) enum type that only ever hold a
+/// borrowed parameter, another cursor, or a payload bound by matching one of these, and
+/// that are only read to be matched on, to be copied into a cursor, or to be passed to a
+/// borrowed parameter. Such a local walks inside a value the caller keeps alive and that
+/// nothing in the function can change (values are immutable; a borrowed parameter is
+/// never written), so it needs no reference count of its own: no retain when it is set,
+/// no release when it is overwritten or goes out of scope. This is the borrowed
+/// projection of Lean 4 ("Counting Immutable Beans", Ullrich and de Moura, IFL 2019)
+/// carried through loop variables, as in `while let Cons(_, rest) = cur { cur = rest }`.
+///
+/// Returns the cursors and the reads that only copy a value into one (these do not
+/// consume the variable read, so a parameter read that way can stay borrowed).
+pub fn cursors(
+    p: &Program,
+    name: &str,
+    f: &TFn,
+    owned: &HashMap<String, Vec<bool>>,
+) -> (HashSet<LocalId>, HashSet<Key>) {
+    let is_enum = |t: &Ty| matches!(t, Ty::Adt(n, _) if p.enums.contains_key(n));
+    let own = owned.get(name);
+    let roots: HashSet<LocalId> = f
+        .params
+        .iter()
+        .enumerate()
+        .filter(|&(i, &pid)| {
+            let l = &f.locals[pid];
+            !l.inout
+                && !l.mutable
+                && !l.is_capture
+                && !own.and_then(|o| o.get(i)).copied().unwrap_or(false)
+        })
+        .map(|(_, &pid)| pid)
+        .collect();
+    // definitions `v = w` (whole variable, from a variable) and anything else that sets v
+    let mut defs: Vec<(LocalId, LocalId, Key)> = vec![];
+    let mut bad_def: HashSet<LocalId> = HashSet::new();
+    let mut has_def: HashSet<LocalId> = HashSet::new();
+    // reads that are allowed for a cursor, and what each needs
+    enum Use {
+        Scrut,
+        Copy(LocalId),
+        Arg(String, usize),
+    }
+    let uses: std::cell::RefCell<HashMap<Key, Use>> = Default::default();
+    // pattern variables bound from a match on a variable
+    let mut binds: HashMap<LocalId, LocalId> = HashMap::new();
+    let mut all_reads: Vec<(Key, LocalId)> = vec![];
+    let placed: std::cell::RefCell<HashSet<LocalId>> = Default::default();
+    {
+        let mut on_stmt = |st: &TStmt| match st {
+            TStmt::Let(v, e) | TStmt::Assign(TPlace { root: v, .. }, e) => {
+                let whole = match st {
+                    TStmt::Assign(pl, _) => pl.path.is_empty(),
+                    _ => true,
+                };
+                if !whole {
+                    placed.borrow_mut().insert(*v);
+                    return;
+                }
+                has_def.insert(*v);
+                match &e.kind {
+                    TExprKind::Local(w) => {
+                        defs.push((*v, *w, key(e, *w)));
+                        uses.borrow_mut().insert(key(e, *w), Use::Copy(*v));
+                    }
+                    _ => {
+                        bad_def.insert(*v);
+                    }
+                }
+            }
+            _ => {}
+        };
+        let mut on_expr = |e: &TExpr| match &e.kind {
+            TExprKind::Local(w) => all_reads.push((key(e, *w), *w)),
+            TExprKind::Match(sc, arms) => {
+                if let TExprKind::Local(w) = &sc.kind {
+                    uses.borrow_mut().insert(key(sc, *w), Use::Scrut);
+                    for a in arms {
+                        let mut bs = vec![];
+                        pat_binds(&a.pat, &mut bs);
+                        for b in bs {
+                            binds.insert(b, *w);
+                        }
+                    }
+                }
+            }
+            TExprKind::Call { func, args, .. } => {
+                for (j, a) in args.iter().enumerate() {
+                    if let Some(pl) = &a.inout {
+                        placed.borrow_mut().insert(pl.root);
+                    } else if let TExprKind::Local(w) = &a.expr.kind {
+                        uses.borrow_mut()
+                            .insert(key(&a.expr, *w), Use::Arg(func.clone(), j));
+                    }
+                }
+            }
+            TExprKind::Builtin { args, .. } => {
+                for a in args {
+                    if let Some(pl) = &a.inout {
+                        placed.borrow_mut().insert(pl.root);
+                    }
+                }
+            }
+            TExprKind::Lambda { captures, .. } => {
+                placed.borrow_mut().extend(captures.iter().copied())
+            }
+            _ => {}
+        };
+        walk_block(&f.body, &mut on_expr, &mut on_stmt);
+    }
+    let uses = uses.into_inner();
+    let placed = placed.into_inner();
+    let mut cur: HashSet<LocalId> = has_def
+        .iter()
+        .copied()
+        .filter(|v| {
+            let l = &f.locals[*v];
+            !l.is_param
+                && !l.is_capture
+                && !l.inout
+                && is_enum(&l.ty)
+                && !bad_def.contains(v)
+                && !placed.contains(v)
+                && !binds.contains_key(v)
+        })
+        .collect();
+    loop {
+        let before = cur.len();
+        let borrowed = |w: LocalId, cur: &HashSet<LocalId>| {
+            roots.contains(&w)
+                || cur.contains(&w)
+                || binds
+                    .get(&w)
+                    .is_some_and(|s| roots.contains(s) || cur.contains(s))
+        };
+        let mut drop: HashSet<LocalId> = HashSet::new();
+        for (v, w, _) in &defs {
+            if cur.contains(v) && !borrowed(*w, &cur) {
+                drop.insert(*v);
+            }
+        }
+        for (k, w) in &all_reads {
+            if !cur.contains(w) {
+                continue;
+            }
+            let ok = match uses.get(k) {
+                Some(Use::Scrut) => true,
+                Some(Use::Copy(t)) => cur.contains(t),
+                Some(Use::Arg(g, j)) => {
+                    p.fns.get(g).is_some_and(|gf| {
+                        gf.params.get(*j).is_some_and(|&pid| !gf.locals[pid].inout)
+                    }) && !owned
+                        .get(g)
+                        .and_then(|o| o.get(*j))
+                        .copied()
+                        .unwrap_or(true)
+                }
+                None => false,
+            };
+            if !ok {
+                drop.insert(*w);
+            }
+        }
+        cur.retain(|v| !drop.contains(v));
+        if cur.len() == before {
+            break;
+        }
+    }
+    let transfers = defs
+        .iter()
+        .filter(|(v, _, _)| cur.contains(v))
+        .map(|(_, _, k)| *k)
+        .collect();
+    (cur, transfers)
 }
 
 /// Analyse every function; returns the moves per function and the parameters passed owned.
@@ -603,6 +852,7 @@ pub fn analyze_program(
     HashMap<String, HashSet<Key>>,
     HashMap<String, Vec<bool>>,
     HashMap<String, HashMap<Key, Vec<bool>>>,
+    HashMap<String, HashSet<LocalId>>,
 ) {
     let mut moves = HashMap::new();
     let mut restores = HashMap::new();
@@ -624,20 +874,26 @@ pub fn analyze_program(
     for (name, _) in &all {
         owned.insert(name.clone(), vec![false; p.fns[name].params.len()]);
     }
+    let mut curs: HashMap<String, (HashSet<LocalId>, HashSet<Key>)> = HashMap::new();
     loop {
         let mut changed = false;
+        for (name, _) in &all {
+            let f = &p.fns[name];
+            curs.insert(name.clone(), cursors(p, name, f, &owned));
+        }
         for (name, fm) in &all {
             if !eligible(name) {
                 continue;
             }
+            let transfers = &curs[name].1;
             let f = &p.fns[name];
             for (i, &pid) in f.params.iter().enumerate() {
                 // a function value's `own` mask has 32 bits
                 if owned[name][i] || f.locals[pid].inout || (f.is_lambda && i >= 32) {
                     continue;
                 }
-                let consumed = fm.sinks.iter().any(|(k, c)| {
-                    k.3 == pid
+                let sunk = |k: &Key, c: &Option<(String, usize)>| {
+                    !transfers.contains(k)
                         && match c {
                             None => true,
                             Some((g, j)) => owned
@@ -646,7 +902,13 @@ pub fn analyze_program(
                                 .copied()
                                 .unwrap_or(false),
                         }
-                });
+                };
+                let consumed = fm.sinks.iter().any(|(k, c)| k.3 == pid && sunk(k, c))
+                    || fm.param_matches.iter().any(|(mk, m, binds)| {
+                        *m == pid
+                            && fm.movable.contains(mk)
+                            && fm.sinks.iter().any(|(k, c)| binds.contains(&k.3) && sunk(k, c))
+                    });
                 if consumed {
                     owned.get_mut(name).unwrap()[i] = true;
                     changed = true;
@@ -661,7 +923,12 @@ pub fn analyze_program(
         restores.insert(name.clone(), fm.restores);
         moves.insert(name, fm.movable);
     }
-    (moves, owned, restores)
+    // the final cursors, for the final ownership of every parameter
+    let mut cursors_of = HashMap::new();
+    for (name, f) in &p.fns {
+        cursors_of.insert(name.clone(), cursors(p, name, f, &owned).0);
+    }
+    (moves, owned, restores, cursors_of)
 }
 
 /// `e` builds a variant of type `ty` in tail position.

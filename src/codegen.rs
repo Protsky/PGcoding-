@@ -72,7 +72,10 @@ pub struct Gen<'a> {
     locals: Vec<Option<LKind>>,
     /// arrays made unique before the enclosing loop (see `uniq.rs`): element writes skip
     /// the copy-on-write check
-    uniq: HashSet<LocalId>,
+    /// arrays known unique: (root local, field path to the array)
+    uniq: HashSet<(LocalId, Vec<usize>)>,
+    /// uniqueness through `inout` parameters (`uniqfn.rs`)
+    uniqfn: crate::uniqfn::Uniq,
     /// borrowed parameters that are never reassigned: alive for the whole call
     pinned: HashSet<LocalId>,
     /// the TIR function being generated (keys of `ops_static`)
@@ -106,6 +109,9 @@ pub struct Gen<'a> {
     /// last-use reads per function, and the parameters each function takes owned
     moves: HashMap<String, HashSet<crate::lastuse::Key>>,
     owned_params: HashMap<String, Vec<bool>>,
+    /// borrowed cursors per function (see `lastuse::cursors`)
+    cursors: HashMap<String, HashSet<LocalId>>,
+    cur_cursors: HashSet<LocalId>,
     cur_moves: HashSet<crate::lastuse::Key>,
     /// per function: `match`es on a local that can move it out and put it back (see
     /// `gen_match`), with the arms in which the local is live at the start
@@ -119,6 +125,10 @@ pub struct Gen<'a> {
     no_moves: u32,
     /// per enclosing match arm: the scrutinee temp whose cell a tail constructor may reuse
     reuse: Vec<Option<(String, String, HashSet<(u32, u32, u32)>)>>,
+    /// places moved out of (left zeroed) whose next write is known to come before anything
+    /// else touches them: (place, pointer to its slot). That write reuses the pointer (no
+    /// second index or copy-on-write check) and releases nothing (the slot is empty).
+    taken_slots: Vec<(TPlace, String)>,
 }
 
 pub fn mangle(t: &Ty) -> String {
@@ -237,6 +247,7 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             uniq: HashSet::new(),
+            uniqfn: crate::uniqfn::Uniq { preserves: HashSet::new(), assumes: HashSet::new() },
             pinned: HashSet::new(),
             cur_fn: String::new(),
             hidden: vec![],
@@ -258,6 +269,8 @@ impl<'a> Gen<'a> {
             env_type: String::new(),
             moves: HashMap::new(),
             owned_params: HashMap::new(),
+            cursors: HashMap::new(),
+            cur_cursors: HashSet::new(),
             cur_moves: HashSet::new(),
             restores: HashMap::new(),
             cur_restores: HashMap::new(),
@@ -265,6 +278,7 @@ impl<'a> Gen<'a> {
             move_cands: HashSet::new(),
             no_moves: 0,
             reuse: vec![],
+            taken_slots: vec![],
         }
         .with_moves()
     }
@@ -272,9 +286,11 @@ impl<'a> Gen<'a> {
     fn with_moves(mut self) -> Self {
         if self.opts.moves {
             let esc = crate::verify::escaping_fns(self.p);
-            let (m, o, r) = crate::lastuse::analyze_program(self.p, &esc);
+            let (m, o, r, c) = crate::lastuse::analyze_program(self.p, &esc);
+            self.cursors = c;
             self.moves = m;
             self.restores = r;
+            self.uniqfn = crate::uniqfn::analyze(self.p, &o, &esc);
             self.owned_params = o;
         }
         self
@@ -1465,11 +1481,11 @@ impl<'a> Gen<'a> {
                 };
                 let _ = writeln!(
                     self.helper_protos,
-                    "static inline void rt_{m}({name} x);\nstatic void rl_{m}({name} x);\nstatic void rf_{m}({name} x);\nstatic bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
+                    "static inline void rt_{m}({name} x);\nstatic inline void rl_{m}({name} x);\nstatic void rd_{m}({name} x);\nstatic void rf_{m}({name} x);\nstatic bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
                 );
                 let _ = writeln!(
                     self.helpers,
-                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); pg_node_free(x, sizeof(struct {name}_node)); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ {same}if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
+                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic PG_COLD void rd_{m}({name} x) {{ rf_{m}(x); pg_node_free(x, sizeof(struct {name}_node)); }}\nstatic inline void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) rd_{m}(x); }}\nstatic bool eq_{m}({name} a, {name} b) {{ {same}if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
                 );
             }
             _ => {}
@@ -1647,6 +1663,7 @@ impl<'a> Gen<'a> {
             params.push("PgEnv *env_".to_string());
         }
         self.cur_moves = self.moves.get(name).cloned().unwrap_or_default();
+        self.cur_cursors = self.cursors.get(name).cloned().unwrap_or_default();
         self.cur_restores = self.restores.get(name).cloned().unwrap_or_default();
         self.move_cands.clear();
         for (k, &pid) in f.params.iter().enumerate() {
@@ -1743,6 +1760,36 @@ impl<'a> Gen<'a> {
                 f.span.line
             ));
         }
+        // inout parameters that preserve uniqueness (`uniqfn.rs`): their arrays are unique
+        // on entry (the callers made them so) or are made unique here, once
+        if self.opts.moves {
+            for (k, &pid) in f.params.iter().enumerate() {
+                let key = (name.to_string(), k);
+                if !f.locals[pid].inout || !self.uniqfn.preserves.contains(&key) {
+                    continue;
+                }
+                let Some(LKind::Inout(base)) = self.locals[pid].clone() else {
+                    continue;
+                };
+                let t = self.local_tys[pid].clone();
+                let assumed = self.uniqfn.assumes.contains(&key);
+                for q in crate::uniqfn::array_paths(self.p, &t) {
+                    if !assumed {
+                        let ptr = self.field_ptr(base.clone(), &t, &q);
+                        self.emit(format!("pg_arr_unique({});", ptr));
+                    }
+                    self.uniq.insert((pid, q));
+                }
+            }
+        }
+        // arrays the body writes element-wise more than once, and never shares: one
+        // copy-on-write check at entry instead of one per write
+        if crate::uniq::writes(&body) >= 2 {
+            self.hoist_unique(crate::uniq::Loop {
+                exprs: vec![],
+                body: &body,
+            });
+        }
         let v = self.gen_block_inline(&body);
         if body.ty != Ty::Never {
             match v {
@@ -1798,9 +1845,21 @@ impl<'a> Gen<'a> {
                 marked = false;
             }
         };
+        // small straight bodies are offered to the C compiler for inlining (`inline`
+        // raises its size limits): a call's prologue and argument moves cost more than
+        // such a body (accessors, `swap`, small arithmetic helpers)
+        let small = !framed
+            && self
+                .lines
+                .iter()
+                .filter(|l| !matches!(l.trim(), "{" | "}" | "else" | "else {"))
+                .count()
+                <= 12
+            && !self.lines.iter().any(|l| l.contains("while (") || l.contains("for ("));
+        let inl = if small { "inline " } else { "" };
         put(
             &mut out,
-            &format!("static {} {}({}) {{", ret_c, body_name, params_s),
+            &format!("static {}{} {}({}) {{", inl, ret_c, body_name, params_s),
         );
         self.in_frame = false;
         for l in &self.lines {
@@ -1998,6 +2057,13 @@ impl<'a> Gen<'a> {
     /// Generate a block's statements in the current C scope (caller manages braces);
     /// returns the tail value (if any). Locals declared are released by the caller's scope.
     fn gen_block_inline(&mut self, b: &TBlock) -> Option<Val> {
+        let slots0 = self.taken_slots.len();
+        let v = self.gen_block_inline_(b);
+        self.taken_slots.truncate(slots0);
+        v
+    }
+
+    fn gen_block_inline_(&mut self, b: &TBlock) -> Option<Val> {
         for (k, s) in b.stmts.iter().enumerate() {
             if let TStmt::Let(id, e) = s
                 && let Some(place) = self.takeable(*id, e, &b.stmts[k + 1..])
@@ -2285,6 +2351,7 @@ impl<'a> Gen<'a> {
         self.emit(format!("{c} {name} = *{p}; *{p} = ({c}){{0}};"));
         self.locals[id] = Some(LKind::Owned(name.clone()));
         self.scopes.last_mut().unwrap().push((name, t));
+        self.taken_slots.push((place.clone(), p));
     }
 
     fn gen_block_scoped(&mut self, b: &TBlock, dest: Option<&str>) {
@@ -2316,6 +2383,20 @@ impl<'a> Gen<'a> {
 
     fn gen_stmt(&mut self, s: &TStmt) {
         match s {
+            TStmt::Let(id, e) if self.cur_cursors.contains(id) => {
+                // a borrowed cursor: a plain copy of the pointer, never counted
+                let t = self.local_tys[*id].clone();
+                let v = self.gen_expr(e);
+                let c = self.cty(&t);
+                let name = self.local_names[*id].clone();
+                self.emit(format!("{} {} = {};", c, name, v.code));
+                self.locals[*id] = Some(LKind::Borrowed(name));
+            }
+            TStmt::Assign(place, e) if place.path.is_empty() && self.cur_cursors.contains(&place.root) => {
+                let v = self.gen_expr(e);
+                let name = self.local_code(place.root);
+                self.emit(format!("{} = {};", name, v.code));
+            }
             TStmt::Let(id, e) => {
                 let t = self.local_tys[*id].clone();
                 let v = self.gen_expr(e);
@@ -2383,6 +2464,16 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 let o = self.own(v, &t);
+                if let Some(k) = self
+                    .taken_slots
+                    .iter()
+                    .rposition(|(p, _)| same_tplace(p, place))
+                {
+                    // the slot was emptied by a move out of it: fill it in place
+                    let (_, ptr) = self.taken_slots.remove(k);
+                    self.emit(format!("*{} = {};", ptr, o));
+                    return;
+                }
                 let managed = self.managed(&t);
                 if managed {
                     self.live.push((o.clone(), t.clone()));
@@ -2645,7 +2736,7 @@ impl<'a> Gen<'a> {
             return vec![];
         }
         let cands: Vec<LocalId> = (0..self.locals.len())
-            .filter(|&id| !self.uniq.contains(&id))
+            .filter(|&id| !self.uniq.contains(&(id, vec![])))
             .filter(|&id| matches!(self.local_tys[id], Ty::Array(_)))
             .filter(|&id| matches!(self.locals[id], Some(LKind::Owned(_) | LKind::Inout(_))))
             .collect();
@@ -2657,14 +2748,61 @@ impl<'a> Gen<'a> {
                 _ => unreachable!(),
             };
             self.emit(format!("pg_arr_unique({});", slot));
-            self.uniq.insert(id);
+            self.uniq.insert((id, vec![]));
         }
         ids
     }
 
+    /// `ptr` (a `T*` for a value of type `t`) followed through the struct fields `q`.
+    fn field_ptr(&self, mut ptr: String, t: &Ty, q: &[usize]) -> String {
+        let mut ty = t.clone();
+        for &i in q {
+            let (fname, ft) = match &ty {
+                Ty::Adt(n, args) => self.struct_fields(n, args)[i].clone(),
+                _ => unreachable!(),
+            };
+            ptr = format!("(&({}->f_{}))", ptr, fname);
+            ty = ft;
+        }
+        ptr
+    }
+
+    /// An `inout` argument for a parameter that assumes its arrays unique (`uniqfn.rs`):
+    /// makes them unique before the call, unless they are known to be already.
+    fn ensure_unique_arg(&mut self, p: &TPlace, ptr: String) -> String {
+        let t = self.sub(&p.ty);
+        let paths = crate::uniqfn::array_paths(self.p, &t);
+        if paths.is_empty() {
+            return ptr;
+        }
+        let fp: Option<Vec<usize>> = p
+            .path
+            .iter()
+            .map(|e| if let PlaceElem::Field(i) = e { Some(*i) } else { None })
+            .collect();
+        if let Some(fp) = &fp {
+            let covered = paths.iter().all(|q| {
+                let mut k = fp.clone();
+                k.extend(q);
+                self.uniq.contains(&(p.root, k))
+            });
+            if covered {
+                return ptr;
+            }
+        }
+        let c = self.cty(&t);
+        let tp = self.fresh();
+        self.emit(format!("{} *{} = {};", c, tp, ptr));
+        for q in paths {
+            let fptr = self.field_ptr(tp.clone(), &t, &q);
+            self.emit(format!("pg_arr_unique({});", fptr));
+        }
+        tp
+    }
+
     fn end_hoist(&mut self, ids: Vec<LocalId>) {
         for id in ids {
-            self.uniq.remove(&id);
+            self.uniq.remove(&(id, vec![]));
         }
     }
 
@@ -2676,9 +2814,14 @@ impl<'a> Gen<'a> {
             LKind::Capture(c) => format!("(&{})", c),
         };
         let mut ty = self.local_tys[p.root].clone();
+        // the field path so far, while the place has only gone through struct fields
+        let mut fields: Option<Vec<usize>> = Some(vec![]);
         for el in &p.path {
             match el {
                 PlaceElem::Field(i) => {
+                    if let Some(f) = fields.as_mut() {
+                        f.push(*i);
+                    }
                     let (fname, ft) = match &ty {
                         Ty::Adt(n, args) => self.struct_fields(n, args)[*i].clone(),
                         _ => unreachable!(),
@@ -2692,6 +2835,7 @@ impl<'a> Gen<'a> {
                         _ => unreachable!(),
                     };
                     ptr = format!("(&({}->_{}))", ptr, i);
+                    fields = None;
                     ty = ft;
                 }
                 PlaceElem::Index(ix) => {
@@ -2718,7 +2862,10 @@ impl<'a> Gen<'a> {
                     } else {
                         ""
                     };
-                    ptr = if first && self.uniq.contains(&p.root) {
+                    let known = fields
+                        .take()
+                        .is_some_and(|f| self.uniq.contains(&(p.root, f)));
+                    ptr = if known {
                         // made unique before the loop: no other reference can exist
                         format!(
                             "(({}*)pg_arr_ix{}(*{}, {}, sizeof({}), {}))",
@@ -3477,9 +3624,15 @@ impl<'a> Gen<'a> {
         let vals = self.gen_seq(&plain, has_inout);
         let mut codes = Vec::new();
         let mut k = 0;
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             match &a.inout {
-                Some(p) => codes.push(self.place_ptr(p)),
+                Some(p) => {
+                    let mut ptr = self.place_ptr(p);
+                    if self.opts.moves && self.uniqfn.assumes.contains(&(func.to_string(), i)) {
+                        ptr = self.ensure_unique_arg(p, ptr);
+                    }
+                    codes.push(ptr)
+                }
                 None => {
                     codes.push(vals[k].code.clone());
                     k += 1;
@@ -3957,7 +4110,12 @@ impl<'a> Gen<'a> {
     /// Drop specialization: when the scrutinee cell is unique, the variables bound directly
     /// to its fields take over the field references (the fields are cleared); otherwise they
     /// retain them. Either way the variables become owned and can be moved further.
-    fn take_fields(&mut self, p: &TPat, scr: &str) {
+    /// In an arm chosen without a guard, variables bound directly to managed fields of a
+    /// unique scrutinee take the fields' references (else they retain them). When they
+    /// take every managed field and the arm reuses no cell (`free_cell`), the unique cell
+    /// is freed there and then, without going through its release (drop specialization,
+    /// as in Perceus).
+    fn take_fields(&mut self, p: &TPat, scr: &str, st: &Ty, free_cell: bool) {
         let TPat::Variant(i, subs) = p else { return };
         let mut direct = vec![];
         for (k, sp) in subs.iter().enumerate() {
@@ -3971,8 +4129,34 @@ impl<'a> Gen<'a> {
         if direct.is_empty() {
             return;
         }
+        let all_taken = free_cell
+            && match st {
+                Ty::Adt(n, a) => {
+                    let fts = self
+                        .enum_variants(n, a)
+                        .get(*i)
+                        .map(|v| v.1.clone())
+                        .unwrap_or_default();
+                    let managed: Vec<usize> = fts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| self.managed(t))
+                        .map(|(k, _)| k)
+                        .collect();
+                    managed.len() == direct.len()
+                        && managed.iter().zip(&direct).all(|(a, b)| *a == b.0)
+                }
+                _ => false,
+            };
         self.emit(format!("if (PG_GET({}->rc) == 1) {{", scr));
+        if all_taken {
+            let c = self.cty(st);
+            self.emit(format!("    pg_node_free({scr}, sizeof(struct {c}_node)); {scr} = NULL;"));
+        }
         for (k, _, t) in &direct {
+            if all_taken {
+                break;
+            }
             let c = self.cty(t);
             self.emit(format!("    {}->u.v{}.f{} = ({}){{0}};", scr, i, k, c));
         }
@@ -4214,6 +4398,7 @@ impl<'a> Gen<'a> {
         // place: nothing points into it once an arm is chosen, so a body that changes the
         // matched variable is harmless, and no reference is taken or released
         let mut borrowed = false;
+        let mut slot_ptr: Option<String> = None;
         if let Some((c, _)) = &restore {
             self.emit(format!("{sc} {scr} = {c}; {c} = ({sc}){{0}};"));
         } else if let Some((place, _)) = &place_restore {
@@ -4221,6 +4406,7 @@ impl<'a> Gen<'a> {
             let pp = self.fresh();
             self.emit(format!("{sc} *{pp} = {ptr};"));
             self.emit(format!("{sc} {scr} = *{pp}; *{pp} = ({sc}){{0}};"));
+            slot_ptr = Some(pp);
         } else {
             let sv = self.gen_expr(s);
             let no_guards = arms.iter().all(|a| a.guard.is_none());
@@ -4234,7 +4420,9 @@ impl<'a> Gen<'a> {
             });
             // a borrowed parameter lives through the call and cannot be reassigned, so
             // bindings may borrow its fields too
-            let pinned = matches!(&s.kind, TExprKind::Local(id) if self.pinned.contains(id));
+            // so does a borrowed cursor: reassigning it frees nothing
+            let pinned = matches!(&s.kind, TExprKind::Local(id)
+                if self.pinned.contains(id) || self.cur_cursors.contains(id));
             if no_guards
                 && (scalar_binds || pinned)
                 && self.managed(&st)
@@ -4286,9 +4474,48 @@ impl<'a> Gen<'a> {
                 expanded.push(arm.clone());
             }
         }
+        // without guards the arms are an `if` / `else if` chain, and the last arm needs no
+        // test when the earlier ones leave only what it matches (as a `match` lowered to a
+        // decision tree would)
+        let chain = expanded.iter().all(|a| a.guard.is_none());
+        let last_total = chain && {
+            let n_variants = match &st {
+                Ty::Adt(n, a) if self.is_enum(&st) => Some(self.enum_variants(n, a).len()),
+                _ => None,
+            };
+            let mut covered = HashSet::new();
+            let mut total = false;
+            for a in &expanded {
+                if irrefutable(&a.pat) {
+                    total = true;
+                }
+                if let TPat::Variant(i, ps) = &a.pat {
+                    if ps.iter().all(irrefutable) {
+                        covered.insert(*i);
+                    }
+                }
+            }
+            let last = expanded.last().map(|a| &a.pat);
+            let last_ok = last.is_some_and(|p| {
+                irrefutable(p)
+                    || matches!(p, TPat::Variant(_, ps) if ps.iter().all(irrefutable))
+            });
+            last_ok && (total || n_variants.is_some_and(|n| covered.len() == n))
+        };
+        let n_arms = expanded.len();
         for (ai, arm) in expanded.iter().enumerate() {
-            let test = self.pat_test(&arm.pat, &scr, &st);
-            self.emit(format!("if (!{} && {}) {{", done, test));
+            if chain {
+                if last_total && ai + 1 == n_arms {
+                    self.emit(if ai == 0 { "{" } else { "else {" });
+                } else {
+                    let test = self.pat_test(&arm.pat, &scr, &st);
+                    let kw = if ai == 0 { "if" } else { "else if" };
+                    self.emit(format!("{kw} ({test}) {{"));
+                }
+            } else {
+                let test = self.pat_test(&arm.pat, &scr, &st);
+                self.emit(format!("if (!{} && {}) {{", done, test));
+            }
             self.indent += 1;
             self.scopes.push(vec![]);
             // the variable is live here: it gets its reference back
@@ -4312,6 +4539,12 @@ impl<'a> Gen<'a> {
             };
             self.pat_bind(&arm.pat, &scr, &st);
             self.take_slice_of = None;
+            let slots0 = self.taken_slots.len();
+            if let (Some((place, live)), Some(pp)) = (&place_restore, &slot_ptr) {
+                if !live[ai] {
+                    self.taken_slots.push((place.clone(), pp.clone()));
+                }
+            }
             let slot = if put_back || borrowed {
                 None
             } else if self.opts.moves
@@ -4325,8 +4558,9 @@ impl<'a> Gen<'a> {
             } else {
                 None
             };
-            if slot.is_some() && arm.guard.is_none() {
-                self.take_fields(&arm.pat, &scr);
+            if let (Some((_, _, tails)), None) = (&slot, &arm.guard) {
+                let free_cell = tails.is_empty();
+                self.take_fields(&arm.pat, &scr, &st, free_cell);
             }
             if self.opts.moves && !borrowed && arm.guard.is_none() && matches!(st, Ty::Tuple(_)) {
                 self.take_tuple_fields(&arm.pat, &scr);
@@ -4346,9 +4580,12 @@ impl<'a> Gen<'a> {
                 self.indent -= 1;
                 self.emit("}");
             } else {
-                self.emit(format!("{} = 1;", done));
+                if !chain {
+                    self.emit(format!("{} = 1;", done));
+                }
                 self.gen_block_scoped(&body_block, dest.as_deref());
             }
+            self.taken_slots.truncate(slots0);
             let n = self.scopes.len() - 1;
             self.release_scopes_from(n);
             self.reuse.pop();
@@ -4357,10 +4594,14 @@ impl<'a> Gen<'a> {
             self.emit("}");
         }
         let loc = self.loc(span);
-        self.emit(format!(
-            "if (!{}) pg_panic(\"unreachable: no match arm\", {});",
-            done, loc
-        ));
+        if !chain {
+            self.emit(format!(
+                "if (!{}) pg_panic(\"unreachable: no match arm\", {});",
+                done, loc
+            ));
+        } else if !last_total {
+            self.emit(format!("else pg_panic(\"unreachable: no match arm\", {});", loc));
+        }
         let n = self.scopes.len() - 1;
         self.release_scopes_from(n);
         self.scopes.pop();
@@ -4755,7 +4996,7 @@ impl<'a> Gen<'a> {
                 let tmp = self.fresh();
                 self.emit(format!("{} {} = {};", ec, tmp, o));
                 self.emit(format!(
-                    "pg_arr_push({}, &{});",
+                    "*({ec}*)pg_arr_push_at({}, sizeof({ec})) = {};",
                     slot_code.clone().unwrap(),
                     tmp
                 ));
@@ -5695,6 +5936,16 @@ fn same_pure(a: &TExpr, b: &TExpr) -> bool {
         (TExprKind::Binary(o, x1, x2), TExprKind::Binary(p, y1, y2)) => {
             o == p && same_pure(x1, y1) && same_pure(x2, y2)
         }
+        _ => false,
+    }
+}
+
+/// A pattern that matches every value of its type.
+fn irrefutable(p: &TPat) -> bool {
+    match p {
+        TPat::Wild | TPat::Bind(_) => true,
+        TPat::Tuple(ps) => ps.iter().all(irrefutable),
+        TPat::Or(alts) => alts.iter().any(irrefutable),
         _ => false,
     }
 }

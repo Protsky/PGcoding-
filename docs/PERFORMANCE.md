@@ -34,20 +34,31 @@ array accumulator, `map`/`filter` chains, `range_iter(...).map(...).filter(...).
 `sort`/`sorted`, `split`/`join`/`lines`/`chars`, `StrBuilder`, `json.parse` and
 `stringify`, building and walking enum lists.
 
-## Where PG is slower than C, and why
+## Where PG is slower than C and Rust, and why
 
 On the array kernels in `bench/` (sieve, nbody, spectral norm, mandelbrot, fannkuch,
 binary trees, hashing, sorting, pipelines) PG runs at 0.64x-1.31x the time of C (`fib`'s
-0.09x is an artifact of GCC, `notes/FOR_COMPILER_SESSION.md` section 5). On the Are-We-Fast-Yet
-benchmarks in `bench/awfy/`, PG matches C on Float arithmetic (`mandelbrot` 1.02x, `nbody`
-1.06x). On the ones that use linked structures and small objects it is 1.2x-4.9x slower
-than hand-written C (gcc -O2): `storage` 1.17x, `queens` 1.33x, `sieve` 1.35x,
-`bounce` 1.49x, `permute` 2.48x, `towers` 4.12x, `richards` 4.33x, `list` 4.88x (one
-run on 2026-12-14; earlier runs differ by up to 10%). The cost is reference counting on structures that are read or walked
-(retain and release for each node visited), bounds and overflow checks in tight
-recursion, and, in `richards`, the front pop of short queues. Compiler changes that
-would remove most of it are proposed in (`notes/FOR_COMPILER_SESSION.md` sections 6, 8 and 10), not
-something to code around, except where the table above gives a linear form.
+0.09x is an artifact of GCC, `notes/FOR_COMPILER_SESSION.md` section 5).
+
+`bench/awfy/` also has idiomatic safe Rust ports (`rustc -C opt-level=3`, overflow checks
+off). Instructions executed per iteration (callgrind, deterministic; 2026-12-14), PG / Rust:
+`sieve` 0.96x, `mandelbrot` 0.90x, `storage` 1.06x, `list` 1.28x, `permute` 1.30x,
+`towers` 1.54x, `bounce` 1.34x, `nbody` 1.48x (PG equals C there: the Rust port is
+compiled better by LLVM), `queens` 1.73x, `richards` 2.5x. What remains:
+
+- overflow checks, which PG keeps in release builds and Rust drops (`c + r` in `queens`,
+  every `+= 1` of a counter); a `requires` that bounds a parameter lets the verifier
+  remove them;
+- copy-on-write checks on arrays that the compiler cannot prove unique: arrays reached
+  through `inout` parameters are proved unique when every function on the way only reads
+  and writes their elements (see the changelog), but an array read whole or matched with
+  `[x, ..rest]` while it stays in place (`richards`' packet queues) keeps its checks and
+  its copies;
+- reference counts on enum nodes moved between structures (`towers`).
+
+Compiler changes that would remove more of it are proposed in
+`notes/FOR_COMPILER_SESSION.md` (sections 6, 8 and 10); the table above gives the
+linear forms of the shapes that matter most.
 
 ## Costs found in real programs (`apps/`)
 

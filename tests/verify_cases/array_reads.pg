@@ -1,0 +1,34 @@
+fn t1(xs: [Int], j: Int) -> Int requires xs.len() >= 2 && j == 1 ensures result == xs[j] { xs[1] }
+fn f1(xs: [Int], j: Int) -> Int requires xs.len() >= 2 && j >= 0 && j <= 1 ensures result == xs[j] { xs[1] }
+fn t2(xs: [Int], i: Int) -> Int requires xs.len() >= 3 && i >= 0 && i < 3 ensures result == 7 {
+    var a = xs
+    a[i] = 7
+    a[i]
+}
+fn f2(xs: [Int], i: Int, j: Int) -> Int requires xs.len() >= 3 && i >= 0 && i < 3 && j >= 0 && j < 3 ensures result == 7 {
+    var a = xs
+    a[i] = 7
+    a[j]
+}
+fn t3(xs: [Int], i: Int) -> Int requires xs.len() >= 3 && i == 2 ensures result == xs[0] {
+    var a = xs
+    a[i] = 7
+    a[0]
+}
+fn f3(xs: [Int], i: Int) -> Int requires xs.len() >= 3 && i >= 0 && i <= 2 ensures result == xs[0] {
+    var a = xs
+    a[i] = 7
+    a[0]
+}
+fn t4(xs: [Int]) -> Int requires xs.len() >= 3 ensures result == 9 {
+    var a = xs
+    a[0] = 5
+    a[1] = 4
+    a[0] + a[1]
+}
+fn f5(xs: [Int]) -> Int requires xs.len() >= 3 ensures forall j in 0..3: xs[j] <= result { max(xs[0], xs[1]) }
+fn t6(xs: [Int]) -> Int requires xs.len() >= 3 ensures forall j in 0..3: xs[j] <= result { max(xs[0], max(xs[1], xs[2])) }
+fn main(io: Io) {
+    let xs = [1, 2, 3]
+    io.println("{t1(xs, 1)} {f1(xs, 0)} {t2(xs, 1)} {f2(xs, 0, 1)} {t3(xs, 2)} {f3(xs, 0)} {t4(xs)} {f5(xs)} {t6(xs)}")
+}

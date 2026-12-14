@@ -97,3 +97,66 @@ fn integer_types_bound_their_values() {
         assert_eq!(status(&r, t), "runtime", "{}: {}", t, r);
     }
 }
+
+/// `tests/verify_cases/*.pg`: the `ensures` of every function named `t*` is proved and
+/// that of every function named `f*` (false on some input) is not. Covers struct fields
+/// and `inout`, bit operations and `min`/`max`/`clamp`, array reads and stores, `Bool`
+/// invariants and products at a loop exit.
+#[test]
+fn verify_cases_prove_true_and_only_true_claims() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/verify_cases");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pg"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 5);
+    for f in files {
+        let out = Command::new(env!("CARGO_BIN_EXE_pg"))
+            .arg("verify")
+            .arg(&f)
+            .output()
+            .unwrap();
+        let r = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {}", f.display(), r);
+        let mut seen = 0;
+        for line in r.lines().filter(|l| l.contains("(return from ")) {
+            let name = line.rsplit("(return from ").next().unwrap().trim_end_matches(')');
+            let proved = line.trim_start().starts_with("proved");
+            if name.starts_with('t') {
+                assert!(proved, "{}: not proved: {}", f.display(), line);
+                seen += 1;
+            } else if name.starts_with('f') {
+                assert!(!proved, "{}: false claim proved: {}", f.display(), line);
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2, "{}: {}", f.display(), r);
+        if f.ends_with("bool_invariants.pg") {
+            assert_eq!(status(&r, "(after an iteration in k1)"), "runtime", "{}", r);
+        }
+    }
+}
+
+/// The verifier repros in `notes/repros/` are all proved now.
+#[test]
+fn verifier_repros_are_proved() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("notes/repros");
+    for name in [
+        "verify_array_read_congruence.pg",
+        "verify_bitops_minmax.pg",
+        "verify_bool_invariant.pg",
+        "verify_exit_substitution.pg",
+        "verify_inout_ensures.pg",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pg"))
+            .arg("verify")
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        let r = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(r.contains(" 0 left to run-time checks"), "{}: {}", name, r);
+    }
+}

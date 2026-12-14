@@ -49,6 +49,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   `pg test --filter`, `pg query calls`/`members`, LSP call hierarchy, MCP resources (the
   language card and docs), `pg mcp` tools `pg_facts`, `pg_guide`, `pg_doc`.
 - Property tests generate struct parameters field by field and shrink them.
+- Verifier: struct fields assigned through `inout` (`s.f = v`, `s.f[i] = v`) are known
+  after the assignment, and a callee's `ensures` holds after a call with `inout`
+  arguments; array reads are congruent (`i == j` gives `a[i] == a[j]`) and see earlier
+  stores; `&`, `|`, `^`, `>>`, `<<` by a constant, `std.min`/`max`/`clamp` have facts;
+  Bool loop invariants are kept; `forall` over a small constant range is checked index by
+  index. The five repros in `notes/repros/verify_*.pg` are now proved.
 - `pg run --profile` measures CPU time instead of inferring it from the sample count
   (the kernel delivers samples every ~4 ms, not every 1 ms); closures show as
   `<closure main.main:12>` in profiles and stack traces.
@@ -67,6 +73,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - `Map` is a balanced AA tree; `HashMap` keeps a hash tag per slot; `[Int]` has a typed
   sort; array element access uses a constant element size.
 - One-byte ASCII strings are immortal; `for line in s.lines()` streams.
+- Uniqueness through `inout`: a function that uses an `inout` parameter only for element
+  reads and writes, `len`/`push`/`pop`/`sort`, scalar fields and calls that do the same
+  keeps the arrays reachable from it through struct fields unique. Its copy-on-write
+  checks move to the call site (once, and none at all from another such function, so
+  recursion has none) or to its entry (queens -23%, towers -10%, permute -10% in
+  instructions).
+- Borrowed cursors: a local that only walks a borrowed list or tree (`cur = rest`) takes
+  no reference count (list 942k -> 318k instructions per iteration).
+- Parameters matched and then consumed (`Some(p) => { var q = p; q.a[i] = 1 }`) are taken
+  owned, so the binding is unique and the write does not copy.
+- `match` without guards is an `if`/`else` chain; releasing an enum node inlines the
+  count test and calls the free path out of line; a slot taken by `match` is written back
+  through the same pointer; a matched unique node whose fields are all bound is freed at
+  once (towers 1.16M -> 0.71M instructions per iteration).
+- Copy-on-write and free-list misses run out of line (no saved registers on the common
+  path); `push` is inlined with the element size known (iterator pipeline -26%); array
+  headers use a counter type distinct from `Int`, so element stores do not force their
+  reload; small functions are marked `inline`; an `inout` array written more than once is
+  made unique once on entry.
+- `[Int]` sorts of 1024 elements or more use an LSD radix sort that skips constant bytes
+  (sort benchmark 0.33 s -> 0.15 s, below Rust's `sort` in instructions).
 
 ### Fixed
 

@@ -1,4 +1,4 @@
-// pg verify: e2 and e3 should be proved (a Bool loop invariant is never preserved today)
+// pg verify: all proved (0.6.0); before, a Bool loop invariant was never preserved
 fn e1(x: Int) -> Bool
     requires x >= 0
     ensures result

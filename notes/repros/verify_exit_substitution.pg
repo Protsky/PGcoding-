@@ -1,5 +1,5 @@
-// pg verify: the invariant is proved, the ensures is not. At the exit i == hi is known,
-// but it is not substituted into the product (i - lo) * (lo + i - 1).
+// pg verify: all proved (0.6.0). Before, the ensures was not: at the exit i == hi is
+// known, but it was not substituted into the product (i - lo) * (lo + i - 1).
 fn sum_range(lo: Int, hi: Int) -> Int
     requires lo <= hi && hi - lo <= 10000 && lo >= -10000 && hi <= 10000
     ensures 2 * result == (hi - lo) * (lo + hi - 1)

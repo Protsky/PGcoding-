@@ -49,6 +49,53 @@ pub fn hoistable(lp: &Loop, candidates: &[LocalId]) -> Vec<LocalId> {
         .collect()
 }
 
+/// Number of element writes in `b`, in branches and loops included (a write in a loop
+/// counts twice: it may run many times).
+pub fn writes(b: &TBlock) -> usize {
+    fn blk(b: &TBlock, n: &mut usize) {
+        for s in &b.stmts {
+            match s {
+                TStmt::Assign(p, e) => {
+                    if matches!(p.path.first(), Some(PlaceElem::Index(_))) {
+                        *n += 1;
+                    }
+                    ex(e, n);
+                }
+                TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForArray { body, .. } => {
+                    let mut k = 0;
+                    blk(body, &mut k);
+                    *n += 2 * k;
+                }
+                TStmt::Let(_, e) | TStmt::Expr(e) => ex(e, n),
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            ex(t, n);
+        }
+    }
+    fn ex(e: &TExpr, n: &mut usize) {
+        match &e.kind {
+            TExprKind::If(_, t, f) => {
+                blk(t, n);
+                if let Some(f) = f {
+                    blk(f, n);
+                }
+            }
+            TExprKind::Match(_, arms) => {
+                for a in arms {
+                    ex(&a.body, n);
+                }
+            }
+            TExprKind::Block(b) => blk(b, n),
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    blk(b, &mut n);
+    n
+}
+
 fn block_writes(b: &TBlock, out: &mut HashSet<LocalId>) {
     for s in &b.stmts {
         match s {

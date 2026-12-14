@@ -1806,7 +1806,8 @@ fn property_tests() {
     assert!(off.status.success());
 }
 
-/// Fields of struct and tuple literals are known to the verifier; changed fields are not.
+/// Fields of struct and tuple literals are known to the verifier, and so are fields assigned
+/// later (`s.used = k + 1`); a field changed by a call without an `ensures` is not.
 #[test]
 fn struct_field_contracts() {
     let out = pg()
@@ -1818,7 +1819,7 @@ fn struct_field_contracts() {
         ("13:5", "proved"),
         ("19:5", "proved"),
         ("28:7", "proved"),
-        ("40:7", "runtime"),
+        ("40:7", "proved"),
         ("48:7", "runtime"),
     ] {
         assert!(

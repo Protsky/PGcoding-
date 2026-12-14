@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Are-We-Fast-Yet micro benchmarks: PG against C.
+"""Are-We-Fast-Yet micro benchmarks: PG against C and Rust.
 
 The benchmarks of Marr et al., "Cross-Language Compiler Benchmarking: Are We Fast Yet?"
 (DLS 2016), ported to PG as a person would write them (enums for linked structures,
 `inout` for mutation) and to C as the Java originals would be written by hand in C
-(heap nodes, pointers, malloc/free). Unlike the array kernels in `bench/`, they stress
+(heap nodes, pointers, malloc/free), and to idiomatic safe Rust (`Vec`, `Option<Box<_>>`,
+`&mut`, no `unsafe`; built with `rustc -C opt-level=3` when rustc is installed). Unlike the array kernels in `bench/`, they stress
 linked structures, small objects, recursion and mutation through calls: the code where
 value semantics and reference counting cost the most.
 
@@ -46,6 +47,11 @@ def build(pg, d):
             out = pathlib.Path(d) / f"{cc}_{name}"
             subprocess.run([cc, "-O2", str(HERE / "c" / f"{name}.c"), "-o", str(out), "-lm"], check=True)
             exes[(f"C ({cc})", name)] = out
+        src = HERE / "rust" / f"{name}.rs"
+        if shutil.which("rustc") and src.exists():
+            out = pathlib.Path(d) / f"rust_{name}"
+            subprocess.run(["rustc", "-C", "opt-level=3", str(src), "-o", str(out)], check=True)
+            exes[("Rust", name)] = out
     return exes
 
 
@@ -73,7 +79,9 @@ def main():
             times = {}
             outs = {}
             for lang in langs:
-                exe = exes[(lang, name)]
+                exe = exes.get((lang, name))
+                if exe is None:
+                    continue
                 run(exe, n)  # warm-up
                 ts = []
                 for _ in range(a.runs):
@@ -86,7 +94,9 @@ def main():
                 bad += 1
             rows.append((name, n, times))
             ratio = times["PG"] / times["C (gcc)"]
-            print(f"{name:8} " + "  ".join(f"{l} {times[l]:.3f}" for l in langs) + f"  PG/C(gcc) {ratio:.2f}x", flush=True)
+            rs = f"  PG/Rust {times['PG'] / times['Rust']:.2f}x" if "Rust" in times else ""
+            print(f"{name:8} " + "  ".join(f"{l} {times[l]:.3f}" for l in langs if l in times)
+                  + f"  PG/C(gcc) {ratio:.2f}x" + rs, flush=True)
     if a.write:
         cc = subprocess.run(["gcc", "--version"], capture_output=True, text=True).stdout.splitlines()[0]
         lines = ["# Are-We-Fast-Yet micro benchmarks", "",
@@ -94,12 +104,13 @@ def main():
                  f"Median wall-clock seconds of {a.runs} runs after a warm-up; every program checks "
                  "the AWFY result on each iteration and the outputs are compared. "
                  f"PG is `pg build --release` (C at -O2 with {cc}; overflow and bounds checks kept); "
-                 "C is `-O2`.", "",
-                 "| Benchmark | iterations | " + " | ".join(langs) + " | PG / C (gcc) |",
-                 "|---|---|" + "---|" * len(langs) + "---|"]
+                 "C is `-O2`; Rust is `rustc -C opt-level=3` (overflow checks off, bounds checks on).", "",
+                 "| Benchmark | iterations | " + " | ".join(langs) + " | PG / C (gcc) | PG / Rust |",
+                 "|---|---|" + "---|" * len(langs) + "---|---|"]
         for name, n, t in rows:
-            lines.append(f"| {name} | {n} | " + " | ".join(f"{t[l]:.3f}" for l in langs)
-                         + f" | {t['PG'] / t['C (gcc)']:.2f}x |")
+            pr = f"{t['PG'] / t['Rust']:.2f}x" if "Rust" in t else "-"
+            lines.append(f"| {name} | {n} | " + " | ".join(f"{t[l]:.3f}" if l in t else "-" for l in langs)
+                         + f" | {t['PG'] / t['C (gcc)']:.2f}x | {pr} |")
         lines += ["", "## What each benchmark stresses", ""]
         lines += [f"- **{n}**: {BENCH[n][1]}" for n in names]
         (HERE / "RESULTS.md").write_text("\n".join(lines) + "\n")

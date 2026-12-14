@@ -1,0 +1,54 @@
+struct R { h: Int, n: Int }
+struct W { r: R, k: Int }
+
+fn bump(inout x: Int)
+    ensures x >= 1
+{ if x < 1 { x = 1 } }
+
+fn t1() -> Int ensures result >= 1 { var x = 0; bump(&x); x }
+fn f1() -> Int ensures result >= 2 { var x = 0; bump(&x); x }
+fn t2() -> Int ensures result == 7 {
+    var a = R { h: 1, n: 2 }
+    var b = a
+    b.h = 5
+    a.h + b.h + b.n - 1
+}
+fn f3() -> Int ensures result == 11 {
+    var r = R { h: 0, n: 0 }
+    while r.h < 10 { r.h += 1 }
+    r.h
+}
+fn t4() -> Int ensures result == 13 {
+    var w = W { r: R { h: 1, n: 2 }, k: 3 }
+    w.r.n = 9
+    w.r.h + w.k + w.r.n
+}
+fn t5() -> Int ensures result >= 1 {
+    var w = W { r: R { h: 1, n: 2 }, k: -3 }
+    bump(&w.k)
+    w.k
+}
+fn f6(c: Bool) -> Int ensures result == 1 {
+    var a = R { h: 1, n: 2 }
+    if c { a.h = 4 } else { a.n = 7 }
+    a.h
+}
+fn t6(c: Bool) -> Int ensures result >= 1 && result <= 4 {
+    var a = R { h: 1, n: 2 }
+    if c { a.h = 4 } else { a.n = 7 }
+    a.h
+}
+fn f7(c: Bool) -> Int ensures result == 2 {
+    var a = R { h: 1, n: 2 }
+    let b = if c { R { h: 0, n: 3 } } else { a }
+    b.n
+}
+fn t7(c: Bool) -> Int ensures result >= 2 && result <= 3 {
+    var a = R { h: 1, n: 2 }
+    let b = if c { R { h: 0, n: 3 } } else { a }
+    b.n
+}
+
+fn main(io: Io) {
+    io.println("{t1()} {f1()} {t2()} {f3()} {t4()} {t5()} {f6(true)} {t6(false)} {f7(true)} {t7(true)}")
+}

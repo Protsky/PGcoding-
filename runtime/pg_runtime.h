@@ -107,6 +107,10 @@ typedef uint8_t pg_unit;
 #define PG_STATE(decl, init) extern decl
 #endif
 
+/* The part of a release that frees: out of line, so that the count test of every
+ * release is inlined and folds away for values known to be moved out (NULL). */
+#define PG_COLD __attribute__((noinline, cold))
+
 /* Reference counts are atomic only in programs that use parallelism. */
 #ifdef PG_ATOMIC_RC
 #define PG_INC(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
@@ -487,12 +491,14 @@ static char *pg_strdup(const char *s) {
 #define PG_POOL_TLS
 #endif
 PG_STATE(PG_POOL_TLS void *pg_node_lists[PG_NODE_CLASSES], = {0});
+/* an empty list goes to malloc out of line: the hit path needs no saved registers */
+static PG_COLD void *pg_node_alloc_slow(size_t n) { return pg_alloc(n); }
 static inline void *pg_node_alloc(size_t n) {
     size_t c = (n + 15) >> 4;
     if (c < PG_NODE_CLASSES) {
         void *p = pg_node_lists[c];
-        if (p) { pg_node_lists[c] = *(void **)p; return p; }
-        return pg_alloc(c << 4);
+        if (__builtin_expect(p != NULL, 1)) { pg_node_lists[c] = *(void **)p; return p; }
+        return pg_node_alloc_slow(c << 4);
     }
     return pg_alloc(n);
 }
@@ -976,9 +982,19 @@ typedef struct {
     void (*release)(void *);
 } PgTypeDesc;
 
+/* The header's counts are 64-bit integers of a different C type than `int64_t`, where
+ * the platform has one: a store to an `Int` element then cannot alias them (strict
+ * aliasing), and the compiler keeps `len` in a register across element writes. */
+#if defined(__APPLE__) && defined(__LP64__)
+typedef long pg_hdr_int;
+#elif defined(__LP64__) && !defined(_WIN32)
+typedef long long pg_hdr_int;
+#else
+typedef int64_t pg_hdr_int;
+#endif
 typedef struct {
-    int64_t rc;
-    int64_t len, cap;
+    pg_hdr_int rc;
+    pg_hdr_int len, cap;
     const PgTypeDesc *desc;
     char *data;
     /* bytes between the start of the buffer and `data`: elements taken from the front
@@ -1043,12 +1059,15 @@ static PgArr *pg_arr_clone(PgArr *a) {
     return b;
 }
 /* copy-on-write: make *slot uniquely owned before mutation */
+/* the copy is out of line and cold: the check stays one compare, and the caller keeps
+   its registers (no prologue saves for a path that almost never runs) */
+static PG_COLD void pg_arr_unique_slow(PgArr **slot) {
+    PgArr *c = pg_arr_clone(*slot);
+    pg_arr_release(*slot);
+    *slot = c;
+}
 static inline void pg_arr_unique(PgArr **slot) {
-    if (__builtin_expect(PG_GET((*slot)->rc) != 1, 0)) {
-        PgArr *c = pg_arr_clone(*slot);
-        pg_arr_release(*slot);
-        *slot = c;
-    }
+    if (__builtin_expect(PG_GET((*slot)->rc) != 1, 0)) pg_arr_unique_slow(slot);
 }
 __attribute__((noreturn, cold, noinline)) static void pg_index_panic(int64_t i, int64_t len, const char *loc) {
     char msg[128];
@@ -1162,6 +1181,20 @@ static void pg_arr_push(PgArr **slot, const void *elem) {
     pg_arr_reserve(a, a->len + 1);
     memcpy(a->data + (size_t)a->len * a->desc->size, elem, a->desc->size);
     a->len++;
+}
+/* `push` with the element size known to the compiler: returns the new last slot, to be
+   written by the caller. The common case (unique, with room) is a compare and a bump;
+   making room or copying is out of line. */
+static PG_COLD void *pg_arr_push_slow(PgArr **slot, size_t sz) {
+    pg_arr_unique(slot);
+    PgArr *a = *slot;
+    pg_arr_reserve(a, a->len + 1);
+    return a->data + (size_t)(a->len++) * sz;
+}
+static inline void *pg_arr_push_at(PgArr **slot, size_t sz) {
+    PgArr *a = *slot;
+    if (__builtin_expect(PG_GET(a->rc) == 1 && a->len < a->cap, 1)) return a->data + (size_t)(a->len++) * sz;
+    return pg_arr_push_slow(slot, sz);
 }
 /* moves the last element into *out; returns false if empty */
 static bool pg_arr_pop(PgArr **slot, void *out) {
@@ -1319,6 +1352,32 @@ static void pg_arr_sort_Int(PgArr **slot) {
     if (n < 2) return;
     /* the scratch buffer may become the array's buffer, so it has the array's capacity */
     int64_t *src = (int64_t *)a->data, *dst = (int64_t *)pg_arr_buf_alloc(sizeof(int64_t) * (size_t)a->cap);
+    if (n >= 1024) {
+        /* equal Ints cannot be told apart, so any correct order is the stable one: an LSD
+           radix sort on bytes (sign bit flipped), one counting pass for all eight bytes,
+           and no pass for a byte that every element shares */
+        size_t (*cnt)[256] = (size_t (*)[256])calloc(8, sizeof *cnt);
+        if (!cnt) pg_panic("out of memory", "sort");
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = (uint64_t)src[i] ^ 0x8000000000000000ull;
+            for (int b = 0; b < 8; b++) cnt[b][(k >> (8 * b)) & 255]++;
+        }
+        for (int b = 0; b < 8; b++) {
+            uint64_t k0 = ((uint64_t)src[0] ^ 0x8000000000000000ull) >> (8 * b) & 255;
+            if (cnt[b][k0] == (size_t)n) continue;
+            size_t off = 0;
+            for (int d = 0; d < 256; d++) { size_t c = cnt[b][d]; cnt[b][d] = off; off += c; }
+            for (int64_t i = 0; i < n; i++) {
+                int64_t x = src[i];
+                dst[cnt[b][(((uint64_t)x ^ 0x8000000000000000ull) >> (8 * b)) & 255]++] = x;
+            }
+            int64_t *t = src; src = dst; dst = t;
+        }
+        free(cnt);
+        if ((char *)src != a->data) { pg_arr_buf_free(a->data, sizeof(int64_t) * (size_t)a->cap); a->data = (char *)src; }
+        else pg_arr_buf_free((char *)dst, sizeof(int64_t) * (size_t)a->cap);
+        return;
+    }
     const int64_t run = 32;
     for (int64_t lo = 0; lo < n; lo += run) {
         int64_t hi = lo + run < n ? lo + run : n;
