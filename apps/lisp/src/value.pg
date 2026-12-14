@@ -1,0 +1,61 @@
+/// Lisp values. Procedures are indices into the interpreter's closure table, so that
+/// a recursive `define` can see itself (environments are shared, not copied).
+pub enum Val {
+    Nil,
+    Bool(Bool),
+    Num(Int),
+    Text(Str),
+    Sym(Str),
+    List([Val]),
+    Proc(Int),
+    Prim(Int),
+}
+
+/// The printed form: `display` shows strings raw, `write` quotes them.
+pub fn show(v: Val, quote: Bool) -> Str {
+    match v {
+        Nil => "()",
+        Bool(b) => if b { "#t" } else { "#f" },
+        Num(n) => n.to_str(),
+        Text(s) => if quote { "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"" } else { s },
+        Sym(s) => s,
+        List(xs) => {
+            var sb = StrBuilder.new()
+            sb.push("(")
+            for (i, x) in xs.enumerate() {
+                if i > 0 { sb.push(" ") }
+                sb.push(show(x, true))
+            }
+            sb.push(")")
+            sb.to_str()
+        },
+        Proc(_) => "#<lambda>",
+        Prim(_) => "#<builtin>",
+    }
+}
+
+pub fn truthy(v: Val) -> Bool {
+    match v {
+        Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub fn type_name(v: Val) -> Str {
+    match v {
+        Nil => "nil",
+        Bool(_) => "boolean",
+        Num(_) => "number",
+        Text(_) => "string",
+        Sym(_) => "symbol",
+        List(_) => "list",
+        Proc(_) => "procedure",
+        Prim(_) => "procedure",
+    }
+}
+
+test "show" {
+    assert(show(List([Num(1), Text("a\"b"), Sym("x"), Nil]), true) == "(1 \"a\\\"b\" x ())")
+    assert(show(Text("hi"), false) == "hi")
+    assert(truthy(Nil) && !truthy(Bool(false)))
+}

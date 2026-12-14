@@ -1,0 +1,40 @@
+// A small Scheme-like interpreter: `pg run src/main.pg FILE.scm` runs a file,
+// `pg run src/main.pg -e "(+ 1 2)"` an expression.
+import interp
+import value
+
+fn main(io: Io) {
+    let args = io.args()
+    if args.len() == 0 {
+        io.eprintln("usage: lisp FILE | lisp -e EXPR [--stats]")
+        io.exit(2)
+    }
+    let src = if args[0] == "-e" && args.len() > 1 {
+        args[1]
+    } else {
+        match io.fs().read_file(args[0]) {
+            Ok(s) => s,
+            Err(e) => {
+                io.eprintln("cannot read {args[0]}: {e}")
+                io.exit(2)
+            },
+        }
+    }
+    var st = interp.new_interp()
+    match interp.run(&st, interp.PRELUDE) {
+        Ok(_) => {},
+        Err(e) => io.eprintln("prelude: {e}"),
+    }
+    let r = interp.run(&st, src)
+    io.print(interp.take_output(&st))
+    match r {
+        Ok(v) => if args[0] == "-e" { io.println(value.show(v, true)) },
+        Err(e) => {
+            io.eprintln("error: {e}")
+            io.exit(1)
+        },
+    }
+    if args.contains("--stats") {
+        io.eprintln("frames: {st.frames.len()} allocated, peak {st.peak} live; closures: {st.procs.len()}")
+    }
+}

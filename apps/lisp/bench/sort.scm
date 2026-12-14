@@ -1,0 +1,10 @@
+(define (qsort xs)
+  (if (null? xs) '()
+      (let ((p (car xs)) (rest (cdr xs)))
+        (append (qsort (filter (lambda (x) (< x p)) rest)) (list p) (qsort (filter (lambda (x) (>= x p)) rest))))))
+(define (lcg seed n acc)
+  (if (= n 0) acc
+      (let ((s (mod (+ (* seed 1103515245) 12345) 2147483648)))
+        (lcg s (- n 1) (cons (mod s 100000) acc)))))
+(define (go k acc) (if (= k 0) acc (go (- k 1) (+ acc (car (qsort (lcg k 1500 '())))))))
+(display (go 20 0)) (newline)

@@ -1,0 +1,624 @@
+import value
+import reader
+
+/// Built-in procedures, by index (`value.Prim(i)` is `PRIMS[i]`).
+const PRIMS: [Str] = ["+", "-", "*", "/", "mod", "=", "<", ">", "<=", ">=",
+    "car", "cdr", "cons", "list", "null?", "length", "not", "eq?", "equal?", "display",
+    "newline", "write", "number?", "string?", "symbol?", "procedure?", "pair?",
+    "string-append", "number->string", "string-length", "apply", "error", "abs",
+    "list-ref", "append", "reverse", "substring", "string->symbol", "symbol->string",
+    "string=?", "string<?", "max", "min"]
+
+/// A local environment: a few names, searched linearly. The global environment is a
+/// hash map in `Interp`; frame 0 stands for it.
+pub struct Frame {
+    names: [Str],
+    vals: [value.Val],
+    parent: Int,
+    captured: Bool,
+}
+
+pub struct Closure {
+    params: [Str],
+    rest: Str,
+    body: [value.Val],
+    env: Int,
+}
+
+/// The interpreter's whole state. Frames are reused: a frame that no closure captured
+/// is freed when the call (or `let`) that made it returns or makes a tail call, so a
+/// loop written as tail recursion runs in constant space.
+pub struct Interp {
+    globals: HashMap[Str, value.Val],
+    frames: [Frame],
+    free: [Int],
+    procs: [Closure],
+    out: StrBuilder,
+    depth: Int,
+    live: Int,
+    peak: Int,
+    // PRIMS, built once: reading a `const` array rebuilds it at every use (a compiler
+    // issue, apps/FINDINGS.md), which made each builtin call cost 43 pushes
+    prim_names: [Str],
+}
+
+const MAX_DEPTH: Int = 2000
+
+pub fn new_interp() -> Interp {
+    var g: HashMap[Str, value.Val] = HashMap.new()
+    for (i, name) in PRIMS.enumerate() { g.set(name, value.Prim(i)) }
+    Interp {
+        globals: g,
+        frames: [Frame { names: [], vals: [], parent: 0, captured: true }],
+        free: [],
+        procs: [],
+        out: StrBuilder.new(),
+        depth: 0,
+        live: 0,
+        peak: 0,
+        prim_names: PRIMS,
+    }
+}
+
+/// Takes the text written by `display` since the last call.
+pub fn take_output(inout st: Interp) -> Str {
+    let s = st.out.to_str()
+    st.out = StrBuilder.new()
+    s
+}
+
+fn alloc(inout st: Interp, parent: Int) -> Int {
+    st.live += 1
+    if st.live > st.peak { st.peak = st.live }
+    if let Some(f) = st.free.pop() {
+        st.frames[f].parent = parent
+        st.frames[f].captured = false
+        return f
+    }
+    st.frames.push(Frame { names: [], vals: [], parent: parent, captured: false })
+    st.frames.len() - 1
+}
+
+fn release(inout st: Interp, f: Int) {
+    if f > 0 && !st.frames[f].captured {
+        st.frames[f].names = []
+        st.frames[f].vals = []
+        st.free.push(f)
+        st.live -= 1
+    }
+}
+
+/// A closure is being made over `f`: `f` and its ancestors must outlive this call.
+fn capture(inout st: Interp, f: Int) {
+    var g = f
+    while g > 0 && !st.frames[g].captured {
+        st.frames[g].captured = true
+        g = st.frames[g].parent
+    }
+}
+
+fn lookup(st: Interp, env: Int, name: Str) -> Result[value.Val, Str] {
+    var e = env
+    while e > 0 {
+        let names = st.frames[e].names
+        var k = names.len() - 1
+        while k >= 0 {
+            if names[k] == name { return Ok(st.frames[e].vals[k]) }
+            k -= 1
+        }
+        e = st.frames[e].parent
+    }
+    match st.globals.get(name) {
+        Some(v) => Ok(v),
+        None => Err("unbound variable: {name}"),
+    }
+}
+
+fn define(inout st: Interp, env: Int, name: Str, v: value.Val) {
+    if env == 0 {
+        st.globals.set(name, v)
+        return
+    }
+    match st.frames[env].names.index_of(name) {
+        Some(k) => st.frames[env].vals[k] = v,
+        None => {
+            st.frames[env].names.push(name)
+            st.frames[env].vals.push(v)
+        },
+    }
+}
+
+fn set_var(inout st: Interp, env: Int, name: Str, v: value.Val) -> Result[(), Str] {
+    var e = env
+    while e > 0 {
+        match st.frames[e].names.index_of(name) {
+            Some(k) => {
+                st.frames[e].vals[k] = v
+                return Ok(())
+            },
+            None => e = st.frames[e].parent,
+        }
+    }
+    if !st.globals.contains(name) { return Err("set!: unbound variable: {name}") }
+    st.globals.set(name, v)
+    Ok(())
+}
+
+fn make_closure(inout st: Interp, params: value.Val, body: [value.Val], env: Int) -> Result[value.Val, Str] {
+    if body.len() == 0 { return Err("lambda: empty body") }
+    var names: [Str] = []
+    var rest = ""
+    match params {
+        value.Nil => {},
+        value.Sym(s) => rest = s,
+        value.List(ps) => {
+            var i = 0
+            while i < ps.len() {
+                match ps[i] {
+                    value.Sym(s) => {
+                        if s == "." {
+                            if i + 2 != ps.len() { return Err("lambda: bad rest parameter") }
+                            match ps[i + 1] {
+                                value.Sym(r) => rest = r,
+                                _ => return Err("lambda: bad rest parameter"),
+                            }
+                            i = ps.len()
+                        } else {
+                            names.push(s)
+                            i += 1
+                        }
+                    },
+                    _ => return Err("lambda: parameters must be symbols"),
+                }
+            }
+        },
+        _ => return Err("lambda: bad parameter list"),
+    }
+    capture(&st, env)
+    st.procs.push(Closure { params: names, rest: rest, body: body, env: env })
+    Ok(value.Proc(st.procs.len() - 1))
+}
+
+/// A new frame for a call of closure `id` with `args`.
+fn bind(inout st: Interp, id: Int, args: [value.Val]) -> Result[Int, Str] {
+    let np = st.procs[id].params.len()
+    let has_rest = st.procs[id].rest != ""
+    if args.len() < np || (!has_rest && args.len() > np) {
+        return Err("expected {np} argument(s), got {args.len()}")
+    }
+    let f = alloc(&st, st.procs[id].env)
+    st.frames[f].names = st.procs[id].params
+    st.frames[f].vals = args.slice(0, np)
+    if has_rest {
+        st.frames[f].names.push(st.procs[id].rest)
+        let more = args.slice(np, args.len())
+        st.frames[f].vals.push(if more.len() == 0 { value.Nil } else { value.List(more) })
+    }
+    Ok(f)
+}
+
+/// Evaluates `x` in environment `env`.
+pub fn eval(inout st: Interp, x: value.Val, env: Int) -> Result[value.Val, Str] {
+    if st.depth >= MAX_DEPTH { return Err("recursion too deep (more than {MAX_DEPTH} nested calls)") }
+    st.depth += 1
+    var owned: [Int] = []
+    let r = eval_loop(&st, x, env, &owned)
+    for f in owned { release(&st, f) }
+    st.depth -= 1
+    r
+}
+
+fn sym(v: value.Val) -> Str {
+    match v {
+        value.Sym(s) => s,
+        _ => "",
+    }
+}
+
+fn need(items: [value.Val], n: Int, form: Str) -> Result[(), Str] {
+    if items.len() < n { return Err("{form}: expected at least {n - 1} operand(s)") }
+    Ok(())
+}
+
+/// The evaluation loop: forms in tail position (the branches of `if`, the last body
+/// expression of a call or `let`) replace `x` and `env` instead of recursing.
+fn eval_loop(inout st: Interp, x0: value.Val, env0: Int, inout owned: [Int]) -> Result[value.Val, Str] {
+    var x = x0
+    var env = env0
+    while true {
+        let items = match x {
+            value.Sym(s) => return lookup(st, env, s),
+            value.List(xs) => xs,
+            _ => return Ok(x),
+        }
+        let h = sym(items[0])
+        if h == "quote" {
+            need(items, 2, h)?
+            return Ok(items[1])
+        } else if h == "if" {
+            need(items, 3, h)?
+            if value.truthy(eval(&st, items[1], env)?) {
+                x = items[2]
+            } else if items.len() > 3 {
+                x = items[3]
+            } else {
+                return Ok(value.Nil)
+            }
+        } else if h == "define" {
+            need(items, 3, h)?
+            match items[1] {
+                value.Sym(name) => {
+                    let v = eval(&st, items[2], env)?
+                    define(&st, env, name, v)
+                    return Ok(value.Sym(name))
+                },
+                value.List(sig) => {
+                    let name = sym(sig[0])
+                    if name == "" { return Err("define: bad name") }
+                    let params = if sig.len() == 1 { value.Nil } else { value.List(sig.slice(1, sig.len())) }
+                    let f = make_closure(&st, params, items.slice(2, items.len()), env)?
+                    define(&st, env, name, f)
+                    return Ok(value.Sym(name))
+                },
+                _ => return Err("define: bad name"),
+            }
+        } else if h == "set!" {
+            need(items, 3, h)?
+            let name = sym(items[1])
+            if name == "" { return Err("set!: bad name") }
+            let v = eval(&st, items[2], env)?
+            set_var(&st, env, name, v)?
+            return Ok(value.Nil)
+        } else if h == "lambda" {
+            need(items, 3, h)?
+            return make_closure(&st, items[1], items.slice(2, items.len()), env)
+        } else if h == "begin" {
+            if items.len() == 1 { return Ok(value.Nil) }
+            for k in 1..items.len() - 1 { let _ = eval(&st, items[k], env)? }
+            x = items[items.len() - 1]
+        } else if h == "let" {
+            need(items, 3, h)?
+            let binds = match items[1] {
+                value.Nil => [],
+                value.List(bs) => bs,
+                _ => return Err("let: bad bindings"),
+            }
+            var names: [Str] = []
+            var vals: [value.Val] = []
+            for b in binds {
+                match b {
+                    value.List(pair) => {
+                        if pair.len() != 2 || sym(pair[0]) == "" { return Err("let: bad binding") }
+                        names.push(sym(pair[0]))
+                        vals.push(eval(&st, pair[1], env)?)
+                    },
+                    _ => return Err("let: bad binding"),
+                }
+            }
+            let f = alloc(&st, env)
+            st.frames[f].names = names
+            st.frames[f].vals = vals
+            owned.push(f)
+            env = f
+            for k in 2..items.len() - 1 { let _ = eval(&st, items[k], env)? }
+            x = items[items.len() - 1]
+        } else if h == "cond" {
+            var next: Option[value.Val] = None
+            var k = 1
+            while k < items.len() && next.is_none() {
+                match items[k] {
+                    value.List(cl) => {
+                        if sym(cl[0]) == "else" || value.truthy(eval(&st, cl[0], env)?) {
+                            if cl.len() == 1 { return Ok(value.Bool(true)) }
+                            for j in 1..cl.len() - 1 { let _ = eval(&st, cl[j], env)? }
+                            next = Some(cl[cl.len() - 1])
+                        }
+                    },
+                    _ => return Err("cond: bad clause"),
+                }
+                k += 1
+            }
+            match next {
+                Some(e) => x = e,
+                None => return Ok(value.Nil),
+            }
+        } else if h == "and" || h == "or" {
+            if items.len() == 1 { return Ok(value.Bool(h == "and")) }
+            for k in 1..items.len() - 1 {
+                let v = eval(&st, items[k], env)?
+                if value.truthy(v) != (h == "and") { return Ok(v) }
+            }
+            x = items[items.len() - 1]
+        } else {
+            let f = eval(&st, items[0], env)?
+            var args: [value.Val] = []
+            for k in 1..items.len() { args.push(eval(&st, items[k], env)?) }
+            match f {
+                value.Prim(p) => return apply_prim(&st, p, args),
+                value.Proc(id) => {
+                    let nf = bind(&st, id, args)?
+                    for o in owned { release(&st, o) }
+                    owned = [nf]
+                    env = nf
+                    let body = st.procs[id].body
+                    for k in 0..body.len() - 1 { let _ = eval(&st, body[k], env)? }
+                    x = body[body.len() - 1]
+                },
+                _ => return Err("not a procedure: {value.show(f, true)}"),
+            }
+        }
+    }
+}
+
+/// Calls a procedure value (for `apply` and the host).
+pub fn call(inout st: Interp, f: value.Val, args: [value.Val]) -> Result[value.Val, Str] {
+    match f {
+        value.Prim(p) => apply_prim(&st, p, args),
+        value.Proc(id) => {
+            let nf = bind(&st, id, args)?
+            let body = st.procs[id].body
+            var r: Result[value.Val, Str] = Ok(value.Nil)
+            for e in body {
+                r = eval(&st, e, nf)
+                if r.is_err() {
+                    release(&st, nf)
+                    return r
+                }
+            }
+            release(&st, nf)
+            r
+        },
+        _ => Err("not a procedure: {value.show(f, true)}"),
+    }
+}
+
+fn num(v: value.Val, who: Str) -> Result[Int, Str] {
+    match v {
+        value.Num(n) => Ok(n),
+        _ => Err("{who}: expected a number, got {value.show(v, true)}"),
+    }
+}
+
+fn text(v: value.Val, who: Str) -> Result[Str, Str] {
+    match v {
+        value.Text(s) => Ok(s),
+        _ => Err("{who}: expected a string, got {value.show(v, true)}"),
+    }
+}
+
+fn list(v: value.Val, who: Str) -> Result[[value.Val], Str] {
+    match v {
+        value.Nil => Ok([]),
+        value.List(xs) => Ok(xs),
+        _ => Err("{who}: expected a list, got {value.show(v, true)}"),
+    }
+}
+
+fn mk_list(xs: [value.Val]) -> value.Val {
+    if xs.len() == 0 { value.Nil } else { value.List(xs) }
+}
+
+/// Integer arithmetic that reports overflow as a Lisp error instead of a panic.
+fn add(a: Int, b: Int) -> Result[Int, Str] {
+    if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { return Err("integer overflow in +") }
+    Ok(a + b)
+}
+
+fn sub(a: Int, b: Int) -> Result[Int, Str] {
+    if (b < 0 && a > Int.MAX + b) || (b > 0 && a < Int.MIN + b) { return Err("integer overflow in -") }
+    Ok(a - b)
+}
+
+fn mul(a: Int, b: Int) -> Result[Int, Str] {
+    if a == 0 || b == 0 { return Ok(0) }
+    if (a == -1 && b == Int.MIN) || (b == -1 && a == Int.MIN) { return Err("integer overflow in *") }
+    if a > 0 {
+        if b > 0 && a > Int.MAX / b { return Err("integer overflow in *") }
+        if b < 0 && b < Int.MIN / a { return Err("integer overflow in *") }
+    } else {
+        if b > 0 && a < Int.MIN / b { return Err("integer overflow in *") }
+        if b < 0 && a < Int.MAX / b { return Err("integer overflow in *") }
+    }
+    Ok(a * b)
+}
+
+fn arity(name: Str, args: [value.Val], n: Int) -> Result[(), Str] {
+    if args.len() != n { return Err("{name}: expected {n} argument(s), got {args.len()}") }
+    Ok(())
+}
+
+fn compare(name: Str, args: [value.Val]) -> Result[value.Val, Str] {
+    if args.len() < 2 { return Err("{name}: expected at least 2 arguments") }
+    for k in 0..args.len() - 1 {
+        let a = num(args[k], name)?
+        let b = num(args[k + 1], name)?
+        let ok = if name == "=" { a == b } else if name == "<" { a < b } else if name == ">" { a > b } else if name == "<=" { a <= b } else { a >= b }
+        if !ok { return Ok(value.Bool(false)) }
+    }
+    Ok(value.Bool(true))
+}
+
+fn apply_prim(inout st: Interp, p: Int, args: [value.Val]) -> Result[value.Val, Str] {
+    let name = st.prim_names[p]
+    if name == "+" {
+        var t = 0
+        for a in args { t = add(t, num(a, name)?)? }
+        return Ok(value.Num(t))
+    }
+    if name == "*" {
+        var t = 1
+        for a in args { t = mul(t, num(a, name)?)? }
+        return Ok(value.Num(t))
+    }
+    if name == "-" {
+        if args.len() == 0 { return Err("-: expected at least 1 argument") }
+        let first = num(args[0], name)?
+        if args.len() == 1 { return Ok(value.Num(sub(0, first)?)) }
+        var t = first
+        for k in 1..args.len() { t = sub(t, num(args[k], name)?)? }
+        return Ok(value.Num(t))
+    }
+    if name == "/" || name == "mod" {
+        arity(name, args, 2)?
+        let a = num(args[0], name)?
+        let b = num(args[1], name)?
+        if b == 0 { return Err("{name}: division by zero") }
+        if a == Int.MIN && b == -1 { return Err("integer overflow in {name}") }
+        return Ok(value.Num(if name == "/" { a / b } else { a % b }))
+    }
+    if name == "=" || name == "<" || name == ">" || name == "<=" || name == ">=" { return compare(name, args) }
+    if name == "abs" {
+        arity(name, args, 1)?
+        let a = num(args[0], name)?
+        if a == Int.MIN { return Err("integer overflow in abs") }
+        return Ok(value.Num(a.abs()))
+    }
+    if name == "max" || name == "min" {
+        if args.len() == 0 { return Err("{name}: expected at least 1 argument") }
+        var t = num(args[0], name)?
+        for a in args {
+            let v = num(a, name)?
+            t = if name == "max" { max(t, v) } else { min(t, v) }
+        }
+        return Ok(value.Num(t))
+    }
+    if name == "car" || name == "cdr" {
+        arity(name, args, 1)?
+        let xs = list(args[0], name)?
+        if xs.len() == 0 { return Err("{name}: empty list") }
+        if name == "car" { return Ok(xs[0]) }
+        return Ok(mk_list(xs.slice(1, xs.len())))
+    }
+    if name == "cons" {
+        arity(name, args, 2)?
+        var xs = [args[0]]
+        xs = xs + list(args[1], name)?
+        return Ok(value.List(xs))
+    }
+    if name == "list" { return Ok(mk_list(args)) }
+    if name == "null?" {
+        arity(name, args, 1)?
+        return Ok(value.Bool(args[0] == value.Nil))
+    }
+    if name == "pair?" {
+        arity(name, args, 1)?
+        let r = match args[0] {
+            value.List(_) => true,
+            _ => false,
+        }
+        return Ok(value.Bool(r))
+    }
+    if name == "length" {
+        arity(name, args, 1)?
+        return Ok(value.Num(list(args[0], name)?.len()))
+    }
+    if name == "list-ref" {
+        arity(name, args, 2)?
+        let xs = list(args[0], name)?
+        let i = num(args[1], name)?
+        if i < 0 || i >= xs.len() { return Err("list-ref: index {i} out of range") }
+        return Ok(xs[i])
+    }
+    if name == "append" {
+        var out: [value.Val] = []
+        for a in args { out = out + list(a, name)? }
+        return Ok(mk_list(out))
+    }
+    if name == "reverse" {
+        arity(name, args, 1)?
+        var xs = list(args[0], name)?
+        xs.reverse()
+        return Ok(mk_list(xs))
+    }
+    if name == "not" {
+        arity(name, args, 1)?
+        return Ok(value.Bool(!value.truthy(args[0])))
+    }
+    if name == "eq?" || name == "equal?" {
+        arity(name, args, 2)?
+        return Ok(value.Bool(args[0] == args[1]))
+    }
+    if name == "display" || name == "write" {
+        arity(name, args, 1)?
+        st.out.push(value.show(args[0], name == "write"))
+        return Ok(value.Nil)
+    }
+    if name == "newline" {
+        st.out.push("\n")
+        return Ok(value.Nil)
+    }
+    if name == "number?" || name == "string?" || name == "symbol?" || name == "procedure?" {
+        arity(name, args, 1)?
+        let t = value.type_name(args[0])
+        return Ok(value.Bool(t + "?" == name))
+    }
+    if name == "string-append" {
+        var sb = StrBuilder.new()
+        for a in args { sb.push(text(a, name)?) }
+        return Ok(value.Text(sb.to_str()))
+    }
+    if name == "number->string" {
+        arity(name, args, 1)?
+        return Ok(value.Text(num(args[0], name)?.to_str()))
+    }
+    if name == "string-length" {
+        arity(name, args, 1)?
+        return Ok(value.Num(text(args[0], name)?.char_count()))
+    }
+    if name == "substring" {
+        arity(name, args, 3)?
+        let cs = text(args[0], name)?.chars()
+        let a = num(args[1], name)?
+        let b = num(args[2], name)?
+        if a < 0 || b < a || b > cs.len() { return Err("substring: range {a}..{b} out of bounds") }
+        return Ok(value.Text(cs.slice(a, b).join("")))
+    }
+    if name == "string->symbol" {
+        arity(name, args, 1)?
+        return Ok(value.Sym(text(args[0], name)?))
+    }
+    if name == "symbol->string" {
+        arity(name, args, 1)?
+        return match args[0] {
+            value.Sym(s) => Ok(value.Text(s)),
+            _ => Err("symbol->string: expected a symbol"),
+        }
+    }
+    if name == "string=?" || name == "string<?" {
+        arity(name, args, 2)?
+        let a = text(args[0], name)?
+        let b = text(args[1], name)?
+        return Ok(value.Bool(if name == "string=?" { a == b } else { a < b }))
+    }
+    if name == "apply" {
+        arity(name, args, 2)?
+        return call(&st, args[0], list(args[1], name)?)
+    }
+    if name == "error" {
+        var parts: [Str] = []
+        for a in args { parts.push(value.show(a, false)) }
+        return Err(parts.join(" "))
+    }
+    Err("unknown builtin {name}")
+}
+
+/// Runs every expression of `src` in the global environment; returns the value of the
+/// last one.
+pub fn run(inout st: Interp, src: Str) -> Result[value.Val, Str] {
+    let exprs = reader_all(src)?
+    var last = value.Nil
+    for e in exprs { last = eval(&st, e, 0)? }
+    Ok(last)
+}
+
+fn reader_all(src: Str) -> Result[[value.Val], Str] {
+    reader.read_all(src)
+}
+
+/// Procedures written in Lisp itself, loaded before the program.
+pub const PRELUDE: Str = "
+(define (map f xs) (if (null? xs) '() (cons (f (car xs)) (map f (cdr xs)))))
+(define (filter p xs) (cond ((null? xs) '()) ((p (car xs)) (cons (car xs) (filter p (cdr xs)))) (else (filter p (cdr xs)))))
+(define (foldl f acc xs) (if (null? xs) acc (foldl f (f acc (car xs)) (cdr xs))))
+(define (range a b) (if (>= a b) '() (cons a (range (+ a 1) b))))
+"

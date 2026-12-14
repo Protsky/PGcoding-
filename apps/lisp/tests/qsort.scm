@@ -1,0 +1,18 @@
+; quicksort and a small association-list database
+(define (qsort xs)
+  (if (null? xs) '()
+      (let ((p (car xs)) (rest (cdr xs)))
+        (append (qsort (filter (lambda (x) (< x p)) rest))
+                (list p)
+                (qsort (filter (lambda (x) (>= x p)) rest))))))
+(define (lcg seed n acc)
+  (if (= n 0) acc
+      (let ((s (mod (+ (* seed 1103515245) 12345) 2147483648)))
+        (lcg s (- n 1) (cons (mod s 1000) acc)))))
+(define xs (lcg 42 2000 '()))
+(define sorted (qsort xs))
+(define (sorted? ys) (or (null? ys) (null? (cdr ys)) (and (<= (car ys) (car (cdr ys))) (sorted? (cdr ys)))))
+(display (list (length sorted) (sorted? sorted) (car sorted) (list-ref sorted 1999))) (newline)
+(define db '((alice 31) (bob 25) (carol 40)))
+(define (lookup k db) (cond ((null? db) #f) ((eq? (car (car db)) k) (car (cdr (car db)))) (else (lookup k (cdr db)))))
+(display (list (lookup 'bob db) (lookup 'dave db))) (newline)
