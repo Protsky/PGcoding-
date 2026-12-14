@@ -11,6 +11,19 @@ use std::time::Duration;
 
 const PROTOCOL: &str = "2025-06-18";
 
+/// Documents served as MCP resources (`resources/list`, `resources/read`). The card is
+/// also appended to the server's `instructions`, which clients load into the agent's
+/// context at start: PG is newer than most training data, and an always-loaded short
+/// reference measurably helps (evals/RESULTS.md).
+const CARD: &str = include_str!("../docs/CARD.md");
+const RESOURCES: &[(&str, &str, &str, &str)] = &[
+    ("pg://docs/card", "PG in one page", "The language card: examples first, with the habits from other languages that PG rejects. Read it before writing PG.", CARD),
+    ("pg://docs/agents", "Working on PG code as an agent", "The check, fix, test and review loop.", include_str!("../docs/AGENTS.md")),
+    ("pg://docs/spec", "PG language specification", "The full reference.", include_str!("../docs/SPEC.md")),
+    ("pg://docs/prelude", "PG prelude", "Every built-in function and type, with signatures.", include_str!("../docs/PRELUDE.md")),
+    ("pg://docs/errors", "PG error codes", "Every diagnostic code with an example and its fix.", include_str!("../docs/ERRORS.md")),
+];
+
 struct Tool {
     name: &'static str,
     description: &'static str,
@@ -232,7 +245,10 @@ pub fn run() -> std::process::ExitCode {
                         "protocolVersion",
                         s(params.get("protocolVersion").str().unwrap_or(PROTOCOL)),
                     ),
-                    ("capabilities", obj(vec![("tools", obj(vec![]))])),
+                    (
+                        "capabilities",
+                        obj(vec![("tools", obj(vec![])), ("resources", obj(vec![]))]),
+                    ),
                     (
                         "serverInfo",
                         obj(vec![
@@ -243,12 +259,49 @@ pub fn run() -> std::process::ExitCode {
                     (
                         "instructions",
                         s(
-                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
+                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).\n\nThe PG language card follows (also the resource pg://docs/card; the full documentation is under pg://docs/).\n\n".to_string()
+                                + CARD,
                         ),
                     ),
                 ]),
             )),
             "ping" => Some(result(id, obj(vec![]))),
+            "resources/list" => Some(result(
+                id,
+                obj(vec![(
+                    "resources",
+                    Json::Arr(
+                        RESOURCES
+                            .iter()
+                            .map(|(uri, name, desc, _)| {
+                                obj(vec![
+                                    ("uri", s(*uri)),
+                                    ("name", s(*name)),
+                                    ("description", s(*desc)),
+                                    ("mimeType", s("text/markdown")),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]),
+            )),
+            "resources/read" => {
+                let uri = params.get("uri").str().unwrap_or("");
+                Some(match RESOURCES.iter().find(|r| r.0 == uri) {
+                    Some((uri, _, _, text)) => result(
+                        id,
+                        obj(vec![(
+                            "contents",
+                            Json::Arr(vec![obj(vec![
+                                ("uri", s(*uri)),
+                                ("mimeType", s("text/markdown")),
+                                ("text", s(*text)),
+                            ])]),
+                        )]),
+                    ),
+                    None => error(id, -32002, &format!("unknown resource `{}`", uri)),
+                })
+            }
             "tools/list" => Some(result(
                 id,
                 obj(vec![(
