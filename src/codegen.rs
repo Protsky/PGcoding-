@@ -2429,7 +2429,16 @@ impl<'a> Gen<'a> {
                 || v.code == "true"
                 || v.code == "false"
                 || v.code.starts_with("((PgStr*)&lit");
-            if (later || pin_all) && !simple && !Self::is_unitlike(&t) {
+            if (later || pin_all)
+                && !simple
+                && self.managed(&t)
+                && self.move_cands.contains(&v.code)
+            {
+                // the last use of an owned local, and its only read in this unit: no later
+                // argument can change it, so pin it by moving instead of by a new reference
+                let code = self.own(v, &t);
+                v = Val { code, owned: true };
+            } else if (later || pin_all) && !simple && !Self::is_unitlike(&t) {
                 let c = self.cty(&t);
                 let tmp = self.fresh();
                 self.emit(format!("{} {} = {};", c, tmp, v.code));
@@ -3803,12 +3812,31 @@ impl<'a> Gen<'a> {
         };
         let sc = self.cty(&st);
         let scr = self.fresh();
+        // a match that binds only scalars and has no guards reads a borrowed scrutinee in
+        // place: nothing points into it once an arm is chosen, so a body that changes the
+        // matched variable is harmless, and no reference is taken or released
+        let mut borrowed = false;
         if let Some((c, _)) = &restore {
             self.emit(format!("{sc} {scr} = {c}; {c} = ({sc}){{0}};"));
         } else {
             let sv = self.gen_expr(s);
-            let so = self.own(sv, &st);
-            self.emit(format!("{} {} = {};", sc, scr, so));
+            let scalar_binds = arms.iter().all(|a| {
+                let mut ids = vec![];
+                Self::pat_ids(&a.pat, &mut ids);
+                a.guard.is_none()
+                    && ids.iter().all(|id| {
+                        let t = self.local_tys[*id].clone();
+                        !self.managed(&t)
+                    })
+            });
+            if scalar_binds && self.managed(&st) && !sv.owned && !self.move_cands.contains(&sv.code)
+            {
+                borrowed = true;
+                self.emit(format!("{} {} = {};", sc, scr, sv.code));
+            } else {
+                let so = self.own(sv, &st);
+                self.emit(format!("{} {} = {};", sc, scr, so));
+            }
         }
         let dest = if Self::is_unitlike(ty) {
             None
@@ -3822,7 +3850,7 @@ impl<'a> Gen<'a> {
         self.emit(format!("int {} = 0;", done));
         // the scrutinee temp must be released on every exit path out of the match
         self.scopes.push(vec![]);
-        if self.managed(&st) {
+        if self.managed(&st) && !borrowed {
             self.scopes
                 .last_mut()
                 .unwrap()
@@ -3862,14 +3890,14 @@ impl<'a> Gen<'a> {
                 _ => false,
             };
             // an arm chosen without a guard may take the scrutinee array (see `pat_bind`)
-            self.take_slice_of = if arm.guard.is_none() && self.opts.moves {
+            self.take_slice_of = if arm.guard.is_none() && self.opts.moves && !borrowed {
                 Some(scr.clone())
             } else {
                 None
             };
             self.pat_bind(&arm.pat, &scr, &st);
             self.take_slice_of = None;
-            let slot = if put_back {
+            let slot = if put_back || borrowed {
                 None
             } else if self.opts.moves
                 && matches!(st, Ty::Adt(..))
@@ -3885,7 +3913,7 @@ impl<'a> Gen<'a> {
             if slot.is_some() && arm.guard.is_none() {
                 self.take_fields(&arm.pat, &scr);
             }
-            if self.opts.moves && arm.guard.is_none() && matches!(st, Ty::Tuple(_)) {
+            if self.opts.moves && !borrowed && arm.guard.is_none() && matches!(st, Ty::Tuple(_)) {
                 self.take_tuple_fields(&arm.pat, &scr);
             }
             self.reuse.push(slot);
@@ -4912,7 +4940,7 @@ fn block_effect(b: &TBlock) -> bool {
 }
 
 /// Constructor expressions in tail position of a match arm (where the scrutinee is dead).
-fn tail_variants(e: &TExpr, out: &mut HashSet<(u32, u32, u32)>) {
+pub(crate) fn tail_variants(e: &TExpr, out: &mut HashSet<(u32, u32, u32)>) {
     match &e.kind {
         TExprKind::Variant { args, .. } if !args.is_empty() => {
             out.insert((e.span.file, e.span.line, e.span.col));

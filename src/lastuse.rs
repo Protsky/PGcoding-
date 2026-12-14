@@ -290,9 +290,26 @@ struct Units {
     sole: HashSet<Key>,
     seen: HashMap<Key, usize>,
     sinks: Vec<(Key, Sink, Option<String>)>,
+    /// locals of scalar types (nothing to take out of a matched value)
+    plain: HashSet<LocalId>,
 }
 
 impl Units {
+    /// A `match` consumes its scrutinee only if an arm can use the reference: it binds a
+    /// value that is not a scalar (taken out of a unique scrutinee) or builds a variant in
+    /// tail position (which may reuse the scrutinee's cell). Otherwise the code generator
+    /// reads the scrutinee borrowed, and a parameter matched like this stays borrowed.
+    fn match_sink(&self, arms: &[TArm]) -> Sink {
+        let uses = arms.iter().any(|a| {
+            let mut ids = vec![];
+            pat_binds(&a.pat, &mut ids);
+            let mut tails = HashSet::new();
+            crate::codegen::tail_variants(&a.body, &mut tails);
+            a.guard.is_some() || ids.iter().any(|id| !self.plain.contains(id)) || !tails.is_empty()
+        });
+        if uses { Sink::Direct } else { Sink::No }
+    }
+
     fn unit(&mut self, es: &[&TExpr], sink: Sink) {
         let mut reads: Vec<(Option<Key>, LocalId)> = vec![];
         for e in es {
@@ -381,7 +398,8 @@ impl Units {
                 }
             }
             TExprKind::Match(s, arms) => {
-                direct(self, s, out);
+                let sk = self.match_sink(arms);
+                self.collect(s, sk, None, out);
                 for a in arms {
                     if let Some(g) = &a.guard {
                         plain(self, g, out);
@@ -454,7 +472,8 @@ impl Units {
                 }
             }
             TExprKind::Match(s, arms) => {
-                self.unit(&[s], Sink::Direct);
+                let sk = self.match_sink(arms);
+                self.unit(&[s], sk);
                 for a in arms {
                     if let Some(g) = &a.guard {
                         self.unit(&[g], Sink::No);
@@ -540,7 +559,21 @@ pub fn analyze(f: &TFn) -> FnMoves {
     };
     let mut live = exit;
     lv.block(&f.body, &mut live);
-    let mut u = Units::default();
+    let mut u = Units {
+        plain: f
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                matches!(
+                    l.ty,
+                    Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never
+                )
+            })
+            .map(|(i, _)| i)
+            .collect(),
+        ..Default::default()
+    };
     u.block_pos(&f.body);
     let movable: HashSet<Key> = lv
         .last

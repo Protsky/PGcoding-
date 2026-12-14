@@ -99,6 +99,13 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   step: 80,000 elements took 3.8 s, and take 0.004 s now, the accumulator staying unique
   and growing in place (`tests/run/closure_owned_params.pg`). A named function used as a
   value is called through a wrapper and keeps borrowing.
+- A `match` consumes its scrutinee only when an arm can use the reference: it binds a
+  value that is not a scalar, has a guard, or builds a variant in tail position (which can
+  reuse the matched cell). A match that only reads scalars (`MapBranch(lv, _, _, _, _) =>
+  lv`) reads a borrowed scrutinee in place, with no retain or release, and does not make
+  the parameter it matches consumed. Arguments of a call with an `inout` argument are
+  evaluated into temporaries first; one at its last use is moved into its temporary
+  instead of retained, so `ins(l, k, &added)` hands over a unique subtree.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
   races to check for. The calls are structured (fork-join, no detached tasks), in line

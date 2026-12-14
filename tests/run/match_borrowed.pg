@@ -1,0 +1,52 @@
+// A match that binds only scalars reads its scrutinee in place; an arm may still replace
+// the matched variable. An argument at its last use is moved even next to an `inout` one.
+
+enum Shape {
+    Dot,
+    Box(Int, [Int]),
+}
+
+enum Chain {
+    End,
+    Link(Int, Chain),
+}
+
+fn depth(c: Chain) -> Int {
+    match c {
+        End => 0,
+        Link(_, rest) => 1 + depth(rest),
+    }
+}
+
+fn push(c: Chain, x: Int, inout steps: Int) -> Chain {
+    steps += 1
+    match c {
+        End => Link(x, End),
+        Link(y, rest) => Link(y, push(rest, x, &steps)),
+    }
+}
+
+fn main(io: Io) {
+    var s = Box(3, [1, 2])
+    var log: [Int] = []
+    for i in 0..4 {
+        match s {
+            Dot => log.push(-1),
+            Box(n, _) => {
+                log.push(n)
+                if n > 1 {
+                    s = Box(n - 1, [i])
+                } else if n == 1 {
+                    s = Dot
+                }
+            },
+        }
+    }
+    io.println("{log} {s}")
+    var c = End
+    var steps = 0
+    for i in 0..5 {
+        c = push(c, i, &steps)
+    }
+    io.println("{depth(c)} {steps}")
+}
