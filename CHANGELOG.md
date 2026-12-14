@@ -35,6 +35,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   `pg test --filter`, `pg query calls`/`members`, LSP call hierarchy, MCP resources (the
   language card and docs), `pg mcp` tools `pg_facts`, `pg_guide`, `pg_doc`.
 - Property tests generate struct parameters field by field and shrink them.
+- `pg run --profile` measures CPU time instead of inferring it from the sample count
+  (the kernel delivers samples every ~4 ms, not every 1 ms); closures show as
+  `<closure main.main:12>` in profiles and stack traces.
 
 ### Changed (performance)
 

@@ -1723,7 +1723,7 @@ impl<'a> Gen<'a> {
                 .cloned()
                 .unwrap_or_default();
             let shown = if f.is_lambda {
-                "<closure>".to_string()
+                closure_name(&f.name, f.span.line)
             } else {
                 name.to_string()
             };
@@ -1847,10 +1847,14 @@ impl<'a> Gen<'a> {
                         .get(f.span.file as usize)
                         .cloned()
                         .unwrap_or_default();
-                    let shown = if f.is_lambda { "<closure>" } else { name };
+                    let shown = if f.is_lambda {
+                        closure_name(&f.name, f.span.line)
+                    } else {
+                        name.to_string()
+                    };
                     self.emit(format!(
                         "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; pg_top = &pg_fr;",
-                        c_escape(shown),
+                        c_escape(&shown),
                         c_escape(&file),
                         f.ensures[0].span.line
                     ));
@@ -5118,4 +5122,18 @@ fn expand_or(p: &TPat) -> Vec<TPat> {
         }
         p => vec![p.clone()],
     }
+}
+
+/// `main.main.lambda0.lambda1` -> `<closure main.main:12>`, so that profiles and stack
+/// traces tell the closures of a program apart.
+fn closure_name(name: &str, line: u32) -> String {
+    let mut owner = name;
+    while let Some(i) = owner.rfind(".lambda") {
+        if owner[i + 7..].chars().all(|c| c.is_ascii_digit()) {
+            owner = &owner[..i];
+        } else {
+            break;
+        }
+    }
+    format!("<closure {}:{}>", owner, line)
 }

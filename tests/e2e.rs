@@ -1651,11 +1651,11 @@ fn stack_trace() {
             "panic at tests/trace/task_panic.pg:5:7: index 7 out of bounds for array of length 3
 stack trace (most recent call first):
   at main.work (tests/trace/task_panic.pg:5)
-  at <closure> (tests/trace/task_panic.pg:9)
+  at <closure main.sum_all:9> (tests/trace/task_panic.pg:9)
   at std.par_map (<prelude>:";
         assert!(err.contains(want), "PG_THREADS={}:\n{}", threads, err);
         let tail = "  at main.sum_all (tests/trace/task_panic.pg:9)
-  at <closure> (tests/trace/task_panic.pg:13)
+  at <closure main.main:13> (tests/trace/task_panic.pg:13)
   at std.concurrently (<prelude>:";
         assert!(err.contains(tail), "PG_THREADS={}:\n{}", threads, err);
         assert!(

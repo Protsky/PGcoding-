@@ -226,7 +226,7 @@ static void pg_print_trace(void) {
 }
 
 /* `pg run --profile`: SIGPROF samples the shadow stack of whichever thread is using
- * the CPU, a thousand times a second; at exit the samples become a table of the
+ * the CPU (asked for every millisecond, delivered on the kernel tick); at exit the samples become a table of the
  * functions that took the time and a file of folded stacks for flame graphs. */
 #if defined(PG_PROFILE) && !defined(PG_WIN) && !defined(PG_WASI)
 #define PG_PROF_ON 1
@@ -237,6 +237,15 @@ typedef struct { const char *fn[PG_PROF_DEPTH]; int n; } PgSample;
 PG_STATE(__thread const char *pg_rt_fn, );
 PG_STATE(PgSample *pg_prof_buf, );
 PG_STATE(int pg_prof_n, );
+/* process CPU time when sampling started: the kernel delivers SIGPROF on its clock tick
+ * (often every 4 ms, not every 1 ms as requested), so the CPU time is measured, not
+ * inferred from the number of samples */
+PG_STATE(double pg_prof_cpu0, );
+static double pg_prof_cpu(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 static void pg_prof_tick(int sig) {
     (void)sig;
     int saved = errno;
@@ -299,7 +308,9 @@ static void pg_prof_report(void) {
     free(slot);
     qsort(fs, (size_t)used, sizeof *fs, pg_prof_cmp);
     fflush(stdout);
-    fprintf(stderr, "\nprofile: %d samples, %.3f s of CPU%s\n  total%%   self%%  function\n", n, n / 1000.0,
+    double cpu = pg_prof_cpu() - pg_prof_cpu0;
+    fprintf(stderr, "\nprofile: %d samples over %.3f s of CPU (one every %.1f ms)%s\n  total%%   self%%  function\n",
+            n, cpu, 1000.0 * cpu / (pg_prof_n > 0 ? pg_prof_n : 1),
             pg_prof_n > PG_PROF_MAX ? " (later samples dropped)" : "");
     for (int j = 0; j < used && j < 25; j++)
         fprintf(stderr, "  %5.1f%%  %5.1f%%  %s\n", 100.0 * fs[j].total / n, 100.0 * fs[j].self / n, fs[j].fn);
@@ -340,6 +351,7 @@ static void pg_prof_start(void) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGPROF, &sa, NULL);
     struct itimerval it = {{0, 1000}, {0, 1000}};
+    pg_prof_cpu0 = pg_prof_cpu();
     setitimer(ITIMER_PROF, &it, NULL);
     atexit(pg_prof_report);
 }
