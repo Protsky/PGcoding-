@@ -715,7 +715,8 @@ impl<'a> Lexer<'a> {
                                                 span,
                                                 "E0004",
                                                 "unterminated string in interpolation",
-                                            ));
+                                            )
+                                            .help("`{` in a string starts an interpolation, so the `\"` after it opened a nested string; write a literal brace as `\\{`"));
                                         }
                                         b'\\' => {
                                             self.bump();

@@ -2794,6 +2794,7 @@ fn habit_hints() {
             "io.println(\"{\\\"a\\\": 1}\")",
             "write a literal brace as `\\\\{`",
         ),
+        ("io.println(\"a { b\")", "opened a nested string"),
         ("let c = 'a'", "strings use double quotes"),
         (
             "let x = true\n    let s = x ? 1 : 2",
