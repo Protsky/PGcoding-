@@ -1,0 +1,5 @@
+fn main(io: Io) {
+    var c = 0
+    let f = fn() { c += 1 }
+    f()
+}

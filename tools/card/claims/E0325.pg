@@ -1,0 +1,4 @@
+fn f() -> Result[Int, Str] { Ok(1) }
+fn main(io: Io) {
+    f()
+}

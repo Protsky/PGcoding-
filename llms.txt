@@ -1,0 +1,22 @@
+# PG
+
+> PG is a small, statically typed, memory-safe language that compiles to C: value semantics with copy-on-write arrays (no GC, no borrow checker), no null or exceptions (`Option`, `Result`, `?`), capabilities for I/O (`main(io: Io)`), and `requires`/`ensures` contracts proved at compile time where possible. The compiler is one binary, `pg`, with JSON diagnostics and exact fixes (`pg check --json`, `pg fix`) and an MCP server (`pg mcp`).
+
+Read the one-page card first: it is short, every example in it compiles, and its table lists the habits from other languages that PG rejects. PG is newer than most training data, so prefer the card and the compiler's diagnostics over guesses.
+
+## Start here
+
+- [Language card](docs/CARD.md): PG in one page, examples first, with the differences from Rust, Python, TypeScript and Go
+- [Working as an agent](docs/AGENTS.md): the check, fix, test and review loop, as commands and MCP tools
+
+## Reference
+
+- [Language specification](docs/SPEC.md): types, value semantics, contracts, traits, effects, modules, tooling
+- [Prelude](docs/PRELUDE.md): every built-in function and type, with signatures
+- [Error codes](docs/ERRORS.md): every diagnostic, with an example and its fix (`pg explain E0xxx`)
+
+## Optional
+
+- [Design rationale](docs/DESIGN.md): why PG is designed this way, with sources
+- [Benchmarks](bench/RESULTS.md): PG against C, C++, Rust and Zig
+- [Examples](examples/): small complete programs

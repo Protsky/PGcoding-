@@ -1,0 +1,11 @@
+import std.math
+const N: Int = 10
+fn main(io: Io) {
+    let x = 3
+    let r = range(0, N)
+    let z = [0].repeat(3)
+    var i = 0
+    while true { i += 1
+      if i > 2 { break } }
+    io.println("{x.pow(2)} {r.len()} {z} {"abc".byte_at(1)} {"ab".chars()} {max(1, 2)} {(2.0).sqrt()} {math.PI}")
+}

@@ -1,0 +1,4 @@
+fn main(io: Io) {
+    let xs = [1]
+    xs.map(fn(x) { x })
+}
