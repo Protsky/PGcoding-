@@ -84,6 +84,8 @@ che scala solo 1.6x su 4 core. Sono in `notes/FOR_COMPILER_SESSION.md` §14.
 - Workflow notturno (`.github/workflows/nightly.yml`): difftest, pgsmith, EMI,
   soundness, doctest, i tre programmi e perfci, con un seme nuovo ogni giorno.
 - `pgreduce` provato dall'inizio alla fine: 106 righe ridotte a 8 in 62 s.
+- Campagne: EMI 200 programmi e 5611 mutazioni, 0 errori; soundness altri 600 programmi
+  (2350 postcondizioni), 739 vere dimostrate e **0 false dimostrate**.
 
 ## Cosa resta
 
