@@ -54,7 +54,7 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   and lists allocate and free nodes of a few sizes in great numbers, and the list makes
   that a pointer swap: binarytrees went from 1.27 s to 0.77 s (median of 10 interleaved
   runs). The lists are per program and only used without threads (programs that use
-  `par`/`par_map`/`spawn` keep `malloc`, whose per-thread caches already do this) and
+  `par`, `par_map`, `par_all`, `concurrently`, `race` or `timeout` keep `malloc`, whose per-thread caches already do this) and
   without sanitizers, which must see every allocation. Memory on a list is reused only
   for nodes of the same size class and is not returned to the system until exit.
 - Closures capture by value and cannot mutate what they capture.
