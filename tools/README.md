@@ -24,5 +24,6 @@ Run from the repository root after `cargo build --release`.
 | `difftest` | 88 programs of `tests/run` and `examples` x 8 configurations | 0 failures |
 | `soundness` | 300 programs (seeds 100-399): 1200 `ensures` with known truth, plus bounds and overflow functions | 358 true claims proved, **0 false claims proved**; the 16 programs with E0361 refutations re-checked: every refuted claim is false on every input |
 | `soundness/arrays` | 100 programs, 500 array functions | 0 false proofs, 0 wrong refutations; 1 in 5 true claims proved (see `notes/FOR_COMPILER_SESSION.md` §7) |
-| `perfprobe` | 32 probes | 0 super-linear |
+| `perfprobe` | 44 probes | 5 super-linear, each with a linear form that the card names: front pop through `[x, ..rest]`, grouping through `get_or`/`set` (two maps), copy-modify-store on an array element and on an `Option` field (`notes/FOR_COMPILER_SESSION.md` §8-§10) |
+| `bench/awfy` | 8 Are-We-Fast-Yet benchmarks, quiet machine | PG / C (gcc -O2) from 1.04x (storage) to 4.46x (list); see `bench/awfy/RESULTS.md` |
 | `vacuity` | 42 contracts (repository and PG-Eval solutions) | 0 findings |
