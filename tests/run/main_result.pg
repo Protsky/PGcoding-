@@ -1,0 +1,18 @@
+// `main` may return a `Result`; its value is released before the program exits (the
+// sanitizer run checks that nothing leaks).
+fn parse_all(xs: [Str]) -> Result[[Int], Str] {
+    var out = []
+    for x in xs {
+        match x.parse_int() {
+            Some(n) => out.push(n),
+            None => return Err("not a number: {x}"),
+        }
+    }
+    Ok(out)
+}
+
+fn main(io: Io) -> Result[(), Str] {
+    let ns = parse_all(["1", "2", "3"])?
+    io.println("{ns}")
+    Ok(())
+}

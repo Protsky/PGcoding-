@@ -489,9 +489,14 @@ impl<'a> Gen<'a> {
                 let ect = self.cty(&err_ty);
                 let show = self.show_call("&b", "e", &err_ty, false);
                 let ar = self.enum_arrow(&rt);
+                // the result (and the message) are released before exiting
+                let rel = match self.release_stmt("r".into(), &rt) {
+                    Some(r) => format!("{r};"),
+                    None => String::new(),
+                };
                 let _ = write!(
                     main_c,
-                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r{ar}tag == {err_idx}) {{\n        {ect} e = r{ar}u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); return 1;\n    }}\n    return 0;\n}}\n"
+                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r{ar}tag == {err_idx}) {{\n        {ect} e = r{ar}u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); pg_str_release(s); {rel} return 1;\n    }}\n    {rel}\n    return 0;\n}}\n"
                 );
             } else {
                 let _ = write!(
