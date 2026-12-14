@@ -363,3 +363,11 @@ Eight more use names defined only in the prose (`shape`, `groups`, `releases`, `
 and five are `{ ... }` sketches; a `pg,ignore` or `pg,fragment` fence would let a
 checker tell those apart from code meant to compile.
 
+### 13.5 An instruction-count gate for CI (`tools/perfci/perfci.py`)
+
+`python3 tools/perfci/perfci.py --compare tools/perfci/baseline.json` counts the
+instructions of the 10 AWFY programs under cachegrind in 14 s and fails if one grew by
+more than 1%. The counts repeated exactly between runs, so a CI step (`ci.yml` is
+yours) would catch regressions that wall-clock timing on shared runners cannot see;
+`--write` records a new baseline after an intended change.
+

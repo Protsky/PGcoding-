@@ -1,0 +1,55 @@
+{
+ "compiler": "cc359b7",
+ "counts": {
+  "bounce": {
+   "iterations": 200,
+   "pg": 36186463,
+   "c": 23091445
+  },
+  "list": {
+   "iterations": 100,
+   "pg": 94476057,
+   "c": 17656767
+  },
+  "permute": {
+   "iterations": 100,
+   "pg": 71062101,
+   "c": 15023755
+  },
+  "queens": {
+   "iterations": 200,
+   "pg": 71689337,
+   "c": 25820641
+  },
+  "sieve": {
+   "iterations": 300,
+   "pg": 47622963,
+   "c": 23757928
+  },
+  "storage": {
+   "iterations": 20,
+   "pg": 48515390,
+   "c": 55190161
+  },
+  "towers": {
+   "iterations": 100,
+   "pg": 137390801,
+   "c": 23739788
+  },
+  "mandelbrot": {
+   "iterations": 1,
+   "pg": 130547101,
+   "c": 127965390
+  },
+  "nbody": {
+   "iterations": 1,
+   "pg": 157815077,
+   "c": 153009845
+  },
+  "richards": {
+   "iterations": 5,
+   "pg": 127964710,
+   "c": 20745302
+  }
+ }
+}
