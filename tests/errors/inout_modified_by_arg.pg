@@ -1,0 +1,9 @@
+// error: E0323
+fn set_at(inout xs: [Int], i: Int, v: Int) {
+    xs[i] = v
+}
+
+fn main() {
+    var ys = [1, 2, 3]
+    set_at(&ys, ys.len() - 1, ys.pop().unwrap())
+}

@@ -548,7 +548,7 @@ impl Checker {
         }
     }
 
-    fn check_exclusive(&self, args: &[TArg]) -> Result<()> {
+    fn check_exclusive(&mut self, args: &[TArg]) -> Result<()> {
         let mut roots: Vec<(LocalId, Span)> = Vec::new();
         for a in args {
             if let Some(p) = &a.inout {
@@ -561,6 +561,36 @@ impl Checker {
                     .help("an `inout` argument must be the only access to its variable during the call (law of exclusivity)"));
                 }
                 roots.push((p.root, p.span));
+            }
+        }
+        // no other argument may modify an `inout` argument's variable: it would be
+        // evaluated before the call and silently change what the call receives
+        for (r, _) in &roots {
+            for a in args {
+                if let Some(sp) = writes_local(&a.expr, *r) {
+                    let name = self.ctx().locals[*r].name.clone();
+                    return Err(err(
+                        sp,
+                        "E0323",
+                        format!("`{name}` is passed as `inout` and modified by another argument of the same call"),
+                    )
+                    .help(format!("compute the value into a `let` before the call, then pass `&{name}`")));
+                }
+                if let Some(p) = &a.inout {
+                    for el in &p.path {
+                        if let PlaceElem::Index(ix) = el {
+                            if let Some(sp) = writes_local(ix, *r) {
+                                let name = self.ctx().locals[*r].name.clone();
+                                return Err(err(
+                                    sp,
+                                    "E0323",
+                                    format!("`{name}` is passed as `inout` and modified by another argument of the same call"),
+                                )
+                                .help(format!("compute the index into a `let` before the call, then pass `&{name}[i]`")));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1139,6 +1169,7 @@ impl Checker {
         for (t, b) in &sig.bounds {
             self.require_bound(t, b, span)?;
         }
+        self.check_exclusive(&out)?;
         let changed: Vec<TPlace> = out.iter().filter_map(|a| a.inout.clone()).collect();
         let e = self.mk(TExprKind::Builtin { op, args: out }, sig.ret, span);
         self.recheck_places(e, &changed, span)
@@ -1694,4 +1725,33 @@ fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
         to
     };
     has(to).then(|| format!("PG calls this `{}`{}", to, note))
+}
+
+/// The span of a write to local `r` inside `e`: a nested call that takes it `inout`
+/// (`xs.pop()`) or an assignment to it in a block.
+fn writes_local(e: &TExpr, r: LocalId) -> Option<Span> {
+    let mut found = None;
+    let mut found_st = None;
+    crate::tir::walk_expr(
+        e,
+        &mut |x: &TExpr| {
+            if let TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } = &x.kind {
+                if found.is_none()
+                    && args
+                        .iter()
+                        .any(|a| a.inout.as_ref().is_some_and(|p| p.root == r))
+                {
+                    found = Some(x.span);
+                }
+            }
+        },
+        &mut |st: &TStmt| {
+            if let TStmt::Assign(p, v) = st {
+                if found_st.is_none() && p.root == r {
+                    found_st = Some(v.span);
+                }
+            }
+        },
+    );
+    found.or(found_st)
 }

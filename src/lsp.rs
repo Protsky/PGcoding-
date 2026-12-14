@@ -11,7 +11,7 @@
 use crate::ast::{Item, Module, Span};
 use crate::json::{self, Json, n, obj, s};
 use crate::lexer::{Lexer, Tok};
-use crate::tir::{Program, TBlock, TExpr, TExprKind, TPart, TStmt, Ty, ty_key};
+use crate::tir::{Program, TExpr, TExprKind, TPart, Ty, ty_key, walk_block, walk_expr};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -632,9 +632,9 @@ fn references(p: &Program) -> Vec<(Span, Target)> {
                 out.push((e.span, t));
             }
         };
-        walk_block(&f.body, &mut v);
+        walk_block(&f.body, &mut v, &mut |_| {});
         for e in f.requires.iter().chain(f.ensures.iter()) {
-            walk_expr(e, &mut v);
+            walk_expr(e, &mut v, &mut |_| {});
         }
     }
     // field names in struct literals and assignments (accesses are also in the typed IR)
@@ -665,101 +665,6 @@ fn field_decl(a: &Analysis, owner: &str, name: &str) -> Option<Span> {
         }
     }
     None
-}
-
-fn walk_block(b: &TBlock, v: &mut dyn FnMut(&TExpr)) {
-    for st in &b.stmts {
-        match st {
-            TStmt::Let(_, e) | TStmt::Expr(e) => walk_expr(e, v),
-            TStmt::Assign(_, e) => walk_expr(e, v),
-            TStmt::While(c, body) => {
-                walk_expr(c, v);
-                walk_block(body, v);
-            }
-            TStmt::ForRange {
-                lo, hi, inv, body, ..
-            } => {
-                walk_expr(lo, v);
-                walk_expr(hi, v);
-                inv.iter().for_each(|i| walk_expr(i, v));
-                walk_block(body, v);
-            }
-            TStmt::ForArray { arr, body, .. } => {
-                walk_expr(arr, v);
-                walk_block(body, v);
-            }
-            TStmt::Return(Some(e), _) => walk_expr(e, v),
-            _ => {}
-        }
-    }
-    if let Some(t) = &b.tail {
-        walk_expr(t, v);
-    }
-}
-
-fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr)) {
-    v(e);
-    match &e.kind {
-        TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
-            for a in args {
-                walk_expr(&a.expr, v);
-            }
-        }
-        TExprKind::CallValue { callee, args } => {
-            walk_expr(callee, v);
-            for a in args {
-                walk_expr(a, v);
-            }
-        }
-        TExprKind::Variant { args, .. }
-        | TExprKind::StructLit(args)
-        | TExprKind::Tuple(args)
-        | TExprKind::Array(args) => {
-            for a in args {
-                walk_expr(a, v);
-            }
-        }
-        TExprKind::Field(b, _)
-        | TExprKind::TupleField(b, _)
-        | TExprKind::Unary(_, b)
-        | TExprKind::Try(b, _)
-        | TExprKind::Assert(b, _)
-        | TExprKind::ToDyn(b) => walk_expr(b, v),
-        TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
-            walk_expr(a, v);
-            walk_expr(b, v);
-        }
-        TExprKind::Quant { lo, hi, body, .. } => {
-            walk_expr(lo, v);
-            walk_expr(hi, v);
-            walk_expr(body, v);
-        }
-        TExprKind::If(c, t, f) => {
-            walk_expr(c, v);
-            walk_block(t, v);
-            if let Some(f) = f {
-                walk_block(f, v);
-            }
-        }
-        TExprKind::Match(s, arms) => {
-            walk_expr(s, v);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    walk_expr(g, v);
-                }
-                walk_expr(&a.body, v);
-            }
-        }
-        TExprKind::Block(b) => walk_block(b, v),
-        TExprKind::Interp(parts) => {
-            for p in parts {
-                if let TPart::Expr(e) = p {
-                    walk_expr(e, v);
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The reference under the cursor: same name, same line, nearest start at or before it.
@@ -834,9 +739,9 @@ pub(crate) fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
             }
             _ => {}
         };
-        walk_block(&f.body, &mut v);
+        walk_block(&f.body, &mut v, &mut |_| {});
         for e in f.requires.iter().chain(f.ensures.iter()) {
-            walk_expr(e, &mut v);
+            walk_expr(e, &mut v, &mut |_| {});
         }
     }
     out
@@ -895,11 +800,15 @@ fn fn_label(p: &Program, q: &str) -> String {
 /// The last line of a function's body (the closing brace is at most one line later).
 fn last_line(f: &crate::tir::TFn) -> u32 {
     let mut last = f.span.line;
-    walk_block(&f.body, &mut |e: &TExpr| {
-        if e.span.file == f.span.file {
-            last = last.max(e.span.line);
-        }
-    });
+    walk_block(
+        &f.body,
+        &mut |e: &TExpr| {
+            if e.span.file == f.span.file {
+                last = last.max(e.span.line);
+            }
+        },
+        &mut |_| {},
+    );
     last
 }
 

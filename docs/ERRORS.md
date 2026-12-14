@@ -719,7 +719,11 @@ Copy the value into a `let` first and capture that.
 ## E0323: same variable passed `inout` twice
 
 Two `inout` arguments of one call refer to the same variable, so one write could overwrite
-the other.
+the other. The same code is reported when another argument of the call modifies the
+variable that is passed `inout` (`set_at(&ys, 0, ys.pop().unwrap())`,
+`xs.push(xs.pop().unwrap())`): arguments are evaluated before the call, so the call would
+silently receive the already-changed value. Compute such a value into a `let` first.
+Reading the variable in another argument (`set_at(&ys, ys.len() - 1, v)`) is allowed.
 
 ```pg
 fn swap(inout a: Int, inout b: Int) {

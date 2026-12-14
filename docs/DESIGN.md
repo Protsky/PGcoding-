@@ -42,7 +42,8 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   are no lifetimes to annotate and no dangling pointers.
 - Mutation through a call is explicit and second-class: `inout` parameters, marked with
   `&x` at the call site. The *law of exclusivity* (no two `inout` arguments may share a
-  root) is checked statically, which rules out aliasing bugs.
+  root, and no other argument may modify it) is checked statically, which rules out
+  aliasing bugs.
 - Sharing is an implementation detail: arrays and enum nodes are reference-counted and
   copied on write, so passing a large value is O(1) until someone mutates it. An enum
   whose payloads are all plain values (numbers, `Bool`, structs and tuples of them, other

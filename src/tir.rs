@@ -583,3 +583,101 @@ pub struct Program {
     /// every contract obligation and its static outcome (for `pg verify`)
     pub contracts: Vec<crate::verify::Obligation>,
 }
+
+/// Visit every expression of a block (pre-order), and every statement with `s`.
+pub fn walk_block(b: &TBlock, v: &mut dyn FnMut(&TExpr), s: &mut dyn FnMut(&TStmt)) {
+    for st in &b.stmts {
+        s(st);
+        match st {
+            TStmt::Let(_, e) | TStmt::Expr(e) => walk_expr(e, v, s),
+            TStmt::Assign(_, e) => walk_expr(e, v, s),
+            TStmt::While(c, body) => {
+                walk_expr(c, v, s);
+                walk_block(body, v, s);
+            }
+            TStmt::ForRange {
+                lo, hi, inv, body, ..
+            } => {
+                walk_expr(lo, v, s);
+                walk_expr(hi, v, s);
+                inv.iter().for_each(|i| walk_expr(i, v, s));
+                walk_block(body, v, s);
+            }
+            TStmt::ForArray { arr, body, .. } => {
+                walk_expr(arr, v, s);
+                walk_block(body, v, s);
+            }
+            TStmt::Return(Some(e), _) => walk_expr(e, v, s),
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, v, s);
+    }
+}
+
+/// Visit every expression under `e` (pre-order), and every statement with `s`.
+pub fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr), s: &mut dyn FnMut(&TStmt)) {
+    v(e);
+    match &e.kind {
+        TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+            for a in args {
+                walk_expr(&a.expr, v, s);
+            }
+        }
+        TExprKind::CallValue { callee, args } => {
+            walk_expr(callee, v, s);
+            for a in args {
+                walk_expr(a, v, s);
+            }
+        }
+        TExprKind::Variant { args, .. }
+        | TExprKind::StructLit(args)
+        | TExprKind::Tuple(args)
+        | TExprKind::Array(args) => {
+            for a in args {
+                walk_expr(a, v, s);
+            }
+        }
+        TExprKind::Field(b, _)
+        | TExprKind::TupleField(b, _)
+        | TExprKind::Unary(_, b)
+        | TExprKind::Try(b, _)
+        | TExprKind::Assert(b, _)
+        | TExprKind::ToDyn(b) => walk_expr(b, v, s),
+        TExprKind::Index(a, b) | TExprKind::Binary(_, a, b) => {
+            walk_expr(a, v, s);
+            walk_expr(b, v, s);
+        }
+        TExprKind::Quant { lo, hi, body, .. } => {
+            walk_expr(lo, v, s);
+            walk_expr(hi, v, s);
+            walk_expr(body, v, s);
+        }
+        TExprKind::If(c, t, f) => {
+            walk_expr(c, v, s);
+            walk_block(t, v, s);
+            if let Some(f) = f {
+                walk_block(f, v, s);
+            }
+        }
+        TExprKind::Match(scrut, arms) => {
+            walk_expr(scrut, v, s);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, v, s);
+                }
+                walk_expr(&a.body, v, s);
+            }
+        }
+        TExprKind::Block(b) => walk_block(b, v, s),
+        TExprKind::Interp(parts) => {
+            for p in parts {
+                if let TPart::Expr(e) = p {
+                    walk_expr(e, v, s);
+                }
+            }
+        }
+        _ => {}
+    }
+}

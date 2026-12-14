@@ -1,0 +1,5 @@
+// error: E0323
+fn main() {
+    var zs = [5, 6]
+    zs.push(zs.pop().unwrap())
+}

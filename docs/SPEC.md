@@ -259,8 +259,10 @@ bump(&c)       // c == 2
 
 - The argument must be a `var`, or a field or element path rooted in one (`&p.x`, `&xs[i]`).
 - **Law of exclusivity:** two `inout` arguments of one call may not share a root
-  variable (E0323), and while a call has an `inout` argument, the other arguments are
-  evaluated to independent values first.
+  variable (E0323), and no other argument (nor an index in an `inout` path) may modify
+  an `inout` argument's variable, through a nested mutating call (`xs.push(xs.pop()...)`)
+  or an assignment (E0323). Other arguments may read it; they are evaluated left to right
+  to independent values before the call.
 - Methods that mutate their receiver declare `inout self`; the receiver is passed
   implicitly (`xs.push(1)` requires `xs` to be a `var`).
 - Closures capture by value and cannot mutate captured variables (E0310).
