@@ -745,6 +745,23 @@ fn main() {
 
 Write `bump(&n)`.
 
+## E0325: ignored `Result`
+
+A call whose `Result` is dropped without a look: if it failed, nothing would notice.
+
+```pg
+fn save(ok: Bool) -> Result[Int, Str] {
+    if ok { Ok(1) } else { Err("disk full") }
+}
+
+fn main() {
+    save(false)
+}
+```
+
+Pass the error on with `?`, handle it with `match` or `if let`, stop the program on it
+with `.unwrap()`, or write `let _ = save(false)` to ignore it on purpose.
+
 ## E0330: not callable
 
 A call targets something that is not a function.

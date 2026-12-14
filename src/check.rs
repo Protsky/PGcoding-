@@ -2123,6 +2123,9 @@ impl Checker {
             }
             let sp = f.body.stmts.last().map(stmt_span).unwrap_or(f.body.span);
             self.expect_ty(&ret, &body.ty, sp, "function result")?;
+        } else if let Some(t) = &body.tail {
+            // the value of a function that returns nothing is dropped
+            self.not_ignored(t)?;
         }
         let mut ensures = Vec::new();
         let mut result_local = None;
@@ -2363,6 +2366,24 @@ impl Checker {
     }
 
     // ------------------------------------------------------------ blocks & statements
+
+    /// E0325 for a `Result` whose value is dropped.
+    fn not_ignored(&mut self, te: &TExpr) -> Result<()> {
+        if matches!(self.resolve(&te.ty), Ty::Adt(ref n, _) if n == "std.Result") {
+            return Err(err(te.span, "E0325", "this `Result` is ignored")
+                .help("handle the error: `?` passes it on, `match` or `if let` handles it, `.unwrap()` stops the program on it; `let _ = ...` ignores it on purpose"));
+        }
+        Ok(())
+    }
+
+    /// A block whose value is dropped (a loop body, an `if` without `else`).
+    fn check_discarded_block(&mut self, b: &Block) -> Result<TBlock> {
+        let tb = self.check_block(b, None)?;
+        if let Some(t) = &tb.tail {
+            self.not_ignored(t)?;
+        }
+        Ok(tb)
+    }
 
     fn check_block(&mut self, b: &Block, expected: Option<&Ty>) -> Result<TBlock> {
         self.push_scope();
@@ -2663,6 +2684,7 @@ impl Checker {
             }
             Stmt::Expr(e) => {
                 let te = self.check_expr(e, None)?;
+                self.not_ignored(&te)?;
                 Ok(TStmt::Expr(te))
             }
             Stmt::While {
@@ -2691,7 +2713,7 @@ impl Checker {
                     }
                 };
                 self.ctx().loops.push(false);
-                let b = self.check_block(body, None);
+                let b = self.check_discarded_block(body);
                 let has_break = self.ctx().loops.pop().unwrap();
                 let mut b = b?;
                 let in_lemma = self
@@ -2749,7 +2771,7 @@ impl Checker {
                     let v = self.new_local(var, Ty::Int, false);
                     let inv = self.check_invariants(invariants);
                     self.ctx().loops.push(false);
-                    let b = self.check_block(body, None);
+                    let b = self.check_discarded_block(body);
                     self.ctx().loops.pop();
                     self.pop_scope();
                     let inv = inv?;
@@ -2805,7 +2827,7 @@ impl Checker {
                 self.push_scope();
                 let v = self.new_local(var, elem, false);
                 self.ctx().loops.push(false);
-                let b = self.check_block(body, None);
+                let b = self.check_discarded_block(body);
                 self.ctx().loops.pop();
                 self.pop_scope();
                 let mut b = b?;
@@ -3171,7 +3193,7 @@ impl Checker {
                 self.expect_ty(&Ty::Bool, &c.ty, cond.span, "`if` condition")?;
                 match else_ {
                     None => {
-                        let t = self.check_block(then, None)?;
+                        let t = self.check_discarded_block(then)?;
                         Ok(self.mk(TExprKind::If(Box::new(c), t, None), Ty::Unit, span))
                     }
                     Some(el) => {

@@ -653,6 +653,9 @@ inside an or-pattern (E0347).
 
 ### Error propagation
 
+A `Result` cannot be dropped silently: an expression statement of type `Result` is an
+error (E0325). Handle it, or write `let _ = e` to ignore it on purpose.
+
 `e?` on a `Result[T, E]` evaluates to the `Ok` value or returns the `Err` from the
 enclosing function, whose return type must be a `Result`. When the error types differ,
 `?` converts the error:
