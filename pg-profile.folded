@@ -1,7 +1,0 @@
-main.main 1
-main.main;std.HashMap.get 10
-main.main;std.HashMap.get;std.HashMap.find 21
-main.main;std.HashMap.set 2
-main.main;std.HashMap.set;std.HashMap.find 14
-main.main;std.HashMap.set;std.HashMap.rebuild 3
-main.main;std.HashMap.set;std.HashMap.rebuild;std.HashMap.find 3

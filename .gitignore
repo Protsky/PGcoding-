@@ -1,2 +1,3 @@
-/target
 *.o
+/target
+pg-profile.folded
