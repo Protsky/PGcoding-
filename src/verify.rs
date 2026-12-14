@@ -1380,10 +1380,29 @@ impl<'a> Verifier<'a> {
                 self.ensures_failed = true;
                 self.fresh_val(&e.ty)
             }
-            TExprKind::StructLit(xs)
-            | TExprKind::Tuple(xs)
-            | TExprKind::Array(xs)
-            | TExprKind::Variant { args: xs, .. } => {
+            TExprKind::StructLit(xs) | TExprKind::Tuple(xs) => {
+                // a fresh identity whose integer fields are known: reading `.f{i}` (or
+                // `.t{i}`) of it later gives the same term as the value stored here
+                let vals: Vec<Val> = xs.iter().map(|x| self.eval(x, st)).collect();
+                let v = self.fresh_val(&e.ty);
+                if let Val::Obj(l) = &v {
+                    let tag = if matches!(e.kind, TExprKind::Tuple(_)) {
+                        "t"
+                    } else {
+                        "f"
+                    };
+                    for (i, fv) in vals.iter().enumerate() {
+                        if let Val::Int(x) = fv {
+                            let (a, _) = self.atom(format!("({}).{}{}", l.key(), tag, i));
+                            if let Some(d) = a.sub(x) {
+                                st.facts.push(F::Eq(d));
+                            }
+                        }
+                    }
+                }
+                v
+            }
+            TExprKind::Array(xs) | TExprKind::Variant { args: xs, .. } => {
                 for x in xs {
                     self.eval(x, st);
                 }

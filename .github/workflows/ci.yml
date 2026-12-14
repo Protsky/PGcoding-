@@ -66,7 +66,7 @@ jobs:
       - name: Build
         run: cargo build --release
       - name: Tests (Apple clang)
-        run: cargo test --test e2e -- run_programs compile_errors test_blocks parallel_programs_are_race_free stack_trace property_tests packages registry error_index mcp_server language_server semantic_queries call_graph fixes facts_compare repeat_too_large test_filter
+        run: cargo test --test e2e -- run_programs compile_errors test_blocks parallel_programs_are_race_free stack_trace property_tests packages registry error_index mcp_server language_server semantic_queries call_graph fixes facts_compare repeat_too_large test_filter refined_fields_checked_on_change struct_field_contracts
       - name: Examples
         run: |
           ./target/release/pg run examples/hello.pg
@@ -93,7 +93,7 @@ jobs:
       - name: Tests (MinGW-w64 gcc)
         run: |
           gcc --version
-          cargo test --test e2e -- run_programs compile_errors test_blocks stack_trace property_tests error_index mcp_server language_server semantic_queries call_graph fixes facts_compare repeat_too_large test_filter
+          cargo test --test e2e -- run_programs compile_errors test_blocks stack_trace property_tests error_index mcp_server language_server semantic_queries call_graph fixes facts_compare repeat_too_large test_filter refined_fields_checked_on_change struct_field_contracts
       - name: Examples
         run: ./target/release/pg run examples/hello.pg
 

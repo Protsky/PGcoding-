@@ -1,0 +1,53 @@
+// Integer fields of a struct or tuple literal are known to the verifier; a field that
+// changes afterwards is not.
+type Cap = Int where self >= 1
+
+struct Ring {
+    cap: Cap,
+    used: Int,
+}
+
+fn ring(cap: Cap) -> Ring
+    ensures result.cap == cap && result.used == 0
+{
+    Ring { cap: cap, used: 0 }
+}
+
+fn pair(k: Int) -> (Int, Int)
+    ensures result.0 == k && result.1 == k + 1
+{
+    (k, k + 1)
+}
+
+fn copied(k: Int) -> Int
+    ensures result == k
+{
+    var s = Ring { cap: 1, used: k }
+    let t = s
+    s.used = 5
+    t.used
+}
+
+fn bump(inout r: Ring) {
+    r.used = r.used + 1
+}
+
+fn assigned(k: Int) -> Int
+    ensures result >= k
+{
+    var s = Ring { cap: 1, used: k }
+    s.used = k + 1
+    s.used
+}
+
+fn through_inout(k: Int) -> Int
+    ensures result >= k
+{
+    var s = Ring { cap: 1, used: k }
+    bump(&s)
+    s.used
+}
+
+fn main(io: Io) {
+    io.println("{ring(3).cap} {pair(2)} {copied(4)} {assigned(1)} {through_inout(1)}")
+}

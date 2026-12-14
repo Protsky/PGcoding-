@@ -1590,6 +1590,38 @@ fn property_tests() {
     assert!(off.status.success());
 }
 
+/// Fields of struct and tuple literals are known to the verifier; changed fields are not.
+#[test]
+fn struct_field_contracts() {
+    let out = pg()
+        .args(["verify", "tests/verify/structs.pg"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    for (line, status) in [
+        ("13:5", "proved"),
+        ("19:5", "proved"),
+        ("28:7", "proved"),
+        ("40:7", "runtime"),
+        ("48:7", "runtime"),
+    ] {
+        assert!(
+            s.lines()
+                .any(|l| l.contains(&format!("structs.pg:{} ", line))
+                    && l.trim_start().starts_with(status)),
+            "{} should be {} in:\n{}",
+            line,
+            status,
+            s
+        );
+    }
+    let run = pg()
+        .args(["run", "tests/verify/structs.pg"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "3 (2, 3) 4 2 2\n");
+}
+
 /// Float contracts: proved from interval bounds, never when NaN or infinities break them.
 #[test]
 fn float_contracts() {
