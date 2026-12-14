@@ -210,3 +210,27 @@ The card now steers agents to `update`. A compiler-side remedy: when a `var` is
 initialised from `m.get_or(k, ...)`/`m.get(k)` and the same block ends with
 `m.set(k, var)` with no other use of `m` between, take the value out of the map (as
 `remove` does) instead of sharing it; or a `pg check` hint that names `update`.
+
+## 10. One optimization behind §6 (towers), §8 and §9: move out of a place that is overwritten
+
+Last-use moves cover locals. A value read out of a *place* (an array element, a field,
+a payload matched in place) is retained, so the place and the copy share it, and the
+first change copies it. When the code writes the place back, that is a full copy per
+iteration:
+
+| probe | idiom | 4x input |
+|---|---|---|
+| `array_elem_copy_modify_store` | `var b = bs[i]; b.items.push(x); bs[i] = b` | 21.0x |
+| `option_field_modify` | `match h.opt { Some(a) => { var b = a; b.push(x); h.opt = Some(b) } ... }` | 23.1x |
+| `array_elem_take` | same, but `bs[i] = Bag { ... }` right after the read | 1.5x |
+| `option_field_take` | same, but `let cur = h.opt; h.opt = None; match cur { ... }` | 1.5x |
+| `array_of_struct_field_push` | `bs[i].items.push(x)` | 1.8x |
+
+Emptying the place by hand makes it linear (about 600x faster at 4n = 80 000 for the
+array element, 1800x for the option field). The rule the compiler could apply: when a
+place `P` (a path of fields and indexes rooted at a local or an `inout` parameter, with
+index expressions that do not change in between) is read into a binding or a match
+scrutinee, and on every path `P` is assigned before it is read again and nothing reads
+it in between, move out of `P` instead of retaining it (leave a placeholder that is
+never observed). It would also give the `rc == 1` fast path in towers' `pop_disk`, and
+it is the in-place counterpart of what `get_or`/`set` needs in §9.

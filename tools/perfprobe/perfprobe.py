@@ -180,6 +180,64 @@ PROBES = {
         m.set(i % 4, g)
     }
     io.println("{m.get_or(1, []).len()}")"""),
+    "array_elem_copy_modify_store": (20000, """
+    var bs: [Bag] = [Bag { items: [], n: 0 }, Bag { items: [], n: 0 }]
+    for i in 0..n {
+        var b = bs[i % 2]
+        b.items.push(i)
+        bs[i % 2] = b
+    }
+    io.println("{bs[0].items.len()}")"""),
+    "option_field_modify": (20000, """
+    var h = Holder { opt: Some([]) }
+    for i in 0..n {
+        match h.opt {
+            Some(a) => {
+                var b = a
+                b.push(i)
+                h.opt = Some(b)
+            },
+            None => {},
+        }
+    }
+    io.println("{h.opt.unwrap_or([]).len()}")"""),
+    "enum_payload_modify": (20000, """
+    var t = Leafy([])
+    for i in 0..n {
+        t = match t {
+            Leafy(a) => {
+                var b = a
+                b.push(i)
+                Leafy(b)
+            },
+            Empty2 => Empty2,
+        }
+    }
+    io.println("{match t { Leafy(a) => a.len(), Empty2 => 0 }}")"""),
+    "option_field_take": (20000, """
+    var h = Holder { opt: Some([]) }
+    for i in 0..n {
+        let cur = h.opt
+        h.opt = None
+        match cur {
+            Some(a) => {
+                var b = a
+                b.push(i)
+                h.opt = Some(b)
+            },
+            None => {},
+        }
+    }
+    io.println("{h.opt.unwrap_or([]).len()}")"""),
+    "array_elem_take": (20000, """
+    var bs: [Bag] = [Bag { items: [], n: 0 }, Bag { items: [], n: 0 }]
+    for i in 0..n {
+        var b = bs[i % 2]
+        bs[i % 2] = Bag { items: [], n: 0 }
+        b.items.push(i)
+        bs[i % 2] = b
+    }
+    io.println("{bs[0].items.len()}")"""),
     "pop_loop": (300000, """
     var st = range(0, n)
     var t = 0
@@ -240,6 +298,10 @@ struct Bag { items: [Int], n: Int }
 enum List { Nil, Cons(Int, List) }
 
 enum Shape { Sq(Int), Re(Int, Int) }
+
+struct Holder { opt: Option[[Int]] }
+
+enum Tr { Leafy([Int]), Empty2 }
 
 fn add(inout xs: [Int], x: Int) { xs.push(x) }
 

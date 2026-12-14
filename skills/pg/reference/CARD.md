@@ -104,6 +104,7 @@ fn main(io: Io) -> Result[(), Str] {
 | a closure that mutates a captured `var` | E0310: return the new value instead |
 | `[x; n]`, `[x] * n` | `[x].repeat(n)` |
 | `g = m.get_or(k, []); g.push(x); m.set(k, g)` | copies `g` each time (quadratic): `m.update(k, [], fn(g) { var a = g; a.push(x); a })` |
+| `var b = bs[i]; b.xs.push(x); bs[i] = b` | copies each time: write in place, `bs[i].xs.push(x)` |
 | `match` with `_ =>` | fine; `match` must be exhaustive |
 | `a < b < c` | `a < b && b < c` |
 

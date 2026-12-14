@@ -1,0 +1,7 @@
+// The card's in-place form for changing an array element's field
+struct B { xs: [Int] }
+fn main(io: Io) {
+    var bs = [B { xs: [] }, B { xs: [] }]
+    for x in 0..6 { bs[x % 2].xs.push(x) }
+    io.println("{bs[1].xs}")
+}
