@@ -783,8 +783,8 @@ fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
     let mut out = vec![];
     for f in p.fns.values() {
         let owner = owner_of(&f.name).to_string();
-        let mut v = |e: &TExpr| {
-            if let TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } = &e.kind {
+        let mut v = |e: &TExpr| match &e.kind {
+            TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } => {
                 let impls = trait_impls_of(p, func);
                 if impls.is_empty() {
                     out.push((owner.clone(), func.clone(), e.span));
@@ -793,6 +793,28 @@ fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
                     out.push((owner.clone(), g, e.span));
                 }
             }
+            // operators and interpolation call user `eq`, `cmp` and `show` implementations
+            TExprKind::Binary(op, a, _) => {
+                use crate::ast::BinOp;
+                let used: &[(&str, &str)] = match op {
+                    BinOp::Eq | BinOp::Ne => &[("Eq", "eq"), ("Ord", "cmp")],
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => &[("Ord", "cmp")],
+                    _ => &[],
+                };
+                for g in operator_impls(p, &a.ty, used) {
+                    out.push((owner.clone(), g, e.span));
+                }
+            }
+            TExprKind::Interp(parts) => {
+                for part in parts {
+                    if let TPart::Expr(x) = part {
+                        for g in operator_impls(p, &x.ty, &[("Show", "show")]) {
+                            out.push((owner.clone(), g, x.span));
+                        }
+                    }
+                }
+            }
+            _ => {}
         };
         walk_block(&f.body, &mut v);
         for e in f.requires.iter().chain(f.ensures.iter()) {
@@ -818,6 +840,29 @@ fn trait_impls_of(p: &Program, func: &str) -> Vec<String> {
         .filter_map(|(_, ty)| p.methods.get(&(ty.clone(), m.to_string())).cloned())
         .collect();
     out.sort();
+    out
+}
+
+/// The user implementations an operator on a value of type `t` calls: the first of
+/// `used` ((trait, method), in the order codegen tries them) that `t` implements, or for a
+/// type parameter every user implementation of each.
+fn operator_impls(p: &Program, t: &Ty, used: &[(&str, &str)]) -> Vec<String> {
+    let mut out = vec![];
+    for (tr, m) in used {
+        if matches!(t, Ty::Param(_)) {
+            for (_, ty) in p.trait_impls.keys().filter(|(k, _)| k == tr) {
+                out.extend(p.methods.get(&(ty.clone(), m.to_string())).cloned());
+            }
+        } else if let Some(k) = ty_key(t) {
+            if p.trait_impls.contains_key(&(tr.to_string(), k.clone())) {
+                if let Some(f) = p.methods.get(&(k, m.to_string())) {
+                    return vec![f.clone()];
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 

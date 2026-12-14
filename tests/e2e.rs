@@ -702,6 +702,21 @@ fn call_graph() {
     // between declarations there is no function
     let (ok, r) = q("4", "1");
     assert!(!ok && r.contains("no function here"), "{}", r);
+    // `==` calls a user `eq`, and generic code calls it through a bound
+    let ops = dir.join("ops.pg");
+    std::fs::write(&ops, "struct B {\n    v: Int,\n}\n\nimpl Eq for B {\n    fn eq(self, other: B) -> Bool {\n        self.v == other.v\n    }\n}\n\nimpl Hash for B {\n    fn hash(self) -> Int {\n        self.v\n    }\n}\n\nfn same(a: B, b: B) -> Bool {\n    a == b\n}\n\nfn main(io: Io) {\n    var m: HashMap[B, Int] = HashMap.new()\n    m.set(B { v: 1 }, 2)\n    io.println(\"{same(B { v: 1 }, B { v: 1 })} {m.len()}\")\n}\n\nfn h[T: Hash](x: T) -> Int {\n    x.hash()\n}\n\nfn s2[T: Shw](x: T) -> Int {\n    x.go()\n}\n\ntrait Shw {\n    fn go(self) -> Int\n}\n\nimpl Shw for B {\n    fn go(self) -> Int {\n        1\n    }\n}\n").unwrap();
+    let o = pg()
+        .arg("query")
+        .args(["calls", ops.to_str().unwrap(), "6", "8"])
+        .output()
+        .unwrap();
+    let r = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        r.contains(r#""function":"main.same","line":18}"#)
+            && r.contains(r#""function":"std.HashMap.find""#),
+        "{}",
+        r
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

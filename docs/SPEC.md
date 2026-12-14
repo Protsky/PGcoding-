@@ -1073,10 +1073,11 @@ Two more WASI targets:
   `tests` that reach it through calls, which are the tests to run after changing it. A
   lambda's calls count as calls of the function it is written in, passing a function as a
   value counts as calling it, and a trait method called through `dyn` or a bounded type
-  parameter counts as a call of every user implementation of it. An implementation used
-  only through an operator or string interpolation (`==`, `<`, `"{x}"` calling a user
-  `eq`, `cmp` or `show`) is not reached, so `tests` can miss a test that reaches a
-  function only that way.
+  parameter counts as a call of every user implementation of it, as do `==`, `<`, ... and
+  string interpolation for a user `eq`, `cmp` or `show`. Generic code thus counts as
+  calling the implementations of every type, so `tests` can list a test that never uses
+  one (an over-approximation, never an omission, except for a user implementation called
+  from inside a derived `eq`, `cmp`, `show` or `hash` of a containing type).
   Positions are 1-based `line`/`col`, ranges end at `end_line`/`end_col` (exclusive).
   `rename` returns the edits of a rename and, with `--write`, applies them. A rename is
   checked before anything is written: the renamed program is type-checked again, and the

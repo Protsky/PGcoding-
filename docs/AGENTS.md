@@ -29,9 +29,10 @@ nothing else with the same name. Positions are 1-based `line` and `col`.
 
 `pg query calls FILE.pg LINE COL` shows who calls a function and what it calls, and lists
 the `tests` that reach it through calls: run those first after changing it (`pg test
---filter`), then the whole suite. A user `eq`, `cmp` or `show` used only through an
-operator or string interpolation (`==`, `<`, `"{x}"`) is not followed, so the list can be
-incomplete; it is never a reason to skip the full run.
+--filter`), then the whole suite. The list errs on the side of too many tests (generic code
+counts as calling every implementation), but a user `eq`, `cmp`, `show` or `hash` reached only
+through the derived one of a containing type is not followed: the list is never a reason
+to skip the full run.
 
 ## 3. Rename with `pg query rename`, not with search and replace
 
