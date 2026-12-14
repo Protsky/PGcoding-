@@ -42,6 +42,8 @@ struct Pending {
     decl: FnDecl,
     module: usize,
     self_ty: Option<Ty>,
+    /// a trait's default body copied into an impl: `trait.method`
+    default_of: Option<String>,
 }
 
 struct TypeDef {
@@ -209,7 +211,68 @@ pub fn check_program(
     if !c.errors.is_empty() {
         return Err(c.errors);
     }
+    // A trait's default bodies are checked once, as generic functions over
+    // `Self: Trait + Show + Eq + Hash`, so they are checked without any impl, report an error
+    // once, and can use only what the trait (and Show, Eq, Hash) provides. The copies made for each impl are then checked
+    // again (for code generation); a body that failed here is not checked again.
+    let mut defaults: Vec<(String, usize, FnDecl)> = c
+        .traits
+        .iter()
+        .flat_map(|(q, ti)| {
+            ti.methods
+                .iter()
+                .filter(|(_, has)| *has)
+                .map(|(f, _)| (q.clone(), ti.module, f.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    defaults.sort_by(|a, b| (a.0.as_str(), a.2.span.line).cmp(&(b.0.as_str(), b.2.span.line)));
+    let mut failed_defaults: HashSet<String> = HashSet::new();
+    for (q, mi, f) in defaults {
+        let qname = format!("{}.$default.{}", q, f.name);
+        let self_ty = Ty::Param("Self".into());
+        let tp = TypeParam {
+            name: "Self".into(),
+            // Show, Eq and Hash are derived for every type an impl can name
+            bounds: vec![q.clone(), "Show".into(), "Eq".into(), "Hash".into()],
+            span: f.span,
+        };
+        c.cur_mod = mi;
+        c.self_alias = Some(self_ty.clone());
+        let r = c.add_sig(
+            &qname,
+            &f,
+            std::slice::from_ref(&tp),
+            Some(&self_ty),
+            mi,
+            false,
+        );
+        c.self_alias = None;
+        let mut decl = f.clone();
+        decl.type_params = vec![tp];
+        let p = Pending {
+            qname: qname.clone(),
+            decl,
+            module: mi,
+            self_ty: Some(self_ty),
+            default_of: None,
+        };
+        let r = r.and_then(|_| c.check_fn(&p));
+        // only a check: nothing calls it, and it is not part of the program
+        c.out_fns.retain(|f| f.name != qname);
+        c.sigs.remove(&qname);
+        if let Err(e) = r {
+            c.errors.push(e);
+            failed_defaults.insert(format!("{}.{}", q, f.name));
+        }
+    }
     for p in &pending {
+        if p.default_of
+            .as_ref()
+            .is_some_and(|d| failed_defaults.contains(d))
+        {
+            continue;
+        }
         c.cur_mod = p.module;
         if let Err(e) = c.check_fn(p) {
             c.errors.push(e);
@@ -238,6 +301,7 @@ pub fn check_program(
             decl,
             module: *mi,
             self_ty: None,
+            default_of: None,
         };
         c.sigs.insert(
             tname.clone(),
@@ -1094,6 +1158,7 @@ impl Checker {
                             decl: f.clone(),
                             module: mi,
                             self_ty: None,
+                            default_of: None,
                         });
                     }
                     Item::Impl(im) if im.trait_name.is_some() => {
@@ -1160,6 +1225,7 @@ impl Checker {
                                 decl,
                                 module: mi,
                                 self_ty: Some(self_ty.clone()),
+                                default_of: None,
                             });
                         }
                         self.self_alias = None;
@@ -1575,6 +1641,7 @@ impl Checker {
                 decl,
                 module: mi,
                 self_ty: Some(self_ty.clone()),
+                default_of: None,
             });
         }
         self.self_alias = None;
@@ -1619,6 +1686,7 @@ impl Checker {
                 decl,
                 module: tinfo.module,
                 self_ty: Some(self_ty.clone()),
+                default_of: Some(format!("{}.{}", trait_q, tdecl.name)),
             });
         }
         Ok(())

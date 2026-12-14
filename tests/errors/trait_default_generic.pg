@@ -1,0 +1,17 @@
+// error: E0300
+trait Twice {
+    fn name(self) -> Str
+    fn twice(self) -> Int {
+        self * 2
+    }
+}
+
+impl Twice for Int {
+    fn name(self) -> Str {
+        "int"
+    }
+}
+
+fn main(io: Io) {
+    io.println("{5.twice()}")
+}

@@ -2537,6 +2537,29 @@ fn worker_pools_are_freed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A trait's default body is checked once, generically: an error in it is reported once
+/// however many impls there are, and also when there is none.
+#[test]
+fn trait_defaults_checked_once() {
+    let dir = std::env::temp_dir().join(format!("pg-defaults-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("t.pg");
+    let impls = ["Int", "Str", "Bool"]
+        .iter()
+        .map(|t| format!("impl T for {t} {{\n    fn a(self) -> Int {{\n        1\n    }}\n}}\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = format!(
+        "trait T {{\n    fn a(self) -> Int\n    fn b(self) -> Int {{\n        self.a() + zzz\n    }}\n}}\n\n{impls}\nfn main(io: Io) {{\n    io.println(5.b())\n}}\n"
+    );
+    std::fs::write(&f, src).unwrap();
+    let out = pg().args(["check", "--json"]).arg(&f).output().unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert_eq!(text.matches("E0309").count(), 1, "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Code written as in another language gets a hint with the PG way.
 #[test]
 fn habit_hints() {

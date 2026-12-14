@@ -491,6 +491,11 @@ fn total[T: Shape](xs: [T]) -> Float { xs.fold(0.0, fn(acc, s) { acc + s.area() 
 
 - A trait method has no type parameters of its own (E0215). `Self` names the
   implementing type inside a trait or impl.
+- A default body is checked once, as a generic function over `Self` bounded by the trait
+  and by `Show`, `Eq` and `Hash` (which every type an impl can name has): it may call the
+  trait's methods and use interpolation, `==` and hashing on `self`, but nothing a
+  particular implementing type happens to have, such as `self * 2`. Its errors are
+  reported once, whether the trait has no impl or many.
 - A method without `self` is a static method, called on a type: `Int.zero()`, or `T.zero()`
   on a type parameter bounded by the trait (E0333 if no bound declares it):
 
