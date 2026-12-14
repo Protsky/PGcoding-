@@ -1877,13 +1877,47 @@ impl Checker {
                     .fix(Fix::FloatLiteral { at: span });
             } else if e == Ty::Int && a == Ty::Float {
                 d = d.help("use `.to_int()` (truncates toward zero) or `.round()`");
-            } else if matches!(&e, Ty::Adt(n, _) if n == "std.Option")
-                && !matches!(&a, Ty::Adt(n, _) if n == "std.Option")
+            } else if let Some(v) = self.shadowing_variant(&a, &e) {
+                // `enum Lookup { Found(Int), None }`: a bare `None` is now `Lookup.None`
+                d = d.help(format!(
+                    "`{v}` here is the variant of `{}`, which hides the prelude's `{v}` in this module: rename the variant, or write `{}.{v}`",
+                    short(&a.to_string()),
+                    if v == "Ok" || v == "Err" { "Result" } else { "Option" }
+                ));
+            } else if let Ty::Adt(n, args) = &e
+                && n == "std.Option"
+                && !matches!(&a, Ty::Adt(m, _) if m == "std.Option")
             {
-                d = d.help("wrap the value with `Some(...)`");
+                if what.starts_with("operand of") {
+                    // `"5".parse_int() + 1`: the Option is the other operand
+                    d = d.help("the other operand is an `Option`: take its value out first, with `.unwrap_or(default)`, with `?` in a function that returns an `Option`, or with `match`");
+                } else if args.first().is_some_and(|t| self.zonk(t) == a) {
+                    d = d.help("wrap the value with `Some(...)`");
+                }
+            } else if let Ty::Adt(n, args) = &a
+                && n == "std.Option"
+                && args.first().is_some_and(|t| self.zonk(t) == e)
+            {
+                d = d.help("this is an `Option`: take its value out first, with `.unwrap_or(default)`, with `?` in a function that returns an `Option`, or with `match`");
             }
             Err(d)
         }
+    }
+
+    /// The name of a variant of the user's enum `found` that is also a prelude variant of
+    /// `expected` (`None`, `Some`, `Ok`, `Err`): written bare, it means the user's.
+    fn shadowing_variant(&self, found: &Ty, expected: &Ty) -> Option<&'static str> {
+        let (Ty::Adt(f, _), Ty::Adt(x, _)) = (found, expected) else {
+            return None;
+        };
+        if f.starts_with("std.") || (x != "std.Option" && x != "std.Result") {
+            return None;
+        }
+        let info = self.enums.get(f)?;
+        ["None", "Some", "Ok", "Err"]
+            .into_iter()
+            .filter(|v| (x == "std.Option") == (*v == "None" || *v == "Some"))
+            .find(|v| info.variants.iter().any(|(n, _)| n == v))
     }
 
     /// Does type `t` (after substitution) satisfy `bound`?
@@ -3606,6 +3640,30 @@ impl Checker {
                 }
             }
             ExprKind::Index { base, index } => {
+                // `empty_iter[Int]()`: type arguments written at a call
+                if let (ExprKind::Ident(f), ExprKind::Ident(t)) = (&base.kind, &index.kind)
+                    && self.lookup_var(f).is_none()
+                    && self.lookup_var(t).is_none()
+                    && t.starts_with(|c: char| c.is_ascii_uppercase())
+                    && let Some(fq) = self.resolve_fn(f)
+                {
+                    let sig = &self.sigs[&fq];
+                    let ret = if sig.type_params.len() == 1 {
+                        let sub: HashMap<String, Ty> =
+                            [(sig.type_params[0].0.clone(), Ty::Param(t.clone()))].into();
+                        short(&sig.ret.subst(&sub).to_string()).to_string()
+                    } else {
+                        "...".to_string()
+                    };
+                    return Err(err(
+                        index.span,
+                        "E0309",
+                        format!("`{f}` is a function: its type arguments are not written at the call"),
+                    )
+                    .help(format!(
+                        "they are inferred from the arguments and from where the result goes: write `{f}(...)` and annotate the binding, e.g. `let x: {ret} = {f}(...)`"
+                    )));
+                }
                 let b = self.check_expr(base, None)?;
                 self.indexable(&b.ty, span, false)?;
                 let i = self.check_expr(index, Some(&Ty::Int))?;

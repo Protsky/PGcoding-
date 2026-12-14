@@ -765,6 +765,21 @@ fn fixes() {
         "{}",
         r
     );
+    // helps for Options and type arguments
+    let r = check("fn main(io: Io) {\n    let n = \"5\".parse_int() + 1\n}\n");
+    assert!(
+        r.contains("the other operand is an `Option`") && !r.contains("Some(...)"),
+        "{}",
+        r
+    );
+    let r = check("fn main(io: Io) {\n    let n: Int = 1 + \"5\".parse_int()\n}\n");
+    assert!(r.contains("this is an `Option`"), "{}", r);
+    let r = check(
+        "enum Lookup {\n    Found(Int),\n    None,\n}\n\nfn f() -> Option[Int] {\n    None\n}\n",
+    );
+    assert!(r.contains("write `Option.None`"), "{}", r);
+    let r = check("fn main(io: Io) {\n    let e = empty_iter[Int]()\n}\n");
+    assert!(r.contains("let x: Iter[Int] = empty_iter(...)"), "{}", r);
     // an error without a fix: the file is left as it is and pg fix fails
     let g = dir.join("c.pg");
     let bad = "fn main() {\n    let x: Int = \"a\"\n}\n";
