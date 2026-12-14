@@ -11,7 +11,7 @@ speed and diagnostics. Ordered by measured impact:
 
 | # | Change | Evidence |
 |---|---|---|
-| 0 | Module prefixes collide: `a/b.pg` and `a_b.pg` are both `a_b`, the second import silently binds the first module (§13) | wrong output, no diagnostic: `notes/repros/module_prefix_collision/` |
+| 0 | Module prefixes collide: `a/b.pg` and `a_b.pg` are both `a_b`, the second import silently binds the first module (§13). **Fixed on this branch** (`check_origin` in `src/main.rs`, E0002; `tests/modules_ext.rs`): please merge, and consider an E0002 note in `docs/ERRORS.md` | was wrong output, no diagnostic: `notes/repros/module_prefix_collision/` |
 | 1 | Fix edits for the "PG calls this X" hints and the habits of §1 (`let mut`, `impl[T]`, `str(x)`, `Map()`, `json.Bool`) | `pg fix` recovered 0 tasks in every condition. The prototype `tools/habits/fix_habits.py`, which applies exactly these edits from the JSON diagnostics, takes the no-documentation condition from 2/20 to 20/20 (easy) and from 11/20 to 17/20 (hard): `evals/RESULTS.md`. On solutions written after the rules were frozen (Haiku, no documentation) it gives 2/20 -> 13/20 (hard) and 3/15 -> 14/15 (held-out). The misses need hints first: `Map::new()` (message names the rule, no edit), `format("{:.2}", x)` -> `x.to_fixed(2)`, `|x| e` -> `fn(x) { e }`, `xs[a..b]` -> `xs.slice(a, b)` (E0316 help names `range`), `ord(c)` -> `c.byte_at(0)`-style. Also: the existing fix for `Map()` offers `map`, a wrong edit |
 | 2 | Move out of a place that is overwritten before it is read again (§10) | 4 quadratic idioms (21-28x for 4x input); towers' `rc == 1` path never fires |
 | 3 | `ensures` over `inout` parameters and struct fields (§12.1) | never proved today, not even `x += 1`; blocks every stateful kernel |

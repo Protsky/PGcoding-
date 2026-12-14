@@ -1079,6 +1079,32 @@ fn load_and_check(
 /// Set by `pg test`: derive property tests from the main module's contracts.
 static PROPERTY_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Records that module prefix `prefix` is the file `file`; a second, different file with
+/// the same prefix (`a/b.pg` and `a_b.pg`, or `std_json.pg` and `std.json`) is an error.
+fn check_origin(
+    origin: &mut HashMap<String, (String, String)>,
+    prefix: &str,
+    file: String,
+    imp: &ast::ImportDecl,
+) -> Result<(), Vec<diag::Diag>> {
+    let name = imp.path.join(".");
+    match origin.get(prefix) {
+        Some((f, first)) if *f != file => Err(vec![diag::err(
+            imp.span,
+            "E0002",
+            format!(
+                "modules `{}` and `{}` would share the internal name `{}` ({} and {}); rename one of the files",
+                first, name, prefix, f, file
+            ),
+        )]),
+        Some(_) => Ok(()),
+        None => {
+            origin.insert(prefix.to_string(), (file, name));
+            Ok(())
+        }
+    }
+}
+
 fn load_modules(
     file: &str,
     sm: &mut diag::SourceMap,
@@ -1133,6 +1159,9 @@ fn load_modules(
     });
     let mut mods: Vec<check::ModuleSrc> = Vec::new();
     let mut loaded: HashMap<String, usize> = HashMap::new();
+    // which file each module prefix came from: `a/b.pg` and `a_b.pg` are both `a_b`, and
+    // without this check the second import would silently bind the first module
+    let mut origin: HashMap<String, (String, String)> = HashMap::new();
     let mut queue: Vec<(String, ast::Module, usize)> = vec![("main".into(), main_ast, 0)];
     while let Some((prefix, m, pi)) = queue.pop() {
         let mut imports = HashMap::new();
@@ -1153,6 +1182,7 @@ fn load_modules(
                         )]);
                     };
                     let mprefix = format!("std_{}", name);
+                    check_origin(&mut origin, &mprefix, format!("<std/{}.pg>", name), imp)?;
                     if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
                         return Err(vec![diag::err(
                             imp.span,
@@ -1190,6 +1220,21 @@ fn load_modules(
                         "`main` and `std` are reserved module names",
                     )]);
                 }
+                let mut path = tp.src.clone();
+                if rel.is_empty() {
+                    path.push("lib.pg");
+                } else {
+                    for seg in &rel {
+                        path.push(seg);
+                    }
+                    path.set_extension("pg");
+                }
+                check_origin(
+                    &mut origin,
+                    &mprefix,
+                    path.to_string_lossy().into_owned(),
+                    imp,
+                )?;
                 if imports.insert(imp.alias.clone(), mprefix.clone()).is_some() {
                     return Err(vec![diag::err(
                         imp.span,
@@ -1201,15 +1246,6 @@ fn load_modules(
                     && !queue.iter().any(|(p, _, _)| p == &mprefix)
                     && prefix != mprefix
                 {
-                    let mut path = tp.src.clone();
-                    if rel.is_empty() {
-                        path.push("lib.pg");
-                    } else {
-                        for seg in &rel {
-                            path.push(seg);
-                        }
-                        path.set_extension("pg");
-                    }
                     let src = read_source(&path).map_err(|e| {
                         vec![diag::err(
                             imp.span,

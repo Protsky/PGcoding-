@@ -1,6 +1,7 @@
 // `a/b.pg` and `a_b.pg` both get the module prefix `a_b` (src/main.rs joins the import
 // path with `_`), so the second import is taken as already loaded: `a_b.f()` silently
-// calls `a/b.pg`'s `f`. Expected output `1 2`; today `1 1`.
+// called `a/b.pg`'s `f` (printed `1 1`). Fixed on branch claude/elegant-maxwell-o8h1i8:
+// now E0002, "modules `a.b` and `a_b` would share the internal name `a_b`".
 import a.b as x
 import a_b
 fn main(io: Io) {
