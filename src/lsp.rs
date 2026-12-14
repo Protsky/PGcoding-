@@ -273,7 +273,13 @@ fn send(j: &Json) {
 // ------------------------------------------------------------------ documents and analysis
 
 pub fn uri_to_path(uri: &str) -> PathBuf {
-    PathBuf::from(uri_to_path_str(uri))
+    let p = uri_to_path_str(uri);
+    // Windows: `C:/x` works, but paths printed or compared later use `\`
+    if cfg!(windows) {
+        PathBuf::from(p.replace('/', "\\"))
+    } else {
+        PathBuf::from(p)
+    }
 }
 
 /// `file:///home/a%20b/x.pg` -> `/home/a b/x.pg`; `file:///C:/x.pg` (or `C%3A`) -> `C:/x.pg`.
@@ -2084,7 +2090,10 @@ fn display_path(p: &Path) -> String {
         let t = p.to_string_lossy().to_string();
         t.strip_prefix(r"\\?\").map(String::from).unwrap_or(t)
     };
-    let full = plain(p);
+    let mut full = plain(p);
+    if cfg!(windows) {
+        full = full.replace('/', "\\");
+    }
     if let Some(cwd) = std::env::current_dir()
         .ok()
         .and_then(|d| std::fs::canonicalize(d).ok())
