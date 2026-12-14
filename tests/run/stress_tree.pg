@@ -1,0 +1,115 @@
+// Random inserts and deletes in a persistent binary search tree (a recursive enum: reuse
+// of unique nodes, the node pool, shared versions that must not change). The expected
+// output comes from tests/models/stress_tree.py.
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Str, Tree),
+}
+
+fn insert(t: Tree, k: Int, v: Str) -> Tree {
+    match t {
+        Leaf => Node(Leaf, k, v, Leaf),
+        Node(l, x, w, r) => {
+            if k < x {
+                Node(insert(l, k, v), x, w, r)
+            } else if k > x {
+                Node(l, x, w, insert(r, k, v))
+            } else {
+                Node(l, x, v, r)
+            }
+        }
+    }
+}
+
+fn min_entry(t: Tree) -> (Int, Str) {
+    match t {
+        Leaf => (0, ""),
+        Node(Leaf, x, w, _) => (x, w),
+        Node(l, _, _, _) => min_entry(l),
+    }
+}
+
+fn delete(t: Tree, k: Int) -> Tree {
+    match t {
+        Leaf => Leaf,
+        Node(l, x, w, r) => {
+            if k < x {
+                Node(delete(l, k), x, w, r)
+            } else if k > x {
+                Node(l, x, w, delete(r, k))
+            } else {
+                match r {
+                    Leaf => l,
+                    _ => {
+                        let (m, mw) = min_entry(r)
+                        Node(l, m, mw, delete(r, m))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn size(t: Tree) -> Int {
+    match t {
+        Leaf => 0,
+        Node(l, _, _, r) => size(l) + 1 + size(r),
+    }
+}
+
+fn depth(t: Tree) -> Int {
+    match t {
+        Leaf => 0,
+        Node(l, _, _, r) => 1 + depth(l).max(depth(r)),
+    }
+}
+
+fn walk(t: Tree, inout out: [Str]) {
+    match t {
+        Leaf => {},
+        Node(l, x, w, r) => {
+            walk(l, &out)
+            out.push(x.to_str() + "=" + w)
+            walk(r, &out)
+        },
+    }
+}
+
+fn next(seed: Int) -> Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+fn main(io: Io) {
+    var seed = 42
+    var t = Leaf
+    var saved = Leaf
+    var saved_n = 0
+    for step in 0..20000 {
+        seed = next(seed)
+        let op = (seed / 65536) % 7
+        seed = next(seed)
+        let k = (seed / 65536) % 500
+        if op <= 2 {
+            t = insert(t, k, "v" + step.to_str())
+        } else if op <= 4 {
+            t = delete(t, k)
+        } else if op == 5 {
+            if size(saved) != saved_n {
+                io.println("saved tree changed at step " + step.to_str())
+            }
+            saved = t
+            saved_n = size(t)
+        } else if k % 100 == 0 {
+            t = Leaf
+        }
+        if step % 2000 == 0 {
+            io.println(step.to_str() + " " + size(t).to_str() + " " + depth(t).to_str())
+        }
+    }
+    var out: [Str] = []
+    walk(t, &out)
+    io.println(out.join(" "))
+    var out2: [Str] = []
+    walk(saved, &out2)
+    io.println(out2.len().to_str())
+}
