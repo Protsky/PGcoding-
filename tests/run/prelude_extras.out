@@ -1,0 +1,13 @@
+["zed", "mia", "bo", "ann", "al"]
+["bo", "al", "mia", "ann", "zed"]
+x30 z30 y25 w25
+[1, 2] [1, 2, 3, 4, 5] [] [4, 5] [] [1, 2, 3, 4, 5]
+["the", "quick", "brown", "fox"]
+[]
+[123] true false true false
+[12a] false false true false
+[] false false false false
+[abc] false true true false
+[aB9] false false true false
+[ 	] false false false true
+[é] false false false false

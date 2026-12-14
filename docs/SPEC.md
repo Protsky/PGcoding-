@@ -663,7 +663,9 @@ inside an or-pattern (E0347).
 ### Error propagation
 
 A `Result` cannot be dropped silently: an expression statement of type `Result` is an
-error (E0325). Handle it, or write `let _ = e` to ignore it on purpose.
+error (E0325). Handle it, or write `let _ = e` to ignore it on purpose. In the same way,
+dropping the result of a function that only returns a changed copy (`xs.sort_by(f)`,
+`s.trim()`, `xs.map(f)`, ...) is an error (E0326): it would change nothing.
 
 `e?` on a `Result[T, E]` evaluates to the `Ok` value or returns the `Err` from the
 enclosing function, whose return type must be a `Result`. When the error types differ,
@@ -756,8 +758,9 @@ one-byte string. `to_upper` and `to_lower` change ASCII letters only (`"é"` sta
 and `xs[i]` indexing with bounds checks.
 
 **Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position
-index_of first last is_empty sorted reversed swap sort_by_key zip enumerate flatten range sum
-sum_float minimum maximum`, `Option` / `Result` methods (`is_some is_none is_ok is_err
+index_of first last is_empty sorted reversed swap sort_by_key sort_by take skip zip enumerate flatten range sum
+sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_space` (ASCII),
+`Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
 keys values entries iter`; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
@@ -927,6 +930,12 @@ test "parsing" {
 `pg test FILE.pg` runs each test in isolation; a panic fails that test only.
 `--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
+
+`expect_panic(fn() { ... })` runs the closure, which must panic, and returns the panic's
+message, so a test can check that bad input is refused:
+`assert(expect_panic(fn() { let _ = matmul(a, b) }).contains("dimension"))`. It is only
+allowed in `test` blocks (E0327): a program handles failure with `Result`. On the WASI
+targets a panic cannot be caught, so a test that uses `expect_panic` fails there.
 
 ### Property tests from contracts
 
@@ -1156,7 +1165,7 @@ start at 1 and count characters) by `text`. For example, assigning to a `let` bi
 
 Code written as in another language gets a help line with the PG way: `if let`, `loop`,
 `as` casts, `[x; n]`, `c ? a : b`, format specifiers in interpolation, character literals,
-and type and method names such as `String`, `Vec`, `.collect()`, `.size()` or `.sort_by`.
+and type and method names such as `String`, `Vec`, `.collect()`, `.size()` or `.split_whitespace()`.
 
 Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
 that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`

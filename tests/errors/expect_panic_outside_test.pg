@@ -1,0 +1,5 @@
+// error: E0327
+fn main(io: Io) {
+    let m = expect_panic(fn() { panic("boom") })
+    io.println(m)
+}

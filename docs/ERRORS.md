@@ -760,8 +760,37 @@ fn main() {
 }
 ```
 
-Pass the error on with `?`, handle it with `match` or `if let`, stop the program on it
+Pass the error on with `?`, handle it with `match`, stop the program on it
 with `.unwrap()`, or write `let _ = save(false)` to ignore it on purpose.
+
+## E0326: dropped copy
+
+A call to a function that only returns a changed copy (`sort_by`, `sort_by_key`, `sorted`,
+`reversed`, `take`, `skip`, `map`, `filter`, and the methods `slice`, `concat`, `repeat`,
+`trim`, `to_upper`, `to_lower`, `replace`) is a statement, so its result is lost and
+nothing changes: PG has no in-place `sort_by`.
+
+```pg
+fn main() {
+    var xs = [3, 1, 2]
+    xs.sort_by(fn(a: Int, b: Int) -> Int { b.cmp(a) })
+}
+```
+
+Assign the result (`xs = xs.sort_by(...)`), or write `let _ = ...` to drop it on purpose.
+
+## E0327: `expect_panic` outside a test
+
+`expect_panic` checks, in a `test` block, that a call panics. A program cannot catch a
+panic: failures it handles are `Result`s.
+
+```pg
+fn main() {
+    let m = expect_panic(fn() { panic("boom") })
+}
+```
+
+Return a `Result` from the function that can fail, or move the check into a `test` block.
 
 ## E0330: not callable
 

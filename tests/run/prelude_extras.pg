@@ -1,0 +1,23 @@
+// sort_by (a stable sort with a comparison), take/skip on arrays, words and the ASCII
+// character tests.
+struct P {
+    name: Str,
+    age: Int,
+}
+
+fn main(io: Io) {
+    let names = ["mia", "bo", "ann", "zed", "al"]
+    io.println(names.sort_by(fn(a: Str, b: Str) -> Int { b.cmp(a) }).show())
+    io.println(names.sort_by(fn(a: Str, b: Str) -> Int { a.len() - b.len() }).show())
+    let ps = [P { name: "x", age: 30 }, P { name: "y", age: 25 }, P { name: "z", age: 30 }, P { name: "w", age: 25 }]
+    let by_age = ps.sort_by(fn(a: P, b: P) -> Int { b.age - a.age })
+    io.println(by_age.map(fn(p: P) -> Str { "{p.name}{p.age}" }).join(" "))
+    let xs = [1, 2, 3, 4, 5]
+    io.println("{xs.take(2)} {xs.take(9)} {xs.take(-1)} {xs.skip(3)} {xs.skip(9)} {xs.skip(0)}")
+    let text = "  the quick\tbrown\n\nfox  "
+    io.println(text.words().show())
+    io.println("".words().show())
+    for s in ["123", "12a", "", "abc", "aB9", " \t", "é"] {
+        io.println("[{s}] {s.is_digit()} {s.is_alpha()} {s.is_alnum()} {s.is_space()}")
+    }
+}

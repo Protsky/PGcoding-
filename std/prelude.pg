@@ -362,6 +362,129 @@ pub fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T] {
     idx.map(fn(i: Int) -> T { xs[i] })
 }
 
+/// In a `test` block: runs `f`, which must panic, and returns the panic's message
+/// (`assert(expect_panic(fn() { check(-1) }).contains("negative"))`). Only allowed in
+/// tests (E0327); a test fails if `f` returns normally. On the WASI targets a panic ends the
+/// test run instead.
+pub fn expect_panic(f: fn()) -> Str {
+    match __catch_panic(f) {
+        // the message without the ` (at file:line:col)` the runtime adds
+        Some(m) => match m.find(" (at ") {
+            Some(i) if m.ends_with(")") => m.slice(0, i),
+            _ => m,
+        },
+        None => panic("expected a panic, but the function returned normally"),
+    }
+}
+
+/// Stable sort with a comparison: `cmp(a, b)` is negative when `a` goes before `b`,
+/// positive when after, 0 when either order will do (equal elements keep their order).
+/// Descending: `xs.sort_by(fn(a: Str, b: Str) -> Int { b.cmp(a) })`.
+pub fn sort_by[T](xs: [T], cmp: fn(T, T) -> Int) -> [T] {
+    let n = xs.len()
+    if n < 2 {
+        return xs
+    }
+    var idx: [Int] = []
+    for i in 0..n {
+        idx.push(i)
+    }
+    // bottom-up merge sort of the indices, as in `sort_by_key`
+    var buf = idx
+    var w = 1
+    while w < n {
+        var lo = 0
+        while lo < n {
+            let mid = min(lo + w, n)
+            let hi = min(lo + 2 * w, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi {
+                if i < mid && (j >= hi || cmp(xs[idx[j]], xs[idx[i]]) >= 0) {
+                    buf[k] = idx[i]
+                    i += 1
+                } else {
+                    buf[k] = idx[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo = hi
+        }
+        let t = idx
+        idx = buf
+        buf = t
+        w = w * 2
+    }
+    idx.map(fn(i: Int) -> T { xs[i] })
+}
+
+/// The first `n` elements (all of them if there are fewer).
+pub fn take[T](xs: [T], n: Int) -> [T] {
+    xs.slice(0, max(0, min(n, xs.len())))
+}
+
+/// All but the first `n` elements (none if there are fewer).
+pub fn skip[T](xs: [T], n: Int) -> [T] {
+    xs.slice(max(0, min(n, xs.len())), xs.len())
+}
+
+/// The words of `s`: the pieces between runs of ASCII whitespace (space, tab, newline,
+/// carriage return), without empty pieces.
+pub fn words(s: Str) -> [Str] {
+    var out: [Str] = []
+    var start = -1
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if start >= 0 {
+                out.push(s.slice(start, i))
+                start = -1
+            }
+        } else if start < 0 {
+            start = i
+        }
+    }
+    if start >= 0 {
+        out.push(s.slice(start, s.len()))
+    }
+    out
+}
+
+/// Whether `s` is not empty and every character is an ASCII digit `0`-`9`.
+pub fn is_digit(s: Str) -> Bool {
+    __all_bytes(s, fn(c: Int) -> Bool { c >= 48 && c <= 57 })
+}
+
+/// Whether `s` is not empty and every character is an ASCII letter.
+pub fn is_alpha(s: Str) -> Bool {
+    __all_bytes(s, fn(c: Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) })
+}
+
+/// Whether `s` is not empty and every character is an ASCII letter or digit.
+pub fn is_alnum(s: Str) -> Bool {
+    __all_bytes(s, fn(c: Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) })
+}
+
+/// Whether `s` is not empty and every character is ASCII whitespace (space, tab, newline,
+/// carriage return).
+pub fn is_space(s: Str) -> Bool {
+    __all_bytes(s, fn(c: Int) -> Bool { c == 32 || c == 9 || c == 10 || c == 13 })
+}
+
+pub fn __all_bytes(s: Str, f: fn(Int) -> Bool) -> Bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !f(s.byte_at(i)) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn zip[A, B](xs: [A], ys: [B]) -> [(A, B)] {
     var out: [(A, B)] = []
     let n = min(xs.len(), ys.len())

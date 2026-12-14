@@ -1625,7 +1625,7 @@ impl<'a> Gen<'a> {
                 }
                 Some(v) => {
                     let bt = self.sub(&body.ty);
-                    self.drop_val(&v, &bt);
+                    self.discard_val(&v, &bt);
                     self.release_scopes_from(0);
                     self.emit("return 0;");
                 }
@@ -1822,6 +1822,15 @@ impl<'a> Gen<'a> {
 
     /// Generate a block as a C compound statement; if `dest` is given and the block
     /// yields a value, it is moved (owned) into `dest`.
+    /// A value nobody uses. It can still carry a check (`pg_add_i`, a bounds check, a
+    /// conversion) that must panic, so it is evaluated; C leaves out what has no effect.
+    fn discard_val(&mut self, v: &Val, t: &Ty) {
+        if !v.owned && v.code.contains('(') {
+            self.emit(format!("(void)({});", v.code));
+        }
+        self.drop_val(v, t);
+    }
+
     fn gen_block_scoped(&mut self, b: &TBlock, dest: Option<&str>) {
         self.emit("{");
         self.indent += 1;
@@ -1836,7 +1845,7 @@ impl<'a> Gen<'a> {
                         let o = self.own(v, &bt);
                         self.emit(format!("{} = {};", d, o));
                     }
-                    _ => self.drop_val(&v, &tail_ty),
+                    _ => self.discard_val(&v, &tail_ty),
                 }
             }
         }
@@ -1919,10 +1928,7 @@ impl<'a> Gen<'a> {
             TStmt::Expr(e) => {
                 let v = self.gen_expr(e);
                 let t = self.sub(&e.ty);
-                if !Self::is_unitlike(&t) && !v.owned && !v.code.starts_with('t') {
-                    // pure value with no effect: nothing to do
-                }
-                self.drop_val(&v, &t);
+                self.discard_val(&v, &t);
             }
             TStmt::While(c, body) => {
                 if let Some(TStmt::Expr(TExpr {

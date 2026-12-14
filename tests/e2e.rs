@@ -1234,6 +1234,10 @@ fn wasm_suite(target: &str, required_env: &str) {
     }
     // test blocks: one process per test, same report as natively
     for f in files("tests/test") {
+        // a WASI program cannot catch a panic, so `expect_panic` works natively only (SPEC §10)
+        if std::fs::read_to_string(&f).unwrap().contains("expect_panic(") {
+            continue;
+        }
         // property tests derived from contracts run natively only
         let native = pg()
             .arg("test")
@@ -2538,8 +2542,8 @@ fn habit_hints() {
             "PG calls this `to_array`",
         ),
         (
-            "var xs = [3, 1]\n    xs.sort_by(fn(a: Int) -> Int { a })",
-            "PG calls this `sort_by_key`",
+            "let ws = \"a b\".split_whitespace()",
+            "PG calls this `words`",
         ),
         (
             "var s: Set[Int] = Set.new()\n    s.add(3)",

@@ -99,6 +99,14 @@ impl Checker {
         callee_span: Span,
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
+        if name == "expect_panic" && !self.in_test && self.lookup_var(name).is_none() {
+            return Err(err(
+                callee_span,
+                "E0327",
+                "`expect_panic` can only be used in a `test` block",
+            )
+            .help("a program handles failure with `Result`; a test checks that a panic happens with `expect_panic(fn() { ... })`"));
+        }
         // builtin free functions
         match name {
             "panic" => {
@@ -1604,10 +1612,17 @@ fn std_ty(n: &str) -> Ty {
 fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
     let (to, note) = match name {
         "collect" | "to_vec" | "to_list" | "into_iter" => ("to_array", ""),
-        "sort_by" | "sort_with" => (
-            "sort_by_key",
-            " (it sorts by a key: `xs.sort_by_key(fn(p) { p.1 })`; for descending order, `.reversed()` the result or negate a numeric key)",
+        "sort_with" | "sorted_by" | "sort_unstable_by" => (
+            "sort_by",
+            " (it returns the sorted array: `ys = xs.sort_by(fn(a: T, b: T) -> Int { a.cmp(b) })`)",
         ),
+        "split_whitespace" | "split_ascii_whitespace" => ("words", ""),
+        "is_alphabetic" | "isalpha" | "is_letter" | "is_ascii_alphabetic" => ("is_alpha", ""),
+        "is_numeric" | "isdigit" | "is_ascii_digit" => ("is_digit", ""),
+        "is_alphanumeric" | "isalnum" | "is_ascii_alphanumeric" => ("is_alnum", ""),
+        "is_whitespace" | "isspace" | "is_ascii_whitespace" => ("is_space", ""),
+        "limit" | "first_n" => ("take", ""),
+        "drop" => ("skip", ""),
         "size" | "length" | "count" => ("len", ""),
         "append" | "push_back" | "add" => ("push", ""),
         "to_string" | "toString" => ("to_str", ""),

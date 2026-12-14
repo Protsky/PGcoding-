@@ -94,6 +94,8 @@ pub struct Checker {
     errors: Vec<Diag>,
     /// errors reported in the current function so far without stopping its check
     recovered: usize,
+    /// checking a `test` block (where `expect_panic` is allowed)
+    in_test: bool,
     /// The next `if`/`match` checked is a statement: its branches' values are dropped,
     /// so they need not have one type.
     discard_next: bool,
@@ -178,6 +180,7 @@ pub fn check_program(
         cur_mod: 0,
         errors: Vec::new(),
         recovered: 0,
+        in_test: false,
         discard_next: false,
         block_discards: false,
         poisoned: HashSet::new(),
@@ -247,7 +250,10 @@ pub fn check_program(
                 kind: SigKind::User,
             },
         );
-        match c.check_fn(&p) {
+        c.in_test = true;
+        let r = c.check_fn(&p);
+        c.in_test = false;
+        match r {
             Ok(()) => {
                 if let Some(f) = c.out_fns.iter_mut().find(|f| f.name == tname) {
                     f.test_name = Some(t.name.clone());
@@ -2419,11 +2425,25 @@ impl Checker {
         Ok(())
     }
 
-    /// E0325 for a `Result` whose value is dropped.
+    /// E0325 for a `Result` whose value is dropped, E0326 for a changed copy that is dropped
+    /// (`xs.sort_by(f)` as a statement leaves `xs` as it was).
     fn not_ignored(&mut self, te: &TExpr) -> Result<()> {
         if matches!(self.resolve(&te.ty), Ty::Adt(ref n, _) if n == "std.Result") {
             return Err(err(te.span, "E0325", "this `Result` is ignored")
-                .help("handle the error: `?` passes it on, `match` or `if let` handles it, `.unwrap()` stops the program on it; `let _ = ...` ignores it on purpose"));
+                .help("handle the error: `?` passes it on, `match` handles it, `.unwrap()` stops the program on it; `let _ = ...` ignores it on purpose"));
+        }
+        // `xs.map(f)` for `f`'s effects alone (its results are `()`) is not a lost copy
+        let effects_only = matches!(self.resolve(&te.ty), Ty::Array(ref t) if **t == Ty::Unit);
+        if let Some(name) = copy_making(&te.kind).filter(|_| !effects_only) {
+            return Err(err(
+                te.span,
+                "E0326",
+                format!("the result of `{}` is dropped, and nothing else changes", name),
+            )
+            .help(format!(
+                "`{}` returns a new value and leaves its arguments as they were: assign it, e.g. `xs = xs.{}(...)`",
+                name, name
+            )));
         }
         Ok(())
     }
@@ -4161,4 +4181,34 @@ fn type_alias(name: &str) -> Option<&'static str> {
         "void" | "unit" => "PG writes the unit type `()`",
         _ => return None,
     })
+}
+
+/// The name of a function or method that only returns a changed copy of its input (so a
+/// call whose result is dropped does nothing).
+fn copy_making(k: &TExprKind) -> Option<&'static str> {
+    use crate::tir::Builtin::*;
+    match k {
+        TExprKind::Call { func, .. } => Some(match func.as_str() {
+            "std.sort_by_key" => "sort_by_key",
+            "std.sort_by" => "sort_by",
+            "std.sorted" => "sorted",
+            "std.reversed" => "reversed",
+            "std.take" => "take",
+            "std.skip" => "skip",
+            "std.map" => "map",
+            "std.filter" => "filter",
+            _ => return None,
+        }),
+        TExprKind::Builtin { op, .. } => Some(match op {
+            ArrSlice | StrSlice => "slice",
+            ArrConcat => "concat",
+            ArrRepeat | StrRepeat => "repeat",
+            StrTrim => "trim",
+            StrUpper => "to_upper",
+            StrLower => "to_lower",
+            StrReplace => "replace",
+            _ => return None,
+        }),
+        _ => None,
+    }
 }

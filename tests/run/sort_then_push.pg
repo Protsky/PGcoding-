@@ -30,7 +30,7 @@ fn main(io: Io) {
     io.println(fs.show())
     var ps = [(3, "c"), (1, "a"), (2, "b"), (5, "e"), (4, "d")]
     ps.push((0, "z"))
-    ps.sort_by_key(fn(p: (Int, Str)) -> Int { p.0 })
+    ps = ps.sort_by_key(fn(p: (Int, Str)) -> Int { p.0 })
     ps.push((9, "y"))
     ps.push((8, "x"))
     io.println(ps.show())

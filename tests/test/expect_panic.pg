@@ -1,0 +1,41 @@
+// expect_panic: a test checks that bad input is refused with a panic.
+fn checked_div(a: Int, b: Int) -> Int {
+    if b == 0 {
+        panic("division by zero: {a} / 0")
+    }
+    a / b
+}
+
+fn at(xs: [Int], i: Int) -> Int {
+    xs[i]
+}
+
+test "a panic is caught and its message returned" {
+    let m = expect_panic(fn() { let _ = checked_div(7, 0) })
+    assert(m == "division by zero: 7 / 0")
+}
+
+test "runtime checks panic too" {
+    assert(expect_panic(fn() { let _ = at([1, 2], 5) }).contains("out of bounds"))
+    assert(expect_panic(fn() { let _ = 9223372036854775807 + at([1], 0) }).contains("overflow"))
+}
+
+test "normal code still runs after a caught panic" {
+    let _ = expect_panic(fn() { panic("x") })
+    assert(checked_div(9, 3) == 3)
+}
+
+fn grow(x: Int) {
+    x + 1
+}
+
+test "a value nobody uses still panics" {
+    let big = 9223372036854775807
+    let one = [1][0]
+    assert(expect_panic(fn() { let _ = big + one }).contains("overflow"))
+    assert(expect_panic(fn() { big + one }).contains("overflow"))
+    assert(expect_panic(fn() { if one > 0 { big + one } else { 0 } }).contains("overflow"))
+    assert(expect_panic(fn() { match one { 1 => big + one, _ => 0 } }).contains("overflow"))
+    assert(expect_panic(fn() { grow(big) }).contains("overflow"))
+    assert(expect_panic(fn() { let _ = one / (one - 1) }).contains("division by zero"))
+}

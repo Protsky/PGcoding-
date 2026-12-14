@@ -1,0 +1,6 @@
+// error: E0326
+fn main(io: Io) {
+    var xs = [3, 1, 2]
+    xs.sort_by(fn(a: Int, b: Int) -> Int { b.cmp(a) })
+    io.println(xs.show())
+}

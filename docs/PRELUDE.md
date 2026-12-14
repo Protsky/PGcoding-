@@ -307,6 +307,85 @@ Stable sort by a key, computed once per element.
 fn sort_by_key[T, K: Ord](xs: [T], key: fn(T) -> K) -> [T]
 ```
 
+## fn `expect_panic`
+
+In a `test` block: runs `f`, which must panic, and returns the panic's message
+(`assert(expect_panic(fn() { check(-1) }).contains("negative"))`). Only allowed in
+tests (E0327); a test fails if `f` returns normally. On the WASI targets a panic ends the
+test run instead.
+
+```pg
+fn expect_panic(f: fn() -> ()) -> Str
+```
+
+## fn `sort_by`
+
+Stable sort with a comparison: `cmp(a, b)` is negative when `a` goes before `b`,
+positive when after, 0 when either order will do (equal elements keep their order).
+Descending: `xs.sort_by(fn(a: Str, b: Str) -> Int { b.cmp(a) })`.
+
+```pg
+fn sort_by[T](xs: [T], cmp: fn(T, T) -> Int) -> [T]
+```
+
+## fn `take`
+
+The first `n` elements (all of them if there are fewer).
+
+```pg
+fn take[T](xs: [T], n: Int) -> [T]
+```
+
+## fn `skip`
+
+All but the first `n` elements (none if there are fewer).
+
+```pg
+fn skip[T](xs: [T], n: Int) -> [T]
+```
+
+## fn `words`
+
+The words of `s`: the pieces between runs of ASCII whitespace (space, tab, newline,
+carriage return), without empty pieces.
+
+```pg
+fn words(s: Str) -> [Str]
+```
+
+## fn `is_digit`
+
+Whether `s` is not empty and every character is an ASCII digit `0`-`9`.
+
+```pg
+fn is_digit(s: Str) -> Bool
+```
+
+## fn `is_alpha`
+
+Whether `s` is not empty and every character is an ASCII letter.
+
+```pg
+fn is_alpha(s: Str) -> Bool
+```
+
+## fn `is_alnum`
+
+Whether `s` is not empty and every character is an ASCII letter or digit.
+
+```pg
+fn is_alnum(s: Str) -> Bool
+```
+
+## fn `is_space`
+
+Whether `s` is not empty and every character is ASCII whitespace (space, tab, newline,
+carriage return).
+
+```pg
+fn is_space(s: Str) -> Bool
+```
+
 ## fn `zip`
 
 ```pg
