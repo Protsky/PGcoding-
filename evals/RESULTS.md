@@ -66,13 +66,14 @@ the compiler said it: that `json.Object` holds `[(Str, Json)]`, that `chars()` g
 | B. revised card (generics, traits, std.json, invariants, Str methods) | Sonnet | 14/15 (93%) | 14/15 |
 | B. revised card | Haiku | 14/15 (93%) | 14/15 |
 | B. `skills/pg/SKILL.md` + revised card | Haiku | 14/15 (93%) | 14/15 |
+| B. card listing the seven `Json` variants | Haiku | **15/15 (100%)** | 15/15 |
 
 The revision carries over to tasks it was not written for (one task per condition,
 small numbers). Remaining failures:
 
 - `json.Bool(true)` (both models with the revised card, and Haiku with the skill):
   three runs out of three, the card naming `json.Array` and `json.Text` was not enough.
-  The card now lists the seven `Json` variants (not yet measured). E0344 `unknown variant
+  With the card listing the seven `Json` variants, Haiku passed all 15 (one run). E0344 `unknown variant
   'json.Bool'`, whose help lists `Boolean` but offers no fix.
 - `split_whitespace` (A, twice): E0333 with help "PG calls this `words`", but no fix edit.
 - code after `while true { match ... { Nil => return t, ... } }` (A, old card): E0304
