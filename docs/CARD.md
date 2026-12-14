@@ -133,6 +133,70 @@ fn main(io: Io) {
 run time otherwise (`pg verify` says which). `pg test` also runs 100 generated inputs
 against every function with a contract.
 
+## Generics, traits, std.json, loop invariants
+
+```pg
+import std.json
+
+struct Stack[T] { items: [T] }
+
+impl Stack[T] {
+    fn new() -> Stack[T] { Stack { items: [] } }
+    fn push(inout self, x: T) { self.items.push(x) }
+    fn peek(self) -> Option[T] { self.items.last() }
+}
+
+trait Named { fn name(self) -> Str }
+
+struct Dog { age: Int }
+
+impl Named for Dog { fn name(self) -> Str { "dog aged {self.age}" } }
+
+fn largest[T: Ord](xs: [T]) -> Option[T] { xs.sorted().last() }
+
+fn names(text: Str) -> Result[[Str], Str] {
+    var out: [Str] = []
+    match json.parse(text)? {
+        json.Array(items) => for it in items {
+            if let Some(json.Text(s)) = it.get("name") { out.push(s) }
+        },
+        _ => return Err("not an array"),
+    }
+    Ok(out)
+}
+
+fn sum_to(n: Int) -> Int
+    requires 0 <= n && n <= 1000
+    ensures result >= 0
+{
+    var s = 0
+    var i = 0
+    while i <= n
+        invariant s >= 0 && i >= 0
+    {
+        s += i
+        i += 1
+    }
+    s
+}
+
+fn main(io: Io) {
+    var st = Stack[Int].new()
+    st.push(4)
+    let all: [dyn Named] = [Dog { age: 3 }]
+    io.println("{st.peek()} {all[0].name()} {largest([2, 9, 4])} {sum_to(10)}")
+    io.println("{names("[\{\"name\": \"ann\"\}]")}")
+    let (q, r) = (17 / 5, 17 % 5)
+    io.println("{q} {r}")
+}
+```
+
+`impl Stack[T]`, never `impl[T]`. Variants of an imported enum are qualified
+(`json.Array`, `json.Text(s)`; `json.Object` holds `[(Str, Json)]`). `Str` methods:
+`len split trim contains starts_with ends_with find` (`Option[Int]`) `to_lower to_upper
+parse_int parse_float` (`Option`) `chars` (each a one-character `Str`) `words lines
+replace repeat slice`; a free `parse_int(s)` or `str(x)` does not exist.
+
 ## The loop for an agent
 
 1. `pg check --json FILE.pg`: diagnostics with codes and exact fix edits.

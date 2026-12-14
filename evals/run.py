@@ -16,7 +16,8 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import tasks as _easy  # noqa: E402
 import tasks_hard as _hard  # noqa: E402
-SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS}
+import tasks_holdout as _holdout  # noqa: E402
+SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS, "holdout": _holdout.TASKS}
 TASKS = SETS["easy"]
 
 
