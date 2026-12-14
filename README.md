@@ -560,21 +560,22 @@ output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on
 
 | Benchmark | PG | C | C++ | Rust | Zig | PG / C |
 |---|---|---|---|---|---|---|
-| fib | 0.001 | 0.015 | 0.016 | 0.022 | 0.021 | 0.08x |
-| sieve | 0.130 | 0.106 | 0.088 | 0.081 | 0.106 | 1.23x |
-| nbody | 0.227 | 0.211 | 0.211 | 0.161 | 0.164 | 1.08x |
-| spectral | 0.382 | 0.381 | 0.380 | 0.385 | 0.384 | 1.00x |
-| mandelbrot | 0.929 | 0.866 | 0.862 | 0.895 | 0.890 | 1.07x |
-| fannkuch | 0.191 | 0.185 | 0.184 | 0.179 | 0.204 | 1.03x |
-| binarytrees | 0.767 | 1.019 | 1.352 | 1.139 | 1.120 | 0.75x |
-| hashmap | 0.115 | 0.118 | 0.267 | 0.121 | 0.101 | 0.98x |
-| strings | 0.053 | 0.031 | 0.037 | 0.032 | 0.016 | 1.72x |
-| sort | 0.260 | 0.402 | 0.225 | 0.107 | 0.312 | 0.65x |
+| fib | 0.001 | 0.014 | 0.014 | 0.021 | 0.020 | 0.07x |
+| sieve | 0.133 | 0.080 | 0.079 | 0.076 | 0.078 | 1.66x |
+| nbody | 0.221 | 0.208 | 0.207 | 0.156 | 0.162 | 1.06x |
+| spectral | 0.379 | 0.380 | 0.377 | 0.380 | 0.378 | 1.00x |
+| mandelbrot | 0.914 | 0.856 | 0.866 | 0.893 | 0.877 | 1.07x |
+| fannkuch | 0.192 | 0.181 | 0.177 | 0.172 | 0.206 | 1.06x |
+| binarytrees | 0.751 | 1.001 | 1.322 | 1.130 | 1.098 | 0.75x |
+| hashmap | 0.118 | 0.112 | 0.280 | 0.138 | 0.111 | 1.05x |
+| strings | 0.032 | 0.030 | 0.035 | 0.030 | 0.016 | 1.05x |
+| sort | 0.261 | 0.404 | 0.224 | 0.107 | 0.321 | 0.65x |
 
 Apart from fib, PG ranges from faster than C (sort, where C's `qsort` calls its
 comparison through a pointer; binarytrees, where PG's runtime recycles freed nodes and
-the C version calls `malloc` for each) and as fast (spectral, hashmap) to 1.7x slower (strings,
-where it allocates a string for every line and field). It keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
+the C version calls `malloc` for each) about as fast (spectral, hashmap, strings, nbody, fannkuch) to 1.3-1.7x slower
+(sieve, whose times on this machine are bimodal: PG's best run is 1.3x C's, its median
+1.7x). It keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
 ReleaseFast and the C versions check nothing), leaving out only the checks its verifier
 proves can never fail; there is no garbage collector and no runtime beyond a small C
 header. The fib row is GCC merging repeated calls of a pure function in the C that PG
