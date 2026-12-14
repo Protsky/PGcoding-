@@ -41,7 +41,19 @@ pub fn run() -> std::process::ExitCode {
         let Some(msg) = read_message(&mut input) else {
             break;
         };
-        let Ok(req) = json::parse(&msg) else { continue };
+        let Ok(req) = json::parse(&msg) else {
+            // JSON-RPC: a message that does not parse gets a parse error, not silence (a
+            // client waiting for its answer would wait forever)
+            send(&obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", Json::Null),
+                (
+                    "error",
+                    obj(vec![("code", n(-32700)), ("message", s("parse error"))]),
+                ),
+            ]));
+            continue;
+        };
         let method = req.get("method").str().unwrap_or("").to_string();
         let id = req.get("id").clone();
         let params = req.get("params").clone();

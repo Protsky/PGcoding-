@@ -418,7 +418,13 @@ fn language_server() {
     let file = dir.join("a.pg");
     let good = "/// Add one.\nfn inc(n: Int) -> Int {\n    n + 1\n}\n\nfn main(io: Io) {\n    let total = inc(41)\n    io.println(\"{total}\")\n}\n";
     std::fs::write(&file, good).unwrap();
-    let uri = format!("file://{}", file.display());
+    // `file:///C:/...` on Windows (a raw `C:\...` would also not be valid JSON below)
+    let slashed = file.display().to_string().replace('\\', "/");
+    let uri = if slashed.starts_with('/') {
+        format!("file://{}", slashed)
+    } else {
+        format!("file:///{}", slashed)
+    };
     let mut child = pg()
         .arg("lsp")
         .stdin(std::process::Stdio::piped())
@@ -450,6 +456,9 @@ fn language_server() {
     };
     send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into());
     assert!(recv().contains("hoverProvider"));
+    // a message that is not JSON is answered with a parse error
+    send("{not json".into());
+    assert!(recv().contains("-32700"));
     let bad = "fn main() {\\n    let x: Int = \\\"s\\\"\\n}\\n";
     send(format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","text":"{}"}}}}}}"#,
