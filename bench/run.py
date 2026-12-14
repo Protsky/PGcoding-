@@ -209,6 +209,10 @@ def main():
             "  (`requires 0 <= i && i < 1000000 ...`). The verifier proves them at every call",
             "  and then that the index arithmetic cannot overflow, so those overflow checks are",
             "  not compiled; every other check stays.",
+            "- **sort**: each language uses its standard sort. C's `qsort` calls the comparison",
+            "  through a function pointer; PG's `[Int].sort()` is a merge sort specialized for",
+            "  integers; C++'s `std::sort` is an inlined introsort, Rust's `sort` an inlined",
+            "  driftsort and Zig's `std.mem.sort` an inlined block sort.",
             "",
         ]
         with open(os.path.join(BENCH, "RESULTS.md"), "w") as f:
