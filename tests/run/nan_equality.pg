@@ -1,0 +1,19 @@
+enum E { V(Float) }
+fn main(io: Io) {
+    let n = 0.0 / 0.0
+    let r: Result[Float, Str] = Ok(n)
+    io.println("{n == n} {[n] == [n]} {(n, 1) == (n, 1)} {V(n) == V(n)} {Some(n) == Some(n)} {r == r}")
+    more(io)
+}
+
+fn more(io: Io) {
+    let n = 0.0 / 0.0
+    let o = Some(n)
+    let r: Result[Float, Str] = Ok(n)
+    let t = Some((1, n))
+    io.println("{o == o} {r == r} {t == t} {Some(1.5) == Some(1.5)} {Some(1) == Some(1)} {o != o}")
+    let a = [n]
+    io.println("{a == a}")
+    let s: Option[Str] = Some("x")
+    io.println("{s == s} {s == Some("x")} {s == None}")
+}

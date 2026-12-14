@@ -548,6 +548,33 @@ impl<'a> Gen<'a> {
         m
     }
 
+    /// Whether a value of type `t` can contain a `Float` (and so a NaN, which is not equal to
+    /// itself): equality may then not answer `true` just because both sides are one value.
+    fn may_hold_float(&self, t: &Ty, seen: &mut HashSet<Ty>) -> bool {
+        match t {
+            Ty::Float => true,
+            Ty::Array(e) => self.may_hold_float(e, seen),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.may_hold_float(t, seen)),
+            Ty::Adt(n, args) => {
+                if !seen.insert(t.clone()) {
+                    return false;
+                }
+                if self.p.structs.contains_key(n) {
+                    self.struct_fields(n, args)
+                        .iter()
+                        .any(|(_, t)| self.may_hold_float(t, seen))
+                } else if self.p.enums.contains_key(n) {
+                    self.enum_variants(n, args)
+                        .iter()
+                        .any(|(_, fs)| fs.iter().any(|t| self.may_hold_float(t, seen)))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn struct_fields(&self, n: &str, args: &[Ty]) -> Vec<(String, Ty)> {
         let s = &self.p.structs[n];
         let sub: HashMap<String, Ty> = s
@@ -893,8 +920,14 @@ impl<'a> Gen<'a> {
                 if let Some(f) = self.user_impl("Eq", t, "eq") {
                     return format!("{}({}, {})", f, a, b);
                 }
-                if let Some(f) = self.user_impl("Ord", t, "cmp") {
-                    return format!("({}({}, {}) == 0)", f, a, b);
+                // a type with `Ord` but no `Eq` compares with `cmp`; Option and Result keep
+                // structural equality, so a NaN inside is unequal as `==` on Float is
+                let structural =
+                    matches!(t, Ty::Adt(n, _) if n == "std.Option" || n == "std.Result");
+                if !structural {
+                    if let Some(f) = self.user_impl("Ord", t, "cmp") {
+                        return format!("({}({}, {}) == 0)", f, a, b);
+                    }
                 }
                 self.cty(t);
                 self.ensure_array_helpers(t);
@@ -1338,13 +1371,19 @@ impl<'a> Gen<'a> {
                     );
                     return;
                 }
+                // a shared node equals itself, unless it can hold a NaN somewhere
+                let same = if self.may_hold_float(t, &mut HashSet::new()) {
+                    ""
+                } else {
+                    "if (a == b) return true; "
+                };
                 let _ = writeln!(
                     self.helper_protos,
                     "static inline void rt_{m}({name} x);\nstatic void rl_{m}({name} x);\nstatic void rf_{m}({name} x);\nstatic bool eq_{m}({name} a, {name} b);\nstatic void sh_{m}(PgBuf *b, {name} v);"
                 );
                 let _ = writeln!(
                     self.helpers,
-                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); pg_node_free(x, sizeof(struct {name}_node)); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ if (a == b) return true; if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
+                    "static inline void rt_{m}({name} x) {{ if (x->rc >= 0) PG_INC(x->rc); }}\nstatic void rf_{m}({name} x) {{ switch (x->tag) {{{rl_cases} }} }}\nstatic void rl_{m}({name} x) {{ if (x && x->rc > 0 && PG_DEC(x->rc) == 0) {{ rf_{m}(x); pg_node_free(x, sizeof(struct {name}_node)); }} }}\nstatic bool eq_{m}({name} a, {name} b) {{ {same}if (a->tag != b->tag) return false; switch (a->tag) {{{eq_cases} }} return false; }}\nstatic void sh_{m}(PgBuf *b, {name} v) {{ switch (v->tag) {{{sh_cases} }} }}"
                 );
             }
             _ => {}

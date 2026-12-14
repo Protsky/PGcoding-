@@ -120,6 +120,10 @@ An explicit `impl` replaces the derived behaviour; structs and enums become `Ord
 through an `impl Ord` or `@derive(Ord)` (§5). `cmp` returns a negative number, zero or a positive number. On `Float`, `<` and `==` follow IEEE 754
 (every comparison with NaN is false) while `cmp` is a total order: NaN equals NaN and sorts
 after every number, so `sort`, `min`, `max` and `Map` keys stay consistent with NaNs.
+Derived `==` compares field by field, so a value holding a NaN is unequal to itself
+wherever the NaN sits (in a tuple, array, struct, enum, `Option` or `Result`). A type with
+an `impl Ord` and no `impl Eq` gets `==` from `cmp(a, b) == 0`, except `Option` and
+`Result`, which keep the field-by-field comparison.
 
 ### Type aliases and refinement types
 
