@@ -593,6 +593,36 @@ fn fixes() {
         let o = pg().arg("check").arg("--json").arg(&f).output().unwrap();
         String::from_utf8(o.stdout).unwrap()
     };
+    // every independent error of a function, and none that only follows from another
+    let r = check(
+        "fn area(r: Float) -> Float {\n    r * r\n}\n\nfn main(io: Io) {\n    let a = area(2)\n    let b = lenght(\"abc\")\n    io.println(a.show())\n    let c = b + 1\n    let n = 1\n    n = 2\n    io.println(\"{c} {n}\")\n    let s: Str = 5\n}\n",
+    );
+    let codes: Vec<&str> = r
+        .lines()
+        .map(|l| {
+            l.split("\"code\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(codes, ["E0300", "E0309", "E0310", "E0300"], "{}", r);
+    // pg fix applies the fixes of several errors at once
+    let f = dir.join("several.pg");
+    std::fs::write(
+        &f,
+        "fn area(r: Float) -> Float {\n    r * r\n}\n\nfn main(io: Io) {\n    let a = area(2)\n    let n = 1\n    n = 2\n    io.println(\"{a} {n}\")\n}\n",
+    )
+    .unwrap();
+    assert!(pg().arg("fix").arg(&f).output().unwrap().status.success());
+    let fixed = std::fs::read_to_string(&f).unwrap();
+    assert!(
+        fixed.contains("area(2.0)") && fixed.contains("var n = 1"),
+        "{}",
+        fixed
+    );
     // let -> var: the edit is on the declaration, not at the assignment
     let r = check("fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n");
     assert!(

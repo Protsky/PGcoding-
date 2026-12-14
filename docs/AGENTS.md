@@ -43,7 +43,8 @@ renamed places. Without `--write` it only reports the edits.
 
 ## 4. Check, and read the diagnostics
 
-`pg check --json` prints one object per error: a stable `code` (`pg explain CODE` explains
+`pg check --json` prints one object per error (every independent error, not just the first
+of each function): a stable `code` (`pg explain CODE` explains
 it), the position, a `help` line and `fixes`: exact text edits (1-based `line`/`col` to
 `end_line`/`end_col`, exclusive) that make that error go away. A fix is only offered when
 the source says what the fix expects.

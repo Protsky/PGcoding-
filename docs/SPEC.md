@@ -1130,6 +1130,12 @@ Every error has a stable code (`E0xxx`), a primary location and usually a `help:
 {"severity":"error","code":"E0323","message":"...","file":"a.pg","line":9,"col":15,"help":"...","fixes":[]}
 ```
 
+Every independent error is reported: after an error in a statement, the check goes on
+with the next one (a binding that failed is given a type nothing contradicts), and errors
+that may only follow from an earlier one in the same function (uses of a binding that
+failed, a missing value, unreachable code) are left out. At most 20 are reported per
+function.
+
 `fixes` lists machine-applicable fixes, each a `title` and `edits` in the diagnostic's
 file: replace from `line`:`col` up to `end_line`:`end_col` (exclusive; lines and columns
 start at 1 and count characters) by `text`. For example, assigning to a `let` binding:

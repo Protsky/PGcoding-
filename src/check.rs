@@ -92,6 +92,11 @@ pub struct Checker {
     out_fns: Vec<TFn>,
     cur_mod: usize,
     errors: Vec<Diag>,
+    /// errors reported in the current function so far without stopping its check
+    recovered: usize,
+    /// names bound by statements that failed: later errors that mention them are not
+    /// reported, since they would only repeat the first
+    poisoned: HashSet<String>,
     file_names: Vec<String>,
     lambda_buf: Vec<TFn>,
     traits: HashMap<String, TraitInfo>,
@@ -140,6 +145,9 @@ pub fn res_ty(t: Ty, e: Ty) -> Ty {
     Ty::Adt("std.Result".into(), vec![t, e])
 }
 
+/// At most this many errors are reported from one function before its check stops.
+const MAX_RECOVERED: usize = 20;
+
 pub fn check_program(
     mods: Vec<ModuleSrc>,
     file_names: Vec<String>,
@@ -164,6 +172,8 @@ pub fn check_program(
         out_fns: Vec::new(),
         cur_mod: 0,
         errors: Vec::new(),
+        recovered: 0,
+        poisoned: HashSet::new(),
         file_names,
         lambda_buf: Vec::new(),
         traits: HashMap::new(),
@@ -2040,6 +2050,17 @@ impl Checker {
     }
 
     fn check_fn(&mut self, p: &Pending) -> Result<()> {
+        self.recovered = 0;
+        self.poisoned.clear();
+        let r = self.check_fn_body(p);
+        // a failure that only repeats an error already reported in this function
+        match r {
+            Err(d) if self.cascade(&d) => Ok(()),
+            r => r,
+        }
+    }
+
+    fn check_fn_body(&mut self, p: &Pending) -> Result<()> {
         let sig = self.sigs[&p.qname].clone();
         let f = &p.decl;
         self.self_alias = p.self_ty.clone();
@@ -2376,6 +2397,29 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether error `d` may only follow from a statement that failed earlier in this
+    /// function and was left out: a missing value or unreachable code (the statement could
+    /// have been the value or the `break`), a type left unknown, or a failed binding's name.
+    fn cascade(&self, d: &Diag) -> bool {
+        self.recovered > 0
+            && (matches!(d.code, "E0302" | "E0303" | "E0304")
+                || self
+                    .poisoned
+                    .iter()
+                    .any(|n| d.msg.contains(&format!("`{}`", n))))
+    }
+
+    /// Whether statement `s` uses a name bound by a statement that failed to check.
+    fn mentions_poisoned(&self, s: &Stmt) -> bool {
+        if self.poisoned.is_empty() {
+            return false;
+        }
+        let text = format!("{:?}", s);
+        self.poisoned
+            .iter()
+            .any(|n| text.contains(&format!("Ident(\"{}\")", n)))
+    }
+
     /// A block whose value is dropped (a loop body, an `if` without `else`).
     fn check_discarded_block(&mut self, b: &Block) -> Result<TBlock> {
         let tb = self.check_block(b, None)?;
@@ -2412,7 +2456,25 @@ impl Checker {
                     continue;
                 }
             }
-            let ts = self.check_stmt(s)?;
+            let ts = match self.check_stmt(s) {
+                Ok(ts) => ts,
+                // report it and go on with the next statement, so one check shows every
+                // independent error; a binding that failed gets a type nothing contradicts
+                Err(d) if self.recovered < MAX_RECOVERED => {
+                    if !self.mentions_poisoned(s) && !self.cascade(&d) {
+                        self.recovered += 1;
+                        self.errors.push(d);
+                    }
+                    if let Stmt::Let { name, mutable, .. } = s {
+                        let t = self.fresh();
+                        self.decl_span = stmt_span(s);
+                        self.new_local(name, t, *mutable);
+                        self.poisoned.insert(name.clone());
+                    }
+                    continue;
+                }
+                Err(d) => return Err(d),
+            };
             diverges = stmt_diverges(&ts);
             stmts.push(ts);
         }
