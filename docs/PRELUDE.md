@@ -379,6 +379,26 @@ that wide is returned as it is.
 fn pad_right(s: Str, width: Int) -> Str
 ```
 
+## fn `pad_left_with`
+
+`s` with the one-character string `fill` added in front until it is `width` characters
+wide: `n.to_str().pad_left_with(5, "0")`.
+
+```pg
+fn pad_left_with(s: Str, width: Int, fill: Str) -> Str
+    requires char_count(fill) == 1
+```
+
+## fn `pad_right_with`
+
+`s` with the one-character string `fill` added after it until it is `width` characters
+wide: `title.pad_right_with(20, ".")`.
+
+```pg
+fn pad_right_with(s: Str, width: Int, fill: Str) -> Str
+    requires char_count(fill) == 1
+```
+
 ## fn `is_digit`
 
 Whether `s` is not empty and every character is an ASCII digit `0`-`9`.

@@ -467,22 +467,38 @@ pub fn char_count(s: Str) -> Int {
 /// `s` with spaces added in front until it is `width` characters wide, for aligning
 /// columns: `n.to_str().pad_left(6)`. A string already that wide is returned as it is.
 pub fn pad_left(s: Str, width: Int) -> Str {
-    let n = char_count(s)
-    if n >= width {
-        s
-    } else {
-        " ".repeat(width - n) + s
-    }
+    pad_left_with(s, width, " ")
 }
 
 /// `s` with spaces added after it until it is `width` characters wide. A string already
 /// that wide is returned as it is.
 pub fn pad_right(s: Str, width: Int) -> Str {
+    pad_right_with(s, width, " ")
+}
+
+/// `s` with the one-character string `fill` added in front until it is `width` characters
+/// wide: `n.to_str().pad_left_with(5, "0")`.
+pub fn pad_left_with(s: Str, width: Int, fill: Str) -> Str
+    requires char_count(fill) == 1
+{
     let n = char_count(s)
     if n >= width {
         s
     } else {
-        s + " ".repeat(width - n)
+        fill.repeat(width - n) + s
+    }
+}
+
+/// `s` with the one-character string `fill` added after it until it is `width` characters
+/// wide: `title.pad_right_with(20, ".")`.
+pub fn pad_right_with(s: Str, width: Int, fill: Str) -> Str
+    requires char_count(fill) == 1
+{
+    let n = char_count(s)
+    if n >= width {
+        s
+    } else {
+        s + fill.repeat(width - n)
     }
 }
 

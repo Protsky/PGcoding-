@@ -7,4 +7,10 @@ fn main(io: Io) {
     io.println("x".pad_left(0) + "y".pad_right(-5) + "|")
     io.println("héllo, 世界".char_count())
     io.println("".char_count())
+    io.println(42.to_str().pad_left_with(6, "0") + " " + "ab".pad_right_with(5, "·") + "|")
+    io.println("abc".pad_left_with(2, "*"))
+}
+
+test "the fill must be one character" {
+    assert(expect_panic(fn() { let _ = "a".pad_left_with(3, ["--"][0]) }).contains("char_count(fill) == 1"))
 }

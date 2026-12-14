@@ -4454,6 +4454,8 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             "std.filter" => "filter",
             "std.pad_left" => "pad_left",
             "std.pad_right" => "pad_right",
+            "std.pad_left_with" => "pad_left_with",
+            "std.pad_right_with" => "pad_right_with",
             "std.enumerate" => "enumerate",
             "std.zip" => "zip",
             "std.words" => "words",

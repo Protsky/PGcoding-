@@ -778,7 +778,7 @@ with `.unwrap()`, or write `let _ = save(false)` to ignore it on purpose.
 
 A call to a function that only returns a changed copy or a new value (`sort_by`,
 `sort_by_key`, `sorted`, `reversed`, `take`, `skip`, `map`, `filter`, `enumerate`, `zip`,
-`words`, `pad_left`, `pad_right`, the methods `slice`, `concat`, `repeat`, `trim`,
+`words`, `pad_left`, `pad_right`, `pad_left_with`, `pad_right_with`, the methods `slice`, `concat`, `repeat`, `trim`,
 `to_upper`, `to_lower`, `replace`, `split`, `chars`, `lines`, `bytes`, and `+` on arrays and
 strings) is a statement, so its result is lost and nothing changes: PG has no in-place
 `sort_by`. Each branch of an `if` statement is checked. A lazy `Iter` that is dropped
