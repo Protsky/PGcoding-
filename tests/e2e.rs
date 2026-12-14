@@ -2795,6 +2795,10 @@ fn habit_hints() {
             "write a literal brace as `\\\\{`",
         ),
         ("io.println(\"a { b\")", "opened a nested string"),
+        (
+            "for (i, x) in [1, 2] {\n        io.println(\"{i} {x}\")\n    }",
+            "`.enumerate()` pairs each element with its index",
+        ),
         ("let c = 'a'", "strings use double quotes"),
         (
             "let x = true\n    let s = x ? 1 : 2",

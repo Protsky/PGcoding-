@@ -504,6 +504,9 @@ for c in 5 {
 
 Use `0..5`, or `s.chars()` for a string.
 
+The same code reports `for (i, x) in xs` over elements that are not tuples: write
+`for (i, x) in xs.enumerate()` for each element with its index.
+
 ## E0307: `return` without a value
 
 A bare `return` was used in a function that returns a value.

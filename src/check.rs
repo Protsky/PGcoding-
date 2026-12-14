@@ -2778,6 +2778,28 @@ impl Checker {
     /// `for x in it` over a lazy `Iter[T]` (or a value with an `iter()` method):
     /// `{ var $it = it[.iter()]; while true { match $it.next() {
     ///     Some((x, $rest)) => { $it = $rest; body }, None => break } } }`
+    /// `for (a, b) in xs` (the parser names the element `$tN`) over elements that are not
+    /// tuples: one error at the loop instead of one per name.
+    fn for_tuple_elems(&mut self, var: &str, elem: &Ty, coll: &Ty, span: Span) -> Result<()> {
+        if !var.starts_with("$t") {
+            return Ok(());
+        }
+        let e = self.zonk(elem);
+        if matches!(e, Ty::Tuple(_) | Ty::Var(_)) {
+            return Ok(());
+        }
+        Err(err(
+            span,
+            "E0306",
+            format!(
+                "cannot take the elements of `{}` apart: they are `{}`, not tuples",
+                self.zonk(coll),
+                e
+            ),
+        )
+        .help("`.enumerate()` pairs each element with its index: `for (i, x) in xs.enumerate()`"))
+    }
+
     fn for_iter(
         &mut self,
         var: &str,
@@ -3225,6 +3247,13 @@ impl Checker {
                 let has_iter = !matches!(at, Ty::Array(_))
                     && ty_key(&at)
                         .is_some_and(|k| self.methods.contains_key(&(k, "iter".to_string())));
+                if is_iter {
+                    if let Ty::Adt(_, args) = &at {
+                        if let Some(e) = args.first() {
+                            self.for_tuple_elems(var, e, &at, iter.span)?;
+                        }
+                    }
+                }
                 if is_iter || has_iter {
                     return self.for_iter(var, a, is_iter, body, *span);
                 }
@@ -3249,6 +3278,7 @@ impl Checker {
                         return Err(d);
                     }
                 };
+                self.for_tuple_elems(var, &elem, &at, iter.span)?;
                 self.push_scope();
                 let v = self.new_local(var, elem, false);
                 self.ctx().loops.push(false);
