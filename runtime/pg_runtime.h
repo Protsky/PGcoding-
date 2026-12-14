@@ -175,19 +175,47 @@ PG_STATE(__thread PgFrame *pg_top, );
  * for it: they come first in its stack trace */
 PG_STATE(__thread const char *pg_trace_in, );
 
+/* The frame after the run of frames identical to `f` (same function and line); the run's
+ * length minus one goes to `rep`. */
+static PgFrame *pg_trace_group(PgFrame *f, long *rep) {
+    PgFrame *g = f->prev;
+    long n = 0;
+    while (g && g->line == f->line && strcmp(g->fn, f->fn) == 0 && strcmp(g->file, f->file) == 0) {
+        n++;
+        g = g->prev;
+    }
+    if (rep) *rep = n;
+    return g;
+}
+
 /* the frames of a panic: those carried from a task, then this thread's own */
 static void pg_trace_fmt(char *buf, size_t cap) {
     size_t len = 0;
     buf[0] = 0;
     if (pg_trace_in) len = (size_t)snprintf(buf, cap, "%s", pg_trace_in);
     pg_trace_in = NULL;
-    int n = 0;
-    for (PgFrame *f = pg_top; f && len < cap; f = f->prev) {
-        if (++n > 64) {
-            len += (size_t)snprintf(buf + len, cap - len, "  ...\n");
-            break;
+    /* A run of identical frames (deep recursion) is printed once with its count. Past 64
+     * such lines, the 48 innermost and the 16 outermost are printed (`main` stays visible).
+     * Two walks and no allocation: this also runs in the stack-overflow signal handler. */
+    long nl = 0;
+    for (PgFrame *f = pg_top; f; f = pg_trace_group(f, NULL)) nl++;
+    long i = 0;
+    for (PgFrame *f = pg_top; f && len < cap; i++) {
+        long rep;
+        if (nl > 64 && i == 48) {
+            long skipped = 0;
+            for (; i < nl - 16; i++) {
+                f = pg_trace_group(f, &rep);
+                skipped += 1 + rep;
+            }
+            len += (size_t)snprintf(buf + len, cap - len, "  ... %ld more frame%s ...\n", skipped, skipped == 1 ? "" : "s");
+            if (len >= cap) break;
         }
+        PgFrame *g = pg_trace_group(f, &rep);
         len += (size_t)snprintf(buf + len, cap - len, "  at %s (%s:%d)\n", f->fn, f->file, f->line);
+        if (rep && len < cap)
+            len += (size_t)snprintf(buf + len, cap - len, "  ... repeated %ld more time%s\n", rep, rep == 1 ? "" : "s");
+        f = g;
     }
 }
 

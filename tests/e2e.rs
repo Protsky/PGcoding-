@@ -1717,6 +1717,19 @@ stack trace (most recent call first):
         "{}",
         err
     );
+    // deep recursion: identical frames are counted, long traces keep both ends
+    let out = pg()
+        .args(["run", "tests/trace/recursion.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 68, "{}", err);
+    assert!(
+        err.contains("  ... 139 more frames ...\n")
+            && err.ends_with("  at main.down (tests/trace/recursion.pg:4)\n  ... repeated 1000 more times\n  at main.main (tests/trace/recursion.pg:16)\n"),
+        "{}",
+        err
+    );
     // a string slice must not cut a UTF-8 character
     let out = pg().args(["run", "tests/trace/slice.pg"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);

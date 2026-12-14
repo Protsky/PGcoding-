@@ -1,0 +1,17 @@
+// Deep recursion: a run of identical frames is printed once with its count, and only
+// the first 64 frames are printed.
+fn down(n: Int) -> Int {
+    if n == 0 { ping(100) } else { down(n - 1) + 1 }
+}
+
+fn ping(n: Int) -> Int {
+    if n == 0 { [1][5] } else { pong(n - 1) }
+}
+
+fn pong(n: Int) -> Int {
+    ping(n)
+}
+
+fn main(io: Io) {
+    io.println("{down(1000)}")
+}

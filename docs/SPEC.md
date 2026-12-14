@@ -845,6 +845,11 @@ example) is reported at the line of the program's own code that called it, and t
 still lists the library frames. `unwrap()` and `expect(msg)` on an `Err` include the
 error's text: `called `unwrap` on `Err`: not a number: '80x'`.
 
+Deep recursion stays readable: a run of identical frames is printed once, followed by
+`... repeated N more times`, and when more than 64 lines remain only the 48 innermost and
+the 16 outermost are printed, around `... N more frames ...`. This also holds for the
+trace printed after a stack overflow.
+
 A panic inside a task of `concurrently`, `race`, `with_timeout` or a parallel function is
 re-raised where the tasks are awaited. Its trace lists the task's own frames first (down to
 the task's closure), then the frames that started it, through nested tasks.
