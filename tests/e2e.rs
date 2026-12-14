@@ -852,6 +852,24 @@ fn small_main_stack() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// A repeat count whose result cannot be allocated panics instead of wrapping around
+/// (the length used to overflow and the copies ran past a too-small buffer).
+#[test]
+fn repeat_too_large() {
+    let dir = std::env::temp_dir().join(format!("pg-repeat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("r.pg");
+    std::fs::write(
+        &f,
+        "fn main(io: Io) {\n    let k = io.args().len()\n    io.println([1, 2, 3, 4].repeat(4611686018427387904 + k).len())\n}\n",
+    )
+    .unwrap();
+    let o = pg().arg("run").arg(&f).output().unwrap();
+    assert_eq!(o.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("repeated array is too large"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]

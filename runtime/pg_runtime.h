@@ -868,9 +868,21 @@ static PgArr *pg_arr_concat(PgArr *a, PgArr *b) {
 }
 static PgArr *pg_arr_repeat(PgArr *a, int64_t n, const char *loc) {
     if (n < 0) pg_panic("repeat count is negative", loc);
+    if (a->len > 0 && (n > INT64_MAX / a->len || (uint64_t)n > SIZE_MAX / ((size_t)a->len * a->desc->size)))
+        pg_panic("repeated array is too large", loc);
     PgArr *c = pg_arr_new(a->desc, a->len * n);
     size_t sz = a->desc->size;
-    for (int64_t k = 0; k < n; k++) memcpy(c->data + (size_t)(k * a->len) * sz, a->data, (size_t)a->len * sz);
+    /* copy the block once, then double what is filled: O(log n) copies, not n */
+    size_t block = (size_t)a->len * sz, total = block * (size_t)n, filled = 0;
+    if (total) {
+        memcpy(c->data, a->data, block);
+        filled = block;
+        while (filled < total) {
+            size_t k = filled < total - filled ? filled : total - filled;
+            memcpy(c->data + filled, c->data, k);
+            filled += k;
+        }
+    }
     c->len = a->len * n;
     if (a->desc->retain)
         for (int64_t i = 0; i < c->len; i++) a->desc->retain(c->data + (size_t)i * sz);

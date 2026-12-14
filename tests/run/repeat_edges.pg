@@ -1,0 +1,23 @@
+// `repeat` copies by doubling: every length and count must give the same elements, and
+// reference-counted elements must be shared correctly.
+fn main(io: Io) {
+    let base = [1, 2, 3]
+    for n in 0..9 {
+        let r = base.repeat(n)
+        var ok = r.len() == 3 * n
+        for i in 0..r.len() {
+            if r[i] != base[i % 3] { ok = false }
+        }
+        io.println("{n}: {r.len()} {ok}")
+    }
+    io.println([7].repeat(1000001).len())
+    let empty: [Int] = []
+    io.println(empty.repeat(1000).len())
+    var words = ["ab", "c"].repeat(3)
+    words[0] = "changed"
+    io.println(words)
+    var grid = [[0, 0]].repeat(3)
+    grid[1][0] = 5
+    io.println(grid)
+    io.println([true, false].repeat(5))
+}
