@@ -559,19 +559,19 @@ output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on
 
 | Benchmark | PG | C | C++ | Rust | Zig | PG / C |
 |---|---|---|---|---|---|---|
-| fib | 0.001 | 0.015 | 0.015 | 0.022 | 0.021 | 0.07x |
-| sieve | 0.133 | 0.087 | 0.111 | 0.111 | 0.106 | 1.54x |
-| nbody | 0.225 | 0.209 | 0.212 | 0.156 | 0.163 | 1.07x |
-| spectral | 0.384 | 0.381 | 0.380 | 0.385 | 0.381 | 1.01x |
-| mandelbrot | 0.967 | 0.864 | 0.860 | 0.896 | 0.892 | 1.12x |
-| fannkuch | 0.202 | 0.185 | 0.185 | 0.182 | 0.239 | 1.09x |
-| binarytrees | 1.474 | 1.219 | 1.369 | 1.135 | 1.165 | 1.21x |
-| hashmap | 0.206 | 0.125 | 0.336 | 0.160 | 0.115 | 1.64x |
-| strings | 0.064 | 0.030 | 0.035 | 0.031 | 0.017 | 2.12x |
-| sort | 0.262 | 0.399 | 0.229 | 0.106 | 0.325 | 0.66x |
+| fib | 0.001 | 0.015 | 0.015 | 0.022 | 0.021 | 0.08x |
+| sieve | 0.128 | 0.103 | 0.112 | 0.104 | 0.103 | 1.24x |
+| nbody | 0.221 | 0.209 | 0.215 | 0.160 | 0.168 | 1.06x |
+| spectral | 0.387 | 0.379 | 0.378 | 0.379 | 0.383 | 1.02x |
+| mandelbrot | 0.935 | 0.862 | 0.861 | 0.900 | 0.898 | 1.08x |
+| fannkuch | 0.193 | 0.185 | 0.185 | 0.179 | 0.206 | 1.05x |
+| binarytrees | 1.277 | 1.021 | 1.330 | 1.131 | 1.140 | 1.25x |
+| hashmap | 0.149 | 0.105 | 0.212 | 0.132 | 0.115 | 1.42x |
+| strings | 0.063 | 0.032 | 0.037 | 0.033 | 0.016 | 1.98x |
+| sort | 0.262 | 0.399 | 0.223 | 0.103 | 0.333 | 0.66x |
 
 Apart from fib, PG ranges from faster than C (sort, where C's `qsort` calls its
-comparison through a pointer) and as fast (spectral) to 2.1x slower (strings, where it
+comparison through a pointer) and as fast (spectral) to 2.0x slower (strings, where it
 allocates a string for every line and field). It keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
 ReleaseFast and the C versions check nothing), leaving out only the checks its verifier
 proves can never fail; there is no garbage collector and no runtime beyond a small C
