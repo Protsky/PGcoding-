@@ -1,0 +1,66 @@
+// Random array operations (push, pop, insert, remove, sort, reverse, slice, concat, repeat,
+// copies that must not change). The expected output comes from tests/models/stress_arrays.py.
+fn next(seed: Int) -> Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+fn main(io: Io) {
+    var seed = 42
+    var xs: [Str] = []
+    var snap: [Str] = []
+    var snap_show = snap.show()
+    var total = 0
+    for step in 0..20000 {
+        seed = next(seed)
+        let op = (seed / 65536) % 13
+        seed = next(seed)
+        let r = (seed / 65536) % 1000
+        let n = xs.len()
+        if op <= 2 {
+            xs.push("s" + r.to_str())
+        } else if op == 3 {
+            match xs.pop() {
+                Some(v) => total = total + v.len(),
+                None => total = total + 1,
+            }
+        } else if op == 4 {
+            xs.insert(r % (n + 1), "i" + r.to_str())
+        } else if op == 5 && n > 0 {
+            let v = xs.remove(r % n)
+            total = total + v.len()
+        } else if op == 6 {
+            xs.sort()
+        } else if op == 7 {
+            xs.reverse()
+        } else if op == 8 && n > 0 {
+            let a = r % n
+            seed = next(seed)
+            let b = a + (seed / 65536) % (n - a + 1)
+            xs = xs.slice(a, b)
+        } else if op == 9 && n < 200 {
+            xs = xs.concat(snap)
+        } else if op == 10 {
+            if snap.show() != snap_show {
+                io.println("snapshot changed at step " + step.to_str())
+            }
+            snap = xs
+            snap_show = snap.show()
+        } else if op == 11 && n > 0 {
+            xs[r % n] = xs[r % n] + "x"
+        } else if op == 12 {
+            if r % 10 == 0 {
+                xs.clear()
+            } else if n < 30 {
+                xs = xs.repeat(2)
+            }
+        }
+        if xs.len() > 400 {
+            xs = xs.slice(0, 100)
+        }
+        if step % 1000 == 0 {
+            io.println(step.to_str() + " " + xs.len().to_str() + " " + total.to_str() + " " + xs.join(",").len().to_str())
+        }
+    }
+    io.println(xs.show())
+    io.println(snap.show())
+}

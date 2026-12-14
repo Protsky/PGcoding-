@@ -2416,3 +2416,31 @@ fn cli_and_csv() {
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: unknown option `--bogus`"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The expected output of each stress program comes from an independent Python model in
+/// tests/models; the model and the recorded output must agree (skipped without python3).
+#[test]
+fn stress_models_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut models: Vec<_> = std::fs::read_dir(root.join("tests/models"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .collect();
+    models.sort();
+    assert!(models.len() >= 2, "no models found");
+    for model in models {
+        let name = model.file_stem().unwrap().to_str().unwrap().to_string();
+        let out = match Command::new("python3").arg(&model).output() {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        assert!(out.status.success(), "{name}: model failed");
+        let want = std::fs::read_to_string(root.join(format!("tests/run/{name}.out"))).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            want,
+            "{name}: model and .out disagree"
+        );
+    }
+}

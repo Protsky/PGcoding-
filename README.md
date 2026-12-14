@@ -610,7 +610,9 @@ The compiler is about 20k lines of Rust with no dependencies:
 
 Tests: `cargo test` runs every program in `tests/run` against its expected output, every
 file in `tests/errors` against its expected error code, the `test` blocks in `tests/test`,
-and checks that all PG sources are formatted. `PG_ASAN=1 cargo test` repeats the run with
+and checks that all PG sources are formatted. The stress programs (`tests/run/stress_*.pg`)
+run thousands of random array and string operations; their expected output comes from
+independent Python models in `tests/models`, and a test checks that the two agree. `PG_ASAN=1 cargo test` repeats the run with
 AddressSanitizer and UndefinedBehaviorSanitizer to catch leaks and memory errors in the
 generated code, and the parallel programs under ThreadSanitizer. Further tests cover
 packages (lockfile, checksums, capability grants), the registry (signatures, tampering,
