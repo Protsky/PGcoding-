@@ -527,7 +527,10 @@ fn total[T: Shape](xs: [T]) -> Float { xs.fold(0.0, fn(acc, s) { acc + s.area() 
 ```
 
 - A trait method has no type parameters of its own (E0215). `Self` names the
-  implementing type inside a trait or impl.
+  implementing type inside a trait or impl, in types and in expressions: `Self.new(x)`
+  calls a static function (in a generic impl, with the impl's type arguments),
+  `Self.Leaf` is a variant (also in patterns), `Self { x: 1 }` a struct literal, and in a
+  default body `Self.zero()` calls the trait's static function.
 - A default body is checked once, as a generic function over `Self` bounded by the trait
   and by `Show`, `Eq` and `Hash` (which every type an impl can name has): it may call the
   trait's methods and use interpolation, `==` and hashing on `self`, but nothing a
@@ -1241,14 +1244,18 @@ start at 1 and count characters) by `text`. For example, assigning to a `let` bi
 
 Code written as in another language gets a help line with the PG way: `let` used as a value, `loop`,
 `as` casts, `[x; n]`, `c ? a : b`, format specifiers in interpolation, character literals,
-and type and method names such as `String`, `Vec`, `.collect()`, `.size()` or `.split_whitespace()`.
+`{{` in strings, `::` paths, loop labels, nested `fn` declarations, `pub` fields, enum
+variants with named fields, `**`, `~`, and type and method names such as `String`, `Vec`,
+`Vec.new()`, `.collect()`, `.size()` or `.split_whitespace()`.
 
 Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
 that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`
 before a variable passed to an `inout` parameter (E0324), `inout` in the wrong place
 (E0100: `f(inout x)` becomes `f(&x)`, `xs: inout [T]` becomes `inout xs: [T]`), and an integer literal where a
 `Float` is expected (E0300: `2` becomes `2.0`, only when the literal is the whole argument,
-initializer or returned value). A fix is only offered when the
+initializer or returned value), a type name of another language with a plain PG
+equivalent (E0200: `String` becomes `Str`, `i64` `Int`, `bool` `Bool`), `::` in a path
+(E0100: becomes `.`) and `{{x}}` in a string (E0004: becomes `\{x\}`). A fix is only offered when the
 source text says what the fix expects (for example exactly one `let name` on the
 declaring line); otherwise `fixes` is empty. `pg fix FILE.pg` applies the first fix of
 each error in the file, checks again, and repeats until the file checks (exit 0) or no

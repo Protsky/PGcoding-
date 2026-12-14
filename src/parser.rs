@@ -503,6 +503,10 @@ impl Parser {
         let mut fields = Vec::new();
         self.list_sep();
         while !self.at(&Tok::RBrace) {
+            if self.at(&Tok::Pub) {
+                return Err(err(self.span(), "E0100", "fields have no `pub` of their own")
+                    .help("the fields of a `pub` struct are visible wherever the struct is: remove `pub`"));
+            }
             let (fname, fspan) = self.ident("field name")?;
             self.expect(&Tok::Colon, "`:`")?;
             let ty = self.type_expr()?;
@@ -541,6 +545,9 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RParen, "`)`")?;
+            } else if self.at(&Tok::LBrace) {
+                return Err(err(self.span(), "E0100", "enum variants have positional fields, not named ones")
+                    .help(format!("write `{vname}(Float, Float)` and match it as `{vname}(x, y)`, or give the fields a struct: `{vname}({vname}Data)`")));
             }
             variants.push(Variant {
                 name: vname,
@@ -1399,6 +1406,10 @@ impl Parser {
             }
             Tok::Fn => {
                 self.bump();
+                if let Tok::Ident(n) = self.peek().clone() {
+                    return Err(err(span, "E0100", "functions cannot be declared inside a block")
+                        .help(format!("move `fn {n}` to the top level, or bind a lambda: `let {n} = fn(x: Int) -> Int {{ ... }}`")));
+                }
                 let params = self.params_ex(false, true)?;
                 let ret = if self.eat(&Tok::Arrow) {
                     Some(self.type_expr()?)

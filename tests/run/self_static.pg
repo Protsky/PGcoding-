@@ -1,0 +1,59 @@
+// `Self` names the implementing type in an `impl`: static calls, variants, struct literals.
+enum Color {
+    Red,
+    Green,
+}
+
+impl Color {
+    fn flip(self) -> Color {
+        match self {
+            Self.Red => Self.Green,
+            Self.Green => Self.Red,
+        }
+    }
+}
+
+struct Stack[T] {
+    items: [T],
+}
+
+impl Stack[T] {
+    fn empty() -> Stack[T] {
+        Stack { items: [] }
+    }
+
+    fn with(self, x: T) -> Self {
+        var s = Self.empty()
+        s.items = self.items + [x]
+        s
+    }
+
+    fn one(x: T) -> Self {
+        Self { items: [x] }
+    }
+}
+
+trait Zero {
+    fn zero() -> Self
+    fn zeros() -> [Self] {
+        [Self.zero(), Self.zero()]
+    }
+}
+
+impl Zero for Int {
+    fn zero() -> Int {
+        0
+    }
+}
+
+impl Zero for Str {
+    fn zero() -> Str {
+        "-"
+    }
+}
+
+fn main(io: Io) {
+    let s: Stack[Int] = Stack.empty().with(1).with(2)
+    io.println("{s.items} {Stack.one("a").items} {Color.Red.flip()} {Color.Green.flip()}")
+    io.println("{Int.zeros()} {Str.zeros()}")
+}

@@ -449,6 +449,15 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     b',' => Tok::Comma,
+                    b':' if self.peek() == b':' => {
+                        return Err(err(span, "E0100", "PG writes paths with `.`, not `::`")
+                            .help("`Shape.Circle(1.0)`, `HashMap.new()`, `geo.area(s)`; an empty array is `[]`")
+                            .fix(crate::diag::Fix::Replace {
+                                at: span,
+                                from: "::".into(),
+                                to: ".".into(),
+                            }));
+                    }
                     b':' => Tok::Colon,
                     b';' => Tok::Semi,
                     b'?' => Tok::Question,
@@ -502,6 +511,12 @@ impl<'a> Lexer<'a> {
                             format!("unexpected character `{}`", c as char),
                         );
                         return Err(match c {
+                            b'\'' if {
+                                // `'outer:` or `break 'outer`: a loop label
+                                let rest = &self.src[self.pos..];
+                                let n = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+                                n > 0 && rest.get(n) != Some(&b'\'')
+                            } => d.help("PG has no loop labels: to leave nested loops, move them into a function and `return`, or test a `var done` flag"),
                             b'\'' => d.help("strings use double quotes, and there is no character type: write `\"a\"`"),
                             b'~' => d.help("PG has no `~` operator: bitwise NOT is `x ^ -1`"),
                             _ => d,
@@ -594,7 +609,17 @@ impl<'a> Lexer<'a> {
             }
         }
         if self.peek() != b'}' {
-            return Err(bad("unterminated `\\u{...}` escape"));
+            let c = self.peek();
+            if c == 0 || c == b'"' || c == b'\n' {
+                return Err(bad("unterminated `\\u{...}` escape"));
+            }
+            let ch = String::from_utf8_lossy(&self.src[self.pos..])
+                .chars()
+                .next()
+                .unwrap_or('?');
+            return Err(bad(&format!(
+                "`{ch}` is not a hex digit (`\\u{{...}}` takes 0-9 and a-f)"
+            )));
         }
         self.bump();
         if n == 0 || n > 6 {

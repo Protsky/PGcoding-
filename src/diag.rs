@@ -33,6 +33,9 @@ pub enum Fix {
     /// `inout` written after a parameter's colon, at `at`: `xs: inout [T]` becomes
     /// `inout xs: [T]`
     InoutParam { at: Span },
+    /// `from` at `at` becomes `to` (only if the source there says `from`, as a whole word
+    /// when `from` ends with a word character)
+    Replace { at: Span, from: String, to: String },
     /// `{{` in a string literal, at `at`: becomes `\{`, and the next `}}` on the line `\}`
     DoubleBrace { at: Span },
 }
@@ -203,6 +206,26 @@ pub fn fixes(d: &Diag, src: &str) -> Vec<FixEdits> {
                         }
                     }
                 }
+            }
+        }
+        Some(Fix::Replace { at, from, to }) => {
+            let line = line_of(at.line);
+            let a = at.col.saturating_sub(1) as usize;
+            let f: Vec<char> = from.chars().collect();
+            let end = a + f.len();
+            let whole = !f.last().is_some_and(|c| is_word(*c))
+                || line.get(end).is_none_or(|c| !is_word(*c));
+            if a <= line.len() && line[a..].starts_with(&f) && whole {
+                out.push(FixEdits {
+                    title: format!("write `{}` instead of `{}`", to, from),
+                    edits: vec![Edit {
+                        line: at.line,
+                        col: at.col,
+                        end_line: at.line,
+                        end_col: end as u32 + 1,
+                        text: to.clone(),
+                    }],
+                });
             }
         }
         Some(Fix::DoubleBrace { at }) => {

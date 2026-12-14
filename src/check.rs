@@ -527,12 +527,25 @@ impl Checker {
     }
 
     fn resolve_type_name(&self, name: &str, span: Span) -> Result<String> {
+        // `Self { ... }` in an `impl`: the implementing type
+        if name == "Self" {
+            if let Some(Ty::Adt(q, _)) = &self.self_alias {
+                return Ok(q.clone());
+            }
+        }
         let q = self
             .resolve_name(name, &|q| self.typedefs.contains_key(q))
             .ok_or_else(|| {
                 let mut d = err(span, "E0200", format!("unknown type `{}`", name));
                 if let Some(t) = type_alias(name) {
                     d = d.help(t);
+                    if let Some(to) = type_rename(name) {
+                        d = d.fix(Fix::Replace {
+                            at: span,
+                            from: name.to_string(),
+                            to: to.to_string(),
+                        });
+                    }
                 } else if let Some(s) = self.suggest(name, self.typedefs.keys()) {
                     d = d.help(format!("did you mean `{}`?", s));
                 }
@@ -584,7 +597,11 @@ impl Checker {
         if let Some((head, v)) = name.rsplit_once('.') {
             let last = head.rsplit('.').next().unwrap_or(head);
             if last.starts_with(|c: char| c.is_ascii_uppercase()) {
-                let tq = self.resolve_name(head, &|q| self.typedefs.contains_key(q))?;
+                // `Self.Leaf` in an `impl`: a variant of the implementing type
+                let tq = match (head, &self.self_alias) {
+                    ("Self", Some(Ty::Adt(q, _))) => q.clone(),
+                    _ => self.resolve_name(head, &|q| self.typedefs.contains_key(q))?,
+                };
                 let (pre, _) = tq.rsplit_once('.')?;
                 let vq = qual(pre, v);
                 return match self.variants.get(&vq) {
@@ -601,7 +618,7 @@ impl Checker {
         for c in cands {
             let short = c.rsplit('.').next().unwrap_or(c);
             let d = edit_distance(name, short);
-            if d <= 2 && d < name.len() && best.as_ref().is_none_or(|b| d < b.0) {
+            if d <= 2 && d * 2 <= name.chars().count() && best.as_ref().is_none_or(|b| d < b.0) {
                 best = Some((d, short.to_string()));
             }
         }
@@ -3852,7 +3869,16 @@ impl Checker {
                 .filter(|k| k.matches('.').count() == 1)
                 .cloned(),
         );
-        if let Some(s) = self.suggest(name, cands.iter()) {
+        if let Some(t) = type_alias(name).filter(|_| name.starts_with(char::is_uppercase)) {
+            // `Vec.new()`, `String.from(...)`: a type of another language
+            d = d.help(match name {
+                "Vec" | "List" | "Array" | "ArrayList" => {
+                    "PG writes an array type `[T]`; an empty array is `[]`".to_string()
+                }
+                "String" => "PG calls this type `Str`; a string is a literal `\"...\"`".to_string(),
+                _ => t.to_string(),
+            });
+        } else if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));
         } else if name == "print" || name == "println" {
             d = d
@@ -4375,6 +4401,21 @@ fn unknown_operand(span: Span) -> Diag {
         "the type of this operand is not known here",
     )
     .help("annotate the lambda's parameter (`fn(x: Int) { ... }`): its type comes from where the lambda is passed, not from later calls")
+}
+
+/// The PG type to write for `name` when it is a plain rename (no type arguments change).
+fn type_rename(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "String" | "string" | "str" | "char" | "Char" => "Str",
+        "int" | "i64" | "isize" | "long" | "Integer" | "integer" => "Int",
+        "i32" => "Int32",
+        "float" | "f64" | "double" | "Double" | "number" => "Float",
+        "bool" | "boolean" | "Boolean" => "Bool",
+        "Dict" | "dict" | "HashTable" | "Dictionary" => "HashMap",
+        "HashSet" | "set" | "BTreeSet" => "Set",
+        "BTreeMap" | "TreeMap" | "SortedMap" => "Map",
+        _ => return None,
+    })
 }
 
 /// What PG calls a type that other languages call `name`.

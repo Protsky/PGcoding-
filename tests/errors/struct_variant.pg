@@ -1,0 +1,4 @@
+// error: E0100
+enum Shape {
+    Circle { r: Float },
+}

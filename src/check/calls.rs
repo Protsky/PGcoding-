@@ -987,6 +987,30 @@ impl Checker {
                 return r;
             }
         }
+        // `Self.func(args)` in an `impl`: the implementing type, with its type arguments
+        if let ExprKind::Ident(tname) = &recv.kind {
+            if tname == "Self" && self.lookup_var(tname).is_none() {
+                let alias = self.self_alias.clone();
+                if let Some(tq) = alias.as_ref().and_then(crate::tir::ty_key) {
+                    let targs = match alias {
+                        Some(Ty::Adt(_, a)) => a,
+                        _ => vec![],
+                    };
+                    let Some(fq) = self.methods.get(&(tq.clone(), name.to_string())).cloned()
+                    else {
+                        return Err(err(
+                            span,
+                            "E0333",
+                            format!("type `{}` has no function `{}`", short(&tq), name),
+                        ));
+                    };
+                    self.force_targs = Some(targs);
+                    let r = self.call_sig(&fq, None, args, span, expected);
+                    self.force_targs = None;
+                    return r;
+                }
+            }
+        }
         // static method: `Type.func(args)`
         if let ExprKind::Ident(tname) = &recv.kind {
             if self.lookup_var(tname).is_none() && !self.m().imports.contains_key(tname) {

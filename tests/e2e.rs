@@ -2650,6 +2650,23 @@ fn habit_hints() {
             "var m: Map[Str, Int] = Map.new()\n    m[\"a\"] = 1",
             "a map is changed with `m.set(key, value)`",
         ),
+        ("let e = Option::None", "PG writes paths with `.`"),
+        (
+            "'outer: while true {\n        break\n    }",
+            "PG has no loop labels",
+        ),
+        (
+            "fn inner() -> Int {\n        1\n    }",
+            "functions cannot be declared inside a block",
+        ),
+        ("let v: [Int] = Vec.new()", "an empty array is `[]`"),
+        ("let s = \"\\u{zz}\"", "`z` is not a hex digit"),
+        ("let x = 2 ** 3", "PG has no `**` operator"),
+        ("let x = ~3", "bitwise NOT is `x ^ -1`"),
+        (
+            "let n = Int.LARGEST",
+            "integer types have `Int.MIN` and `Int.MAX`",
+        ),
     ];
     for (code, want) in cases {
         let f = dir.join("h.pg");
