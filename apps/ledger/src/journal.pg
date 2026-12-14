@@ -1,0 +1,89 @@
+import money
+
+/// One line of a transaction: an amount moved into (positive) or out of (negative) an
+/// account. Accounts are paths: `assets:bank`, `expenses:food`.
+pub struct Posting { account: Str, amount: Int }
+
+/// A transaction is balanced: its postings sum to zero.
+pub struct Txn { date: Str, memo: Str, postings: [Posting] }
+
+pub fn total(ps: [Posting]) -> Int {
+    var t = 0
+    for p in ps { t += p.amount }
+    t
+}
+
+/// `YYYY-MM-DD` with a plausible month and day.
+pub fn valid_date(d: Str) -> Bool {
+    if d.len() != 10 || d.slice(4, 5) != "-" || d.slice(7, 8) != "-" { return false }
+    let y = d.slice(0, 4).parse_int()
+    let m = d.slice(5, 7).parse_int()
+    let day = d.slice(8, 10).parse_int()
+    match (y, m, day) {
+        (Some(yy), Some(mm), Some(dd)) => yy >= 1900 && yy <= 2999 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= days_in(yy, mm),
+        _ => false,
+    }
+}
+
+fn days_in(y: Int, m: Int) -> Int
+    requires m >= 1 && m <= 12
+    ensures result >= 28 && result <= 31
+{
+    if m == 2 {
+        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn valid_account(a: Str) -> Bool {
+    if a == "" || a.starts_with(":") || a.ends_with(":") || a.contains("::") { return false }
+    for c in a.chars() {
+        if !(c.is_alnum() || c == ":" || c == "_" || c == "-") { return false }
+    }
+    true
+}
+
+/// Builds a transaction from `account=amount` strings. One posting may omit its amount
+/// (`assets:bank`): it receives whatever balances the others.
+pub fn make_txn(date: Str, memo: Str, specs: [Str]) -> Result[Txn, Str] {
+    if !valid_date(date) { return Err("bad date `{date}` (expected YYYY-MM-DD)") }
+    if specs.len() < 2 { return Err("a transaction needs at least two postings") }
+    var ps: [Posting] = []
+    var open = -1
+    for s in specs {
+        let kv = s.split("=")
+        let acct = kv[0].trim()
+        if !valid_account(acct) { return Err("bad account `{acct}`") }
+        if kv.len() == 1 {
+            if open >= 0 { return Err("only one posting may omit its amount") }
+            open = ps.len()
+            ps.push(Posting { account: acct, amount: 0 })
+        } else if kv.len() == 2 {
+            ps.push(Posting { account: acct, amount: money.parse_amount(kv[1])? })
+        } else {
+            return Err("bad posting `{s}`")
+        }
+    }
+    let t = total(ps)
+    if open >= 0 {
+        ps[open].amount = -t
+    } else if t != 0 {
+        return Err("postings do not balance: they sum to {money.format_amount(t)}")
+    }
+    Ok(Txn { date: date, memo: memo, postings: ps })
+}
+
+test "make_txn" {
+    let t = make_txn("2026-12-01", "groceries", ["expenses:food=45.20", "assets:bank"]).unwrap()
+    assert(t.postings[1].amount == -4520)
+    assert(total(t.postings) == 0)
+    assert(make_txn("2026-12-01", "x", ["a=1", "b=-0.99"]).is_err())
+    assert(make_txn("2026-02-30", "x", ["a=1", "b"]).is_err())
+    assert(make_txn("2024-02-29", "x", ["a=1", "b"]).is_ok())
+    assert(make_txn("2026-12-01", "x", ["a", "b"]).is_err())
+    assert(make_txn("2026-12-01", "x", ["a=1"]).is_err())
+    assert(make_txn("2026-12-01", "x", ["bad account=1", "b"]).is_err())
+}

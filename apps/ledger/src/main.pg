@@ -1,0 +1,92 @@
+// ledger: double-entry bookkeeping on SQLite.
+//
+//   ledger DB init
+//   ledger DB add DATE MEMO ACCOUNT=AMOUNT... [ACCOUNT]
+//   ledger DB import FILE.csv          (date,memo,account=amount;account=amount;...)
+//   ledger DB balance
+//   ledger DB report YYYY-MM [PREFIX]  (default prefix: expenses)
+//   ledger DB audit
+import store
+import journal
+import money
+import csv
+
+fn usage() -> Str {
+    "usage: ledger DB (init | add DATE MEMO POSTING... | import FILE | balance | report YYYY-MM [PREFIX] | audit)"
+}
+
+fn parse_csv(text: Str) -> Result[[journal.Txn], Str] {
+    var txns: [journal.Txn] = []
+    for (i, line) in text.lines().enumerate() {
+        if line.trim() == "" || line.starts_with("#") { continue }
+        let f = csv.fields(line).map_err(fn(e) { "line {i + 1}: {e}" })?
+        if f.len() != 3 { return Err("line {i + 1}: expected 3 fields, found {f.len()}") }
+        let t = journal.make_txn(f[0], f[1], f[2].split(";")).map_err(fn(e) { "line {i + 1}: {e}" })?
+        txns.push(t)
+    }
+    Ok(txns)
+}
+
+fn show(rows: [(Str, Int)]) -> Str {
+    var width = 0
+    for r in rows { width = max(width, r.0.char_count()) }
+    var sb = StrBuilder.new()
+    var total = 0
+    for r in rows {
+        sb.push_line(r.0.pad_right(width) + "  " + money.format_amount(r.1).pad_left(14))
+        total += r.1
+    }
+    sb.push_line("-".repeat(width + 16))
+    sb.push_line("total".pad_right(width) + "  " + money.format_amount(total).pad_left(14))
+    sb.to_str()
+}
+
+fn run(io: Io, args: [Str]) -> Result[(), Str] {
+    if args.len() < 2 { return Err(usage()) }
+    let db = store.open(args[0])?
+    let r = command(io, db, args)
+    store.close(db)
+    r
+}
+
+fn command(io: Io, db: store.Db, args: [Str]) -> Result[(), Str] {
+    let cmd = args[1]
+    if cmd == "init" {
+        store.init(db)?
+        io.println("initialized {args[0]}")
+    } else if cmd == "add" {
+        if args.len() < 6 { return Err("add: DATE MEMO and at least two postings") }
+        let t = journal.make_txn(args[2], args[3], args.slice(4, args.len()))?
+        let _ = store.add_all(db, [t])?
+        io.println("added 1 transaction")
+    } else if cmd == "import" {
+        if args.len() != 3 { return Err("import: FILE") }
+        let text = io.fs().read_file(args[2])?
+        let txns = parse_csv(text)?
+        let n = store.add_all(db, txns)?
+        io.println("imported {n} transactions")
+    } else if cmd == "balance" {
+        io.print(show(store.balances(db)?))
+    } else if cmd == "report" {
+        if args.len() < 3 { return Err("report: YYYY-MM [PREFIX]") }
+        let prefix = if args.len() > 3 { args[3] } else { "expenses" }
+        io.print(show(store.report(db, args[2], prefix)?))
+    } else if cmd == "audit" {
+        let (n, s) = store.audit(db)?
+        io.println("{n} transactions, postings sum to {money.format_amount(s)}")
+        if s != 0 { return Err("the ledger does not balance") }
+    } else {
+        return Err(usage())
+    }
+    Ok(())
+}
+
+fn main(io: Io) {
+    match run(io, io.args()) {
+        Ok(_) => {},
+        Err(e) => {
+            io.eprintln("ledger: {e}")
+            io.exit(1)
+        },
+    }
+}

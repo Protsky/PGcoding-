@@ -1,0 +1,146 @@
+import sqlite3
+import shim
+import journal
+
+/// An open database. SQLite reports errors through return codes; every function here
+/// turns them into `Err` with SQLite's own message.
+pub struct Db { h: CPtr }
+
+const OK: Int = 0
+
+pub fn open(path: Str) -> Result[Db, Str] {
+    var h = CPtr {}
+    let rc = sqlite3.sqlite3_open(path, &h).to_int()
+    let db = Db { h: h }
+    if rc != OK {
+        let msg = if h.is_null() { "out of memory" } else { sqlite3.sqlite3_errmsg(h) }
+        close(db)
+        return Err("cannot open {path}: {msg}")
+    }
+    exec(db, "pragma foreign_keys = on")?
+    Ok(db)
+}
+
+pub fn close(db: Db) {
+    if !db.h.is_null() { let _ = sqlite3.sqlite3_close(db.h) }
+}
+
+fn fail(db: Db, what: Str) -> Str { "{what}: {sqlite3.sqlite3_errmsg(db.h)}" }
+
+/// A prepared statement; finalize it with `done`.
+fn prepare(db: Db, sql: Str) -> Result[CPtr, Str] {
+    var st = CPtr {}
+    var tail = CPtr {}
+    if sqlite3.sqlite3_prepare_v2(db.h, sql, -1, &st, &tail).to_int() != OK {
+        return Err(fail(db, "prepare"))
+    }
+    Ok(st)
+}
+
+fn done(st: CPtr) { let _ = sqlite3.sqlite3_finalize(st) }
+
+/// Runs one statement that returns no rows.
+fn exec(db: Db, sql: Str) -> Result[(), Str] {
+    let st = prepare(db, sql)?
+    let rc = sqlite3.sqlite3_step(st).to_int()
+    done(st)
+    if rc != sqlite3.SQLITE_DONE && rc != sqlite3.SQLITE_ROW { return Err(fail(db, sql)) }
+    Ok(())
+}
+
+pub fn init(db: Db) -> Result[(), Str] {
+    exec(db, "create table if not exists txns (id integer primary key, date text not null, memo text not null)")?
+    exec(db, "create table if not exists postings (txn integer not null references txns(id), account text not null, amount integer not null)")?
+    exec(db, "create index if not exists postings_account on postings(account)")
+}
+
+fn step_done(db: Db, st: CPtr, what: Str) -> Result[(), Str] {
+    let rc = sqlite3.sqlite3_step(st).to_int()
+    let _ = sqlite3.sqlite3_reset(st)
+    if rc != sqlite3.SQLITE_DONE { return Err(fail(db, what)) }
+    Ok(())
+}
+
+/// Adds transactions in one database transaction: all of them or none.
+pub fn add_all(db: Db, txns: [journal.Txn]) -> Result[Int, Str] {
+    exec(db, "begin")?
+    match insert(db, txns) {
+        Ok(n) => {
+            exec(db, "commit")?
+            Ok(n)
+        },
+        Err(e) => {
+            let _ = exec(db, "rollback")
+            Err(e)
+        },
+    }
+}
+
+fn insert(db: Db, txns: [journal.Txn]) -> Result[Int, Str] {
+    let ins_t = prepare(db, "insert into txns (date, memo) values (?1, ?2)")?
+    let ins_p = match prepare(db, "insert into postings (txn, account, amount) values (?1, ?2, ?3)") {
+        Ok(s) => s,
+        Err(e) => {
+            done(ins_t)
+            return Err(e)
+        },
+    }
+    var r: Result[Int, Str] = Ok(txns.len())
+    for t in txns {
+        let _ = shim.pg_sqlite_bind_text(ins_t, 1, t.date)
+        let _ = shim.pg_sqlite_bind_text(ins_t, 2, t.memo)
+        match step_done(db, ins_t, "insert transaction") {
+            Ok(_) => {},
+            Err(e) => {
+                r = Err(e)
+                break
+            },
+        }
+        let id = sqlite3.sqlite3_last_insert_rowid(db.h)
+        for p in t.postings {
+            let _ = sqlite3.sqlite3_bind_int64(ins_p, 1, id)
+            let _ = shim.pg_sqlite_bind_text(ins_p, 2, p.account)
+            let _ = sqlite3.sqlite3_bind_int64(ins_p, 3, p.amount)
+            match step_done(db, ins_p, "insert posting") {
+                Ok(_) => {},
+                Err(e) => r = Err(e),
+            }
+        }
+        if r.is_err() { break }
+    }
+    done(ins_t)
+    done(ins_p)
+    r
+}
+
+/// Rows of (text, integer) from a query with optional text parameters.
+fn pairs(db: Db, sql: Str, params: [Str]) -> Result[[(Str, Int)], Str] {
+    let st = prepare(db, sql)?
+    for (i, p) in params.enumerate() { let _ = shim.pg_sqlite_bind_text(st, i + 1, p) }
+    var out: [(Str, Int)] = []
+    var rc = sqlite3.sqlite3_step(st).to_int()
+    while rc == sqlite3.SQLITE_ROW {
+        out.push((shim.pg_sqlite_column_text(st, 0), sqlite3.sqlite3_column_int64(st, 1)))
+        rc = sqlite3.sqlite3_step(st).to_int()
+    }
+    done(st)
+    if rc != sqlite3.SQLITE_DONE { return Err(fail(db, "query")) }
+    Ok(out)
+}
+
+/// The balance of every account, by account name.
+pub fn balances(db: Db) -> Result[[(Str, Int)], Str] {
+    pairs(db, "select account, sum(amount) from postings group by account order by account", [])
+}
+
+/// The total moved into each account under `prefix` (e.g. `expenses`) during `month`
+/// (`YYYY-MM`).
+pub fn report(db: Db, month: Str, prefix: Str) -> Result[[(Str, Int)], Str] {
+    pairs(db, "select p.account, sum(p.amount) from postings p join txns t on t.id = p.txn where substr(t.date, 1, 7) = ?1 and (p.account = ?2 or p.account like ?2 || ':%') group by p.account order by p.account", [month, prefix])
+}
+
+/// The number of transactions and the sum of all postings (zero in a sound ledger).
+pub fn audit(db: Db) -> Result[(Int, Int), Str] {
+    let rows = pairs(db, "select 'n', count(*) from txns union all select 's', coalesce(sum(amount), 0) from postings", [])?
+    Ok((rows[0].1, rows[1].1))
+}

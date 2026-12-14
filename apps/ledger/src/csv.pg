@@ -1,0 +1,49 @@
+/// Splits one CSV line into fields: commas separate, double quotes protect commas and
+/// are doubled inside quotes (`"a ""b"", c"` is `a "b", c`).
+pub fn fields(line: Str) -> Result[[Str], Str] {
+    var out: [Str] = []
+    var cur = StrBuilder.new()
+    var quoted = false
+    var was_quoted = false
+    let cs = line.chars()
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if quoted {
+            if c == "\"" {
+                if i + 1 < cs.len() && cs[i + 1] == "\"" {
+                    cur.push("\"")
+                    i += 1
+                } else {
+                    quoted = false
+                }
+            } else {
+                cur.push(c)
+            }
+        } else if c == "\"" {
+            if cur.len() > 0 { return Err("quote inside an unquoted field") }
+            quoted = true
+            was_quoted = true
+        } else if c == "," {
+            out.push(cur.to_str())
+            cur = StrBuilder.new()
+            was_quoted = false
+        } else {
+            if was_quoted { return Err("text after a closing quote") }
+            cur.push(c)
+        }
+        i += 1
+    }
+    if quoted { return Err("unterminated quote") }
+    out.push(cur.to_str())
+    Ok(out)
+}
+
+test "fields" {
+    assert(fields("a,b,c") == Ok(["a", "b", "c"]))
+    assert(fields("2026-12-01,\"Smith, J.\",x=1;y") == Ok(["2026-12-01", "Smith, J.", "x=1;y"]))
+    assert(fields("\"say \"\"hi\"\"\",") == Ok(["say \"hi\"", ""]))
+    assert(fields("\"open").is_err())
+    assert(fields("ab\"c").is_err())
+    assert(fields("").unwrap() == [""])
+}

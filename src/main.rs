@@ -646,7 +646,13 @@ fn real_main() -> ExitCode {
         cflags.push("-O0".into());
         cflags.push("-g".into());
     }
-    ldflags.extend(opts.link.iter().cloned());
+    // files (C sources, objects, archives) before `-l`/`-L` flags: a library is only
+    // searched for symbols that earlier files left undefined, so `--link -lsqlite3` given
+    // on the command line must come after a package's `link = ["native/shim.c"]`
+    let (link_flags, link_files): (Vec<String>, Vec<String>) =
+        opts.link.iter().cloned().partition(|l| l.starts_with('-'));
+    ldflags.extend(link_files);
+    ldflags.extend(link_flags);
     ldflags.push("-lm".into());
     if !wasm {
         cflags.push("-pthread".into());

@@ -1,0 +1,85 @@
+/// Amounts are whole cents in an `Int`: no floating point anywhere near money.
+
+/// The most an amount may be: about 92 trillion units, far from `Int.MAX`, so that
+/// sums of many amounts cannot overflow in practice (and overflow would panic).
+pub const LIMIT: Int = 9_000_000_000_000_000
+
+/// Parses `12`, `-3.5`, `0.07`, `+1,234.56`: an optional sign, digits with optional
+/// thousands commas, and at most two decimals.
+pub fn parse_amount(s: Str) -> Result[Int, Str] {
+    let t = s.trim()
+    if t == "" { return Err("empty amount") }
+    var neg = false
+    var body = t
+    if t.starts_with("-") || t.starts_with("+") {
+        neg = t.starts_with("-")
+        body = t.slice(1, t.len())
+    }
+    let parts = body.replace(",", "").split(".")
+    if parts.len() > 2 || parts[0] == "" && (parts.len() == 1 || parts[1] == "") {
+        return Err("not an amount: {s}")
+    }
+    let whole = if parts[0] == "" { 0 } else {
+        match digits(parts[0]) {
+            Some(n) => n,
+            None => return Err("not an amount: {s}"),
+        }
+    }
+    var cents = 0
+    if parts.len() == 2 {
+        let f = parts[1]
+        if f.len() > 2 { return Err("more than two decimals: {s}") }
+        match digits(f) {
+            Some(n) => cents = if f.len() == 1 { n * 10 } else { n },
+            None => return Err("not an amount: {s}"),
+        }
+    }
+    if whole > LIMIT / 100 { return Err("amount too large: {s}") }
+    let v = whole * 100 + cents
+    Ok(if neg { -v } else { v })
+}
+
+/// The value of a string of ASCII digits (`None` for anything else or for overflow).
+fn digits(s: Str) -> Option[Int] {
+    if s == "" { return None }
+    var n = 0
+    for c in s.chars() {
+        if !c.is_digit() { return None }
+        if n > (Int.MAX - 9) / 10 { return None }
+        n = n * 10 + c.parse_int().unwrap()
+    }
+    Some(n)
+}
+
+/// `-4520` is `-45.20`; thousands are not separated.
+pub fn format_amount(c: Int) -> Str
+    requires c > Int.MIN
+{
+    let a = c.abs()
+    let frac = (a % 100).to_str().pad_left_with(2, "0")
+    let sign = if c < 0 { "-" } else { "" }
+    "{sign}{a / 100}.{frac}"
+}
+
+test "parse" {
+    assert(parse_amount("12") == Ok(1200))
+    assert(parse_amount("-3.5") == Ok(-350))
+    assert(parse_amount("0.07") == Ok(7))
+    assert(parse_amount("+1,234.56") == Ok(123456))
+    assert(parse_amount(".5") == Ok(50))
+    assert(parse_amount("1.234").is_err())
+    assert(parse_amount("abc").is_err())
+    assert(parse_amount("").is_err())
+    assert(parse_amount("-").is_err())
+    assert(parse_amount(".").is_err())
+    assert(parse_amount("1.2.3").is_err())
+    assert(parse_amount("99999999999999999999").is_err())
+}
+
+test "format round trip" {
+    for c in [0, 1, 7, 10, 99, 100, 123456, -1, -4520, 900000000000] {
+        assert(parse_amount(format_amount(c)) == Ok(c))
+    }
+    assert(format_amount(-4520) == "-45.20")
+    assert(format_amount(5) == "0.05")
+}
