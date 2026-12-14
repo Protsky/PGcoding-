@@ -1623,6 +1623,8 @@ fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
         "is_whitespace" | "isspace" | "is_ascii_whitespace" => ("is_space", ""),
         "limit" | "first_n" => ("take", ""),
         "drop" => ("skip", ""),
+        "padStart" | "rjust" | "pad_start" => ("pad_left", ""),
+        "padEnd" | "ljust" | "pad_end" => ("pad_right", ""),
         "size" | "length" | "count" => ("len", ""),
         "append" | "push_back" | "add" => ("push", ""),
         "to_string" | "toString" => ("to_str", ""),

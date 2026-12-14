@@ -353,6 +353,32 @@ carriage return), without empty pieces.
 fn words(s: Str) -> [Str]
 ```
 
+## fn `char_count`
+
+The number of characters (Unicode code points) in `s`; `s.len()` counts bytes.
+
+```pg
+fn char_count(s: Str) -> Int
+```
+
+## fn `pad_left`
+
+`s` with spaces added in front until it is `width` characters wide, for aligning
+columns: `n.to_str().pad_left(6)`. A string already that wide is returned as it is.
+
+```pg
+fn pad_left(s: Str, width: Int) -> Str
+```
+
+## fn `pad_right`
+
+`s` with spaces added after it until it is `width` characters wide. A string already
+that wide is returned as it is.
+
+```pg
+fn pad_right(s: Str, width: Int) -> Str
+```
+
 ## fn `is_digit`
 
 Whether `s` is not empty and every character is an ASCII digit `0`-`9`.

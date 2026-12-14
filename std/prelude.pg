@@ -452,6 +452,40 @@ pub fn words(s: Str) -> [Str] {
     out
 }
 
+/// The number of characters (Unicode code points) in `s`; `s.len()` counts bytes.
+pub fn char_count(s: Str) -> Int {
+    var n = 0
+    for i in 0..s.len() {
+        // count every byte that does not continue a UTF-8 sequence
+        if (s.byte_at(i) & 192) != 128 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `s` with spaces added in front until it is `width` characters wide, for aligning
+/// columns: `n.to_str().pad_left(6)`. A string already that wide is returned as it is.
+pub fn pad_left(s: Str, width: Int) -> Str {
+    let n = char_count(s)
+    if n >= width {
+        s
+    } else {
+        " ".repeat(width - n) + s
+    }
+}
+
+/// `s` with spaces added after it until it is `width` characters wide. A string already
+/// that wide is returned as it is.
+pub fn pad_right(s: Str, width: Int) -> Str {
+    let n = char_count(s)
+    if n >= width {
+        s
+    } else {
+        s + " ".repeat(width - n)
+    }
+}
+
 /// Whether `s` is not empty and every character is an ASCII digit `0`-`9`.
 pub fn is_digit(s: Str) -> Bool {
     __all_bytes(s, fn(c: Int) -> Bool { c >= 48 && c <= 57 })

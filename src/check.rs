@@ -4200,6 +4200,8 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             "std.skip" => "skip",
             "std.map" => "map",
             "std.filter" => "filter",
+            "std.pad_left" => "pad_left",
+            "std.pad_right" => "pad_right",
             _ => return None,
         }),
         TExprKind::Builtin { op, .. } => Some(match op {

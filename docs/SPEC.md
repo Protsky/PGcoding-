@@ -783,7 +783,7 @@ and `xs[i]` indexing with bounds checks.
 
 **Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position
 index_of first last is_empty sorted reversed swap sort_by_key sort_by take skip zip enumerate flatten range sum
-sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_space` (ASCII),
+sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_space` (ASCII) and `char_count pad_left pad_right` (counting code points: `price.to_fixed(2).pad_left(8)` right-aligns a column),
 `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty

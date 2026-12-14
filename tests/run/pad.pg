@@ -1,0 +1,10 @@
+fn main(io: Io) {
+    let rows = [("apple", 1.5), ("kiwi", 12.25), ("café", 100.0)]
+    for (name, price) in rows {
+        io.println("|" + name.pad_right(8) + "|" + price.to_fixed(2).pad_left(8) + "|")
+    }
+    io.println("toolong".pad_left(3))
+    io.println("x".pad_left(0) + "y".pad_right(-5) + "|")
+    io.println("héllo, 世界".char_count())
+    io.println("".char_count())
+}
