@@ -3335,6 +3335,27 @@ impl Checker {
                         return self.check_ident(&format!("{}.{}", alias, name), span, expected);
                     }
                 }
+                // integer limits: `Int.MAX`, `UInt8.MIN`
+                if let ExprKind::Ident(tn) = &base.kind {
+                    let w = IntW::from_name(tn);
+                    if (tn == "Int" || w.is_some())
+                        && self.lookup_var(tn).is_none()
+                        && !self.consts_has(tn)
+                    {
+                        let (lo, hi) = w.map(|w| w.range()).unwrap_or((i64::MIN, i64::MAX));
+                        let ty = w.map(Ty::IntN).unwrap_or(Ty::Int);
+                        return match name.as_str() {
+                            "MIN" => Ok(self.mk(TExprKind::Int(lo), ty, span)),
+                            "MAX" => Ok(self.mk(TExprKind::Int(hi), ty, span)),
+                            _ => Err(err(
+                                span,
+                                "E0309",
+                                format!("`{tn}` has no constant `{name}`"),
+                            )
+                            .help(format!("integer types have `{tn}.MIN` and `{tn}.MAX`"))),
+                        };
+                    }
+                }
                 // type-qualified variant: `Tree.Leaf`, `geo.Tree.Leaf`
                 if let Some(path) = self.type_path(base) {
                     let full = format!("{}.{}", path, name);

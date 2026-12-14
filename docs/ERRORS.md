@@ -38,6 +38,8 @@ let x = 1 $ 2
 ```
 
 Remove the character. Non-ASCII characters are only allowed inside strings and comments.
+Some operators of other languages do not exist: bitwise NOT `~x` is `x ^ -1`, and `a ** b`
+(reported as E0100) is `a.pow(b)`.
 
 ## E0003: invalid number literal
 

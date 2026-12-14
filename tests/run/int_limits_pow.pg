@@ -1,0 +1,17 @@
+fn main(io: Io) {
+    io.println("{Int.MIN} {Int.MAX}")
+    io.println("{Int8.MIN} {Int8.MAX} {UInt8.MIN} {UInt8.MAX}")
+    io.println("{Int16.MIN} {Int16.MAX} {UInt16.MAX}")
+    io.println("{Int32.MIN} {Int32.MAX} {UInt32.MAX}")
+    let b: UInt8 = UInt8.MAX
+    io.println("{b.to_int() + 1}")
+    io.println("{Int.MIN % -1} {-7 / 2} {-7 % 2} {7 % -2}")
+    io.println("{2.pow(10)} {3.pow(0)} {(-2).pow(63)} {0.pow(0)} {(-3).pow(3)}")
+    io.println("{2.pow(62) + (2.pow(62) - 1) == Int.MAX}")
+}
+
+test "pow panics on overflow and on a negative exponent" {
+    assert(expect_panic(fn() { let _ = 2.pow(63) }).contains("overflow"))
+    assert(expect_panic(fn() { let _ = 10.pow([-1][0]) }).contains("exp >= 0"))
+    assert(Int.MAX.pow(1) == Int.MAX)
+}

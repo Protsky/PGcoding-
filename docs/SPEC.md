@@ -55,6 +55,12 @@ trailing commas in multi-line lists.
 There is no null, no implicit numeric conversion (`n.to_float()`, `x.to_int()`), and no
 subtyping.
 
+Integer `/` truncates toward zero and `%` takes the sign of the dividend, as in C
+(`-7 / 2 == -3`, `-7 % 2 == -1`). Both panic when the divisor is zero. `Int.MIN / -1`
+panics because the quotient overflows; `Int.MIN % -1` is `0`, its exact value (the same
+holds for the fixed-width types). `%` is defined for integers only. `Float` `/` follows
+IEEE 754: `1.0 / 0.0` is infinity and `0.0 / 0.0` is NaN.
+
 Fixed-width integers take integer literals when their type is known
 (`let b: UInt8 = 200`); a literal that does not fit is a compile error (E0300). Arithmetic
 is checked against the width (`b + 100` panics), both operands have the same type, and
@@ -815,7 +821,8 @@ Rules that keep authority visible in signatures:
 
 **Int:** `to_float abs to_str wrapping_add wrapping_sub wrapping_mul`, the checked
 conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min max
-clamp` from the prelude.
+clamp pow` from the prelude (`2.pow(10) == 1024`; `pow` requires `exp >= 0` and panics on
+overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UInt8.MIN`.
 **Int8 … UInt32:** `to_int to_float to_str`.
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.

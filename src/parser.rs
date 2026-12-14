@@ -1036,6 +1036,11 @@ impl Parser {
                 break;
             }
             let span = self.bump().span;
+            if op == BinOp::Mul && *self.peek() == Tok::Star {
+                return Err(err(span, "E0100", "PG has no `**` operator").help(
+                    "write `x.pow(n)`: `Int.pow` takes an `Int` exponent, `Float.pow` a `Float`",
+                ));
+            }
             let rhs = self.binary(prec)?;
             // comparisons do not chain: `a < b < c` is an error
             if (prec == 3 || prec == 4) && !self.parens.contains(&lhs.span) {

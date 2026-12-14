@@ -571,6 +571,28 @@ pub fn sum_float(xs: [Float]) -> Float {
     s
 }
 
+// ------------------------------------------------------------------ integers
+
+/// `base` raised to the power `exp`, by repeated squaring: `2.pow(10) == 1024`,
+/// `n.pow(0) == 1`. Panics if the result overflows `Int`.
+pub fn pow(base: Int, exp: Int) -> Int
+    requires exp >= 0
+{
+    var result = 1
+    var b = base
+    var e = exp
+    while e > 0 {
+        if e % 2 == 1 {
+            result *= b
+        }
+        e = e / 2
+        if e > 0 {
+            b *= b
+        }
+    }
+    result
+}
+
 // ------------------------------------------------------------------ ordering
 
 /// The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts

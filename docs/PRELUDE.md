@@ -450,6 +450,16 @@ fn sum(xs: [Int]) -> Int
 fn sum_float(xs: [Float]) -> Float
 ```
 
+## fn `pow`
+
+`base` raised to the power `exp`, by repeated squaring: `2.pow(10) == 1024`,
+`n.pow(0) == 1`. Panics if the result overflows `Int`.
+
+```pg
+fn pow(base: Int, exp: Int) -> Int
+    requires exp >= 0
+```
+
 ## fn `min`
 
 The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts

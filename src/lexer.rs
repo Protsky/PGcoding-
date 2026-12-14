@@ -503,6 +503,7 @@ impl<'a> Lexer<'a> {
                         );
                         return Err(match c {
                             b'\'' => d.help("strings use double quotes, and there is no character type: write `\"a\"`"),
+                            b'~' => d.help("PG has no `~` operator: bitwise NOT is `x ^ -1`"),
                             _ => d,
                         });
                     }
