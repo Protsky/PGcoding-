@@ -640,7 +640,21 @@ impl Parser {
             stmts.extend(self.stmt_multi()?);
             if !self.at(&Tok::RBrace) {
                 if !self.at(&Tok::Semi) {
-                    return Err(self.unexpected("end of statement"));
+                    let mut d = self.unexpected("end of statement");
+                    let prev = &self.toks[self.pos.saturating_sub(1)].tok;
+                    if let Tok::Ident(f) = prev {
+                        if matches!(
+                            self.peek(),
+                            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_)
+                        ) {
+                            d = d.help(format!(
+                                "a call needs parentheses: `{}(...)`, as in `assert(x == 1)`; \
+                                 two statements on one line are separated by `;`",
+                                f
+                            ));
+                        }
+                    }
+                    return Err(d);
                 }
                 self.skip_semis();
             }

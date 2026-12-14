@@ -1,0 +1,14 @@
+fn save(ok: Bool) -> Result[(), Str] {
+    if ok { Ok(()) } else { Err("disk full") }
+}
+
+fn main(io: Io) {
+    for ok in [true, false] {
+        match save(ok) {
+            Ok(()) => io.println("saved"),
+            Err(e) => io.println("failed: {e}"),
+        }
+    }
+    let () = ()
+    io.println("done")
+}

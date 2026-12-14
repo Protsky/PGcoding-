@@ -363,6 +363,16 @@ fn real_main() -> ExitCode {
         "check" | "run" | "build" | "test" | "emit-c" | "verify" => {}
         "facts" => return facts_cmd(&file, project, &opts),
         "doc" | "audit" => {
+            if cmd == "audit" {
+                // a report on code that does not type-check would describe a program that cannot be built
+                let mut sm = diag::SourceMap::default();
+                if let Err(ds) = load_and_check(&file, &mut sm, project) {
+                    for d in &ds {
+                        eprint!("{}", sm.render(d));
+                    }
+                    return ExitCode::from(1);
+                }
+            }
             let mut sm = diag::SourceMap::default();
             let mods = match load_modules(&file, &mut sm, project) {
                 Ok(m) => m,

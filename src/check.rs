@@ -344,9 +344,9 @@ pub fn check_program(
             (
                 "E0360",
                 format!(
-                    "this call violates the precondition of `{}`: `{}`",
+                    "this call violates the precondition of `{}`: {}",
                     short(&o.func),
-                    o.text
+                    quote_code(&o.text)
                 ),
                 "the arguments here can never satisfy it; check the values or the contract",
             )
@@ -354,9 +354,9 @@ pub fn check_program(
             (
                 "E0361",
                 format!(
-                    "`{}` breaks its postcondition here: `{}`",
+                    "`{}` breaks its postcondition here: {}",
                     short(&o.func),
-                    o.text
+                    quote_code(&o.text)
                 ),
                 "the value returned here can never satisfy it",
             )
@@ -3766,6 +3766,16 @@ impl Checker {
         // Lambdas are finalised (zonked) together with the enclosing function.
         // We push them now; check_fn_inner zonks all functions produced for this ctx.
         self.lambda_buf.push(tf);
+    }
+}
+
+/// `text` in backticks, unless it already quotes code itself (refinement checks read
+/// "`cap` must be Capacity (...)").
+fn quote_code(text: &str) -> String {
+    if text.contains('`') {
+        text.to_string()
+    } else {
+        format!("`{}`", text)
     }
 }
 

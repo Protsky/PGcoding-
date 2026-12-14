@@ -265,6 +265,11 @@ impl Checker {
                 self.expect_ty(ty, &Ty::Bool, *sp, "pattern")?;
                 Ok(TPat::Bool(*b))
             }
+            Pattern::Tuple(ps, sp) if ps.is_empty() => {
+                // `()` matches the one value of the unit type, as in `Ok(()) => ...`.
+                self.expect_ty(ty, &Ty::Unit, *sp, "pattern")?;
+                Ok(TPat::Wild)
+            }
             Pattern::Tuple(ps, sp) => {
                 let elems: Vec<Ty> = match self.resolve(ty) {
                     Ty::Tuple(ts) if ts.len() == ps.len() => ts,

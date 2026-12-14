@@ -627,6 +627,13 @@ fn fixes() {
     );
     let r = check("fn main(io: Io) {\n    let x: Float = 2 + 3\n    io.println(x.show())\n}\n");
     assert!(r.contains("E0300") && r.contains(r#""fixes":[]"#), "{}", r);
+    // a call written without parentheses gets a hint
+    let r = check("fn main(io: Io) {\n    let x = 1\n    assert x == 1\n}\n");
+    assert!(
+        r.contains("E0100") && r.contains("a call needs parentheses: `assert(...)`"),
+        "{}",
+        r
+    );
     // no `&` is offered for an argument that is not a variable
     let r = check("fn bump(inout n: Int) {\n    n = n + 1\n}\n\nfn main() {\n    bump(1 + 2)\n}\n");
     assert!(r.contains("E0324") && r.contains(r#""fixes":[]"#), "{}", r);
@@ -1883,6 +1890,8 @@ fn mcp_server() {
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pg_rename","arguments":{"source":"fn main(io: Io) {\n    let a = 1\n    io.println(a.show())\n}\n","line":2,"col":9,"new_name":"count"}}}"#,
         r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"pg_query","arguments":{"source":"fn main(io: Io) {\n    let a = 1\n    io.println(a.show())\n}\n","query":"references","line":3,"col":16}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pg_fix","arguments":{"source":"fn main(io: Io) {\n    let n = 1\n    n = 2\n    io.println(n.show())\n}\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"pg_doc","arguments":{"module":"language"}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"pg_audit","arguments":{"source":"fn main(io: Io) {\n    let x: Int = \"a\"\n}\n"}}}"#,
     ];
     let mut child = pg()
         .arg("mcp")
@@ -1898,7 +1907,7 @@ fn mcp_server() {
         .unwrap();
     let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     let replies: Vec<&str> = out.lines().collect();
-    assert_eq!(replies.len(), 13, "{}", out);
+    assert_eq!(replies.len(), 15, "{}", out);
     assert!(replies[0].contains("\"serverInfo\"") && replies[0].contains("\"tools\""));
     for tool in [
         "pg_check",
@@ -1974,6 +1983,16 @@ fn mcp_server() {
             && replies[12].contains("\"isError\":false"),
         "{}",
         replies[12]
+    ); // the language reference, and no audit of a program that does not type-check
+    assert!(
+        replies[13].contains("test")
+            && replies[13].contains("requires")
+            && replies[13].len() > 20000
+    );
+    assert!(
+        replies[14].contains("E0300") && replies[14].contains("\"isError\":true"),
+        "{}",
+        replies[14]
     );
 }
 

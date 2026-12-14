@@ -121,14 +121,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_doc",
-        description: "API documentation (Markdown) of a PG file and its modules from `///` comments; `module` set to `prelude` or a standard module name (json, path, time, regex, http) documents the standard library instead.",
+        description: "API documentation (Markdown) of a PG file and its modules from `///` comments; `module` set to `prelude` or a standard module name (json, path, time, regex, http) documents the standard library instead, and `language` returns the language reference (syntax, types, contracts, tests, capabilities): read it first if you have not written PG before.",
         args: &[
             PATH,
             SOURCE,
             (
                 "module",
                 "string",
-                "`prelude`, `json`, `path`, `time`, `regex` or `http`",
+                "`language`, `prelude`, `json`, `path`, `time`, `regex`, `http` or `math`",
                 false,
             ),
         ],
@@ -177,7 +177,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_audit",
-        description: "Report which modules of a PG program use I/O capabilities and `unsafe extern` functions.",
+        description: "Report which modules of a PG program use I/O capabilities and `unsafe extern` functions. The program must type-check; otherwise its errors are returned.",
         args: &[PATH, SOURCE],
     },
 ];
@@ -359,6 +359,9 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         if let Some(m) = args.get("module").str() {
             if m == "prelude" {
                 return (crate::site::prelude_doc().to_string(), false);
+            }
+            if m == "language" || m == "spec" {
+                return (crate::site::SPEC.to_string(), false);
             }
             return match crate::std_docs()
                 .into_iter()

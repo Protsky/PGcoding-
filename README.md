@@ -93,7 +93,7 @@ doubled = [2, 4, 6], sum = 12
 | `pg query KIND FILE.pg ...` | symbols, hover, definition, references, members of a value's type, calls (and the tests that reach a function), checked rename, as JSON |
 | `pg facts [FILE.pg] [--compare OLD.json]` | API, capabilities, contracts, proofs and tests as JSON; flags what a change weakened |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
-| `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |
+| `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted (only for a program that type-checks) |
 | `pg verify [FILE.pg]` | show which contracts and invariants are proved at compile time |
 | `pg emit-c [FILE.pg]` | print the generated C |
 | `pg new NAME [--lib]` | create a package |
@@ -508,7 +508,8 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
 tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_test`,
 `pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
-`release`, `stdin` and `max_output_bytes`). Diagnostics carry exact text edits for
+`release`, `stdin` and `max_output_bytes`; `pg_doc` with `module: "language"` returns the
+language reference, a good first call for an agent new to PG). Diagnostics carry exact text edits for
 mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
 language server's quick fixes ([the recommended agent loop](docs/AGENTS.md)). `pg query` (and `pg_query`) gives symbols, types,
 definitions, references and call graphs (with the tests that reach a function) as JSON; `pg query rename` (and `pg_rename`) renames across

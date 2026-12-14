@@ -512,7 +512,7 @@ fn file_name(title: &str) -> String {
 }
 
 const README: &str = include_str!("../README.md");
-const SPEC: &str = include_str!("../docs/SPEC.md");
+pub const SPEC: &str = include_str!("../docs/SPEC.md");
 const DESIGN: &str = include_str!("../docs/DESIGN.md");
 const ERRORS: &str = include_str!("../docs/ERRORS.md");
 const PRELUDE: &str = include_str!("../docs/PRELUDE.md");
