@@ -630,6 +630,21 @@ fn fixes() {
         "{}",
         r
     );
+    // `inout` in the wrong place: after the parameter's colon, and at the call site
+    let r = check("fn f(xs: inout [Int]) {\n    xs.push(1)\n}\n");
+    assert!(
+        r.contains(r#"{"title":"write `inout xs:`","edits":[{"line":1,"col":6,"end_line":1,"end_col":16,"text":"inout xs: "}]}"#),
+        "{}",
+        r
+    );
+    let r = check(
+        "fn f(inout xs: [Int]) {\n    xs.push(1)\n}\n\nfn main(io: Io) {\n    var a = [1]\n    f(inout a)\n}\n",
+    );
+    assert!(
+        r.contains(r#"{"title":"write `&` for an `inout` argument","edits":[{"line":7,"col":7,"end_line":7,"end_col":13,"text":"&"}]}"#),
+        "{}",
+        r
+    );
     // a misspelled name
     let r = check("fn main(io: Io) {\n    let total = 1\n    io.println(totl.show())\n}\n");
     assert!(

@@ -1153,7 +1153,8 @@ start at 1 and count characters) by `text`. For example, assigning to a `let` bi
 
 Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
 that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`
-before a variable passed to an `inout` parameter (E0324), and an integer literal where a
+before a variable passed to an `inout` parameter (E0324), `inout` in the wrong place
+(E0100: `f(inout x)` becomes `f(&x)`, `xs: inout [T]` becomes `inout xs: [T]`), and an integer literal where a
 `Float` is expected (E0300: `2` becomes `2.0`, only when the literal is the whole argument,
 initializer or returned value). A fix is only offered when the
 source text says what the fix expects (for example exactly one `let name` on the

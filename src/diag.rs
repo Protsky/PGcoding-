@@ -28,6 +28,11 @@ pub enum Fix {
     /// an integer literal at `at` that should be a `Float` literal: append `.0`, but only
     /// when the literal is the whole expression (a delimiter or the line's end on each side)
     FloatLiteral { at: Span },
+    /// `inout` written at the call site, at `at`: `f(inout x)` becomes `f(&x)`
+    InoutArg { at: Span },
+    /// `inout` written after a parameter's colon, at `at`: `xs: inout [T]` becomes
+    /// `inout xs: [T]`
+    InoutParam { at: Span },
 }
 
 /// One text edit: replace from (`line`, `col`) up to (`end_line`, `end_col`) (exclusive) by
@@ -152,6 +157,50 @@ pub fn fixes(d: &Diag, src: &str) -> Vec<FixEdits> {
                         text: text.clone(),
                     }],
                 });
+            }
+        }
+        Some(Fix::InoutArg { at }) | Some(Fix::InoutParam { at }) => {
+            let line = line_of(at.line);
+            let a = at.col.saturating_sub(1) as usize;
+            let kw: Vec<char> = "inout".chars().collect();
+            let mut e = a + kw.len();
+            if line[a..].starts_with(&kw) && line.get(e) == Some(&' ') {
+                while line.get(e) == Some(&' ') {
+                    e += 1;
+                }
+                let edit = |col: usize, text: String| Edit {
+                    line: at.line,
+                    col: col as u32 + 1,
+                    end_line: at.line,
+                    end_col: e as u32 + 1,
+                    text,
+                };
+                if matches!(d.fix.as_deref(), Some(Fix::InoutArg { .. })) {
+                    out.push(FixEdits {
+                        title: "write `&` for an `inout` argument".into(),
+                        edits: vec![edit(a, "&".into())],
+                    });
+                } else {
+                    // the parameter's name and colon just before: `name: inout `
+                    let before: String = line[..a].iter().collect();
+                    let head = before.trim_end();
+                    if let Some(h) = head.strip_suffix(':') {
+                        let h = h.trim_end();
+                        let start = h
+                            .char_indices()
+                            .rev()
+                            .take_while(|(_, c)| is_word(*c))
+                            .last()
+                            .map(|(i, _)| h[..i].chars().count());
+                        if let Some(st) = start {
+                            let name: String = line[st..h.chars().count()].iter().collect();
+                            out.push(FixEdits {
+                                title: format!("write `inout {}:`", name),
+                                edits: vec![edit(st, format!("inout {}: ", name))],
+                            });
+                        }
+                    }
+                }
             }
         }
         Some(Fix::FloatLiteral { at }) => {

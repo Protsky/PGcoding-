@@ -1,7 +1,7 @@
 //! Recursive-descent parser with Pratt expression parsing.
 
 use crate::ast::*;
-use crate::diag::{Diag, Result, err};
+use crate::diag::{Diag, Fix, Result, err};
 use crate::lexer::{Lexer, RawPart, Tok, Token};
 
 pub struct Parser {
@@ -68,11 +68,23 @@ impl Parser {
             )
             .help("use `range(a, b)` to build an array");
         }
-        err(
+        let d = err(
             self.span(),
             "E0100",
             format!("expected {}, found {}", what, self.peek().describe()),
-        )
+        );
+        if self.at(&Tok::Inout) {
+            return match what {
+                "type" => d
+                    .help("`inout` goes before the parameter's name: `inout xs: [Int]`")
+                    .fix(Fix::InoutParam { at: self.span() }),
+                "expression" => d
+                    .help("an `inout` argument is written `&x` at the call site")
+                    .fix(Fix::InoutArg { at: self.span() }),
+                _ => d,
+            };
+        }
+        d
     }
     fn expect(&mut self, t: &Tok, what: &str) -> Result<Span> {
         if self.at(t) {
