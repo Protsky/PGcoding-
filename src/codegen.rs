@@ -93,6 +93,8 @@ pub struct Gen<'a> {
     bind_assign: bool,
     vt_types: HashSet<String>,
     vtables: HashSet<String>,
+    /// array literals of constants built once (`pg_karr_N`)
+    const_arrays: usize,
     scopes: Vec<Vec<(String, Ty)>>,
     /// owned temporaries held while sibling expressions are evaluated
     live: Vec<(String, Ty)>,
@@ -247,6 +249,7 @@ impl<'a> Gen<'a> {
             bind_assign: false,
             vt_types: HashSet::new(),
             vtables: HashSet::new(),
+            const_arrays: 0,
             scopes: vec![],
             live: vec![],
             loop_marks: vec![],
@@ -2360,6 +2363,39 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// An array literal whose elements are all literals (a `const` table, or `[1, 2, 3, 4]`
+    /// in a loop) is built once, on first use, and shared: its reference count is pinned
+    /// so high that it never reaches zero, and copy-on-write gives anyone who changes it
+    /// a copy of their own. Each use costs a retain instead of an allocation and a push
+    /// per element.
+    fn const_array(&mut self, res: &str, d: &str, et: &Ty, elems: &[TExpr]) -> Val {
+        let k = format!("pg_karr_{}", self.const_arrays);
+        self.const_arrays += 1;
+        let _ = writeln!(self.helper_protos, "static PgArr *{};", k);
+        let ec = self.cty(et);
+        self.emit(format!(
+            "PgArr *{res} = __atomic_load_n(&{k}, __ATOMIC_ACQUIRE);"
+        ));
+        self.emit(format!("if (!{res}) {{"));
+        self.emit(format!("PgArr *b = pg_arr_new(&{}, {});", d, elems.len()));
+        for x in elems {
+            let v = self.gen_expr(x);
+            let o = self.own(v, et);
+            let tmp = self.fresh();
+            self.emit(format!("{} {} = {};", ec, tmp, o));
+            self.emit(format!("pg_arr_push(&b, &{});", tmp));
+        }
+        self.emit(format!(
+            "b->rc = PG_RC_PINNED; PgArr *z = NULL; if (__atomic_compare_exchange_n(&{k}, &z, b, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {res} = b; else {{ b->rc = 1; pg_arr_release(b); {res} = z; }}"
+        ));
+        self.emit("}".to_string());
+        self.emit(format!("pg_arr_retain({res});"));
+        Val {
+            code: res.to_string(),
+            owned: true,
+        }
+    }
+
     /// Make unique, before a loop, the arrays the loop writes element-wise and cannot
     /// share (`uniq.rs`); returns them, for `end_hoist` after the loop.
     fn streams_lines(arr: &TExpr) -> bool {
@@ -2755,6 +2791,19 @@ impl<'a> Gen<'a> {
                 };
                 let d = self.desc(&et);
                 let res = self.fresh();
+                if elems.len() >= 4
+                    && elems.iter().all(|x| {
+                        matches!(
+                            x.kind,
+                            TExprKind::Int(_)
+                                | TExprKind::Float(_)
+                                | TExprKind::Bool(_)
+                                | TExprKind::Str(_)
+                        )
+                    })
+                {
+                    return self.const_array(&res, &d, &et, elems);
+                }
                 self.emit(format!(
                     "PgArr *{} = pg_arr_new(&{}, {});",
                     res,

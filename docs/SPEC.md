@@ -793,7 +793,7 @@ inside an or-pattern (E0347).
 `if let` and `while let` test one pattern:
 
 ```pg
-if let Some(user) = find(id) {
+if let Some(user) = find_user(id) {
     greet(user)
 } else {
     io.println("no such user")

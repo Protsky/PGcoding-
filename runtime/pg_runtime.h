@@ -1016,6 +1016,9 @@ static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
     a->data = pg_arr_buf_alloc(d->size * (size_t)a->cap);
     return a;
 }
+/* the count of a shared constant array (a literal of literals built once): far from
+ * zero, so retains and releases never free it, and never 1, so writes copy it first */
+#define PG_RC_PINNED ((int64_t)1 << 60)
 static inline void pg_arr_retain(PgArr *a) { PG_INC(a->rc); }
 static void pg_arr_release(PgArr *a) {
     if (a && PG_DEC(a->rc) == 0) {

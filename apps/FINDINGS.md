@@ -7,13 +7,13 @@ friction met while writing them is listed here, with a reproducer.
 
 | # | Program | Kind | Finding |
 |---|---|---|---|
-| 1 | lisp | performance (compiler) | Reading a `const` array rebuilds it at every use |
+| 1 | lisp | performance (compiler, **fixed**) | Reading a `const` array rebuilds it at every use |
 | 2 | lisp | behaviour differs by build (**fixed**) | Deep recursion overflows the C stack ~2x sooner in debug builds |
 | 3 | lisp | missing API (**fixed**) | No checked integer arithmetic |
 | 4 | ledger | **bug (fixed)** | `--link -lsqlite3` was placed before a package's `link` files, so linking failed |
 | 5 | ledger | missing feature (**fixed**) | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
-| 6 | ledger | verifier gap | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
-| 7 | ledger | verifier gap | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
+| 6 | ledger | verifier gap (**fixed**) | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
+| 7 | ledger | verifier gap (**fixed**) | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
 | 8 | logstat | performance (runtime) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
 | 9 | logstat | performance (runtime) | `par_map` gives 1.6x on 4 threads for an evenly divided job |
 
@@ -32,6 +32,12 @@ for i in 0..n { s += TABLE[i % 32] }     // 214 ns per iteration: 32 pushes each
 
 Fix: emit a constant array (and string) once, as a static value with an immortal
 reference count, and make uses read it.
+
+**Fixed:** an array literal whose elements are all literals (every such `const`, and
+inline tables like `[1, 2, 3, 4]` in a loop) is built once on first use and shared, with
+a pinned reference count; copy-on-write gives a copy to whoever changes it. The loop
+above went from about 2 s to 9 ms for 10 million reads. Test:
+`tests/run/const_array_shared.pg` (copies, `inout`, `+`, threads).
 
 ## 2. Deep recursion: the debug build overflows the stack first
 
@@ -91,11 +97,24 @@ proved, not even for `format_amount(5)`. `src/verify.rs` drops any constant beyo
 are the constants that overflow contracts naturally use; the solver's `i128` has room
 for them if products are checked.
 
+**Fixed:** the bound is now 2^66, which holds every 64-bit constant and their sums and
+differences; every operation on coefficients was already checked in `i128`, so a
+combination that grows past it is "unknown", not a wrong proof. `format_amount(5)` and
+`format_amount(-123456)` are now proved; `c > Int.MIN` for an arbitrary sum stays at run
+time, as it should. False claims at the edges (`result > Int.MIN` for any `x`,
+`result == Int.MAX` from `x >= Int.MAX - 1`) are still not proved.
+
 ## 7. Pure calls on literal arguments are not evaluated
 
 `(7).to_str().pad_left_with(3, "0")` leaves `requires char_count(fill) == 1` to run time:
 the verifier does not evaluate `char_count("0")`. Folding pure prelude functions on
 literal arguments would remove such checks wherever a literal is passed.
+
+**Fixed:** string literals are known values to the verifier, and `char_count` and
+`len` of a literal are evaluated: `pad_left_with(3, "0")` proves its precondition, and a
+call that can never meet one (`pad_left_with(3, "00")`) is now the compile-time error
+E0360 instead of a run-time panic. Multi-byte characters count right (`"é"`: length 2,
+one character).
 
 ## 8. `split` copies every field
 

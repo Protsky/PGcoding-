@@ -31,7 +31,11 @@ struct Lin {
     k: i128,
 }
 
-const BIG: i128 = 1 << 60;
+/// Coefficients and constants beyond ±2^66 make the prover give up. This leaves room for
+/// every 64-bit constant and their sums and differences (`Int.MIN - 1`, `Int.MAX - Int.MIN`),
+/// and since every operation on them is checked in `i128`, a combination that would grow
+/// past it is an `Option::None` (unknown), never a wrong answer.
+const BIG: i128 = 1 << 66;
 
 impl Lin {
     fn konst(k: i128) -> Lin {
@@ -641,6 +645,10 @@ struct Verifier<'a> {
     /// non-constants, call results): the procedure treats them as unknowns, so facts about
     /// them can be satisfiable for it and impossible for the program
     derived: HashSet<usize>,
+    /// string literals by the atom that stands for them: pure functions of their text
+    /// (`char_count`, `len`) are evaluated, so `pad_left_with(3, "0")` proves its
+    /// `requires char_count(fill) == 1`
+    str_lits: HashMap<usize, String>,
 }
 
 /// Prover calls that loop-invariant inference may make in one function: a candidate that
@@ -673,6 +681,21 @@ impl<'a> Verifier<'a> {
         self.n += 1;
         self.atoms.insert(key, self.n);
         (Lin::var(self.n), true)
+    }
+
+    /// The text of a string literal, if `v` is one.
+    fn str_lit(&self, v: &Val) -> Option<String> {
+        match v {
+            Val::Obj(l) if l.k == 0 && l.c.len() == 1 => {
+                let (&id, &a) = l.c.iter().next()?;
+                if a == 1 {
+                    self.str_lits.get(&id).cloned()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn val_key(&self, v: &Val) -> Option<String> {
@@ -1099,7 +1122,7 @@ impl<'a> Verifier<'a> {
 
     /// The atom for the product of two variables (a monomial over base variables).
     /// After an `Int` `+ - *`: record whether its result provably fits in 64 bits here.
-    /// The prover gives up when a constant passes 2^60 (`BIG`), also while it combines
+    /// The prover gives up when a constant passes 2^66 (`BIG`), also while it combines
     /// constraints, so the goal is kept well below: a sum fits when each side is safe by
     /// the signs of its operands or the result is within ±2^52 there (`sum_fits`). A
     /// product of two non-constant factors fits when both
@@ -1337,6 +1360,13 @@ impl<'a> Verifier<'a> {
         }
         match &e.kind {
             TExprKind::Int(i) => Val::Int(Lin::konst(*i as i128)),
+            TExprKind::Str(text) => {
+                let (l, _) = self.atom(format!("str:{:?}", text));
+                if let Some(&id) = l.c.keys().next() {
+                    self.str_lits.insert(id, text.clone());
+                }
+                Val::Obj(l)
+            }
             TExprKind::Float(x) => self.fval(Iv::konst(*x), st),
             TExprKind::Bool(b) => Val::Bool(if *b { F::True } else { F::False }),
             TExprKind::Local(id) => match st.env.get(id) {
@@ -2178,6 +2208,13 @@ impl<'a> Verifier<'a> {
                 st.dead = true;
                 Val::Unknown
             }
+            Builtin::StrLen if vals.first().and_then(|v| self.str_lit(v)).is_some() => {
+                let n = vals
+                    .first()
+                    .and_then(|v| self.str_lit(v))
+                    .map_or(0, |t| t.len());
+                Val::Int(Lin::konst(n as i128))
+            }
             Builtin::ArrLen | Builtin::StrLen => {
                 let k = vals
                     .first()
@@ -2253,7 +2290,7 @@ impl<'a> Verifier<'a> {
                         let m = 9.223372036854775808e18;
                         Some(match vals.first() {
                             Some(Val::Int(l)) if l.as_const().is_some() => {
-                                Iv::konst(l.as_const().unwrap_or(0) as i64 as f64)
+                                Iv::konst(l.as_const().unwrap_or(0) as f64)
                             }
                             _ => Iv::range(-m, m, false),
                         })
@@ -2300,6 +2337,11 @@ impl<'a> Verifier<'a> {
         let vals: Vec<Val> = args.iter().map(|a| self.eval(&a.expr, st)).collect();
         if st.dead {
             return Val::Unknown;
+        }
+        if func == "std.char_count" {
+            if let Some(t) = vals.first().and_then(|v| self.str_lit(v)) {
+                return Val::Int(Lin::konst(t.chars().count() as i128));
+            }
         }
         let has_inout = args.iter().any(|a| a.inout.is_some());
         let callee = self.p.fns.get(func);
@@ -3167,6 +3209,7 @@ pub fn verify(p: &Program) -> Report {
         lemmas: vec![],
         mono: HashMap::new(),
         derived: HashSet::new(),
+        str_lits: HashMap::new(),
         unfolding: false,
         unfoldable: HashMap::new(),
         last_ops: None,

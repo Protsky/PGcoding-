@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Breaking
 
+- A call whose string-literal argument can never meet the callee's `requires` is a
+  compile-time error (E0360), e.g. `pad_left_with(3, "00")`.
 - An ignored `Result` is an error (E0325); `let _ = e` ignores one on purpose.
 - `{{` and an empty `{}` in strings are rejected; `pg fix` rewrites them to `\{` and `\}`.
 - `parse_int` and `parse_float` accept only decimal syntax (no leading whitespace, hex
@@ -33,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   `Int.pow`, `char_count`, `pad_left`/`pad_right` and their `_with` forms, `words`,
   `sort_by`, `take`/`skip`, `expect_panic`, `Float.to_fixed`, `[UInt8].utf8_lossy`.
 - `std.json` keeps integers exact (`Integer` variant); `derive(Json)` round-trips `Int`.
+- Verifier: constants up to 2^66 (so `Int.MIN`/`Int.MAX` in contracts can be proved);
+  `char_count` and `len` of string literals are evaluated.
 - Verifier: array bounds are proved and release builds drop proved checks; monotonic loop
   invariants are inferred; integer fields of literals are known.
 - Tools: `pg facts` (program facts as JSON, `--compare` for change review), `pg guide`,
@@ -45,6 +49,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- An array literal of literals (every `const` array) is built once and shared;
+  copy-on-write copies it for whoever changes it (a table read in a loop: 2 s -> 9 ms).
 - Iterator chains over arrays fuse into one loop (17x on the pipeline benchmark).
 - Enum nodes, small strings and small arrays come from per-size free lists; enums with
   plain payloads are values (binarytrees 1.27 s -> 0.77 s).

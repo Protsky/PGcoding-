@@ -1,0 +1,42 @@
+// An array literal of literals is built once and shared; whoever changes it gets a copy.
+const TABLE: [Int] = [10, 20, 30, 40, 50]
+const WORDS: [Str] = ["zero", "one", "two", "three"]
+
+fn bump(xs: [Int]) -> [Int] {
+    var ys = xs
+    ys[0] += 1
+    ys.push(99)
+    ys
+}
+
+fn grow(inout xs: [Int]) {
+    xs.push(7)
+}
+
+fn main(io: Io) {
+    var total = 0
+    for i in 0..1000 {
+        total += TABLE[i % 5]
+    }
+    io.println(total)
+    io.println(bump(TABLE))
+    var t = TABLE
+    grow(&t)
+    t = t + [1, 2, 3, 4]
+    io.println("{t} {TABLE}")
+    var w = WORDS
+    w[2] = "deux"
+    io.println("{w} {WORDS}")
+    // shared across threads: each task reads it and changes a copy
+    let sums = [0, 1, 2, 3, 4, 5, 6, 7].par_map(fn(k: Int) -> Int {
+        var c = [1, 1, 1, 1, 1]
+        c[k % 5] = k
+        c.sum() + TABLE[k % 5]
+    })
+    io.println(sums)
+    for _ in 0..3 {
+        var fresh = [5, 6, 7, 8]
+        fresh[0] = 0
+        io.println(fresh)
+    }
+}
