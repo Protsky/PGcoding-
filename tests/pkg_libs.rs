@@ -8,7 +8,10 @@ fn pkg(dir: &std::path::Path, name: &str, extra: &str, main: &str) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("pg.toml"),
-        format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n{}", name, extra),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n{}",
+            name, extra
+        ),
     )
     .unwrap();
     std::fs::write(dir.join("src/main.pg"), main).unwrap();
