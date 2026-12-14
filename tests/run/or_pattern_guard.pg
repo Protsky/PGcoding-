@@ -1,0 +1,29 @@
+// A guarded arm with an or-pattern tries the guard with each alternative that matches.
+enum Shape {
+    Circle(Int),
+    Square(Int),
+    Dot,
+}
+
+fn nine_at_end(xs: [Int]) -> Str {
+    match xs {
+        [x, ..] | [.., x] if x == 9 => "nine at an end",
+        _ => "no nine at an end",
+    }
+}
+
+fn big(s: Shape, t: Shape) -> Str {
+    match (s, t) {
+        (Shape.Circle(n) | Shape.Square(n), _) | (_, Shape.Circle(n) | Shape.Square(n)) if n > 10 => "big {n}",
+        _ => "small",
+    }
+}
+
+fn main(io: Io) {
+    io.println(nine_at_end([9, 1]))
+    io.println(nine_at_end([1, 9]))
+    io.println(nine_at_end([1, 2]))
+    io.println(big(Shape.Circle(3), Shape.Square(20)))
+    io.println(big(Shape.Square(30), Shape.Dot))
+    io.println(big(Shape.Dot, Shape.Circle(5)))
+}

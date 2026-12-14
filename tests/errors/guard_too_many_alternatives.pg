@@ -1,0 +1,9 @@
+// error: E0348
+fn main(io: Io) {
+    let a = 1
+    let b = 2
+    match (a, b) {
+        (1 | 2 | 3 | 4 | 5, 1 | 2 | 3 | 4) if a < b => io.println("yes"),
+        _ => io.println("no"),
+    }
+}

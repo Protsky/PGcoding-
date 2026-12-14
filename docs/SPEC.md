@@ -755,7 +755,11 @@ Patterns:
 | `[]`, `[x]`, `[a, b]` | an array of exactly that length |
 | `[first, ..rest]`, `[.., last]`, `[a, .., z]` | an array of at least that length; `..rest` binds the middle as a new array |
 
-Arms can have guards (`if cond`). The compiler rejects non-exhaustive matches (E0342,
+Arms can have guards (`if cond`). An arm whose pattern has alternatives tries the guard
+with each alternative that matches, left to right (outer alternatives first, then nested
+ones), and is taken at the first for which it holds; `[x, ..] | [.., x] if x == 9`
+matches `[1, 9]`. A guarded pattern may stand for at most 16 combinations of
+alternatives (E0348). The compiler rejects non-exhaustive matches (E0342,
 naming a missing case, e.g. `[_, _, ..]`) and arms or alternatives that can never match
 (E0341). A name may be bound only once per pattern (E0346), and `..rest` cannot appear
 inside an or-pattern (E0347).

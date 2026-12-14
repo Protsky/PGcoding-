@@ -46,6 +46,19 @@ impl Checker {
                 let pat = self.check_pattern(&arm.pat, &st)?;
                 let guard = match &arm.guard {
                     Some(g) => {
+                        // the guard is tried with each combination of alternatives
+                        let n = or_combinations(&pat);
+                        if n > 16 {
+                            return Err(err(
+                                arm.pat.span(),
+                                "E0348",
+                                format!(
+                                    "this guarded pattern has {} combinations of alternatives (at most 16)",
+                                    if n == usize::MAX { "too many".to_string() } else { n.to_string() }
+                                ),
+                            )
+                            .help("split it into several arms with the same guard"));
+                        }
                         let tg = self.check_expr(g, Some(&Ty::Bool))?;
                         self.expect_ty(&Ty::Bool, &tg.ty, g.span, "match guard")?;
                         Some(tg)
@@ -704,5 +717,25 @@ fn spec_arr(head: &P, n: usize, min: bool) -> Option<Vec<P>> {
             Some(v)
         }
         _ => Some(vec![P::Wild; n]),
+    }
+}
+
+/// How many or-free patterns `p` stands for (saturating).
+fn or_combinations(p: &TPat) -> usize {
+    match p {
+        TPat::Or(alts) => alts
+            .iter()
+            .map(or_combinations)
+            .fold(0usize, |a, b| a.saturating_add(b)),
+        TPat::Tuple(ps) | TPat::Variant(_, ps) => ps
+            .iter()
+            .map(or_combinations)
+            .fold(1usize, |a, b| a.saturating_mul(b)),
+        TPat::Slice(pre, _, suf) => pre
+            .iter()
+            .chain(suf.iter())
+            .map(or_combinations)
+            .fold(1usize, |a, b| a.saturating_mul(b)),
+        _ => 1,
     }
 }

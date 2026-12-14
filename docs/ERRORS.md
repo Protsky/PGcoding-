@@ -944,6 +944,20 @@ match [1, 2] {
 
 Use two arms.
 
+## E0348: too many alternatives in a guarded pattern
+
+A guarded arm tries its guard with each combination of the alternatives in its pattern,
+and at most 16 are allowed.
+
+```pg
+match (1, 2) {
+    (1 | 2 | 3 | 4 | 5, 1 | 2 | 3 | 4) if true => {}
+    _ => {}
+}
+```
+
+Split the arm into several arms with the same guard.
+
 ## E0350: capability stored in a type
 
 Struct fields and enum payloads cannot hold capabilities, so a function's signature

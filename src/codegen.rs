@@ -3767,7 +3767,27 @@ impl<'a> Gen<'a> {
                 .unwrap()
                 .push((scr.clone(), st.clone()));
         }
+        // a guarded arm with an or-pattern tries the guard with each alternative that
+        // matches, in order: one arm per alternative (the body is generated for each)
+        let mut expanded = Vec::new();
         for arm in arms {
+            let alts = match &arm.guard {
+                Some(_) if has_or(&arm.pat) => expand_or(&arm.pat),
+                _ => vec![],
+            };
+            if alts.len() > 1 && alts.len() <= 16 {
+                for p in alts {
+                    expanded.push(TArm {
+                        pat: p,
+                        guard: arm.guard.clone(),
+                        body: arm.body.clone(),
+                    });
+                }
+            } else {
+                expanded.push(arm.clone());
+            }
+        }
+        for arm in &expanded {
             let test = self.pat_test(&arm.pat, &scr, &st);
             self.emit(format!("if (!{} && {}) {{", done, test));
             self.indent += 1;
@@ -4878,5 +4898,68 @@ fn simple_operand(e: &TExpr) -> bool {
             _ => true,
         }),
         _ => false,
+    }
+}
+
+fn has_or(p: &TPat) -> bool {
+    match p {
+        TPat::Or(_) => true,
+        TPat::Tuple(ps) | TPat::Variant(_, ps) => ps.iter().any(has_or),
+        TPat::Slice(pre, _, suf) => pre.iter().chain(suf.iter()).any(has_or),
+        _ => false,
+    }
+}
+
+/// The or-free patterns that together match what `p` matches, in the order an
+/// or-pattern tries its alternatives (left to right, outermost first). Capped at 17, so
+/// a caller can tell an expansion that is too large.
+fn expand_or(p: &TPat) -> Vec<TPat> {
+    // every combination of the expansions of `ps`, the leftmost varying slowest
+    fn product(ps: &[TPat]) -> Vec<Vec<TPat>> {
+        let mut out: Vec<Vec<TPat>> = vec![vec![]];
+        for p in ps {
+            let alts = expand_or(p);
+            let mut next = Vec::new();
+            for prefix in &out {
+                for a in &alts {
+                    let mut v = prefix.clone();
+                    v.push(a.clone());
+                    next.push(v);
+                    if next.len() > 16 {
+                        return next;
+                    }
+                }
+            }
+            out = next;
+        }
+        out
+    }
+    match p {
+        TPat::Or(alts) => {
+            let mut out = Vec::new();
+            for a in alts {
+                out.extend(expand_or(a));
+                if out.len() > 16 {
+                    break;
+                }
+            }
+            out
+        }
+        TPat::Tuple(ps) => product(ps).into_iter().map(TPat::Tuple).collect(),
+        TPat::Variant(i, ps) => product(ps)
+            .into_iter()
+            .map(|v| TPat::Variant(*i, v))
+            .collect(),
+        TPat::Slice(pre, rest, suf) => {
+            let all: Vec<TPat> = pre.iter().chain(suf.iter()).cloned().collect();
+            product(&all)
+                .into_iter()
+                .map(|v| {
+                    let (a, b) = v.split_at(pre.len());
+                    TPat::Slice(a.to_vec(), rest.clone(), b.to_vec())
+                })
+                .collect()
+        }
+        p => vec![p.clone()],
     }
 }
