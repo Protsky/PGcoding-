@@ -87,6 +87,18 @@ che scala solo 1.6x su 4 core. Sono in `notes/FOR_COMPILER_SESSION.md` §14.
 - Campagne: EMI 200 programmi e 5611 mutazioni, 0 errori; soundness altri 600 programmi
   (2350 postcondizioni), 739 vere dimostrate e **0 false dimostrate**.
 
+## Le 7 lacune corrette (14 dicembre)
+
+| # | Lacuna | Risultato |
+|---|---|---|
+| 1 | Array `const` ricostruiti a ogni uso | costruiti una volta: 10M letture da ~2 s a 9 ms |
+| 2 | Verificatore cieco oltre 2^60 | `Int.MIN`/`Int.MAX` usabili nelle prove; nessuna prova falsa su 300 programmi |
+| 3 | Chiamate su letterali non valutate | `char_count("0") == 1` dimostrato; un letterale che viola un contratto è errore di compilazione |
+| 4 | `split` lento | ~25% più veloce; il resto richiede stringhe "vista" |
+| 5 | Parallelo 1,6x | 2,7x su 4 core; logstat parallelo batte Rust sequenziale (302 contro 455 ms) |
+| 6 | Librerie di sistema nel manifest | `libs = ["sqlite3"]` |
+| 7 | Niente aritmetica controllata, stack di debug corto | `checked_add/sub/mul/pow`; ricorsione a 1 milione di livelli anche in debug |
+
 ## Cosa resta
 
 - Approvare (o correggere) STABILITY e CHANGELOG; scegliere la LICENSE.

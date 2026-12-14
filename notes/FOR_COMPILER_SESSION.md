@@ -409,3 +409,22 @@ imports", with an ERRORS.md entry.
 `Cargo.toml` says `license = "MIT"`. In your files: a "License: MIT" line in README,
 CHANGELOG entries for your future changes, and the E0002 split of §14, since the policy
 now promises that an error code keeps its meaning.
+
+## 16. §14 is done (2026-12-14, on the single branch)
+
+All seven gaps of §14 are fixed or improved, each with a test; details and numbers in
+`apps/FINDINGS.md`:
+
+1. Constant array literals are built once and shared (`const_array` in `src/codegen.rs`,
+   `PG_RC_PINNED` in the runtime); test `tests/run/const_array_shared.pg`.
+2. Verifier `BIG` is 2^66: `Int.MIN`/`Int.MAX` take part in proofs (`tests/verify_ext.rs`).
+3. String literals are known to the verifier; `char_count`/`len` of a literal fold. A
+   literal that can never meet a `requires` is now E0360 at compile time.
+4. `split`/`lines` ~25% faster. Not done: string views (needs a `PgStr` layout change).
+5. Typed `[Float]` sort; the logstat `--par` design fixed (2.7x on 4 threads).
+6. `libs = ["sqlite3"]` in `pg.toml` (`tests/pkg_libs.rs`); a link failure in a program
+   with `unsafe extern` functions no longer says "bug in the PG compiler".
+7. `checked_add/sub/mul/pow`; `main` runs on a 256 MiB stack (`PG_STACK_MB`, test
+   `tests/deep_stack.rs`).
+
+Still open from §14: E0002's two meanings.
