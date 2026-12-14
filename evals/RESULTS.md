@@ -56,3 +56,29 @@ Failures, by cause:
 The condition-C agent also reported what it had to guess because neither the card nor
 the compiler said it: that `json.Object` holds `[(Str, Json)]`, that `chars()` gives
 `Str` values, the loop `invariant` syntax, tuple access, and which `Str` methods exist.
+
+## 2026-12-14, held-out set, 15 tasks (`tasks_holdout.py`, written after the card revision)
+
+| Condition | Model | Pass | + one `pg fix` pass |
+|---|---|---|---|
+| A. no documentation | Sonnet | 12/15 (80%) | 12/15 |
+| B. card before the revision | Sonnet | 13/15 (87%) | 13/15 |
+| B. revised card (generics, traits, std.json, invariants, Str methods) | Sonnet | 14/15 (93%) | 14/15 |
+| B. revised card | Haiku | 14/15 (93%) | 14/15 |
+
+The revision carries over to tasks it was not written for (one task per condition,
+small numbers). Remaining failures:
+
+- `json.Bool(true)` (both models with the revised card): E0344 `unknown variant
+  'json.Bool'`, whose help lists `Boolean` but offers no fix.
+- `split_whitespace` (A, twice): E0333 with help "PG calls this `words`", but no fix edit.
+- code after `while true { match ... { Nil => return t, ... } }` (A, old card): E0304
+  "unreachable code" is an error, and its help talks about code after `return`, not
+  about the infinite loop.
+
+**`pg fix` recovered no task in any condition** (also on the easy and hard sets): the
+hints that name the right spelling ("PG calls this `words`", the variant list) carry
+no machine-applicable edit, and the habits without a hint (`let mut`, `impl[T]`,
+`str(x)`) carry neither. Turning those hints into fix edits is the cheapest measured
+gain available: it would have solved 2 of the 3 failures of condition A here, and
+about 16 of the 18 in the easy set.

@@ -34,6 +34,17 @@ have taken it from 10% to about 90%.
   here" (reported by the agent in condition C): members of a call's result type would
   have answered its question about `json.Object`.
 
+- **Make the "PG calls this X" hints machine-applicable.** Measured: `pg fix` recovered
+  0 tasks in every PG-Eval condition, because these hints (E0333 "PG calls this
+  `words`", E0344's list of variants) have `"fixes": []`. A fix edit that renames the
+  method or variant would have solved 2 of 3 failures of the no-documentation condition
+  on the held-out set. Wanted for E0344 in particular: the closest variant
+  (`json.Bool` → `json.Boolean`, `Arr` → `Array`) as a fix.
+- E0304 "unreachable code" after a `while true` loop that only exits by `return`
+  (`while true { match cur { Nil => return t, ... } }` then `t`): an error whose help
+  speaks of code after `return`/`break`. Agents wrote this twice. Wanted: say that the
+  loop never ends without `break`, and offer the removal as a fix (or make it a warning).
+
 ## 2. Small diagnostic gaps seen while writing the task references
 
 - E0004 "unterminated string in interpolation" for `"{"` knows the fix (its help

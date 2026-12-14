@@ -100,7 +100,8 @@ class Gen:
         kinds = ["int", "push", "set", "pop", "alias", "concat", "byval", "inout", "map", "filter",
                  "fold", "sort", "rev", "nest_push", "nest_elem", "nest_get", "nest_set",
                  "field", "field_push", "field_inout", "update", "str", "str_alias", "map_set",
-                 "map_rm", "print", "slicepop", "iflet"]
+                 "map_rm", "print", "slicepop", "iflet", "chain", "iterfold", "itercount",
+                 "rangeiter", "enum", "takeskip", "chainzip"]
         if depth > 0:
             kinds += ["for", "if", "for", "if"]
         k = r.choice(kinds)
@@ -281,6 +282,51 @@ class Gen:
                     f"    {y} = (top + rest.len()) % {MOD}",
                     f"    {b} = rest",
                     "}"], ex
+        if k == "chain":
+            c = r.randint(1, 7); d = r.choice(self.ints); q = r.randint(2, 4)
+            def ex(env, o):
+                dv = env[d]
+                env[a] = [w for w in (cmod(v * c + dv, MOD) for v in env[b]) if cmod(w, q) != 0]
+            return [f"{a} = {b}.map(fn(v) {{ (v * {c} + {d}) % {MOD} }}).filter(fn(v) {{ v % {q} != 0 }})"], ex
+        if k == "iterfold":
+            c = r.randint(1, 5); q = r.randint(2, 4)
+            def ex(env, o):
+                acc = env[x]
+                for v in env[a]:
+                    w = cmod(v * c, MOD)
+                    if cmod(w, q) == 0:
+                        acc = cmod(acc * 3 + w, MOD)
+                env[x] = acc
+            return [f"{x} = {a}.iter().map(fn(v) {{ (v * {c}) % {MOD} }}).filter(fn(v) {{ v % {q} == 0 }})"
+                    f".fold({x}, fn(acc, v) {{ (acc * 3 + v) % {MOD} }})"], ex
+        if k == "itercount":
+            q = r.randint(2, 4)
+            return ([f"{x} = {a}.iter().filter(fn(v) {{ v % {q} == 1 }}).count()"],
+                    lambda env, o: env.__setitem__(x, sum(1 for v in env[a] if cmod(v, q) == 1)))
+        if k == "rangeiter":
+            n = r.randint(0, 12); c = r.randint(1, 9); y = r.choice(self.ints)
+            def ex(env, o):
+                yv = env[y]
+                env[a] = [cmod(i * c + yv, MOD) for i in range(n) if i % 2 == 0]
+            return [f"{a} = range_iter(0, {n}).filter(fn(i) {{ i % 2 == 0 }}).map(fn(i) {{ (i * {c} + {y}) % {MOD} }}).to_array()"], ex
+        if k == "enum":
+            def ex(env, o):
+                acc = env[x]
+                for i, v in enumerate(env[a]):
+                    acc = cmod(acc + i * v, MOD)
+                env[x] = acc
+            return [f"for (i, v) in {a}.enumerate() {{ {x} = ({x} + i * v) % {MOD} }}"], ex
+        if k == "takeskip":
+            sk, tk = r.randint(0, 3), r.randint(0, 4)
+            return ([f"{a} = {b}.iter().skip({sk}).take({tk}).to_array()"],
+                    lambda env, o: env.__setitem__(a, list(env[b][sk:sk + tk])))
+        if k == "chainzip":
+            def ex(env, o):
+                env[a] = [cmod(u * 2 + v, MOD) for u, v in zip(env[b] + env[a], env[a])]
+            return [f"{a} = {b}.iter().chain({a}.iter()).zip({a}.iter()).map(fn(p) {{",
+                    "    let (u, v) = p",
+                    f"    (u * 2 + v) % {MOD}",
+                    "}).to_array()"], ex
         if k == "for":
             n = r.randint(0, 4)
             var = f"k{depth}"

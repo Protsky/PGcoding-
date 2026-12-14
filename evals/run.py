@@ -21,9 +21,15 @@ SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS, "holdout": _holdout.TASKS}
 TASKS = SETS["easy"]
 
 
-def run_tests(pg, code, tests, verify=None):
+def run_tests(pg, code, tests, verify=None, fix=False):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "sol.pg"
+        if fix:
+            # condition "+ pg fix": the compiler's machine-applicable fixes, applied to
+            # the solution alone (not to the hidden tests), with no agent in the loop
+            f.write_text(code)
+            subprocess.run([pg, "fix", str(f)], capture_output=True, text=True, timeout=120)
+            code = f.read_text()
         f.write_text(code.rstrip() + "\n\n" + tests + "\n")
         c = subprocess.run([pg, "check", "--json", str(f)], capture_output=True, text=True, timeout=120)
         if c.returncode != 0:
@@ -76,7 +82,7 @@ def cmd_score(a):
         if not f.exists():
             res[t["id"]] = dict(status="missing", codes=[])
             continue
-        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"))
+        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"), a.fix)
         res[t["id"]] = dict(status=st, codes=codes, log=log)
     n = len(TASKS)
     p = sum(r["status"] == "pass" for r in res.values())
@@ -102,6 +108,7 @@ def main():
     sp = sub.add_parser("score")
     sp.add_argument("dir")
     sp.add_argument("--json")
+    sp.add_argument("--fix", action="store_true", help="apply `pg fix` to each solution first")
     a = ap.parse_args()
     global TASKS
     TASKS = SETS[a.set]
