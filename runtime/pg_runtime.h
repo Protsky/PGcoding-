@@ -785,6 +785,20 @@ static inline void *pg_arr_mut_at(PgArr **slot, int64_t i, const char *loc) {
     pg_arr_unique(slot);
     return pg_arr_at(*slot, i, loc);
 }
+/* The same with the element size known to the compiler (`sizeof` of the element's C type,
+   which is what its descriptor holds): no load of desc->size, which a store through an
+   element pointer could alias, so loops keep the array's pointers in registers. */
+static inline void *pg_arr_ix(PgArr *a, int64_t i, size_t sz, const char *loc) {
+#ifndef __OPTIMIZE__
+    if (sz != a->desc->size) pg_panic("internal error: element size mismatch", loc);
+#endif
+    if (i < 0 || i >= a->len) pg_index_panic(i, a->len, loc);
+    return a->data + (size_t)i * sz;
+}
+static inline void *pg_arr_mut_ix(PgArr **slot, int64_t i, size_t sz, const char *loc) {
+    pg_arr_unique(slot);
+    return pg_arr_ix(*slot, i, sz, loc);
+}
 static void pg_arr_reserve(PgArr *a, int64_t n) {
     PG_RT("array growth");
     if (n > a->cap) {

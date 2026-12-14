@@ -2071,9 +2071,15 @@ impl<'a> Gen<'a> {
                     let first = std::ptr::eq(el, &p.path[0]);
                     ptr = if first && self.uniq.contains(&p.root) {
                         // made unique before the loop: no other reference can exist
-                        format!("(({}*)pg_arr_at(*{}, {}, {}))", ec, ptr, it, loc)
+                        format!(
+                            "(({}*)pg_arr_ix(*{}, {}, sizeof({}), {}))",
+                            ec, ptr, it, ec, loc
+                        )
                     } else {
-                        format!("(({}*)pg_arr_mut_at({}, {}, {}))", ec, ptr, it, loc)
+                        format!(
+                            "(({}*)pg_arr_mut_ix({}, {}, sizeof({}), {}))",
+                            ec, ptr, it, ec, loc
+                        )
                     };
                     ty = et;
                 }
@@ -2398,8 +2404,8 @@ impl<'a> Gen<'a> {
                 let ec = self.cty(&ty);
                 let loc = self.loc(e.span);
                 let code = format!(
-                    "(*({}*)pg_arr_at({}, {}, {}))",
-                    ec, vals[0].code, vals[1].code, loc
+                    "(*({}*)pg_arr_ix({}, {}, sizeof({}), {}))",
+                    ec, vals[0].code, vals[1].code, ec, loc
                 );
                 if vals[0].owned {
                     let tmp = self.fresh();
