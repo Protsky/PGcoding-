@@ -870,6 +870,39 @@ fn repeat_too_large() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `pg test --filter`: only tests whose name contains the text run; a filter that matches
+/// nothing fails, so a mistyped name is not taken for a pass.
+#[test]
+fn test_filter() {
+    let o = pg()
+        .args([
+            "test",
+            "tests/run/verify_loops.pg",
+            "--filter",
+            "invariants",
+        ])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", out);
+    assert!(
+        out.contains("1 passed, 0 failed") && out.contains("test invariants"),
+        "{}",
+        out
+    );
+    let o = pg()
+        .args([
+            "test",
+            "tests/run/verify_loops.pg",
+            "--filter",
+            "no such test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("no test name contains"));
+}
+
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no
 /// WASI toolchain is installed, unless PG_WASM=1 demands it (CI).
 #[test]

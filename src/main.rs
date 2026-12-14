@@ -88,7 +88,8 @@ usage:
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
-  pg test FILE.pg             run the `test` blocks
+  pg test FILE.pg [--filter TEXT]
+                              run the `test` blocks (only those whose name contains TEXT)
   pg fmt FILE.pg [--check]    format source in place
   pg fix FILE.pg              apply the compiler's machine-applicable fixes in place
   pg doc FILE.pg [--html DIR] print API docs (Markdown) from `///` comments, or write HTML
@@ -152,6 +153,8 @@ struct Opts {
     profile: bool,
     /// `pg facts --compare OLD.json`
     compare: Option<String>,
+    /// `pg test --filter TEXT`: only tests whose name contains TEXT
+    filter: Option<String>,
 }
 
 /// The checker, verifier and code generator recurse over the program; deeply nested code
@@ -196,6 +199,7 @@ fn real_main() -> ExitCode {
         html: None,
         profile: false,
         compare: None,
+        filter: None,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
@@ -251,6 +255,10 @@ fn real_main() -> ExitCode {
                 "--compare" => {
                     i += 1;
                     opts.compare = args.get(i).cloned();
+                }
+                "--filter" => {
+                    i += 1;
+                    opts.filter = args.get(i).cloned();
                 }
                 "--link" => {
                     i += 1;
@@ -662,8 +670,21 @@ fn real_main() -> ExitCode {
             .iter()
             .map(|t| prog.fns[t].test_name.clone().unwrap_or_default())
             .collect();
+        let chosen = |n: &String| opts.filter.as_ref().is_none_or(|f| n.contains(f.as_str()));
+        let total = names.iter().filter(|n| chosen(n)).count();
+        if total == 0 && opts.filter.is_some() {
+            let _ = std::fs::remove_dir_all(&build_dir);
+            println!(
+                "no test name contains `{}`",
+                opts.filter.clone().unwrap_or_default()
+            );
+            return ExitCode::from(1);
+        }
         let mut passed = 0;
         for (i, name) in names.iter().enumerate() {
+            if !chosen(name) {
+                continue;
+            }
             print!("test {} ... ", name);
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let st = wasm_runner(&exe, &build_dir, &target)
@@ -682,8 +703,8 @@ fn real_main() -> ExitCode {
             }
         }
         let _ = std::fs::remove_dir_all(&build_dir);
-        println!("\n{} passed, {} failed", passed, names.len() - passed);
-        return if passed == names.len() {
+        println!("\n{} passed, {} failed", passed, total - passed);
+        return if passed == total {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
@@ -705,7 +726,11 @@ fn real_main() -> ExitCode {
     let st = if wasm {
         wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())
     } else {
-        Command::new(&exe).args(&rest).status()
+        let mut c = Command::new(&exe);
+        if let (true, Some(f)) = (cmd == "test", &opts.filter) {
+            c.env("PG_TEST_FILTER", f);
+        }
+        c.args(&rest).status()
     };
     let _ = std::fs::remove_dir_all(&build_dir);
     match st {

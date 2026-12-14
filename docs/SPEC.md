@@ -904,7 +904,8 @@ test "parsing" {
 }
 ```
 
-`pg test FILE.pg` runs each test in isolation; a panic fails that test only. For
+`pg test FILE.pg` runs each test in isolation; a panic fails that test only.
+`--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does). For
 `assert(a == b)` the failure message shows both sides.
 
 ### Property tests from contracts

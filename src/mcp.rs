@@ -82,10 +82,16 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_test",
-        description: "Run the `test` blocks of a PG file, and the property tests derived from its functions' contracts and refinement types.",
+        description: "Run the `test` blocks of a PG file, and the property tests derived from its functions' contracts and refinement types. `filter` runs only the tests whose name contains it.",
         args: &[
             PATH,
             SOURCE,
+            (
+                "filter",
+                "string",
+                "run only tests whose name contains this text",
+                false,
+            ),
             (
                 "timeout_seconds",
                 "number",
@@ -396,6 +402,9 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         }
         "pg_test" => {
             cmd.arg("test").arg(&file);
+            if let Some(f) = args.get("filter").str() {
+                cmd.arg("--filter").arg(f);
+            }
         }
         "pg_fmt" => {
             if matches!(args.get("write"), Json::Bool(true)) && args.get("path").str().is_some() {

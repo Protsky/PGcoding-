@@ -416,14 +416,14 @@ impl<'a> Gen<'a> {
                 let name = self.p.fns[t].test_name.clone().unwrap_or_default();
                 let _ = writeln!(
                     calls,
-                    "    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    if (setjmp(pg_test_jmp) == 0) {{ {c}(); printf(\"ok\\n\"); passed++; }} else {{ printf(\"FAILED\\n\"); }}",
+                    "    if (!pg_filter || strstr(\"{n}\", pg_filter)) {{\n    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    if (setjmp(pg_test_jmp) == 0) {{ {c}(); printf(\"ok\\n\"); passed++; }} else {{ printf(\"FAILED\\n\"); }}\n    }}",
                     n = c_escape(&name),
                     c = c
                 );
             }
             let _ = write!(
                 main_c,
-                "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    if (argc > 2 && strcmp(argv[1], \"--pg-test\") == 0) {{\n        switch (atoi(argv[2])) {{{} }}\n        return 2;\n    }}\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n{}    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
+                "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    if (argc > 2 && strcmp(argv[1], \"--pg-test\") == 0) {{\n        switch (atoi(argv[2])) {{{} }}\n        return 2;\n    }}\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n    const char *pg_filter = getenv(\"PG_TEST_FILTER\");\n{}    if (pg_filter && total == 0) {{ printf(\"no test name contains `%s`\\n\", pg_filter); return 1; }}\n    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
                 one, calls
             );
         } else if let Some(m) = self.p.main.clone() {
