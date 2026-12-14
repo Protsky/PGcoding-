@@ -371,3 +371,34 @@ more than 1%. The counts repeated exactly between runs, so a CI step (`ci.yml` i
 yours) would catch regressions that wall-clock timing on shared runners cannot see;
 `--write` records a new baseline after an intended change.
 
+
+## 14. Three real programs (`apps/`): what they found, by priority
+
+Full write-ups with reproducers in `apps/FINDINGS.md`. The ones that need your files:
+
+1. **`const` arrays are rebuilt at every use** (`src/check/consts.rs` substitutes the
+   literal; codegen re-emits it). 214 ns per read of a 32-element table; the Lisp
+   interpreter got 2.8x faster by moving its table into a struct. Emit constant arrays
+   once with an immortal count.
+2. **Verifier: constants of 2^60 and above are dropped** (`BIG = 1 << 60` in
+   `src/verify.rs`), so `requires c > Int.MIN` (the natural guard before `abs`) is never
+   proved, not even at `f(5)`.
+3. **Verifier: pure calls on literals are not folded**: `char_count("0") == 1` stays at
+   run time for every `pad_left_with(3, "0")`.
+4. **`split` copies every field**: a third of a log parser's time; the Rust version that
+   borrows slices is 1.9x faster. A view-returning `split` or a non-allocating `fields`
+   iterator.
+5. **`par_map` gives 1.6x on 4 threads** for 16 equal chunks of allocation-heavy work
+   (each worker runs the same instruction count); a per-thread malloc arena is the
+   first thing to try.
+6. **Manifests cannot name system libraries**: an SQLite application needs
+   `--link -lsqlite3` on every `pg run/build/test`.
+7. No `checked_add`/`checked_mul`; the debug build overflows the C stack ~2x sooner than
+   release (frames are larger under tcc) and a program cannot ask for a bigger stack.
+
+Also: **E0002 has two meanings.** `docs/ERRORS.md` says "unexpected character" (and an
+unknown `std` module), but `src/main.rs` also uses it for "imported twice" and module
+path errors, and my prefix-collision fix followed that local convention. Before
+`STABILITY.md` (draft at the repository root) promises that a code keeps its meaning,
+the module-loading errors deserve a code of their own, e.g. E0006 "conflicting
+imports", with an ERRORS.md entry.

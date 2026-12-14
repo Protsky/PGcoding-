@@ -1,0 +1,63 @@
+# Changelog
+
+> **Draft for the owner's approval.** Reconstructed from the commit history of the last
+> two days (the clone is shallow); earlier releases are not described.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
+[STABILITY.md](STABILITY.md).
+
+## Unreleased (after 0.5.0)
+
+### Breaking
+
+- An ignored `Result` is an error (E0325); `let _ = e` ignores one on purpose.
+- `{{` and an empty `{}` in strings are rejected; `pg fix` rewrites them to `\{` and `\}`.
+- `parse_int` and `parse_float` accept only decimal syntax (no leading whitespace, hex
+  or `nan(...)`).
+- `chr(n)` is the character with code point `n`.
+- `Str.slice` panics when an index falls inside a UTF-8 character.
+- Passing a variable `inout` and reading it in the same call is rejected (E0323).
+- Refinements inside other types are refused; refined struct fields are checked on every
+  change.
+- Two local modules whose paths join to the same internal name are rejected (E0002)
+  instead of miscompiling.
+
+### Added
+
+- `if let`, `while let`, the unit pattern `()`, `\u{...}` escapes, `Self` in impl
+  expressions, explicit type arguments on static calls (`Page[User].from_json(j)`).
+- Prelude: `xs.get(i) -> Option`, `HashMap.update`, `Int.MIN`/`MAX` for every integer type,
+  `Int.pow`, `char_count`, `pad_left`/`pad_right` and their `_with` forms, `words`,
+  `sort_by`, `take`/`skip`, `expect_panic`, `Float.to_fixed`, `[UInt8].utf8_lossy`.
+- `std.json` keeps integers exact (`Integer` variant); `derive(Json)` round-trips `Int`.
+- Verifier: array bounds are proved and release builds drop proved checks; monotonic loop
+  invariants are inferred; integer fields of literals are known.
+- Tools: `pg facts` (program facts as JSON, `--compare` for change review), `pg guide`,
+  `pg test --filter`, `pg query calls`/`members`, LSP call hierarchy, MCP resources (the
+  language card and docs), `pg mcp` tools `pg_facts`, `pg_guide`, `pg_doc`.
+- Property tests generate struct parameters field by field and shrink them.
+
+### Changed (performance)
+
+- Iterator chains over arrays fuse into one loop (17x on the pipeline benchmark).
+- Enum nodes, small strings and small arrays come from per-size free lists; enums with
+  plain payloads are values (binarytrees 1.27 s -> 0.77 s).
+- `xs = xs + ys` appends in place when `xs` is unique; closures take consumed parameters
+  owned, so folds with an array accumulator are linear.
+- `Map` is a balanced AA tree; `HashMap` keeps a hash tag per slot; `[Int]` has a typed
+  sort; array element access uses a constant element size.
+- One-byte ASCII strings are immortal; `for line in s.lines()` streams.
+
+### Fixed
+
+- `sort` followed by `push` could overflow the heap (scratch buffer capacity).
+- Every runtime allocation is checked.
+- `==` follows IEEE for NaN inside `Option`, `Result` and boxed enums.
+- Struct literal fields are evaluated in the order written; the index of a compound
+  assignment is evaluated once.
+- `--link` flags go after a package's `link` files, so `--link -lsqlite3` links.
+- The compiler runs on a 256 MiB thread stack (debug builds overflowed Windows' 1 MiB
+  stack); the Windows language server no longer hangs.
+- Diagnostics: every independent error is reported; failed `requires` points at the
+  call; prelude panics point at the caller's line; many hints for habits from other
+  languages.
