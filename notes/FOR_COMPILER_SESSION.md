@@ -354,3 +354,12 @@ Counts and programs in `case_studies/ffi/README.md`. In order of what they unblo
 Also seen: there is no `^=` (or `<<=`, `>>=`), and `x ^= 3` is the parse error
 "expected expression, found `=`" with no hint.
 
+### 13.4 Documentation blocks (`tools/doctest/doctest.py`)
+
+Of the 210 `pg` blocks of README, SPEC, PRELUDE and CARD, one does not compile in any
+form: `docs/SPEC.md` "if let Some(user) = find(id)" (section on `if let`) calls the
+prelude's `find`, which takes 2 arguments (E0331); a name like `find_user` avoids it.
+Eight more use names defined only in the prose (`shape`, `groups`, `releases`, `NAME`)
+and five are `{ ... }` sketches; a `pg,ignore` or `pg,fragment` fence would let a
+checker tell those apart from code meant to compile.
+

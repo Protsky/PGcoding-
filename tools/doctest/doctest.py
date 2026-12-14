@@ -1,75 +1,191 @@
 #!/usr/bin/env python3
-"""Check the ```pg blocks of the documentation.
+"""Check that the `pg` code blocks of the documentation compile.
 
-Each block is tried as a whole file, then with its loose statements moved into
-`fn main(io: Io)` (items stay at top level). A block that still does not
-type-check is reported with the first diagnostic. Blocks that are meant to
-fail (ERRORS.md shows wrong code next to its fix) or that use names defined
-elsewhere carry a marker in the line before the fence:
-`<!-- pg-doc: error E0xxx -->` or `<!-- pg-doc: skip -->`; without markers
-this tool reports them, and a person decides.
+`docs/ERRORS.md` and `docs/QUICKREF.md` are tested by the compiler's own test suite;
+this covers the rest (`README.md`, `docs/SPEC.md`, `docs/PRELUDE.md`, `docs/CARD.md`)
+from outside, without changing the documents. Most blocks are fragments, so each block
+is tried, with `pg check`, in these forms until one compiles:
 
-    python3 tools/doctest/doctest.py [FILES...]   (default: README.md docs/*.md)
+1. as it stands (a whole program);
+2. as items, after the items of earlier blocks of the same document that compiled
+   (a block that uses `Point` from a block above it);
+3. as statements inside `fn main(io: Io)`, after those items, or as its items followed
+   by its statements in `main`;
+4. the same forms without the earlier items (a block that redefines an earlier name).
+
+Not compiled: listings of signatures without bodies (most of PRELUDE.md) and
+sketches with `{ ... }` holes. A block whose only errors, in some form, are unknown
+names (`shape`, `groups`: defined in the prose, not in a block) is counted apart. Any
+other block that compiles in no form is a failure, reported with the error of the most
+likely form. A block that shows code which must not compile (its text names an
+error code, or says "error" or "rejected" in a comment) passes when it fails.
+
+    python3 tools/doctest/doctest.py [--pg target/release/pg] [FILE.md ...] [-v]
 """
-import pathlib, re, subprocess, sys, tempfile
+import argparse, json, pathlib, re, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PG = str(ROOT / "target/release/pg")
-ITEM = re.compile(r"^(pub\s+)?(fn|struct|enum|trait|impl|type|const|import|test|@|///|//|extern|unsafe)\b|^@")
+DEFAULT = ["README.md", "docs/SPEC.md", "docs/PRELUDE.md", "docs/CARD.md"]
+ITEM_START = re.compile(r"^\s*(pub\s+)?(fn|struct|enum|trait|impl|type|const|import|unsafe\s+extern|test|lemma)\b")
+SIG = re.compile(r"^\s*(pub\s+)?(fn|impl|trait|struct|enum|type)\b[^{]*$|^\s*}\s*$|^\s*//|^\s*(requires|ensures)\b")
+SKETCH = re.compile(r"\{ \.\.\. \}|^\s*\.\.\.\s*$|\(\.\.\.\)", re.M)
+NEG = re.compile(r"E0\d{3}|//.*\b(error|rejected|does not compile|not allowed|invalid)\b", re.I)
 
 
-def split(block):
-    items, stmts, depth, cur_item = [], [], 0, None
-    for line in block.splitlines():
-        if depth == 0:
-            cur_item = bool(ITEM.match(line)) or (line.strip() == "" and cur_item)
-        (items if cur_item else stmts).append(line)
-        depth += line.count("{") - line.count("}") + line.count("(") - line.count(")") \
-            + line.count("[") - line.count("]")
-        depth = max(depth, 0)
+def blocks(path):
+    text = path.read_text()
+    out = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == "```pg":
+            start = i + 1
+            j = start
+            while j < len(lines) and lines[j].strip() != "```":
+                j += 1
+            out.append((start + 1, "\n".join(lines[start:j])))
+            i = j
+        i += 1
+    return out
+
+
+def check(pg, src, d):
+    f = pathlib.Path(d) / "doc.pg"
+    f.write_text(src)
+    p = subprocess.run([pg, "check", "--json", str(f)], capture_output=True, text=True, timeout=60)
+    errs = []
+    for line in p.stdout.splitlines():
+        try:
+            j = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if j.get("severity") == "error":
+            errs.append(j)
+    if p.returncode != 0 and not errs:
+        errs.append({"code": "?", "message": (p.stderr or p.stdout).strip()[:200], "line": 0})
+    return errs
+
+
+def split_mixed(b):
+    """Items at column 0 (with their doc comments and attributes) and the statements between them."""
+    items, stmts, depth, in_item = [], [], 0, False
+    for l in b.split("\n"):
+        starts = not in_item and (ITEM_START.match(l) and not l.startswith(" ")
+                                  or l.startswith("@") or l.startswith("///"))
+        if starts or in_item:
+            items.append(l)
+            depth += l.count("{") - l.count("}")
+            in_item = depth > 0 or l.startswith("@") or l.startswith("///")
+        else:
+            stmts.append(l)
     return "\n".join(items), "\n".join(stmts)
 
 
-def check(src):
-    with tempfile.TemporaryDirectory() as d:
-        f = pathlib.Path(d) / "doc.pg"
-        f.write_text(src)
-        p = subprocess.run([PG, "check", str(f)], capture_output=True, text=True, timeout=60)
-        return p.returncode == 0, (p.stdout + p.stderr)
+def indent(s):
+    return "\n".join("    " + l if l.strip() else l for l in s.split("\n"))
+
+
+def prelude_fresh(pg):
+    """docs/PRELUDE.md is generated by `pg doc std/prelude.pg`: compare all but its title."""
+    doc = (ROOT / "docs/PRELUDE.md").read_text().split("\n")
+    gen = subprocess.run([pg, "doc", str(ROOT / "std/prelude.pg")], capture_output=True, text=True,
+                         cwd=ROOT).stdout.split("\n")
+    body = lambda ls: [l for l in ls[next(i for i, l in enumerate(ls) if l.startswith("## ")):]]
+    return body(doc) == body(gen)
 
 
 def main():
-    files = [pathlib.Path(a) for a in sys.argv[1:]] or [ROOT / "README.md"] + sorted((ROOT / "docs").glob("*.md"))
-    total = ok = 0
-    report = []
-    for f in files:
-        text = f.read_text()
-        for m in re.finditer(r"(?:<!-- pg-doc: ([^>]*) -->\n)?```pg\n(.*?)```", text, re.S):
-            marker, block = m.group(1), m.group(2)
-            line = text[:m.start(2)].count("\n") + 1
-            if marker and marker.strip() == "skip":
-                continue
-            total += 1
-            good, out = check(block)
-            if not good:
-                items, stmts = split(block)
-                if stmts.strip():
-                    wrapped = items + "\n\nfn main(io: Io) {\n" + \
-                        "\n".join("    " + l for l in stmts.splitlines()) + "\n}\n"
-                    good, out2 = check(wrapped)
-                    if not good:
-                        out = out2
-            want = marker.split()[1] if marker and marker.startswith("error") else None
-            if want:
-                good = (not good) and want in out
-            if good:
-                ok += 1
-            else:
-                first = next((l for l in out.splitlines() if l.startswith("error")), out[:200])
-                report.append(f"{f.relative_to(ROOT)}:{line}: {first}")
-    print("\n".join(report))
-    print(f"{ok}/{total} documentation blocks check")
-    return 0 if ok == total else 1
+    ap = argparse.ArgumentParser()
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--pg", default=str(ROOT / "target/release/pg"))
+    ap.add_argument("-v", action="store_true")
+    a = ap.parse_args()
+    files = [ROOT / f for f in (a.files or DEFAULT)]
+    total = bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        for path in files:
+            ctx = []
+            nok = nfail = nneg = nsig = nsketch = nfree = 0
+            for line, b in blocks(path):
+                total += 1
+                body = [l for l in b.split("\n") if l.strip()]
+                if body and all(SIG.match(l) for l in body) and not any("{" in l and "}" in l for l in body):
+                    nsig += 1  # a listing of signatures, as in PRELUDE.md: nothing to compile
+                    continue
+                if SKETCH.search(b):
+                    nsketch += 1  # syntax shown with `{ ... }` holes
+                    continue
+                prefix = "\n\n".join(ctx)
+                main_stub = "\n\nfn main(io: Io) {}\n"
+                has_main = re.search(r"^\s*fn main\b", b, re.M)
+                forms = []
+                if has_main:
+                    forms.append(("program", b + "\n"))
+                    if ctx:
+                        forms.append(("program+ctx", prefix + "\n\n" + b + "\n"))
+                else:
+                    forms.append(("items+ctx", prefix + "\n\n" + b + main_stub))
+                    forms.append(("stmts+ctx", prefix + "\n\nfn main(io: Io) {\n" + indent(b) + "\n}\n"))
+                    its, sts = split_mixed(b)
+                    if its.strip() and sts.strip():
+                        forms.append(("mixed+ctx", prefix + "\n\n" + its + "\n\nfn main(io: Io) {\n" + indent(sts) + "\n}\n"))
+                    forms.append(("items", b + main_stub))
+                    forms.append(("stmts", "fn main(io: Io) {\n" + indent(b) + "\n}\n"))
+                    if its.strip() and sts.strip():
+                        forms.append(("mixed", its + "\n\nfn main(io: Io) {\n" + indent(sts) + "\n}\n"))
+                results = {}
+                passed = None
+                for name, src in forms:
+                    errs = check(a.pg, src, d)
+                    results[name] = errs
+                    if not errs:
+                        passed = name
+                        break
+                negative = bool(NEG.search(b))
+                if passed:
+                    if passed in ("items+ctx", "items"):
+                        ctx.append(b)
+                    if negative and a.v:
+                        print(f"  note {path.relative_to(ROOT)}:{line}: names an error but compiles ({passed})")
+                    nok += 1
+                    continue
+                if negative:
+                    named = set(re.findall(r"E0\d{3}", b))
+                    got = {x.get("code") for es in results.values() for x in es}
+                    if not named or named & got:
+                        nneg += 1
+                        if a.v:
+                            print(f"  neg {path.relative_to(ROOT)}:{line}: fails with {sorted(got)}")
+                        continue
+                first = b.lstrip().split("\n")[0]
+                want = "items+ctx" if (ITEM_START.match(first) or has_main) and not has_main else "stmts+ctx"
+                if has_main:
+                    want = "program+ctx" if ctx else "program"
+                errs = results.get(want) or next(iter(results.values()))
+                e = errs[0]
+                def free_only(es):
+                    return all(x.get("code") in ("E0309", "E0212") or "cannot find module" in x.get("message", "")
+                               or "is not a constant" in x.get("message", "") for x in es)
+                if any(free_only(es) for es in results.values()):
+                    nfree += 1  # a fragment that uses names defined elsewhere (`shape`, `find`)
+                    if a.v:
+                        print(f"  free {path.relative_to(ROOT)}:{line}: {e.get('message')}")
+                    continue
+                nfail += 1
+                bad += 1
+                print(f"{path.relative_to(ROOT)}:{line}: [{want}] {e.get('code')} {e.get('message')}")
+                if a.v:
+                    print("    | " + "\n    | ".join(b.split("\n")[:8]))
+            print(f"== {path.relative_to(ROOT)}: {nok} compile, {nneg} fail as their text says, "
+                  f"{nsig} signature listings, {nsketch} sketches with `{{ ... }}`, "
+                  f"{nfree} use names defined elsewhere, {nfail} fail", flush=True)
+    if not prelude_fresh(a.pg):
+        bad += 1
+        print("docs/PRELUDE.md differs from `pg doc std/prelude.pg`: regenerate it")
+    else:
+        print("docs/PRELUDE.md matches `pg doc std/prelude.pg`, so its signatures are the prelude's")
+    print(f"{total} blocks, {bad} failures")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
