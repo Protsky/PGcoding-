@@ -4532,8 +4532,13 @@ impl<'a> Gen<'a> {
             }
             ArrSort => {
                 let et = slot_elem.clone().unwrap();
-                if et == Ty::Int {
-                    self.emit(format!("pg_arr_sort_Int({});", slot_code.clone().unwrap()));
+                if et == Ty::Int || et == Ty::Float {
+                    let f = if et == Ty::Int {
+                        "pg_arr_sort_Int"
+                    } else {
+                        "pg_arr_sort_Float"
+                    };
+                    self.emit(format!("{}({});", f, slot_code.clone().unwrap()));
                     return Val {
                         code: "0".into(),
                         owned: false,

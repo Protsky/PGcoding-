@@ -49,6 +49,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `[Float]` sorts with a typed merge sort, like `[Int]`.
 - `split` and `lines` about 25% faster (no push overhead, shared one-character pieces).
 - An array literal of literals (every `const` array) is built once and shared;
   copy-on-write copies it for whoever changes it (a table read in a loop: 2 s -> 9 ms).

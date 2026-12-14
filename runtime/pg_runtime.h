@@ -1311,6 +1311,38 @@ static inline int pg_fcmp(double x, double y) {
 static int pg_cmp_Float(const void *a, const void *b) {
     return pg_fcmp(*(const double *)a, *(const double *)b);
 }
+/* [Float]: as pg_arr_sort_Int, in the order of Float.cmp (NaN last, equal values keep
+   their order) */
+static void pg_arr_sort_Float(PgArr **slot) {
+    PG_RT("sort");
+    pg_arr_unique(slot);
+    PgArr *a = *slot;
+    int64_t n = a->len;
+    if (n < 2) return;
+    double *src = (double *)a->data, *dst = (double *)pg_arr_buf_alloc(sizeof(double) * (size_t)a->cap);
+    const int64_t run = 32;
+    for (int64_t lo = 0; lo < n; lo += run) {
+        int64_t hi = lo + run < n ? lo + run : n;
+        for (int64_t i = lo + 1; i < hi; i++) {
+            double x = src[i];
+            int64_t j = i;
+            while (j > lo && pg_fcmp(x, src[j - 1]) < 0) { src[j] = src[j - 1]; j--; }
+            src[j] = x;
+        }
+    }
+    for (int64_t w = run; w < n; w *= 2) {
+        for (int64_t lo = 0; lo < n; lo += 2 * w) {
+            int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            int64_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) dst[k++] = pg_fcmp(src[j], src[i]) < 0 ? src[j++] : src[i++];
+            while (i < mid) dst[k++] = src[i++];
+            while (j < hi) dst[k++] = src[j++];
+        }
+        double *t = src; src = dst; dst = t;
+    }
+    if ((char *)src != a->data) { pg_arr_buf_free(a->data, sizeof(double) * (size_t)a->cap); a->data = (char *)src; }
+    else pg_arr_buf_free((char *)dst, sizeof(double) * (size_t)a->cap);
+}
 static int pg_cmp_Bool(const void *a, const void *b) {
     return (int)*(const bool *)a - (int)*(const bool *)b;
 }

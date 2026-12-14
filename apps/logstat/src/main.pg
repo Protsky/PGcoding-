@@ -2,25 +2,37 @@
 //   logstat FILE.log [--par]
 import stats
 
+/// Byte offsets that cut `text` into about `k` pieces, each ending after a newline.
+fn cuts(text: Str, k: Int) -> [Int] {
+    var out = [0]
+    for c in 1..k {
+        var p = text.len() * c / k
+        while p < text.len() && text.byte_at(p) != 10 { p += 1 }
+        if p < text.len() { p += 1 }
+        if p > out[out.len() - 1] { out.push(p) }
+    }
+    if out[out.len() - 1] < text.len() { out.push(text.len()) }
+    out
+}
+
+fn lines_of(text: Str) -> [Str] {
+    var lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { let _ = lines.pop() }
+    lines
+}
+
 fn main(io: Io) -> Result[(), Str] {
     let args = io.args()
     if args.len() == 0 { return Err("usage: logstat FILE.log [--par]") }
     let text = io.fs().read_file(args[0])?
-    var lines = text.split("\n")
-    if lines.len() > 0 && lines[lines.len() - 1] == "" { let _ = lines.pop() }
     let s = if args.contains("--par") {
-        // one chunk per worker and a few more, so that uneven chunks even out
-        let k = 16
-        let size = (lines.len() + k - 1) / k
-        var chunks: [[Str]] = []
-        var i = 0
-        while i < lines.len() {
-            chunks.push(lines.slice(i, min(i + size, lines.len())))
-            i += size
-        }
-        chunks.par_map(fn(c) { stats.of(c) }).fold(stats.empty(), fn(a, b) { stats.merge(a, b) })
+        // each task cuts and parses its own piece of the text: nothing is split on the
+        // main thread, and no string is shared between tasks
+        let at = cuts(text, 16)
+        let parts = range(0, at.len() - 1)
+        parts.par_map(fn(i) { stats.of(lines_of(text.slice(at[i], at[i + 1]))) }).fold(stats.empty(), fn(a, b) { stats.merge(a, b) })
     } else {
-        stats.of(lines)
+        stats.of(lines_of(text))
     }
     io.print(stats.report(s))
     Ok(())

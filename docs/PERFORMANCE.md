@@ -51,22 +51,20 @@ something to code around, except where the table above gives a linear form.
 
 ## Costs found in real programs (`apps/`)
 
-- **A `const` array is built again at every use.** `const TABLE: [Int] = [...]` read in a
-  loop allocates and fills the array on each read (214 ns for 32 elements). Until the
-  compiler stores it once, keep such a table in a `let` outside the loop or in a field of
-  your state (`apps/lisp` got 2.8x faster this way).
-- **`split` allocates every field.** Parsing a line into 11 fields makes 11 strings; on a
-  log parser that was a third of the run and the main reason it is 1.9x slower than the
-  same program in Rust. When only a few fields matter, `find` and `slice` on the line
+- **Constant tables are free.** An array literal of literals (any `const` array) is built
+  once and shared; changing a copy of it copies it first.
+- **`split` allocates every field** (except empty and one-character ASCII ones). Parsing
+  a line into 11 fields makes up to 11 strings; it is the main reason a log parser is
+  1.8x slower than the same program in Rust. When only a few fields matter, `find` and `slice` on the line
   cost less than `split`.
-- **`par_map` pays for sharing.** A program that uses parallelism gets atomic reference
-  counts everywhere, and workers that allocate compete for `malloc`: 16 equal chunks of a
-  log parser ran 1.6x faster on 4 threads, not 4x. It pays most on work that computes
-  more than it allocates (numeric kernels, per-item searches).
-- **Deep recursion has half the room in debug builds.** `pg run` (tcc) uses larger stack
-  frames than `pg build --release`: an interpreter recursing per nested call overflowed
-  near 2800 levels in debug and 4000+ in release. Make recursion depth a checked limit,
-  or turn it into a loop, rather than relying on the release figure.
+- **`par_map`: give each task its own input.** A program that uses parallelism gets
+  atomic reference counts, and work done before the tasks start stays sequential. A log
+  parser that split all lines first and passed slices to the tasks ran 1.6x faster on 4
+  threads; cutting the text at line ends by byte offset and letting each task split its
+  own piece made it 2.7x (`apps/logstat/src/main.pg`, `cuts`).
+- **Recursion depth.** `main` runs on a 256 MiB stack (`PG_STACK_MB`), so a plain
+  recursive function goes about a million levels deep in debug and release builds. An
+  interpreter or parser that recurses on its input should still check a depth limit.
 
 ## Checks
 

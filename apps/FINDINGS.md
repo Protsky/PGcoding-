@@ -15,7 +15,7 @@ friction met while writing them is listed here, with a reproducer.
 | 6 | ledger | verifier gap (**fixed**) | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
 | 7 | ledger | verifier gap (**fixed**) | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
 | 8 | logstat | performance (runtime, **improved**) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
-| 9 | logstat | performance (runtime) | `par_map` gives 1.6x on 4 threads for an evenly divided job |
+| 9 | logstat | performance (runtime, **fixed**) | `par_map` gives 1.6x on 4 threads for an evenly divided job |
 
 ## 1. Reading a `const` array rebuilds it at every use
 
@@ -143,6 +143,15 @@ split; the remaining loss looks like contention in `malloc` and on the reference
 of the line strings, which every chunk shares with the main thread (a program that uses
 parallelism gets atomic reference counts everywhere, `runtime/pg_runtime.h` line 110).
 A per-thread allocation arena in the runtime would be the first thing to try.
+
+**Fixed:** most of the loss was the program's own design, with one runtime gap. The
+split of 1M lines ran on the main thread before any task started (156 ms of 460), and
+the line strings were shared across threads. Now each task cuts its own piece of the
+text by byte offsets and splits it (`apps/logstat/src/main.pg`), and `[Float]` sorts
+with a typed merge sort like `[Int]` (it used a generic comparator; the latency
+percentiles sort 1M floats on the main thread). `--par` now takes 302 ms against 816 ms
+sequential: 2.7x on 4 threads, 1.5x faster than sequential Rust. The pattern, cut the
+input, not a shared array, is in `docs/PERFORMANCE.md`.
 
 ## What worked well (logstat)
 
