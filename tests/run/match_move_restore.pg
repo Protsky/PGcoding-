@@ -1,0 +1,64 @@
+// A match on a variable that the chosen arm overwrites takes the variable's reference
+// (so the payload is unique and updated in place); the arms where the variable is
+// still needed get it back unchanged.
+enum Tree {
+    Leaf,
+    Node([Int]),
+}
+
+fn main(io: Io) {
+    // the accumulator idiom: linear, not quadratic
+    var o: Option[[Int]] = Some([])
+    for i in 0..50000 {
+        if let Some(xs) = o {
+            var a = xs
+            a.push(i)
+            o = Some(a)
+        }
+    }
+    io.println(o.map(fn(xs: [Int]) -> Int { xs.len() }))
+
+    // the `else` arm reads the variable: it still holds its value
+    var p: Option[[Int]] = None
+    for i in 0..3 {
+        if let Some(xs) = p {
+            p = Some(xs + [i])
+        } else {
+            io.println("empty: {p}")
+            p = Some([i * 10])
+        }
+    }
+    io.println("{p}")
+
+    // an arm that does not overwrite the variable and an arm that reads it later
+    var t = Tree.Node([1, 2])
+    var log: [Str] = []
+    for round in 0..4 {
+        match t {
+            Tree.Node(xs) if false => log.push("never {xs}"),
+            Tree.Node(xs) => {
+                t = if xs.len() > 3 { Tree.Leaf } else { Tree.Node(xs + [round]) }
+            }
+            Tree.Leaf => log.push("leaf at {round}: {t}"),
+        }
+    }
+    io.println("{log}")
+
+    // the variable is not used after the match at all
+    var q: Option[Str] = Some("x")
+    let n = match q {
+        Some(s) => s.len(),
+        None => 0,
+    }
+    io.println(n)
+
+    // a copy taken before the match keeps the old value
+    var r: Option[[Int]] = Some([7])
+    let r0 = r
+    if let Some(xs) = r {
+        var a = xs
+        a.push(8)
+        r = Some(a)
+    }
+    io.println("{r0} {r}")
+}

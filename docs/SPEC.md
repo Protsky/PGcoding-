@@ -227,6 +227,12 @@ how fast it runs:
   unshared list allocates nothing (Perceus-style reuse). The same holds for fields of
   tuples: `let (a, b) = pair`, a `match` arm `(a, b) => ...` and the `..base` of a struct
   update take the fields over instead of sharing them, so `a` stays unique.
+  A match on a variable is a use of it: when that is its last use (`o = match o {...}`)
+  the value moves into the match. When the variable is still needed in some arms but
+  dead at the start of others (`if let Some(xs) = o { ...; o = Some(a) }`, whose `else`
+  keeps `o`), the match takes the variable's reference and each arm that still needs it
+  gets it back first; this applies when no arm has a guard and the arms that get it back
+  bind nothing. Either way the payload stays unique, so updating it in a loop is linear.
 - **In-place string append.** Strings carry a capacity. `x = x + r`, where `x` is a local
   or a field path rooted in one (including an `inout` parameter) and `r` cannot write any
   variable, appends to `x`'s buffer in place when no other value holds that string,

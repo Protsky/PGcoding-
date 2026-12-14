@@ -103,6 +103,10 @@ pub struct Gen<'a> {
     moves: HashMap<String, HashSet<crate::lastuse::Key>>,
     owned_params: HashMap<String, Vec<bool>>,
     cur_moves: HashSet<crate::lastuse::Key>,
+    /// per function: `match`es on a local that can move it out and put it back (see
+    /// `gen_match`), with the arms in which the local is live at the start
+    restores: HashMap<String, HashMap<crate::lastuse::Key, Vec<bool>>>,
+    cur_restores: HashMap<crate::lastuse::Key, Vec<bool>>,
     move_cands: HashSet<String>,
     /// > 0 while generating code that may run more than once for one evaluation
     /// (quantifier bodies, loop invariants): no last-use moves there
@@ -247,6 +251,8 @@ impl<'a> Gen<'a> {
             moves: HashMap::new(),
             owned_params: HashMap::new(),
             cur_moves: HashSet::new(),
+            restores: HashMap::new(),
+            cur_restores: HashMap::new(),
             move_cands: HashSet::new(),
             no_moves: 0,
             reuse: vec![],
@@ -257,8 +263,9 @@ impl<'a> Gen<'a> {
     fn with_moves(mut self) -> Self {
         if self.opts.moves {
             let esc = crate::verify::escaping_fns(self.p);
-            let (m, o) = crate::lastuse::analyze_program(self.p, &esc);
+            let (m, o, r) = crate::lastuse::analyze_program(self.p, &esc);
             self.moves = m;
+            self.restores = r;
             self.owned_params = o;
         }
         self
@@ -1609,6 +1616,7 @@ impl<'a> Gen<'a> {
             params.push("PgEnv *env_".to_string());
         }
         self.cur_moves = self.moves.get(name).cloned().unwrap_or_default();
+        self.cur_restores = self.restores.get(name).cloned().unwrap_or_default();
         self.move_cands.clear();
         for (k, &pid) in f.params.iter().enumerate() {
             let l = &f.locals[pid];
@@ -3749,11 +3757,44 @@ impl<'a> Gen<'a> {
 
     fn gen_match(&mut self, s: &TExpr, arms: &[TArm], ty: &Ty, span: Span) -> Val {
         let st = self.sub(&s.ty);
-        let sv = self.gen_expr(s);
-        let so = self.own(sv, &st);
+        // a match on a variable that is dead at the start of some arms (`if let Some(x) =
+        // v { ...; v = ... }`): the scrutinee takes the variable's reference, so it can be
+        // unique and its fields taken, and the arms in which the variable is still live
+        // (binding nothing, so nothing points into it) put it back first. Not with guards,
+        // which run before an arm is chosen and may read the variable.
+        let restore = match &s.kind {
+            TExprKind::Local(id) if self.opts.moves && self.no_moves == 0 => {
+                match (
+                    self.locals[*id].clone(),
+                    self.cur_restores.get(&crate::lastuse::key(s, *id)).cloned(),
+                ) {
+                    (Some(LKind::Owned(c)), Some(live))
+                        if self.managed(&st)
+                            && live.len() == arms.len()
+                            && live.iter().any(|l| !l)
+                            && arms.iter().all(|a| a.guard.is_none())
+                            && arms.iter().zip(&live).all(|(a, l)| {
+                                let mut ids = vec![];
+                                Self::pat_ids(&a.pat, &mut ids);
+                                !*l || ids.is_empty()
+                            }) =>
+                    {
+                        Some((c, live))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let sc = self.cty(&st);
         let scr = self.fresh();
-        self.emit(format!("{} {} = {};", sc, scr, so));
+        if let Some((c, _)) = &restore {
+            self.emit(format!("{sc} {scr} = {c}; {c} = ({sc}){{0}};"));
+        } else {
+            let sv = self.gen_expr(s);
+            let so = self.own(sv, &st);
+            self.emit(format!("{} {} = {};", sc, scr, so));
+        }
         let dest = if Self::is_unitlike(ty) {
             None
         } else {
@@ -3792,13 +3833,23 @@ impl<'a> Gen<'a> {
                 expanded.push(arm.clone());
             }
         }
-        for arm in &expanded {
+        for (ai, arm) in expanded.iter().enumerate() {
             let test = self.pat_test(&arm.pat, &scr, &st);
             self.emit(format!("if (!{} && {}) {{", done, test));
             self.indent += 1;
             self.scopes.push(vec![]);
+            // the variable is live here: it gets its reference back
+            let put_back = match &restore {
+                Some((c, live)) if live[ai] => {
+                    self.emit(format!("{c} = {scr}; {scr} = ({sc}){{0}};"));
+                    true
+                }
+                _ => false,
+            };
             self.pat_bind(&arm.pat, &scr, &st);
-            let slot = if self.opts.moves
+            let slot = if put_back {
+                None
+            } else if self.opts.moves
                 && matches!(st, Ty::Adt(..))
                 && self.managed(&st)
                 && self.is_enum(&st)

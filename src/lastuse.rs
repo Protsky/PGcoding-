@@ -33,6 +33,8 @@ struct Live<'a> {
     notlast: HashSet<Key>,
     exit: HashSet<LocalId>,
     loops: Vec<(HashSet<LocalId>, HashSet<LocalId>)>,
+    /// for a `match` on a local: whether the local is live at the start of each arm
+    scrut_live: Vec<(Key, Vec<bool>)>,
     _p: std::marker::PhantomData<&'a ()>,
 }
 
@@ -133,6 +135,11 @@ impl<'a> Live<'a> {
             TExprKind::Match(s, arms) => {
                 let after = live.clone();
                 let mut next: Set = HashSet::new();
+                let scrut = match &s.kind {
+                    TExprKind::Local(id) => Some(*id),
+                    _ => None,
+                };
+                let mut arm_live = Vec::new();
                 for a in arms.iter().rev() {
                     let mut lb = after.clone();
                     self.expr(&a.body, &mut lb);
@@ -140,9 +147,23 @@ impl<'a> Live<'a> {
                         lb.extend(next.iter().copied());
                         self.expr(g, &mut lb);
                     }
+                    if let Some(id) = scrut {
+                        arm_live.push(lb.contains(&id));
+                    }
+                    // the pattern binds its variables: not live before the arm (inside a
+                    // loop, a later iteration binds them anew)
+                    let mut ids = Vec::new();
+                    pat_binds(&a.pat, &mut ids);
+                    for id in ids {
+                        lb.remove(&id);
+                    }
                     next.extend(lb);
                 }
                 *live = next;
+                if let (Some(id), true) = (scrut, self.marking) {
+                    arm_live.reverse();
+                    self.scrut_live.push((key(s, id), arm_live));
+                }
                 self.expr(s, live);
             }
             TExprKind::Block(b) => self.block(b, live),
@@ -496,6 +517,9 @@ fn locals_in(e: &TExpr, out: &mut Set) {
 
 pub struct FnMoves {
     pub movable: HashSet<Key>,
+    /// a `match` on a local read that is not movable but is the only read in its unit:
+    /// whether the local is live at the start of each arm (see `Codegen::gen_match`)
+    pub restores: HashMap<Key, Vec<bool>>,
     /// movable reads in a sink: (read, consuming call and argument index if any)
     sinks: Vec<(Key, Option<(String, usize)>)>,
 }
@@ -511,6 +535,7 @@ pub fn analyze(f: &TFn) -> FnMoves {
         notlast: HashSet::new(),
         exit: exit.clone(),
         loops: vec![],
+        scrut_live: vec![],
         _p: Default::default(),
     };
     let mut live = exit;
@@ -538,15 +563,35 @@ pub fn analyze(f: &TFn) -> FnMoves {
             )
         })
         .collect();
-    FnMoves { movable, sinks }
+    // (a match analysed more than once: live in an arm if live in any analysis)
+    let mut restores: HashMap<Key, Vec<bool>> = HashMap::new();
+    for (k, v) in lv.scrut_live {
+        if movable.contains(&k) || !u.sole.contains(&k) || u.seen.get(&k) != Some(&1) {
+            continue;
+        }
+        let e = restores.entry(k).or_insert_with(|| vec![false; v.len()]);
+        for (a, b) in e.iter_mut().zip(v) {
+            *a |= b;
+        }
+    }
+    FnMoves {
+        movable,
+        restores,
+        sinks,
+    }
 }
 
 /// Analyse every function; returns the moves per function and the parameters passed owned.
 pub fn analyze_program(
     p: &Program,
     escaping: &HashSet<String>,
-) -> (HashMap<String, HashSet<Key>>, HashMap<String, Vec<bool>>) {
+) -> (
+    HashMap<String, HashSet<Key>>,
+    HashMap<String, Vec<bool>>,
+    HashMap<String, HashMap<Key, Vec<bool>>>,
+) {
     let mut moves = HashMap::new();
+    let mut restores = HashMap::new();
     let mut all: Vec<(String, FnMoves)> = vec![];
     for (name, f) in &p.fns {
         all.push((name.clone(), analyze(f)));
@@ -599,7 +644,24 @@ pub fn analyze_program(
         }
     }
     for (name, fm) in all {
+        restores.insert(name.clone(), fm.restores);
         moves.insert(name, fm.movable);
     }
-    (moves, owned)
+    (moves, owned, restores)
+}
+
+/// The variables a pattern binds.
+fn pat_binds(p: &TPat, out: &mut Vec<LocalId>) {
+    match p {
+        TPat::Bind(id) => out.push(*id),
+        TPat::Tuple(ps) | TPat::Variant(_, ps) => ps.iter().for_each(|p| pat_binds(p, out)),
+        TPat::Or(alts) => alts.iter().for_each(|p| pat_binds(p, out)),
+        TPat::Slice(pre, rest, suf) => {
+            pre.iter().chain(suf.iter()).for_each(|p| pat_binds(p, out));
+            if let Some(Some(id)) = rest {
+                out.push(*id);
+            }
+        }
+        _ => {}
+    }
 }
