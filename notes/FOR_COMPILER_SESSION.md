@@ -256,3 +256,8 @@ either case; both leave the check at run time).
    `xs[a]` and `xs[b]` as the same term when `a == b` is known (congruence over reads of
    an unchanged array), and after `xs[i] = v`, `xs[j] == v` for `j == i` and unchanged
    for `j != i`.
+3. **An equality is not substituted into a product.** `verify_exit_substitution.pg`:
+   the invariant `lo <= i && i <= hi && 2 * s == (i - lo) * (lo + i - 1)` is proved, but
+   at the loop exit (`i == hi`) the `ensures 2 * result == (hi - lo) * (lo + hi - 1)` is
+   not. The same shape with a literal bound (`for i in 0..n + 1`, `sum_to`) is proved.
+   It is the congruence of item 2 for multiplication: from `i == hi`, `i * x == hi * x`.

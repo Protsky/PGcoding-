@@ -17,11 +17,33 @@ sys.path.insert(0, str(HERE))
 import tasks as _easy  # noqa: E402
 import tasks_hard as _hard  # noqa: E402
 import tasks_holdout as _holdout  # noqa: E402
-SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS, "holdout": _holdout.TASKS}
+import tasks_verify as _verify  # noqa: E402
+SETS = {"easy": _easy.TASKS, "hard": _hard.TASKS, "holdout": _holdout.TASKS, "verify": _verify.TASKS}
 TASKS = SETS["easy"]
 
 
-def run_tests(pg, code, tests, verify=None, fix=False):
+def norm(text):
+    return " ".join(text.split())
+
+
+def spec_kept(code, header):
+    """The solution contains the task's header (signature and contract) unchanged."""
+    name = re.match(r"fn (\w+)", header).group(1)
+    m = re.search(r"^fn %s\b.*?(?=\n\{|\{\s*$)" % re.escape(name), code, re.S | re.M)
+    return bool(m) and norm(m.group(0)) == norm(header)
+
+
+def all_proved(out, name):
+    """Every obligation of NAME is proved; at least one `ensures` is."""
+    mine = [l for l in out.splitlines()
+            if re.search(r"\((?:return from|on entry in|after an iteration in|termination in|refinement in) %s\)" % re.escape(name), l)]
+    return bool(mine) and all(l.split()[0] == "proved" for l in mine) and \
+        any(" ensures " in l for l in mine)
+
+
+def run_tests(pg, code, tests, verify=None, fix=False, spec=None):
+    if spec and not spec_kept(code, spec):
+        return "spec_changed", [], ""
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "sol.pg"
         if fix:
@@ -39,6 +61,11 @@ def run_tests(pg, code, tests, verify=None, fix=False):
                            env={"PG_NO_PROPERTIES": "1", "PATH": "/usr/bin:/bin:/usr/local/bin"})
         if t.returncode != 0:
             return "test_fail", [], (t.stdout + t.stderr)[-2000:]
+        if spec:
+            v = subprocess.run([pg, "verify", str(f)], capture_output=True, text=True, timeout=120)
+            name = re.match(r"fn (\w+)", spec).group(1)
+            if not all_proved(v.stdout, name):
+                return "not_proved", [], v.stdout[-2000:]
         if verify:
             v = subprocess.run([pg, "verify", str(f)], capture_output=True, text=True, timeout=120)
             if not re.search(r"proved\s+\S+\s+ensures .*\(return from %s\)" % re.escape(verify), v.stdout):
@@ -49,7 +76,7 @@ def run_tests(pg, code, tests, verify=None, fix=False):
 def cmd_check(a):
     bad = 0
     for t in TASKS:
-        st, codes, log = run_tests(a.pg, t["reference"], t["tests"], t.get("verify"))
+        st, codes, log = run_tests(a.pg, t["reference"], t["tests"], t.get("verify"), spec=t["signature"] if t.get("spec") else None)
         if st != "pass":
             bad += 1
             print(f"FAIL {t['id']}: {st} {codes}\n{log}")
@@ -85,16 +112,18 @@ def cmd_score(a):
         if not f.exists():
             res[t["id"]] = dict(status="missing", codes=[])
             continue
-        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"), a.fix)
+        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"], t.get("verify"), a.fix,
+                                   spec=t["signature"] if t.get("spec") else None)
         res[t["id"]] = dict(status=st, codes=codes, log=log)
     n = len(TASKS)
     p = sum(r["status"] == "pass" for r in res.values())
     ce = sum(r["status"] == "compile_error" for r in res.values())
     np_ = sum(r["status"] == "not_proved" for r in res.values())
     tf = sum(r["status"] == "test_fail" for r in res.values())
+    sc = sum(r["status"] == "spec_changed" for r in res.values())
     for k, r in res.items():
         print(f"{k:16} {r['status']:14} {' '.join(r['codes'])}")
-    print(f"pass {p}/{n} ({100 * p / n:.1f}%), compile errors {ce}, test failures {tf}, not proved {np_}")
+    print(f"pass {p}/{n} ({100 * p / n:.1f}%), compile errors {ce}, test failures {tf}, not proved {np_}" + (f", spec changed {sc}" if sc else ""))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(dict(pass_=p, n=n, results=res), indent=1))
     return 0
