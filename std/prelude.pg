@@ -1347,6 +1347,18 @@ impl Map[K: Ord, V] {
         self.root.find(k).unwrap_or(default)
     }
 
+    /// The value of `k` (or `default` if `k` is absent), taken out of the map: `default`
+    /// takes its place. As for `HashMap.take_or`.
+    pub fn take_or(inout self, k: K, default: V) -> V {
+        match self.root.find(k) {
+            Some(v) => {
+                self.set(k, default)
+                v
+            },
+            None => default,
+        }
+    }
+
     pub fn contains(self, k: K) -> Bool {
         self.root.find(k).is_some()
     }
@@ -1500,6 +1512,23 @@ impl HashMap[K: Hash, V] {
     pub fn get_or(self, k: K, default: V) -> V {
         let (found, slot) = self.find(k)
         if found { self.vals[(self.slots[slot] & 4294967295) - 1] } else { default }
+    }
+
+    /// The value of `k` (or `default` if `k` is absent), taken out of the map: `default`
+    /// takes its place, and the key keeps its place in the iteration order. Changing the
+    /// value and writing it back with `set` then changes it in place instead of copying it;
+    /// the compiler uses this for `var g = m.get_or(k, d)` ... `m.set(k, g)` when nothing
+    /// in between uses `m`.
+    pub fn take_or(inout self, k: K, default: V) -> V {
+        let (found, slot) = self.find(k)
+        if !found {
+            return default
+        }
+        let idx = (self.slots[slot] & 4294967295) - 1
+        let last = self.vals.len()
+        self.vals.push(default)
+        self.vals.swap(idx, last)
+        self.vals.pop().unwrap()
     }
 
     pub fn contains(self, k: K) -> Bool {

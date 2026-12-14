@@ -1,0 +1,49 @@
+// A value read out of a field or element and written back later is moved out of the
+// place (no copy when it is changed); the place must look unchanged to everything else.
+struct Bag { items: [Int], name: Str }
+struct Holder { opt: Option[[Int]], bags: [Bag] }
+
+fn grow(inout h: Holder, x: Int) {
+    match h.opt {
+        Some(a) => {
+            var b = a
+            b.push(x)
+            h.opt = Some(b)
+        },
+        None => {},
+    }
+}
+
+fn main(io: Io) {
+    var bs = [Bag { items: [], name: "a" }, Bag { items: [], name: "b" }]
+    let snapshot = bs
+    for i in 0..10 {
+        var b = bs[i % 2]
+        b.items.push(i)
+        b.name = b.name + "!"
+        bs[i % 2] = b
+    }
+    io.println("{bs[0].items} {bs[1].items} {bs[0].name} {bs[1].name}")
+    io.println("{snapshot[0].items} {snapshot[0].name}")
+    // the arm that does not write the place back puts the value back first
+    var h = Holder { opt: None, bags: bs }
+    grow(&h, 1)
+    io.println("{h.opt}")
+    h.opt = Some([0])
+    for k in 0..3 {
+        grow(&h, k)
+    }
+    let kept = h.opt
+    grow(&h, 9)
+    io.println("{h.opt} {kept}")
+    // a field of an element of a field
+    var t = h.bags[1].items
+    t.push(100)
+    h.bags[1].items = t
+    io.println("{h.bags[1].items} {bs[1].items}")
+    // the place is read in between: no move (same output either way)
+    var u = h.bags[0].items
+    u.push(h.bags[0].items.len())
+    h.bags[0].items = u
+    io.println("{h.bags[0].items}")
+}

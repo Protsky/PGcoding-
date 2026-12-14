@@ -965,6 +965,15 @@ fn get(self, k: K) -> Option[V]
 fn get_or(self, k: K, default: V) -> V
 ```
 
+### `Map.take_or`
+
+The value of `k` (or `default` if `k` is absent), taken out of the map: `default`
+takes its place. As for `HashMap.take_or`.
+
+```pg
+fn take_or(inout self, k: K, default: V) -> V
+```
+
 ### `Map.contains`
 
 ```pg
@@ -1068,6 +1077,18 @@ fn get(self, k: K) -> Option[V]
 
 ```pg
 fn get_or(self, k: K, default: V) -> V
+```
+
+### `HashMap.take_or`
+
+The value of `k` (or `default` if `k` is absent), taken out of the map: `default`
+takes its place, and the key keeps its place in the iteration order. Changing the
+value and writing it back with `set` then changes it in place instead of copying it;
+the compiler uses this for `var g = m.get_or(k, d)` ... `m.set(k, g)` when nothing
+in between uses `m`.
+
+```pg
+fn take_or(inout self, k: K, default: V) -> V
 ```
 
 ### `HashMap.contains`

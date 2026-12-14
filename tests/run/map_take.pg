@@ -1,0 +1,34 @@
+// `var g = m.get_or(k, d)` ... `m.set(k, g)` takes the value out of the map instead of
+// copying it; keys keep their place in the iteration order, and the map ends up the same
+fn main(io: Io) {
+    var m: HashMap[Str, [Int]] = HashMap.new()
+    let ks = ["b", "a", "c", "a", "b", "d"]
+    for i in 0..ks.len() {
+        let k = ks[i]
+        var g = m.get_or(k, [])
+        g.push(i)
+        m.set(k, g)
+    }
+    io.println("{m.keys()} {m.values()}")
+    let before = m
+    var t: Map[Int, [Str]] = Map.new()
+    for i in 0..7 {
+        let k = i % 3
+        var g = t.get_or(k, [])
+        g.push("x{i}")
+        t.set(k, g)
+    }
+    io.println("{t}")
+    // taken and written back under a computed key
+    for i in 0..4 {
+        var g = m.get_or(ks[i], [0])
+        g.push(100 + i)
+        m.set(ks[i], g)
+    }
+    io.println("{m.keys()} {m.values()} {before.values()}")
+    // the map is read in between: no take
+    var h = m.get_or("a", [])
+    h.push(m.len())
+    m.set("a", h)
+    io.println("{m.get("a")} {m.take_or("zz", [7])} {m.take_or("d", [])} {m.get("d")}")
+}

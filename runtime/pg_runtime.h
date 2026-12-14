@@ -981,6 +981,9 @@ typedef struct {
     int64_t len, cap;
     const PgTypeDesc *desc;
     char *data;
+    /* bytes between the start of the buffer and `data`: elements taken from the front
+     * by `[x, ..rest]` on a unique array; `cap` counts only the room from `data` on */
+    size_t off;
 } PgArr;
 
 /* An array's header and, while it is small, its buffer come from the node free lists
@@ -1014,6 +1017,7 @@ static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
     a->cap = cap < 4 ? 4 : cap;
     a->desc = d;
     a->data = pg_arr_buf_alloc(d->size * (size_t)a->cap);
+    a->off = 0;
     return a;
 }
 /* the count of a shared constant array (a literal of literals built once): far from
@@ -1025,7 +1029,7 @@ static void pg_arr_release(PgArr *a) {
         PG_RT("free");
         if (a->desc->release)
             for (int64_t i = 0; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
-        pg_arr_buf_free(a->data, a->desc->size * (size_t)a->cap);
+        pg_arr_buf_free(a->data - a->off, a->desc->size * (size_t)a->cap + a->off);
         pg_node_free(a, sizeof(PgArr));
     }
 }
@@ -1106,12 +1110,49 @@ static inline void *pg_arr_mut_ixu(PgArr **slot, int64_t i, size_t sz, const cha
     pg_arr_unique(slot);
     return pg_arr_ixu(*slot, i, sz, loc);
 }
+/* moves the elements back to the start of the buffer (see `off`) */
+static void pg_arr_pack(PgArr *a) {
+    if (a->off) {
+        char *base = a->data - a->off;
+        memmove(base, a->data, a->desc->size * (size_t)a->len);
+        a->cap += (int64_t)(a->off / a->desc->size);
+        a->data = base;
+        a->off = 0;
+    }
+}
+/* `[x, ..rest]` on a unique array: drop the first k elements (already copied or moved
+ * out) by moving `data`, without copying the rest */
+static inline PgArr *pg_arr_drop_front(PgArr *a, int64_t k) {
+    size_t b = a->desc->size * (size_t)k;
+    a->data += b;
+    a->off += b;
+    a->len -= k;
+    a->cap -= k;
+    if (a->len == 0) {
+        /* empty: the whole buffer is free again */
+        a->cap += (int64_t)(a->off / a->desc->size);
+        a->data -= a->off;
+        a->off = 0;
+    }
+    return a;
+}
 static void pg_arr_reserve(PgArr *a, int64_t n) {
     PG_RT("array growth");
     if (n > a->cap) {
-        size_t old = a->desc->size * (size_t)a->cap;
-        while (a->cap < n) a->cap *= 2;
-        a->data = pg_arr_buf_resize(a->data, old, a->desc->size * (size_t)a->cap, a->desc->size * (size_t)a->len);
+        size_t sz = a->desc->size;
+        /* taken front elements outnumber the live ones: moving the live ones back costs
+         * no more than the pops that made the room */
+        if (a->off && a->off / sz >= (size_t)a->len) {
+            pg_arr_pack(a);
+            if (n <= a->cap) return;
+        }
+        int64_t gone = (int64_t)(a->off / sz), total = a->cap + gone;
+        size_t old = sz * (size_t)total;
+        if (total < 4) total = 4;
+        while (total - gone < n) total *= 2;
+        char *base = pg_arr_buf_resize(a->data - a->off, old, sz * (size_t)total, a->off + sz * (size_t)a->len);
+        a->data = base + a->off;
+        a->cap = total - gone;
     }
 }
 /* takes ownership of *elem */
@@ -1245,6 +1286,7 @@ static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
     PG_RT("sort");
     pg_arr_unique(slot);
     PgArr *a = *slot;
+    pg_arr_pack(a);
     size_t sz = a->desc->size;
     int64_t n = a->len;
     if (n < 2) return;
@@ -1272,6 +1314,7 @@ static void pg_arr_sort_Int(PgArr **slot) {
     PG_RT("sort");
     pg_arr_unique(slot);
     PgArr *a = *slot;
+    pg_arr_pack(a);
     int64_t n = a->len;
     if (n < 2) return;
     /* the scratch buffer may become the array's buffer, so it has the array's capacity */
@@ -1317,6 +1360,7 @@ static void pg_arr_sort_Float(PgArr **slot) {
     PG_RT("sort");
     pg_arr_unique(slot);
     PgArr *a = *slot;
+    pg_arr_pack(a);
     int64_t n = a->len;
     if (n < 2) return;
     double *src = (double *)a->data, *dst = (double *)pg_arr_buf_alloc(sizeof(double) * (size_t)a->cap);
@@ -2671,7 +2715,7 @@ static void pg_init(int argc, char **argv) {
  * PG_STACK_MB sets another size; 0, or a thread that cannot be created, keeps `main` on
  * the process's own stack. */
 typedef struct { int (*entry)(int, char **); int argc; char **argv; int ret; } PgEntry;
-#if !defined(PG_WASI)
+#if !defined(PG_WASI) && !defined(PG_WIN)
 static void *pg_entry_thread(void *p) {
     PgEntry *e = (PgEntry *)p;
     /* exit here, not after a join: what the program's thread-local state still holds
@@ -2680,8 +2724,30 @@ static void *pg_entry_thread(void *p) {
     return NULL;
 }
 #endif
+#if defined(PG_WIN)
+static DWORD WINAPI pg_entry_win(LPVOID p) {
+    PgEntry *e = (PgEntry *)p;
+    exit(e->entry(e->argc, e->argv));
+    return 0;
+}
+#endif
 static int pg_run_entry(int (*entry)(int, char **), int argc, char **argv) {
-#if !defined(PG_WASI)
+#if defined(PG_WIN)
+    /* CreateThread directly: a pthread stack size would be committed up front on
+     * Windows; STACK_SIZE_PARAM_IS_A_RESERVATION only reserves it, as mmap does elsewhere */
+    const char *s = getenv("PG_STACK_MB");
+    long mb = s ? atol(s) : 256;
+    if (mb > 0) {
+        PgEntry e = {entry, argc, argv, 0};
+        HANDLE h = CreateThread(NULL, (SIZE_T)mb << 20, pg_entry_win, &e,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (h) {
+            WaitForSingleObject(h, INFINITE); /* the thread exits the process */
+            CloseHandle(h);
+            return e.ret;
+        }
+    }
+#elif !defined(PG_WASI)
     const char *s = getenv("PG_STACK_MB");
     long mb = s ? atol(s) : 256;
     pthread_attr_t a;

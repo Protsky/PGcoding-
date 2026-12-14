@@ -1,0 +1,31 @@
+// `[x, ..rest]` on a unique array takes its buffer from the second element on (O(1));
+// a shared array is sliced; managed front elements move to their variables
+struct P { name: Str, n: Int }
+fn main(io: Io) {
+    var q = range(0, 20000)
+    var t = 0
+    while let [x, ..rest] = q {
+        t += x
+        q = rest
+        if x % 1000 == 0 && x < 5000 { q.push(x + 100000) }
+    }
+    io.println("{t}")
+    var ps: [P] = []
+    for i in 0..10 { ps.push(P { name: "p{i}", n: i }) }
+    var s = ""
+    while let [p, ..rest] = ps {
+        s += p.name
+        ps = rest
+        if p.n == 3 { ps.push(P { name: "x", n: 99 }) }
+    }
+    io.println(s)
+    var ws = ["a", "b", "c", "d"]
+    var k = 0
+    while let ["a", ..rest] = ws { ws = rest; k += 1 }
+    while let [_, _, ..rest] = ws { ws = rest; k += 10 }
+    io.println("{k} {ws}")
+    let keep = [1, 2, 3]
+    var sh = keep
+    while let [x, ..rest] = sh { sh = rest; t += x }
+    io.println("{t} {keep}")
+}
