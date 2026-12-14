@@ -1,0 +1,39 @@
+// pg verify: no ensures is proved today; the run-time checks pass (they read the final values)
+fn g1(inout x: Int)
+    requires x >= 0
+    ensures x >= 1
+{ x += 1 }
+
+struct R { h: Int, n: Int }
+
+fn g2(inout r: R)
+    ensures r.h == 0
+{ r.h = 0 }
+
+fn g3(inout r: R)
+    requires r.h >= 0
+    ensures r.h >= 1
+{ r.h = r.h + 1 }
+
+fn g4(r: R) -> R
+    requires 1 <= r.n && 0 <= r.h && r.h < r.n
+    ensures 0 <= result.h && result.h < result.n
+{
+    var q = r
+    if q.h + 1 == q.n { q.h = 0 } else { q.h += 1 }
+    q
+}
+
+fn g5(inout xs: [Int])
+    requires xs.len() >= 1
+    ensures xs.len() >= 1
+{ xs[0] = 5 }
+
+fn main(io: Io) {
+    var x = 0
+    g1(&x)
+    var r = R { h: 3, n: 5 }
+    g2(&r)
+    let q = g4(R { h: 4, n: 5 })
+    io.println("{x} {r.h} {q.h}")
+}

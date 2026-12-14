@@ -1,0 +1,48 @@
+// pg verify: every ensures here should be proved; only m1 (%) and d1 (/) are today
+fn m1(a: Int, n: Int) -> Int
+    requires a >= 0 && n >= 1
+    ensures 0 <= result && result < n
+{ a % n }
+
+fn b1(a: Int) -> Int
+    ensures 0 <= result && result <= 65535
+{ a & 65535 }
+
+fn b2(a: Int, b: Int) -> Int
+    requires 0 <= a && a <= 65535 && 0 <= b && b <= 65535
+    ensures 0 <= result && result <= 65535
+{ a ^ b }
+
+fn b3(a: Int) -> Int
+    requires 0 <= a && a <= 255
+    ensures 0 <= result && result <= 65280
+{ a << 8 }
+
+fn mm(a: Int) -> Int
+    ensures -5 <= result && result <= 5
+{ max(-5, min(5, a)) }
+
+fn mm2(a: Int) -> Int
+    ensures -5 <= result && result <= 5
+{ a.min(5).max(-5) }
+
+fn d1(a: Int) -> Int
+    requires -1000 <= a && a <= 1000
+    ensures -4 <= result && result <= 4
+{ a / 256 }
+
+struct R { h: Int, n: Int }
+
+fn f1(inout r: R)
+    requires 1 <= r.n && 0 <= r.h && r.h < r.n
+    ensures 0 <= r.h && r.h < r.n
+{
+    r.h = (r.h + 1) % r.n
+}
+
+fn f2(inout r: R)
+    requires 1 <= r.n && 0 <= r.h && r.h < r.n
+    ensures 0 <= r.h && r.h < r.n
+{
+    if r.h + 1 == r.n { r.h = 0 } else { r.h += 1 }
+}

@@ -1,0 +1,105 @@
+// Embedded-style integer kernels with contracts: the verifier proves that no index is
+// out of bounds and no arithmetic overflows, so the release build keeps no checks.
+
+/// CRC-16/CCITT-FALSE of bytes (each 0..255).
+fn crc16(data: [Int]) -> Int
+    requires forall i in 0..data.len(): 0 <= data[i] && data[i] <= 255
+    ensures 0 <= result && result <= 65535
+{
+    var crc = 65535
+    for i in 0..data.len() invariant 0 <= crc && crc <= 65535 {
+        crc = crc ^ (data[i] << 8)
+        for k in 0..8 invariant 0 <= crc && crc <= 65535 {
+            if (crc & 32768) != 0 {
+                crc = ((crc << 1) ^ 4129) & 65535
+            } else {
+                crc = (crc << 1) & 65535
+            }
+        }
+    }
+    crc
+}
+
+/// Saturating addition in a 16-bit signed range.
+fn sat_add(a: Int, b: Int) -> Int
+    requires -32768 <= a && a <= 32767 && -32768 <= b && b <= 32767
+    ensures -32768 <= result && result <= 32767
+{
+    let s = a + b
+    if s > 32767 { 32767 } else if s < -32768 { -32768 } else { s }
+}
+
+/// A fixed-size ring buffer of samples.
+struct Ring { buf: [Int], head: Int, count: Int }
+
+fn ring_new(cap: Int) -> Ring
+    requires 1 <= cap && cap <= 4096
+{
+    Ring { buf: [0].repeat(cap), head: 0, count: 0 }
+}
+
+fn ring_push(inout r: Ring, x: Int)
+    requires r.buf.len() >= 1
+    requires 0 <= r.head && r.head < r.buf.len() && 0 <= r.count && r.count <= r.buf.len()
+    ensures 0 <= r.head && r.head < r.buf.len() && 0 <= r.count && r.count <= r.buf.len()
+{
+    let n = r.buf.len()
+    let tail = (r.head + r.count) % n
+    r.buf[tail] = x
+    if r.count < n {
+        r.count += 1
+    } else {
+        r.head = (r.head + 1) % n
+    }
+}
+
+/// Mean of the samples in the ring (0 when empty); samples are 16-bit.
+fn ring_mean(r: Ring) -> Int
+    requires r.buf.len() >= 1 && r.buf.len() <= 4096
+    requires 0 <= r.head && r.head < r.buf.len() && 0 <= r.count && r.count <= r.buf.len()
+    requires forall i in 0..r.buf.len(): -32768 <= r.buf[i] && r.buf[i] <= 32767
+    ensures -32768 <= result && result <= 32767
+{
+    if r.count == 0 { return 0 }
+    let n = r.buf.len()
+    var s = 0
+    for k in 0..r.count invariant -32768 * k <= s && s <= 32767 * k {
+        s += r.buf[(r.head + k) % n]
+    }
+    s / r.count
+}
+
+/// One step of a fixed-point PI controller (gains in 1/256), output saturated to 16 bits.
+struct Pi { integral: Int }
+
+fn pi_step(inout c: Pi, setpoint: Int, measured: Int) -> Int
+    requires -32768 <= setpoint && setpoint <= 32767 && -32768 <= measured && measured <= 32767
+    requires -1000000 <= c.integral && c.integral <= 1000000
+    ensures -1000000 <= c.integral && c.integral <= 1000000
+    ensures -32768 <= result && result <= 32767
+{
+    let err = setpoint - measured
+    c.integral = max(-1000000, min(1000000, c.integral + err))
+    let u = (300 * err + 20 * c.integral) / 256
+    max(-32768, min(32767, u))
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let rounds = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var data: [Int] = []
+    for i in 0..1024 { data.push((i * 37 + 11) % 256) }
+    var r = ring_new(64)
+    var c = Pi { integral: 0 }
+    var acc = 0
+    for round in 0..rounds {
+        acc = (acc + crc16(data)) % 1000003
+        for i in 0..1024 {
+            let m = sat_add((data[i] - 128) * 200, round % 7)
+            ring_push(&r, m)
+            let u = pi_step(&c, 1000, ring_mean(r))
+            acc = (acc + u + 32768) % 1000003
+        }
+    }
+    io.println("{acc}")
+}

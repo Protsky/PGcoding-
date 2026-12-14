@@ -264,3 +264,29 @@ either case; both leave the check at run time).
    Measured cost (PG-Vericoding, `evals/RESULTS.md`): it failed 2 of 15 correct
    solutions without tools, and Sonnet and Haiku with the compiler both had to rewrite
    `sum_to` and `sum_odd` to count down to get the proof through.
+
+## 12. Embedded kernels: three gaps leave 16 of 26 obligations at run time
+
+`case_studies/embedded/` (CRC-16, saturating add, a ring buffer, a fixed-point PI
+controller, each with the contract a safety review would want) runs 3.6x slower than the
+same C (2.1x the instructions), almost all of it checks the verifier could not remove.
+Repros:
+
+1. **No `ensures` over an `inout` parameter, or over a field of a struct result, is
+   ever proved** (`notes/repros/verify_inout_ensures.pg`): `fn g1(inout x: Int) requires
+   x >= 0 ensures x >= 1 { x += 1 }` stays at run time, as do `ensures r.h == 0` after
+   `r.h = 0` and `ensures 0 <= result.h && result.h < result.n` on a by-value struct.
+   The run-time checks read the final values and pass. For code that mutates through
+   `inout` (every ring buffer, state machine and controller), this is the gap that
+   matters most.
+2. **`&`, `^`, `<<` are not modelled** (`notes/repros/verify_bitops_minmax.pg`): not even
+   `ensures 0 <= result && result <= 65535` for `a & 65535`. Sound, simple rules would
+   cover the usual cases: `0 <= (a & m) <= m` for `m >= 0`; `a ^ b` within `0..2^k - 1`
+   when both are; `a << k` = `a * 2^k` for a constant `k` (with the overflow check as for
+   `*`).
+3. **`min` and `max` are not modelled** (same file): `max(-5, min(5, a))` is not known to
+   be in `-5..5`, for the free functions or the methods.
+
+The run-time cost of what stays unproved is also worth knowing: an unproved `forall`
+precondition is a loop over the array on every call, and an unproved invariant is
+evaluated on every iteration (with overflow-checked arithmetic).
