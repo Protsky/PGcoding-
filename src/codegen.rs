@@ -28,6 +28,9 @@ enum LKind {
     Capture(String),
 }
 
+/// An index checked in bounds: (array variable, field path to the array, index variable).
+type IxcKey = (LocalId, Vec<usize>, LocalId);
+
 pub struct Options {
     pub test_mode: bool,
     pub contracts: bool,
@@ -119,6 +122,13 @@ pub struct Gen<'a> {
     cur_restores: HashMap<crate::lastuse::Key, Vec<bool>>,
     /// the scrutinee temporary of the arm being bound, when its array may be taken over
     take_slice_of: Option<String>,
+    /// the arm being bound reads its scrutinee (that temporary) from this place, and its
+    /// body: a `[x, ..rest]` there whose `rest` only goes back into the place is lazy
+    /// (and whether the scrutinee is borrowed from the place)
+    lazy_ctx: Option<(String, TPlace, TExpr, bool)>,
+    /// lazy `rest` variables: scrutinee temporary, elements dropped, element type, whether
+    /// the scrutinee is borrowed
+    lazy_rest: HashMap<LocalId, (String, usize, Ty, bool)>,
     move_cands: HashSet<String>,
     /// > 0 while generating code that may run more than once for one evaluation
     /// (quantifier bodies, loop invariants): no last-use moves there
@@ -129,6 +139,15 @@ pub struct Gen<'a> {
     /// else touches them: (place, pointer to its slot). That write reuses the pointer (no
     /// second index or copy-on-write check) and releases nothing (the slot is empty).
     taken_slots: Vec<(TPlace, String)>,
+    /// indexes already checked in bounds at this point of the function: (array variable,
+    /// field path to the array, index variable); see `ix_checked`
+    ixc: Vec<IxcKey>,
+    /// checks made by the statement being generated, kept if it runs them all
+    ixc_pending: Vec<IxcKey>,
+    /// every change of an array's length or of an index variable so far: (root, fields)
+    ixc_log: Vec<(LocalId, Vec<usize>)>,
+    /// taken array slots and the scrutinee temporary that holds their array
+    slot_scr: HashMap<String, String>,
 }
 
 pub fn mangle(t: &Ty) -> String {
@@ -275,10 +294,16 @@ impl<'a> Gen<'a> {
             restores: HashMap::new(),
             cur_restores: HashMap::new(),
             take_slice_of: None,
+            lazy_ctx: None,
+            lazy_rest: HashMap::new(),
             move_cands: HashSet::new(),
             no_moves: 0,
             reuse: vec![],
             taken_slots: vec![],
+            ixc: vec![],
+            ixc_pending: vec![],
+            ixc_log: vec![],
+            slot_scr: HashMap::new(),
         }
         .with_moves()
     }
@@ -1626,6 +1651,9 @@ impl<'a> Gen<'a> {
         self.lines.clear();
         self.tmp = 0;
         self.indent = 1;
+        self.ixc.clear();
+        self.ixc_pending.clear();
+        self.ixc_log.clear();
         self.locals = vec![None; f.locals.len()];
         self.uniq.clear();
         self.pinned.clear();
@@ -2064,20 +2092,108 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_block_inline_(&mut self, b: &TBlock) -> Option<Val> {
+        // checks made in this block hold after it only if it always runs: the caller's
+        // set comes back, less what the block invalidated
+        let saved = self.ixc.clone();
+        let log0 = self.ixc_log.len();
+        let v = self.gen_block_stmts(b);
+        if self.sub(&b.ty) == Ty::Never && !breaks(b) {
+            // the block leaves the function (or panics): what it changed is not seen by
+            // anything after it
+            self.ixc_log.truncate(log0);
+        }
+        self.ixc = self.ixc_survivors(saved, log0);
+        v
+    }
+
+    /// `saved`, less the checks that the changes logged since `log0` invalidate.
+    fn ixc_survivors(&self, saved: Vec<IxcKey>, log0: usize) -> Vec<IxcKey> {
+        let ev = &self.ixc_log[log0..];
+        saved
+            .into_iter()
+            .filter(|k| !ev.iter().any(|(r, f)| ixc_hits(k, *r, f)))
+            .collect()
+    }
+
+    /// An array's length or an index variable may have changed: `root` and the field
+    /// path `fields` name the place written (or moved, or passed `inout`).
+    fn ixc_invalidate(&mut self, p: &TPlace) {
+        let mut fields = vec![];
+        for el in &p.path {
+            match el {
+                PlaceElem::Field(i) => fields.push(*i),
+                // an element or tuple part: no checked array is reached only by fields
+                // under it
+                _ => return,
+            }
+        }
+        let r = p.root;
+        self.ixc.retain(|k| !ixc_hits(k, r, &fields));
+        self.ixc_pending.retain(|k| !ixc_hits(k, r, &fields));
+        self.ixc_log.push((r, fields));
+    }
+
+    /// The key of `base[idx]`, when `base` is a variable or its fields and `idx` a variable.
+    fn ixc_key(base: &TExpr, idx: &TExpr) -> Option<IxcKey> {
+        let TExprKind::Local(i) = &idx.kind else {
+            return None;
+        };
+        let pl = expr_place(base)?;
+        let mut fields = vec![];
+        for el in &pl.path {
+            match el {
+                PlaceElem::Field(f) => fields.push(*f),
+                _ => return None,
+            }
+        }
+        Some((pl.root, fields, *i))
+    }
+
+    /// Whether `k` was checked; if not, it is being checked now.
+    fn ixc_checked(&mut self, k: IxcKey) -> bool {
+        if self.ixc.contains(&k) {
+            return true;
+        }
+        if !self.ixc_pending.contains(&k) {
+            self.ixc_pending.push(k);
+        }
+        false
+    }
+
+    fn gen_block_stmts(&mut self, b: &TBlock) -> Option<Val> {
         for (k, s) in b.stmts.iter().enumerate() {
+            let outer = std::mem::take(&mut self.ixc_pending);
+            self.gen_block_stmt(b, k, s);
+            let mine = std::mem::replace(&mut self.ixc_pending, outer);
+            if straight_stmt(s) {
+                for key in mine {
+                    if !self.ixc.contains(&key) {
+                        self.ixc.push(key);
+                    }
+                }
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.mark(t.span);
+        }
+        b.tail.as_ref().map(|t| self.gen_expr(t))
+    }
+
+    fn gen_block_stmt(&mut self, b: &TBlock, k: usize, s: &TStmt) {
+        {
             if let TStmt::Let(id, e) = s
                 && let Some(place) = self.takeable(*id, e, &b.stmts[k + 1..])
             {
                 self.mark(e.span);
                 self.gen_take(*id, &place);
-                continue;
+                return;
             }
             if let TStmt::Let(id, e) = s
                 && let Some(call) = self.map_take(e, &b.stmts[k + 1..], b.tail.as_deref())
             {
                 self.mark(e.span);
                 self.gen_stmt(&TStmt::Let(*id, call));
-                continue;
+                return;
             }
             let sp = match s {
                 TStmt::Let(_, e) | TStmt::Assign(_, e) | TStmt::Expr(e) | TStmt::While(e, _) => {
@@ -2093,10 +2209,6 @@ impl<'a> Gen<'a> {
             }
             self.gen_stmt(s);
         }
-        if let Some(t) = &b.tail {
-            self.mark(t.span);
-        }
-        b.tail.as_ref().map(|t| self.gen_expr(t))
     }
 
     /// Debug builds: map the C that follows to its PG line, for debuggers and stack traces.
@@ -2200,6 +2312,69 @@ impl<'a> Gen<'a> {
     /// before anything else reads or writes its root (see `takeable`), or bind nothing:
     /// the scrutinee is moved out of the place, and the second kind of arm puts it back
     /// first. Gives, per arm, whether it puts the value back.
+    /// A `match` on an array read from a place, whose arms bind no variable or are
+    /// `[x, ..rest]` with `rest` stored back into the place (see `lazy_rest_ok`) on a path
+    /// where nothing before the store mentions the place's root or changes its indexes:
+    /// the array may be read in place, without a reference.
+    fn lazy_borrow(&mut self, s: &TExpr, arms: &[TArm], st: &Ty) -> bool {
+        if !self.opts.moves
+            || self.no_moves != 0
+            || !matches!(st, Ty::Array(_))
+            || arms.iter().any(|a| a.guard.is_some())
+        {
+            return false;
+        }
+        let Some(place) = expr_place(s) else {
+            return false;
+        };
+        if !matches!(
+            self.locals.get(place.root).cloned().flatten(),
+            Some(LKind::Owned(_) | LKind::Inout(_))
+        ) {
+            return false;
+        }
+        let Some(ix) = self.place_ix_vars(&place) else {
+            return false;
+        };
+        let root: HashSet<LocalId> = [place.root].into_iter().collect();
+        let managed_el = matches!(st, Ty::Array(e) if self.managed(e));
+        let mut any = false;
+        for a in arms {
+            match &a.pat {
+                TPat::Slice(pre, Some(Some(r)), suf)
+                    if suf.is_empty()
+                        && !pre.is_empty()
+                        && pre.iter().all(|p| {
+                            let mut ids = vec![];
+                            Self::pat_ids(p, &mut ids);
+                            matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_))
+                                || (ids.is_empty() && !managed_el)
+                        }) =>
+                {
+                    if !lazy_rest_ok(&a.body, *r, &place) {
+                        return false;
+                    }
+                    let is_store = |st: &TStmt| {
+                        matches!(st, TStmt::Assign(p, v) if same_tplace(p, &place)
+                            && matches!(v.kind, TExprKind::Local(x) if x == *r))
+                    };
+                    if !clean_store_expr(&a.body, &is_store, &root, &ix) {
+                        return false;
+                    }
+                    any = true;
+                }
+                p => {
+                    let mut ids = vec![];
+                    Self::pat_ids(p, &mut ids);
+                    if !ids.is_empty() {
+                        return false;
+                    }
+                }
+            }
+        }
+        any
+    }
+
     fn place_restore(&mut self, s: &TExpr, arms: &[TArm]) -> Option<(TPlace, Vec<bool>)> {
         if !self.opts.moves || self.no_moves != 0 || arms.iter().any(|a| a.guard.is_some()) {
             return None;
@@ -2349,6 +2524,7 @@ impl<'a> Gen<'a> {
         let name = self.local_names[id].clone();
         self.emit(format!("{c} *{p} = {ptr};"));
         self.emit(format!("{c} {name} = *{p}; *{p} = ({c}){{0}};"));
+        self.ixc_invalidate(place);
         self.locals[id] = Some(LKind::Owned(name.clone()));
         self.scopes.last_mut().unwrap().push((name, t));
         self.taken_slots.push((place.clone(), p));
@@ -2383,6 +2559,24 @@ impl<'a> Gen<'a> {
 
     fn gen_stmt(&mut self, s: &TStmt) {
         match s {
+            // a loop's condition and body run again after the body: no check made
+            // before it holds there
+            TStmt::While(..) | TStmt::ForRange { .. } | TStmt::ForArray { .. } => {
+                let saved = std::mem::take(&mut self.ixc);
+                let log0 = self.ixc_log.len();
+                self.gen_stmt_(s);
+                self.ixc = self.ixc_survivors(saved, log0);
+            }
+            TStmt::Assign(place, _) => {
+                self.gen_stmt_(s);
+                self.ixc_invalidate(place);
+            }
+            _ => self.gen_stmt_(s),
+        }
+    }
+
+    fn gen_stmt_(&mut self, s: &TStmt) {
+        match s {
             TStmt::Let(id, e) if self.cur_cursors.contains(id) => {
                 // a borrowed cursor: a plain copy of the pointer, never counted
                 let t = self.local_tys[*id].clone();
@@ -2411,6 +2605,105 @@ impl<'a> Gen<'a> {
                 if self.managed(&t) {
                     self.scopes.last_mut().unwrap().push((name, t));
                 }
+            }
+            TStmt::Assign(place, e)
+                if matches!(&e.kind, TExprKind::Local(id) if self.lazy_rest.contains_key(id)) =>
+            {
+                let TExprKind::Local(id) = &e.kind else { unreachable!() };
+                let (sv, k, et, lb) = self.lazy_rest[id].clone();
+                let t = self.sub(&place.ty);
+                let ptr = match self
+                    .taken_slots
+                    .iter()
+                    .rposition(|(p, _)| same_tplace(p, place))
+                {
+                    Some(i) => self.taken_slots.remove(i).1,
+                    None => self.place_ptr(place),
+                };
+                let ec = self.cty(&et);
+                let mut drop_front = String::new();
+                for i in 0..k {
+                    if let Some(r) = self.release_stmt(format!("(({ec}*)({sv})->data)[{i}]"), &et) {
+                        drop_front.push_str(&format!("{r}; "));
+                    }
+                }
+                let pp = self.fresh();
+                let nv = self.fresh();
+                let rel = self.release_stmt(format!("*{pp}"), &t).unwrap();
+                // the place still holds the array and only the scrutinee shares it: the
+                // front elements leave it in place; a unique scrutinee gives its buffer;
+                // otherwise `rest` is a copy
+                self.emit(format!("PgArr **{pp} = {ptr};"));
+                if lb {
+                    // borrowed: nothing touched the place since the array was read from it
+                    self.emit(format!(
+                        "if (PG_GET({sv}->rc) == 1) {{ {drop_front}pg_arr_drop_front({sv}, {k}); }}"
+                    ));
+                    self.emit(format!(
+                        "else {{ PgArr *{nv} = pg_arr_slice({sv}, {k}, ({sv})->len, \"\"); {rel}; *{pp} = {nv}; }}"
+                    ));
+                    return;
+                }
+                self.emit(format!(
+                    "if (*{pp} == {sv} && PG_GET({sv}->rc) == 2) {{ {drop_front}pg_arr_drop_front({sv}, {k}); pg_arr_release({sv}); {sv} = NULL; }}"
+                ));
+                self.emit(format!(
+                    "else {{ PgArr *{nv}; if (PG_GET({sv}->rc) == 1) {{ {drop_front}{nv} = pg_arr_drop_front({sv}, {k}); {sv} = NULL; }} else {nv} = pg_arr_slice({sv}, {k}, ({sv})->len, \"\"); {rel}; *{pp} = {nv}; }}"
+                ));
+            }
+            TStmt::Assign(place, e)
+                if self.opts.moves
+                    && matches!(&e.kind, TExprKind::Array(xs) if xs.len() <= 8)
+                    && !self.taken_slots.iter().any(|(p, _)| same_tplace(p, place)) =>
+            {
+                // `xs = [a, b]`: an array that nothing else holds keeps its buffer (its old
+                // elements are released), as a constructor reuses a freed cell
+                let TExprKind::Array(xs) = &e.kind else { unreachable!() };
+                let t = self.sub(&place.ty);
+                let et = match &t {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => unreachable!(),
+                };
+                let ec = self.cty(&et);
+                let d = self.desc(&et);
+                let mut tmps = vec![];
+                for x in xs {
+                    let v = self.gen_expr(x);
+                    let o = self.own(v, &et);
+                    let tmp = self.fresh();
+                    self.emit(format!("{ec} {tmp} = {o};"));
+                    if self.managed(&et) {
+                        self.live.push((tmp.clone(), et.clone()));
+                    }
+                    tmps.push(tmp);
+                }
+                let ptr = self.place_ptr(place);
+                if self.managed(&et) {
+                    self.live.truncate(self.live.len() - tmps.len());
+                }
+                let k = tmps.len();
+                let pp = self.fresh();
+                let i = self.fresh();
+                self.emit(format!("PgArr **{pp} = {ptr};"));
+                self.emit(format!(
+                    "if (*{pp} && PG_GET((*{pp})->rc) == 1 && (*{pp})->cap >= {k} && (*{pp})->cap <= 64) {{"
+                ));
+                if let Some(r) = self.release_stmt(format!("(({ec}*)(*{pp})->data)[{i}]"), &et) {
+                    self.emit(format!(
+                        "    for (int64_t {i} = 0; {i} < (*{pp})->len; {i}++) {r};"
+                    ));
+                }
+                self.emit(format!("    (*{pp})->len = {k};"));
+                for (j, tmp) in tmps.iter().enumerate() {
+                    self.emit(format!("    (({ec}*)(*{pp})->data)[{j}] = {tmp};"));
+                }
+                let n = self.fresh();
+                let rel = self.release_stmt(format!("*{pp}"), &t).unwrap();
+                self.emit(format!("}} else {{ PgArr *{n} = pg_arr_new(&{d}, {k});"));
+                for tmp in &tmps {
+                    self.emit(format!("    pg_arr_push(&{n}, &{tmp});"));
+                }
+                self.emit(format!("    {rel}; *{pp} = {n}; }}"));
             }
             TStmt::Assign(place, e) => {
                 let t = self.sub(&place.ty);
@@ -2457,6 +2750,33 @@ impl<'a> Gen<'a> {
                         },
                         &t,
                     );
+                    return;
+                }
+                if matches!(&e.kind, TExprKind::Array(xs) if xs.is_empty())
+                    && let Some(k) = self
+                        .taken_slots
+                        .iter()
+                        .rposition(|(p, _)| same_tplace(p, place))
+                    && let Some(sv) = self.slot_scr.get(&self.taken_slots[k].1).cloned()
+                {
+                    // `xs = []` into the slot its array was moved out of: the array, if
+                    // nothing else holds it, goes back emptied (its buffer is kept)
+                    let (_, ptr) = self.taken_slots.remove(k);
+                    let et = match &t {
+                        Ty::Array(e) => (**e).clone(),
+                        _ => unreachable!(),
+                    };
+                    let ec = self.cty(&et);
+                    let d = self.desc(&et);
+                    let i = self.fresh();
+                    self.emit(format!(
+                        "if ({sv} && PG_GET({sv}->rc) == 1 && {sv}->cap + (int64_t)({sv}->off / sizeof({ec})) <= 64) {{"
+                    ));
+                    if let Some(r) = self.release_stmt(format!("(({ec}*)({sv})->data)[{i}]"), &et) {
+                        self.emit(format!("    for (int64_t {i} = 0; {i} < {sv}->len; {i}++) {r};"));
+                    }
+                    self.emit(format!("    {sv}->len = 0; *{ptr} = {sv}; {sv} = NULL;"));
+                    self.emit(format!("}} else *{ptr} = pg_arr_new(&{d}, 0);"));
                     return;
                 }
                 let v = self.gen_expr(e);
@@ -2552,6 +2872,7 @@ impl<'a> Gen<'a> {
                 } else {
                     self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
                 }
+                let head = self.lines.len() - 1;
                 self.indent += 1;
                 for i in inv {
                     self.gen_invariant(i);
@@ -2561,6 +2882,22 @@ impl<'a> Gen<'a> {
                 self.loop_marks.pop();
                 self.indent -= 1;
                 self.emit("}");
+                // a loop of a few rounds known at compile time, with a small body, is
+                // unrolled in optimized builds: the counter becomes a constant in each
+                // copy, so indexes fold and the loop's branch goes
+                let trips = match (&lo.kind, &hi.kind) {
+                    (TExprKind::Int(a), TExprKind::Int(b)) => {
+                        b.checked_sub(*a).and_then(|d| d.checked_add(*inclusive as i64))
+                    }
+                    _ => None,
+                };
+                if let Some(n) = trips.filter(|n| (2..=8).contains(n))
+                    && !self.opts.trace
+                    && inv.is_empty()
+                    && self.lines.len() - head <= 40
+                {
+                    self.lines.insert(head, format!("_Pragma(\"GCC unroll {n}\")"));
+                }
                 self.end_hoist(hoisted);
                 if !inv.is_empty() && !crate::verify::has_jump(body, false) {
                     // once more after the loop (unless it can be left with `break`),
@@ -2848,8 +3185,16 @@ impl<'a> Gen<'a> {
                     let ec = self.cty(&et);
                     let loc = self.loc(ix.span);
                     let first = std::ptr::eq(el, &p.path[0]);
-                    // proved in bounds by the verifier: no check (`u`)
-                    let u = if first
+                    let seen = match (&fields, &ix.kind) {
+                        (Some(f), TExprKind::Local(i)) => {
+                            self.ixc_checked((p.root, f.clone(), *i))
+                        }
+                        _ => false,
+                    };
+                    // proved in bounds by the verifier, or checked before: no check (`u`)
+                    let u = if seen {
+                        "u"
+                    } else if first
                         && self.opts.contracts
                         && self.p.ix_static.contains(&(
                             self.cur_fn.clone(),
@@ -2932,6 +3277,18 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_expr(&mut self, e: &TExpr) -> Val {
+        let v = self.gen_expr_(e);
+        if let TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } = &e.kind {
+            for a in args {
+                if let Some(p) = &a.inout {
+                    self.ixc_invalidate(p);
+                }
+            }
+        }
+        v
+    }
+
+    fn gen_expr_(&mut self, e: &TExpr) -> Val {
         let ty = self.sub(&e.ty);
         let b = |code: String| Val { code, owned: false };
         match &e.kind {
@@ -3283,8 +3640,9 @@ impl<'a> Gen<'a> {
                     e.span.col,
                     false,
                 );
-                // proved in bounds by the verifier: no check
-                let u = if self.opts.contracts && self.p.ix_static.contains(&key) {
+                // proved in bounds by the verifier, or checked before: no check
+                let seen = Self::ixc_key(base, idx).is_some_and(|k| self.ixc_checked(k));
+                let u = if seen || (self.opts.contracts && self.p.ix_static.contains(&key)) {
                     "u"
                 } else {
                     ""
@@ -3343,11 +3701,16 @@ impl<'a> Gen<'a> {
                     Some(r)
                 };
                 self.emit(format!("if ({})", cv.code));
+                // each branch starts from the checks made before the `if`
+                let pre = self.ixc.clone();
+                let log0 = self.ixc_log.len();
                 self.gen_block_scoped(t, dest.as_deref());
                 if let Some(el) = el {
                     self.emit("else");
+                    self.ixc = pre.clone();
                     self.gen_block_scoped(el, dest.as_deref());
                 }
+                self.ixc = self.ixc_survivors(pre, log0);
                 match dest {
                     Some(r) => Val {
                         code: r,
@@ -4294,7 +4657,42 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                if let Some(Some(id)) = rest {
+                let lazy = match (rest, &self.lazy_ctx) {
+                    (Some(Some(id)), Some((sv, place, body, _))) => {
+                        sv == v
+                            && suf.is_empty()
+                            && !pre.is_empty()
+                            && (!managed_el
+                                || pre
+                                    .iter()
+                                    .all(|p| matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_))))
+                            && lazy_rest_ok(body, *id, place)
+                    }
+                    _ => false,
+                };
+                if lazy {
+                    // `rest` only goes back into the place the array was read from: it is
+                    // made there, when it is stored (see `gen_stmt`); the front variables
+                    // own their values, since the array may lose them by then
+                    let id = match rest {
+                        Some(Some(id)) => *id,
+                        _ => unreachable!(),
+                    };
+                    if managed_el {
+                        for p in pre {
+                            if let TPat::Bind(b) = p {
+                                let n = self.local_names[*b].clone();
+                                if let Some(r) = self.retain_stmt(n.clone(), &et) {
+                                    self.emit(format!("{};", r));
+                                }
+                                self.locals[*b] = Some(LKind::Owned(n.clone()));
+                                self.scopes.last_mut().unwrap().push((n, et.clone()));
+                            }
+                        }
+                    }
+                    let lb = self.lazy_ctx.as_ref().is_some_and(|c| c.3);
+                    self.lazy_rest.insert(id, (v.to_string(), pre.len(), et.clone(), lb));
+                } else if let Some(Some(id)) = rest {
                     let name = self.local_names[*id].clone();
                     let slice = format!(
                         "pg_arr_slice({}, {}, ({})->len - {}, \"\")",
@@ -4439,15 +4837,21 @@ impl<'a> Gen<'a> {
         // matched variable is harmless, and no reference is taken or released
         let mut borrowed = false;
         let mut slot_ptr: Option<String> = None;
+        let mut lazy_borrowed = false;
         if let Some((c, _)) = &restore {
             self.emit(format!("{sc} {scr} = {c}; {c} = ({sc}){{0}};"));
+            if let Some(pl) = expr_place(s) {
+                self.ixc_invalidate(&pl);
+            }
         } else if let Some((place, _)) = &place_restore {
             let ptr = self.place_ptr(place);
             let pp = self.fresh();
             self.emit(format!("{sc} *{pp} = {ptr};"));
             self.emit(format!("{sc} {scr} = *{pp}; *{pp} = ({sc}){{0}};"));
+            self.ixc_invalidate(place);
             slot_ptr = Some(pp);
         } else {
+            let lazy_borrow = self.lazy_borrow(s, arms, &st);
             let sv = self.gen_expr(s);
             let no_guards = arms.iter().all(|a| a.guard.is_none());
             let scalar_binds = arms.iter().all(|a| {
@@ -4463,7 +4867,14 @@ impl<'a> Gen<'a> {
             // so does a borrowed cursor: reassigning it frees nothing
             let pinned = matches!(&s.kind, TExprKind::Local(id)
                 if self.pinned.contains(id) || self.cur_cursors.contains(id));
-            if no_guards
+            if lazy_borrow && !sv.owned && !self.move_cands.contains(&sv.code) {
+                // every arm binds no variable or is `[x, ..rest]` whose `rest` only goes
+                // back into the place, before anything else touches it: the array is read
+                // in place, and the front variables own their elements
+                borrowed = true;
+                lazy_borrowed = true;
+                self.emit(format!("{} {} = {};", sc, scr, sv.code));
+            } else if no_guards
                 && (scalar_binds || pinned)
                 && self.managed(&st)
                 && !sv.owned
@@ -4476,6 +4887,18 @@ impl<'a> Gen<'a> {
                 self.emit(format!("{} {} = {};", sc, scr, so));
             }
         }
+        // an array read from a place and kept there (see `lazy_rest_ok`)
+        let lazy_place = if restore.is_none()
+            && place_restore.is_none()
+            && (!borrowed || lazy_borrowed)
+            && self.opts.moves
+            && self.no_moves == 0
+            && matches!(st, Ty::Array(_))
+        {
+            expr_place(s)
+        } else {
+            None
+        };
         let dest = if Self::is_unitlike(ty) {
             None
         } else {
@@ -4543,7 +4966,11 @@ impl<'a> Gen<'a> {
             last_ok && (total || n_variants.is_some_and(|n| covered.len() == n))
         };
         let n_arms = expanded.len();
+        // each arm starts from the checks made before the `match`
+        let ixc_pre = self.ixc.clone();
+        let ixc_log0 = self.ixc_log.len();
         for (ai, arm) in expanded.iter().enumerate() {
+            self.ixc = ixc_pre.clone();
             if chain {
                 if last_total && ai + 1 == n_arms {
                     self.emit(if ai == 0 { "{" } else { "else {" });
@@ -4577,12 +5004,22 @@ impl<'a> Gen<'a> {
             } else {
                 None
             };
+            self.lazy_ctx = match (&lazy_place, &arm.guard) {
+                (Some(pl), None) => {
+                    Some((scr.clone(), pl.clone(), arm.body.clone(), lazy_borrowed))
+                }
+                _ => None,
+            };
             self.pat_bind(&arm.pat, &scr, &st);
             self.take_slice_of = None;
+            self.lazy_ctx = None;
             let slots0 = self.taken_slots.len();
             if let (Some((place, live)), Some(pp)) = (&place_restore, &slot_ptr) {
                 if !live[ai] {
                     self.taken_slots.push((place.clone(), pp.clone()));
+                    if matches!(st, Ty::Array(_)) {
+                        self.slot_scr.insert(pp.clone(), scr.clone());
+                    }
                 }
             }
             let slot = if put_back || borrowed {
@@ -4633,6 +5070,7 @@ impl<'a> Gen<'a> {
             self.indent -= 1;
             self.emit("}");
         }
+        self.ixc = self.ixc_survivors(ixc_pre, ixc_log0);
         let loc = self.loc(span);
         if !chain {
             self.emit(format!(
@@ -5827,6 +6265,182 @@ fn same_tplace(a: &TPlace, b: &TPlace) -> bool {
             (PlaceElem::Index(i), PlaceElem::Index(j)) => same_pure(i, j),
             _ => false,
         })
+}
+
+/// `rest`, bound by `[x, ..rest]` in an arm whose scrutinee was read from `place`, is used
+/// only as `place = rest`, at least once, never in a loop inside the arm: the store may
+/// then drop the front elements of the array in place (see `gen_stmt`).
+fn lazy_rest_ok(body: &TExpr, id: LocalId, place: &TPlace) -> bool {
+    use std::cell::Cell;
+    let (uses, stores, bad) = (Cell::new(0usize), Cell::new(0usize), Cell::new(false));
+    let is_store = |st: &TStmt| {
+        matches!(st, TStmt::Assign(p, v) if same_tplace(p, place)
+            && matches!(v.kind, TExprKind::Local(x) if x == id))
+    };
+    let mentions = |p: &TPlace| {
+        let mut ids = vec![];
+        place_ids(p, &mut ids);
+        ids.contains(&id)
+    };
+    walk_expr(
+        body,
+        &mut |e| match &e.kind {
+            TExprKind::Local(x) if *x == id => uses.set(uses.get() + 1),
+            TExprKind::Lambda { captures, .. } if captures.contains(&id) => bad.set(true),
+            TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                if args.iter().any(|a| a.inout.as_ref().is_some_and(&mentions)) {
+                    bad.set(true)
+                }
+            }
+            _ => {}
+        },
+        &mut |st| {
+            if is_store(st) {
+                stores.set(stores.get() + 1);
+            }
+            match st {
+                TStmt::Assign(p, _) if mentions(p) => bad.set(true),
+                TStmt::While(_, b) | TStmt::ForRange { body: b, .. } | TStmt::ForArray { body: b, .. } => {
+                    walk_block(b, &mut |_| {}, &mut |s2| {
+                        if is_store(s2) {
+                            bad.set(true)
+                        }
+                    })
+                }
+                _ => {}
+            }
+        },
+    );
+    !bad.get() && stores.get() == 1 && uses.get() == 1
+}
+
+/// Whether `b` holds a `break` or `continue` (outside closures).
+fn breaks(b: &TBlock) -> bool {
+    let found = std::cell::Cell::new(false);
+    walk_block(b, &mut |_| {}, &mut |s| {
+        if matches!(s, TStmt::Break | TStmt::Continue) {
+            found.set(true)
+        }
+    });
+    found.get()
+}
+
+/// Whether a change of the place `root`.`fields` invalidates the check `k`: the place
+/// holds the checked array, or is the index variable.
+fn ixc_hits(k: &IxcKey, root: LocalId, fields: &[usize]) -> bool {
+    (k.0 == root && k.1.starts_with(fields)) || (fields.is_empty() && k.2 == root)
+}
+
+/// A statement that evaluates all of its subexpressions whenever it runs (no branch, loop,
+/// closure or short-circuit inside), so the checks it makes hold after it.
+fn straight_stmt(s: &TStmt) -> bool {
+    let mut es = vec![];
+    match s {
+        TStmt::Let(_, e) | TStmt::Expr(e) => es.push(e),
+        TStmt::Assign(p, e) => {
+            es.push(e);
+            for el in &p.path {
+                if let PlaceElem::Index(i) = el {
+                    es.push(i);
+                }
+            }
+        }
+        _ => return false,
+    };
+    let ok = std::cell::Cell::new(true);
+    for e in es {
+    walk_expr(
+        e,
+        &mut |x| {
+            if matches!(
+                x.kind,
+                TExprKind::If(..)
+                    | TExprKind::Match(..)
+                    | TExprKind::Block(..)
+                    | TExprKind::Quant { .. }
+                    | TExprKind::Lambda { .. }
+                    | TExprKind::Binary(BinOp::And | BinOp::Or, ..)
+            ) {
+                ok.set(false)
+            }
+        },
+        &mut |_| ok.set(false),
+    );
+    }
+    ok.get()
+}
+
+/// Whether `st` holds a statement that `is_store` picks.
+fn has_store(st: &TStmt, is_store: &dyn Fn(&TStmt) -> bool) -> bool {
+    let found = std::cell::Cell::new(false);
+    let b = TBlock {
+        stmts: vec![st.clone()],
+        tail: None,
+        ty: Ty::Unit,
+    };
+    walk_block(&b, &mut |_| {}, &mut |s| {
+        if is_store(s) {
+            found.set(true)
+        }
+    });
+    found.get()
+}
+
+/// The one store `is_store` picks in `e` is reached only through blocks and `if`s, after
+/// statements and conditions that do not mention `root` or write `ix`.
+fn clean_store_expr(
+    e: &TExpr,
+    is_store: &dyn Fn(&TStmt) -> bool,
+    root: &HashSet<LocalId>,
+    ix: &HashSet<LocalId>,
+) -> bool {
+    match &e.kind {
+        TExprKind::Block(b) => clean_store_block(b, is_store, root, ix),
+        TExprKind::If(c, t, f) => {
+            let cs = [TStmt::Expr((**c).clone())];
+            if stmts_mention(&cs, root) || stmts_write(&cs, ix) {
+                return false;
+            }
+            let in_t = t.stmts.iter().any(|s| has_store(s, is_store))
+                || t.tail.as_ref().is_some_and(|x| has_store(&TStmt::Expr((**x).clone()), is_store));
+            if in_t {
+                clean_store_block(t, is_store, root, ix)
+            } else {
+                f.as_ref().is_some_and(|f| clean_store_block(f, is_store, root, ix))
+            }
+        }
+        _ => false,
+    }
+}
+
+fn clean_store_block(
+    b: &TBlock,
+    is_store: &dyn Fn(&TStmt) -> bool,
+    root: &HashSet<LocalId>,
+    ix: &HashSet<LocalId>,
+) -> bool {
+    for (j, st) in b.stmts.iter().enumerate() {
+        if !has_store(st, is_store) {
+            continue;
+        }
+        let pre = &b.stmts[..j];
+        if stmts_mention(pre, root) || stmts_write(pre, ix) {
+            return false;
+        }
+        return match st {
+            _ if is_store(st) => true,
+            TStmt::Expr(e) => clean_store_expr(e, is_store, root, ix),
+            _ => false,
+        };
+    }
+    match &b.tail {
+        Some(t) if has_store(&TStmt::Expr((**t).clone()), is_store) => {
+            !stmts_mention(&b.stmts, root)
+                && !stmts_write(&b.stmts, ix)
+                && clean_store_expr(t, is_store, root, ix)
+        }
+        _ => false,
+    }
 }
 
 fn place_ids(p: &TPlace, out: &mut Vec<LocalId>) {

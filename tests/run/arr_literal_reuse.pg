@@ -1,0 +1,40 @@
+// `xs = [a, b]` on an array that nothing else holds reuses its buffer; any other holder
+// keeps its values, and the new elements may come from the old ones.
+struct P { id: Int, xs: [Int] }
+
+struct T { q: [P], n: Int }
+
+fn pk(id: Int) -> P {
+    P { id: id, xs: [id] }
+}
+
+fn reset(inout t: T, id: Int) {
+    t.q = [pk(id)]
+    t.n += 1
+}
+
+fn main(io: Io) {
+    var a = [1, 2, 3]
+    let b = a
+    a = [4]
+    io.println("{a} {b}")
+    a = [a[0], a[0] + 1]
+    io.println("{a}")
+    var q = [pk(1), pk(2)]
+    let h = q[0]
+    q = [q[1], h, q[1]]
+    io.println("{q[0].id} {q[1].id} {q[2].id} {h.xs}")
+    q = []
+    io.println("{q.len()} {h.id}")
+    var t = T { q: [pk(5), pk(6)], n: 0 }
+    let keep = t.q
+    for i in 0..4 { reset(&t, i) }
+    io.println("{t.q[0].id} {t.q.len()} {t.n} {keep[1].id} {keep.len()}")
+    var big: [Int] = []
+    for i in 0..100 { big.push(i) }
+    big = [7]
+    io.println("{big}")
+    var names = ["a", "b"]
+    names = [names[1] + "!", "c"]
+    io.println("{names}")
+}

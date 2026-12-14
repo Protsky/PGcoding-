@@ -1,0 +1,48 @@
+// A bounds check is skipped only where an earlier one on the same array and index still
+// holds: any change of the array's length or of the index must bring it back.
+struct S { xs: [Int], i: Int }
+
+fn shrink(inout s: S) {
+    s.xs.pop()
+}
+
+fn at(s: S, i: Int) -> Int {
+    s.xs[i]
+}
+
+fn main(io: Io) {
+    var s = S { xs: [1, 2, 3, 4], i: 3 }
+    var i = 3
+    let a = s.xs[i]
+    if a > 2 { s.xs.pop() }
+    io.println("{a} {s.xs.len()}")
+    var k = 2
+    let b = s.xs[k]
+    k = 5
+    io.println("{b} {k}")
+    let c = s.xs[1]
+    shrink(&s)
+    io.println("{c} {s.xs.len()} {at(s, 1)}")
+    var v = [10, 20, 30]
+    var j = 2
+    var total = 0
+    while j >= 0 {
+        total += v[j]
+        if v[j] == 20 { v.pop() }
+        j -= 1
+    }
+    io.println("{total} {v}")
+    var w = [5, 6, 7]
+    let m = 2
+    let first = w[m]
+    w = [1]
+    io.println("{first} {w}")
+    var q = [1, 2, 3]
+    let n = 2
+    let x = q[n]
+    match x {
+        3 => q = [],
+        _ => {},
+    }
+    io.println("{x} {q.len()}")
+}

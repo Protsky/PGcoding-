@@ -93,6 +93,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   reload; small functions are marked `inline`; an `inout` array written more than once is
   made unique once on entry; an exact slice pattern (`[x]`, `[a, b]`) on a unique array
   takes its elements over instead of copying them.
+- `[x, ..rest]` matched on an array that `rest` then replaces (`q = rest`) drops the front
+  in place instead of copying the tail; an array literal stored into a unique small array
+  reuses its buffer, and `[]` stored back into a slot just taken reuses the taken array;
+  an index checked earlier in a straight-line block is not checked again (redundant
+  bounds-check elimination); bounds checks are one unsigned compare; small constant
+  `for` ranges are unrolled; an `inout` element argument counts as a write for the
+  uniqueness hoisting (richards 16.8M -> 9.1M, list 300k -> 233k instructions per
+  iteration).
 - `[Int]` sorts of 1024 elements or more use an LSD radix sort that skips constant bytes
   (sort benchmark 0.33 s -> 0.15 s, below Rust's `sort` in instructions).
 

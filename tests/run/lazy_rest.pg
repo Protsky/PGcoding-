@@ -1,0 +1,88 @@
+// `if let [x, ..rest] = place { ... place = rest }`: `rest` is made when it is stored,
+// in place when nothing else holds the array. Every other holder must keep its values.
+struct P { id: Int, xs: [Int] }
+
+struct S { qs: [[P]], names: [Str], n: Int }
+
+fn pk(id: Int) -> P {
+    P { id: id, xs: [id, id * 10] }
+}
+
+fn ids(q: [P]) -> [Int] {
+    var r: [Int] = []
+    for p in q { r.push(p.id) }
+    r
+}
+
+// nested store, read before it, other paths change the place
+fn step(inout s: S, c: Int) -> Int {
+    if let [w, ..wrest] = s.qs[c] {
+        let k = w.xs[0]
+        if k > 3 {
+            s.qs[c] = wrest
+            return w.id
+        }
+        s.qs[c][0].xs[0] = k + 1
+        return -w.id
+    }
+    0
+}
+
+// the place is changed before the store
+fn early(inout s: S, c: Int) -> [Int] {
+    if let [h, ..r] = s.qs[c] {
+        s.qs[c][s.qs[c].len() - 1].id = 99
+        s.n += h.id
+        s.qs[c] = r
+    }
+    ids(s.qs[c])
+}
+
+// the index changes before the store
+fn moved(inout s: S) -> Int {
+    var i = 0
+    if let [h, ..r] = s.qs[i] {
+        i = 1
+        s.qs[i] = r
+        return h.id
+    }
+    0
+}
+
+fn pop_name(inout s: S) -> Str {
+    if let [_, ..r] = s.names {
+        s.names = r
+    }
+    if let [a, b, ..r] = s.names {
+        s.names = r
+        return a + b
+    }
+    "-"
+}
+
+fn main(io: Io) {
+    var s = S { qs: [[pk(1), pk(2), pk(3)], [pk(4), pk(5)]], names: ["a", "b", "c", "d", "e"], n: 0 }
+    let keep = s.qs[0]
+    var out: [Int] = []
+    for _ in 0..8 { out.push(step(&s, 0)) }
+    io.println("{out} {ids(s.qs[0])} {ids(keep)} {keep[0].xs}")
+    var t = S { qs: [[pk(1), pk(2), pk(3)], [pk(6)]], names: [], n: 0 }
+    let before = t.qs[0]
+    io.println("{early(&t, 0)} {ids(before)} {t.n}")
+    io.println("{early(&t, 0)} {early(&t, 1)} {early(&t, 1)} {t.n}")
+    var m = S { qs: [[pk(7), pk(8)], [pk(9)]], names: [], n: 0 }
+    io.println("{moved(&m)} {ids(m.qs[0])} {ids(m.qs[1])}")
+    let names0 = s.names
+    io.println("{pop_name(&s)} {s.names} {pop_name(&s)} {s.names} {pop_name(&s)} {names0}")
+    var local = [pk(1), pk(2)]
+    var seen = 0
+    while true {
+        if let [h, ..r] = local {
+            seen += h.id
+            local = r
+        } else {
+            break
+        }
+    }
+    io.println("{seen} {local.len()}")
+}

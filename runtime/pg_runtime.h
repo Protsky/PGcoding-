@@ -1093,7 +1093,7 @@ static inline void pg_dyn_release(PgDyn d) {
 }
 
 static inline void *pg_arr_at(PgArr *a, int64_t i, const char *loc) {
-    if (i < 0 || i >= a->len) pg_index_panic(i, a->len, loc);
+    if ((uint64_t)i >= (uint64_t)a->len) pg_index_panic(i, a->len, loc);
     return a->data + (size_t)i * a->desc->size;
 }
 static inline void *pg_arr_mut_at(PgArr **slot, int64_t i, const char *loc) {
@@ -1107,7 +1107,7 @@ static inline void *pg_arr_ix(PgArr *a, int64_t i, size_t sz, const char *loc) {
 #ifndef __OPTIMIZE__
     if (sz != a->desc->size) pg_panic("internal error: element size mismatch", loc);
 #endif
-    if (i < 0 || i >= a->len) pg_index_panic(i, a->len, loc);
+    if ((uint64_t)i >= (uint64_t)a->len) pg_index_panic(i, a->len, loc);
     return a->data + (size_t)i * sz;
 }
 static inline void *pg_arr_mut_ix(PgArr **slot, int64_t i, size_t sz, const char *loc) {

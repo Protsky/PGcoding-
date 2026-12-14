@@ -97,19 +97,32 @@ pub fn writes(b: &TBlock) -> usize {
 }
 
 fn block_writes(b: &TBlock, out: &mut HashSet<LocalId>) {
-    for s in &b.stmts {
-        match s {
-            TStmt::Assign(p, _) => {
-                if matches!(p.path.first(), Some(PlaceElem::Index(_))) {
-                    out.insert(p.root);
+    // element writes anywhere in the body: assignments and `inout` element arguments, in
+    // branches and nested loops too (closures cannot write captured variables)
+    let found = std::cell::RefCell::new(HashSet::new());
+    let elem = |p: &TPlace| matches!(p.path.first(), Some(PlaceElem::Index(_)));
+    walk_block(
+        b,
+        &mut |e| {
+            if let TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } = &e.kind {
+                for a in args {
+                    if let Some(p) = &a.inout
+                        && elem(p)
+                    {
+                        found.borrow_mut().insert(p.root);
+                    }
                 }
             }
-            TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForArray { body, .. } => {
-                block_writes(body, out)
+        },
+        &mut |s| {
+            if let TStmt::Assign(p, _) = s
+                && elem(p)
+            {
+                found.borrow_mut().insert(p.root);
             }
-            _ => {}
-        }
-    }
+        },
+    );
+    out.extend(found.into_inner());
 }
 
 fn block_ok(b: &TBlock, id: LocalId, ok: &mut bool) {
