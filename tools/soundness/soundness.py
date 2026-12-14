@@ -228,7 +228,9 @@ def build(parts):
                 src.append("    acc = 0")
             src += p["main"]
         src.append("}")
-        return "\n".join(src) + "\n", "\n".join(l for p in parts for l in p["expect"]) + "\n"
+        lines = [l for p in parts for l in p["expect"]]
+        # a program that prints nothing (every call would panic) has empty output
+        return "\n".join(src) + "\n", "".join(l + "\n" for l in lines)
 
 
 def panic_programs(parts):
