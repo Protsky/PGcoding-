@@ -226,6 +226,24 @@ how fast it runs:
 
 `--no-moves` turns these off; tests check that programs print the same either way.
 
+A value read out of a container is shared with the copy still in it, so changing it
+copies it. To change an array kept in a map, take it out first:
+
+```pg
+// copies the group's array on every push: the map still holds it (quadratic)
+var g = groups.get_or(key, [])
+g.push(item)
+groups.set(key, g)
+
+// moves the array out, pushes in place, puts it back (amortized constant time)
+var g = groups.remove(key).unwrap_or([])
+g.push(item)
+groups.set(key, g)
+```
+
+Grouping 100,000 items under 10 keys takes 226 ms the first way and 4 ms the second
+(`--release`). `remove` and `set` change the key's place in a `HashMap`'s iteration order.
+
 ### `inout` parameters
 
 A parameter marked `inout` lets the callee mutate the caller's variable. The caller must
