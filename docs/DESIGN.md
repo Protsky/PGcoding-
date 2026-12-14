@@ -82,6 +82,10 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   this went from 0.046 s to 0.030 s (median of 15 interleaved runs), 542 M to 464 M
   instructions, and peak memory from 29 MB to 13 MB, since the lines are never all alive
   at once.
+- `x = x + y` on a string or an array hands `x`'s reference to the concatenation, which
+  appends in place when that is the only reference (`pg_str_append`, `pg_arr_append`) and
+  copies otherwise. A loop of `xs = xs + [i]` over 100,000 elements took 6.2 s (a copy per
+  step) and takes 0.004 s (`tests/run/array_append_loop.pg`).
 - Closures capture by value and cannot mutate what they capture.
 - A parameter a function consumes (stores, returns or hands on) is passed owned: the
   caller gives up its reference, moving the argument at its last use, and the callee

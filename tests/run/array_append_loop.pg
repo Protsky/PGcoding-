@@ -1,0 +1,40 @@
+// `xs = xs + ys` appends in place when `xs` holds the only reference, and copies
+// otherwise: other holders of the old array never see the change.
+struct Bag {
+    items: [Str],
+}
+
+fn main(io: Io) {
+    var xs: [Int] = []
+    for i in 0..200000 {
+        xs = xs + [i]
+    }
+    io.println("{xs.len()} {xs[199999]}")
+
+    // an alias keeps the old value
+    var a = [1, 2]
+    let b = a
+    a = a + [3]
+    io.println("{a} {b}")
+
+    // appending an array to itself
+    var c = [1, 2]
+    c = c + c
+    io.println("{c}")
+
+    // fields and elements, with reference-counted elements
+    var bag = Bag { items: ["x"] }
+    let old = bag.items
+    for w in ["y", "z"] {
+        bag.items = bag.items + [w, w + "!"]
+    }
+    io.println("{bag.items} {old}")
+    var grid = [[1], [2]]
+    let row = grid[0]
+    grid[0] = grid[0] + [10, 11]
+    grid[1] = grid[1] + grid[0]
+    io.println("{grid} {row}")
+
+    // a temporary on the left
+    io.println("{[1, 2].reversed() + [0]}")
+}

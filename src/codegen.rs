@@ -2045,6 +2045,29 @@ impl<'a> Gen<'a> {
                     );
                     return;
                 }
+                if let Ty::Array(_) = &t
+                    && let TExprKind::Binary(BinOp::Add, l, r) = &e.kind
+                    && same_place(l, place)
+                    && (simple_operand(r)
+                        || matches!(&r.kind, TExprKind::Array(xs) if xs.iter().all(simple_operand)))
+                {
+                    // `xs = xs + r`: as for strings, the place gives its reference to
+                    // `pg_arr_append`, which appends in place when nothing else holds it
+                    let rv = self.gen_expr(r);
+                    let rt = self.materialize(rv.code.clone(), &t);
+                    let ptr = self.place_ptr(place);
+                    let p = self.fresh();
+                    self.emit(format!("PgArr **{p} = {ptr};"));
+                    self.emit(format!("*{p} = pg_arr_append(*{p}, {rt});"));
+                    self.drop_val(
+                        &Val {
+                            code: rt,
+                            owned: rv.owned,
+                        },
+                        &t,
+                    );
+                    return;
+                }
                 let v = self.gen_expr(e);
                 if e.ty == Ty::Never {
                     return;
@@ -3384,6 +3407,15 @@ impl<'a> Gen<'a> {
             (BinOp::Add, Ty::Str) => {
                 let res = self.materialize(format!("pg_str_concat({}, {})", a, b), ty);
                 self.drop_val(&vals[0], &lt);
+                self.drop_val(&vals[1], &lt);
+                return Val {
+                    code: res,
+                    owned: true,
+                };
+            }
+            (BinOp::Add, Ty::Array(_)) if vals[0].owned => {
+                // the left array is ours: append in place when no one else holds it
+                let res = self.materialize(format!("pg_arr_append({}, {})", a, b), ty);
                 self.drop_val(&vals[1], &lt);
                 return Val {
                     code: res,

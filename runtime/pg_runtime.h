@@ -1098,6 +1098,24 @@ static PgArr *pg_arr_concat(PgArr *a, PgArr *b) {
         for (int64_t i = 0; i < c->len; i++) a->desc->retain(c->data + (size_t)i * sz);
     return c;
 }
+/* `a + b` where the caller owns its reference to `a` (which it gives up): when that is the
+ * only reference, `b`'s elements are appended in place, growing the buffer geometrically,
+ * so a loop of `xs = xs + [x]` is linear instead of quadratic. */
+static PgArr *pg_arr_append(PgArr *a, PgArr *b) {
+    if (a->rc != 1 || a == b) {
+        PgArr *c = pg_arr_concat(a, b);
+        pg_arr_release(a);
+        return c;
+    }
+    size_t sz = a->desc->size;
+    int64_t n = b->len;
+    pg_arr_reserve(a, a->len + n);
+    memcpy(a->data + (size_t)a->len * sz, b->data, (size_t)n * sz);
+    if (a->desc->retain)
+        for (int64_t i = 0; i < n; i++) a->desc->retain(a->data + (size_t)(a->len + i) * sz);
+    a->len += n;
+    return a;
+}
 static PgArr *pg_arr_repeat(PgArr *a, int64_t n, const char *loc) {
     if (n < 0) pg_panic("repeat count is negative", loc);
     if (a->len > 0 && (n > INT64_MAX / a->len || (uint64_t)n > SIZE_MAX / ((size_t)a->len * a->desc->size)))
