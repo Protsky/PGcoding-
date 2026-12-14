@@ -7,6 +7,7 @@ Read the one-page card first: it is short, every example in it compiles, and its
 ## Start here
 
 - [Language card](docs/CARD.md): PG in one page, examples first, with the differences from Rust, Python, TypeScript and Go
+- [Quick reference](docs/QUICKREF.md): the longer one-page reference (`pg guide`), every example and habit tested
 - [Working as an agent](docs/AGENTS.md): the check, fix, test and review loop, as commands and MCP tools
 
 ## Reference
@@ -14,6 +15,7 @@ Read the one-page card first: it is short, every example in it compiles, and its
 - [Language specification](docs/SPEC.md): types, value semantics, contracts, traits, effects, modules, tooling
 - [Prelude](docs/PRELUDE.md): every built-in function and type, with signatures
 - [Error codes](docs/ERRORS.md): every diagnostic, with an example and its fix (`pg explain E0xxx`)
+- [Writing fast PG](docs/PERFORMANCE.md): the four shapes that copy on every iteration and their linear forms; PG against C, measured
 
 ## Optional
 
