@@ -763,7 +763,7 @@ fn target_at(c: &Ctx) -> Option<Target> {
 // ------------------------------------------------------------------ call graph
 
 /// The function a lifted lambda belongs to (`main.f.lambda0.lambda1` -> `main.f`).
-fn owner_of(name: &str) -> &str {
+pub(crate) fn owner_of(name: &str) -> &str {
     let mut n = name;
     while let Some((head, last)) = n.rsplit_once('.') {
         if last.starts_with("lambda") && last[6..].chars().all(|c| c.is_ascii_digit()) {
@@ -779,7 +779,7 @@ fn owner_of(name: &str) -> &str {
 /// call). Lambdas count as part of the function they are written in, and a reference to a
 /// function as a value counts as a call. A call of a trait method (through `dyn` or a
 /// bounded type parameter) is a call of every user implementation of it.
-fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
+pub(crate) fn call_edges(p: &Program) -> Vec<(String, String, Span)> {
     let mut out = vec![];
     for f in p.fns.values() {
         let owner = owner_of(&f.name).to_string();

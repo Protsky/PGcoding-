@@ -60,6 +60,78 @@ pub fn declarations(mods: &[ModuleSrc]) -> HashMap<String, (bool, Vec<String>, V
     out
 }
 
+/// A fingerprint of what a function does: its typed body, contracts and lambdas, without
+/// source positions, so moving code or editing comments and layout leaves it unchanged.
+fn fingerprint(prog: &Program, q: &str) -> String {
+    let mut parts: Vec<&crate::tir::TFn> = prog
+        .fns
+        .values()
+        .filter(|g| g.name == q || (g.is_lambda && crate::lsp::owner_of(&g.name) == q))
+        .collect();
+    parts.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut text = String::new();
+    for g in parts {
+        text.push_str(&format!(
+            "{}{:?}{:?}{:?}{:?}",
+            g.name.strip_prefix(q).unwrap_or(""),
+            g.body,
+            g.requires,
+            g.ensures,
+            g.locals
+                .iter()
+                .map(|l| (&l.name, &l.ty))
+                .collect::<Vec<_>>()
+        ));
+    }
+    // drop `Span { file: .., line: .., col: .. }`
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("Span {") {
+        plain.push_str(&rest[..i]);
+        rest = &rest[i..];
+        rest = rest.find('}').map(|j| &rest[j + 1..]).unwrap_or("");
+    }
+    plain.push_str(rest);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in plain.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+/// For each function, the test blocks (as `facts` names them) that reach it through calls.
+fn tests_reaching(prog: &Program) -> HashMap<String, Vec<String>> {
+    let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+    for (from, to, _) in crate::lsp::call_edges(prog) {
+        graph.entry(from).or_default().push(to);
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for t in &prog.tests {
+        let Some(name) = prog.fns.get(t).and_then(|f| f.test_name.as_ref()) else {
+            continue;
+        };
+        let label = format!("{}: {}", t.split('.').next().unwrap_or(""), name);
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut todo = vec![t.as_str()];
+        while let Some(x) = todo.pop() {
+            if seen.insert(x) {
+                todo.extend(graph.get(x).into_iter().flatten().map(String::as_str));
+            }
+        }
+        for f in seen {
+            if f != t {
+                out.entry(f.to_string()).or_default().push(label.clone());
+            }
+        }
+    }
+    for v in out.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    out
+}
+
 /// The facts of a checked program.
 pub fn facts(prog: &Program, decls: &HashMap<String, (bool, Vec<String>, Vec<String>)>) -> Json {
     // checks by the function they arise in
@@ -76,6 +148,7 @@ pub fn facts(prog: &Program, decls: &HashMap<String, (bool, Vec<String>, Vec<Str
     for k in &prog.ops_static {
         *ops.entry(k.0.as_str()).or_default() += 1;
     }
+    let reaching = tests_reaching(prog);
     let mut fns = BTreeMap::new();
     let mut tests = vec![];
     let (mut proved, mut runtime, mut violated, mut ops_total) = (0, 0, 0, 0);
@@ -124,6 +197,18 @@ pub fn facts(prog: &Program, decls: &HashMap<String, (bool, Vec<String>, Vec<Str
                     ]),
                 ),
                 ("overflow_checks_removed", n(o)),
+                ("body", s(fingerprint(prog, q))),
+                (
+                    "tests",
+                    Json::Arr(
+                        reaching
+                            .get(q)
+                            .into_iter()
+                            .flatten()
+                            .map(|t| s(t.as_str()))
+                            .collect(),
+                    ),
+                ),
             ]),
         );
     }
@@ -188,6 +273,8 @@ pub fn compare(old: &Json, new: &Json) -> Json {
         _ => empty.clone(),
     };
     let (of, nf) = (fns(old), fns(new));
+    // functions whose behaviour may have changed: their tests are the ones to run first
+    let mut touched: Vec<&String> = vec![];
     for (q, o) in &of {
         let public = matches!(o.get("public"), Json::Bool(true));
         let Some(nw) = nf.get(q) else {
@@ -210,6 +297,19 @@ pub fn compare(old: &Json, new: &Json) -> Json {
                 q,
                 format!("`{}` is now `{}`", os, ns),
             );
+        }
+        // snapshots from before bodies were recorded have no `body`
+        let (ob, nb) = (o.get("body").str(), nw.get("body").str());
+        if ob.is_some() && nb.is_some() && ob != nb {
+            add(
+                false,
+                "body_changed",
+                q,
+                "what the function does changed".into(),
+            );
+        }
+        if os != ns || ob.is_none() || ob != nb {
+            touched.push(q);
         }
         let ocaps = strs(o.get("capabilities"));
         for c in strs(nw.get("capabilities")) {
@@ -293,6 +393,7 @@ pub fn compare(old: &Json, new: &Json) -> Json {
     }
     for (q, nw) in &nf {
         if !of.contains_key(q) {
+            touched.push(q);
             let caps = strs(nw.get("capabilities"));
             add(
                 !caps.is_empty(),
@@ -330,9 +431,21 @@ pub fn compare(old: &Json, new: &Json) -> Json {
             add(true, "unsafe_extern_added", e, "new C code".into());
         }
     }
+    let mut to_run: Vec<String> = touched
+        .iter()
+        .filter_map(|q| nf.get(*q))
+        .flat_map(|f| strs(f.get("tests")))
+        .chain(nt.iter().filter(|t| !ot.contains(t)).cloned())
+        .collect();
+    to_run.sort();
+    to_run.dedup();
     obj(vec![
         ("ok", Json::Bool(warnings == 0)),
         ("warnings", n(warnings)),
         ("changes", Json::Arr(changes)),
+        (
+            "tests_to_run",
+            Json::Arr(to_run.into_iter().map(s).collect()),
+        ),
     ])
 }

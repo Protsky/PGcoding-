@@ -905,7 +905,7 @@ test "parsing" {
 ```
 
 `pg test FILE.pg` runs each test in isolation; a panic fails that test only.
-`--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does). For
+`--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
 
 ### Property tests from contracts
@@ -1089,8 +1089,11 @@ Two more WASI targets:
 - `pg facts FILE.pg` prints what the program promises and may do, as JSON: for each
   function written in it, its signature, whether it is `pub`, the capabilities it takes,
   its `requires`/`ensures` clauses, how many contract checks arising in it are proved,
-  left to run time or violated, and how many overflow checks were removed; the names of
-  its test blocks; and its `unsafe extern` functions. `pg facts FILE.pg --compare
+  left to run time or violated, how many overflow checks were removed, a fingerprint of
+  its `body` (its typed body, contracts and lambdas without source positions, so layout,
+  comments and moving code do not change it) and the `tests` that reach it through calls
+  (as `pg query calls` finds them); the names of its test blocks; and its `unsafe extern`
+  functions. `pg facts FILE.pg --compare
   OLD.json` lists what changed since an earlier snapshot. Warnings (exit status 1) are
   changes that weaken or widen the program and deserve a reviewer's look: a removed or
   changed `pub` function or a `requires` added to one, a capability a function did not
@@ -1098,7 +1101,10 @@ Two more WASI targets:
   moved from proved to run time or a violation, fewer overflow checks proved unnecessary,
   a removed test block, a new `unsafe extern`. Other changes are `info`. A warning is not
   an error: it says what a change gave up, so that a change made only to get the checks
-  through (by deleting a test or a postcondition) does not go unnoticed.
+  through (by deleting a test or a postcondition) does not go unnoticed. The comparison
+  also lists `tests_to_run`: the tests reaching a function whose body or signature
+  changed or that is new, and new tests, named `module: name`, which `pg test --filter`
+  accepts. Run them first for quick feedback, then the whole suite.
 
 ## 13. Diagnostics
 

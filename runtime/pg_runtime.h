@@ -308,6 +308,18 @@ static inline void pg_rt_leave(const char **saved) { pg_rt_fn = *saved; }
 #endif
 
 PG_STATE(int pg_test_mode, = 0);
+/* `pg test --filter`: whether test `name` contains one of the newline-separated filters */
+static int pg_test_chosen(const char *name, const char *filters) {
+    if (!filters) return 1;
+    for (const char *f = filters;;) {
+        const char *e = strchr(f, '\n');
+        size_t len = e ? (size_t)(e - f) : strlen(f);
+        for (const char *p = name; len && strlen(p) >= len; p++)
+            if (strncmp(p, f, len) == 0) return 1;
+        if (!e) return 0;
+        f = e + 1;
+    }
+}
 PG_STATE(jmp_buf pg_test_jmp, );
 /* inside __catch_panic: panics unwind to it silently, leaving their text here */
 PG_STATE(int pg_quiet, = 0);

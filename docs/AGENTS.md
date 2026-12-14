@@ -11,7 +11,7 @@ also works by hand.
 | 3. Rename | `pg query rename FILE.pg LINE COL NEW --write` | `pg_rename` |
 | 4. Edit, then check | `pg check --json FILE.pg` | `pg_check` |
 | 5. Apply mechanical fixes | `pg fix FILE.pg` | `pg_fix` |
-| 6. Test | `pg test FILE.pg` | `pg_test` |
+| 6. Test | `pg facts FILE.pg --compare before.json` gives `tests_to_run`; `pg test FILE.pg --filter T...`, then `pg test FILE.pg` | `pg_test` |
 | 7. Review the change | `pg facts FILE.pg --compare before.json` | `pg_facts` with `compare` |
 
 ## 1. Snapshot before changing anything
@@ -56,8 +56,11 @@ close match): they make the code compile and do not decide that it does what was
 
 ## 6. Test
 
-`pg test` runs the `test` blocks and property tests derived from contracts and refinement
-types. `pg verify` shows which contracts are proved statically and which remain run-time
+`pg facts FILE.pg --compare before.json` lists `tests_to_run`: the tests that reach a
+function whose body or signature changed (the snapshot keeps a fingerprint of each body)
+or that is new. Run those first with one `--filter` each (`pg test FILE.pg --filter
+"main: name" ...`), then the whole suite. `pg test` runs the `test` blocks and property
+tests derived from contracts and refinement types. `pg verify` shows which contracts are proved statically and which remain run-time
 checks.
 
 ## 7. Review what the change gave up

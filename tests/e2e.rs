@@ -859,8 +859,9 @@ fn facts_compare() {
     assert!(o.status.success());
     let snap = String::from_utf8(o.stdout).unwrap();
     assert!(
-        snap.contains(r#""main.abs":{"capabilities":[],"checks":{"proved":2,"runtime":0,"violated":0},"ensures":["result >= 0"],"overflow_checks_removed":1,"public":true,"requires":["x > -1000000"],"signature":"fn abs(x: Int) -> Int"}"#)
-            && snap.contains(r#""tests":["main: abs"]"#)
+        snap.contains(r#""capabilities":[],"checks":{"proved":2,"runtime":0,"violated":0},"ensures":["result >= 0"],"overflow_checks_removed":1,"public":true,"requires":["x > -1000000"],"signature":"fn abs(x: Int) -> Int","tests":["main: abs"]}"#)
+            && snap.contains(r#""signature":"fn scale(a: Int, b: Int) -> Int","tests":[]}"#)
+            && snap.contains(r#""main.abs":{"body":""#)
             && !snap.contains("default"),
         "{}",
         snap
@@ -878,7 +879,46 @@ fn facts_compare() {
     assert!(o.status.success());
     assert_eq!(
         String::from_utf8_lossy(&o.stdout).trim(),
-        r#"{"changes":[],"ok":true,"warnings":0}"#
+        r#"{"changes":[],"ok":true,"tests_to_run":[],"warnings":0}"#
+    );
+    let compare = || {
+        let o = pg()
+            .arg("facts")
+            .arg(&f)
+            .arg("--compare")
+            .arg(&old)
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    // layout and comments are not changes; a changed body is, and selects its tests
+    std::fs::write(
+        &f,
+        format!(
+            "// moved\n\n{}",
+            before.replace("    a * b + 1", "    a*b+1")
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        compare().trim(),
+        r#"{"changes":[],"ok":true,"tests_to_run":[],"warnings":0}"#
+    );
+    std::fs::write(&f, before.replace("{ 0 - x }", "{ -1 * x }")).unwrap();
+    let r = compare();
+    assert!(
+        r.contains(r#""item":"main.abs","kind":"body_changed","severity":"info""#)
+            && r.contains(r#""ok":true,"tests_to_run":["main: abs"]"#),
+        "{}",
+        r
+    );
+    std::fs::write(&f, before.replace("a * b + 1", "a * b + 2")).unwrap();
+    let r = compare();
+    assert!(
+        r.contains(r#""item":"main.scale","kind":"body_changed""#)
+            && r.contains(r#""tests_to_run":[]"#),
+        "{}",
+        r
     );
     // drop an ensures, a requires and a test, and take a capability
     std::fs::write(
@@ -1014,6 +1054,24 @@ fn test_filter() {
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stdout).contains("no test name contains"));
+    // several filters, and a test named as `pg facts` lists it (`module: name`)
+    let o = pg()
+        .args([
+            "test",
+            "tests/run/verify_loops.pg",
+            "--filter",
+            "main: invariants are checked at run time when not proved",
+            "--filter",
+            "no such test",
+        ])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success() && out.contains("1 passed, 0 failed"),
+        "{}",
+        out
+    );
 }
 
 /// The same programs compiled to wasm32-wasi must print the same output. Skipped when no

@@ -88,7 +88,7 @@ usage:
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
-  pg test FILE.pg [--filter TEXT]
+  pg test FILE.pg [--filter TEXT]...
                               run the `test` blocks (only those whose name contains TEXT)
   pg fmt FILE.pg [--check]    format source in place
   pg fix FILE.pg              apply the compiler's machine-applicable fixes in place
@@ -153,8 +153,8 @@ struct Opts {
     profile: bool,
     /// `pg facts --compare OLD.json`
     compare: Option<String>,
-    /// `pg test --filter TEXT`: only tests whose name contains TEXT
-    filter: Option<String>,
+    /// `pg test --filter TEXT` (repeatable): only tests whose name contains one of them
+    filter: Vec<String>,
 }
 
 /// The checker, verifier and code generator recurse over the program; deeply nested code
@@ -199,7 +199,7 @@ fn real_main() -> ExitCode {
         html: None,
         profile: false,
         compare: None,
-        filter: None,
+        filter: vec![],
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
@@ -258,7 +258,7 @@ fn real_main() -> ExitCode {
                 }
                 "--filter" => {
                     i += 1;
-                    opts.filter = args.get(i).cloned();
+                    opts.filter.extend(args.get(i).cloned());
                 }
                 "--link" => {
                     i += 1;
@@ -437,6 +437,31 @@ fn real_main() -> ExitCode {
     if cmd == "verify" {
         print!("{}", verify_report(&prog, &sm));
         return ExitCode::SUCCESS;
+    }
+    let mut filters = opts.filter.clone();
+    if cmd == "test" && !filters.is_empty() {
+        // `module: name`, as `pg facts` lists tests, selects that test by name
+        let named: Vec<(String, String)> = prog
+            .tests
+            .iter()
+            .filter_map(|t| {
+                let n = prog.fns.get(t)?.test_name.clone()?;
+                Some((format!("{}: {}", t.split('.').next().unwrap_or(""), n), n))
+            })
+            .collect();
+        for f in filters.iter_mut() {
+            if let Some((_, n)) = named.iter().find(|(label, _)| label == f) {
+                *f = n.clone();
+            }
+        }
+        if !named
+            .iter()
+            .any(|(_, n)| filters.iter().any(|f| n.contains(f.as_str())))
+        {
+            let shown: Vec<String> = filters.iter().map(|f| format!("`{}`", f)).collect();
+            println!("no test name contains {}", shown.join(" or "));
+            return ExitCode::from(1);
+        }
     }
     if cmd == "check" {
         if opts.json {
@@ -670,16 +695,9 @@ fn real_main() -> ExitCode {
             .iter()
             .map(|t| prog.fns[t].test_name.clone().unwrap_or_default())
             .collect();
-        let chosen = |n: &String| opts.filter.as_ref().is_none_or(|f| n.contains(f.as_str()));
+        let chosen =
+            |n: &String| filters.is_empty() || filters.iter().any(|f| n.contains(f.as_str()));
         let total = names.iter().filter(|n| chosen(n)).count();
-        if total == 0 && opts.filter.is_some() {
-            let _ = std::fs::remove_dir_all(&build_dir);
-            println!(
-                "no test name contains `{}`",
-                opts.filter.clone().unwrap_or_default()
-            );
-            return ExitCode::from(1);
-        }
         let mut passed = 0;
         for (i, name) in names.iter().enumerate() {
             if !chosen(name) {
@@ -727,8 +745,8 @@ fn real_main() -> ExitCode {
         wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())
     } else {
         let mut c = Command::new(&exe);
-        if let (true, Some(f)) = (cmd == "test", &opts.filter) {
-            c.env("PG_TEST_FILTER", f);
+        if cmd == "test" && !filters.is_empty() {
+            c.env("PG_TEST_FILTER", filters.join("\n"));
         }
         c.args(&rest).status()
     };

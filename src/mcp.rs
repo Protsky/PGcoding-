@@ -82,14 +82,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_test",
-        description: "Run the `test` blocks of a PG file, and the property tests derived from its functions' contracts and refinement types. `filter` runs only the tests whose name contains it.",
+        description: "Run the `test` blocks of a PG file, and the property tests derived from its functions' contracts and refinement types. `filter` runs only the tests whose name contains it; several filters go on separate lines (for example the `tests_to_run` of pg_facts with `compare`, whose `module: name` entries select those tests).",
         args: &[
             PATH,
             SOURCE,
             (
                 "filter",
                 "string",
-                "run only tests whose name contains this text",
+                "run only tests whose name contains this text (or one of several, one per line)",
                 false,
             ),
             (
@@ -402,7 +402,17 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         }
         "pg_test" => {
             cmd.arg("test").arg(&file);
-            if let Some(f) = args.get("filter").str() {
+            let filters: Vec<String> = match args.get("filter") {
+                Json::Arr(xs) => xs
+                    .iter()
+                    .filter_map(|x| x.str().map(String::from))
+                    .collect(),
+                f => f
+                    .str()
+                    .map(|t| t.lines().map(String::from).collect())
+                    .unwrap_or_default(),
+            };
+            for f in filters.iter().filter(|f| !f.is_empty()) {
                 cmd.arg("--filter").arg(f);
             }
         }
