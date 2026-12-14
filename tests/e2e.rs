@@ -729,6 +729,26 @@ fn fixes() {
     assert!(pg().arg("fix").arg(&h).output().unwrap().status.success());
     let o = pg().arg("run").arg(&h).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout), "{x} é {y}\n");
+    // names of other languages: no look-alike suggestion (`null` is not `all`)
+    let f = dir.join("foreign.pg");
+    std::fs::write(
+        &f,
+        "fn main(io: Io) {\n    let o: Option[Int] = null\n    let ok = True\n    let n = [1, 2].length\n    io.println(\"{o} {ok} {n} {[3].lne()}\")\n}\n",
+    )
+    .unwrap();
+    let o = pg().arg("fix").arg(&f).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let o = pg().arg("run").arg(&f).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "None true 2 1\n");
+    let r =
+        check("fn main(io: Io) {\n    let m = Math.max(1, 2)\n    let s = \"a\".to_string()\n}\n");
+    assert!(
+        r.contains("PG has no `Math` object")
+            && r.contains("already a `Str`")
+            && !r.contains("did you mean"),
+        "{}",
+        r
+    );
     // an error without a fix: the file is left as it is and pg fix fails
     let g = dir.join("c.pg");
     let bad = "fn main() {\n    let x: Int = \"a\"\n}\n";

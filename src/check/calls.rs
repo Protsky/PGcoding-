@@ -1132,7 +1132,9 @@ impl Checker {
         }
         // a free function of the prelude can be called as a method too (`xs.sort_by_key(f)`)
         let has = |m: &str| cands.iter().any(|c| c == m) || self.resolve_fn(m).is_some();
-        if let Some(h) = method_alias(name, has) {
+        if matches!(rt, Ty::Str) && matches!(name, "to_string" | "toString" | "to_str" | "str") {
+            d = d.help("the receiver is already a `Str`: use it as it is (strings are values, so there is nothing to copy)");
+        } else if let Some(h) = method_alias(name, has) {
             d = d.help(h);
         } else if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));

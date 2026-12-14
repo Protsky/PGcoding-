@@ -535,7 +535,11 @@ let x = null
 ```
 
 Use `None` for an absent value. To use I/O, declare `fn main(io: Io)` and pass `io` (or a
-narrower capability) to the functions that need it.
+narrower capability) to the functions that need it. Names of other languages get their PG
+form before any look-alike suggestion: `null`, `nil` and `undefined` become `None`, `True`
+becomes `true`, `this` becomes `self` (`pg fix` applies these), and `Math.max` points to
+the prelude's `max`. A look-alike is suggested within one edit for names of up to four
+characters and two edits from five, a swap of neighbouring characters counting as one.
 
 ## E0310: cannot modify
 

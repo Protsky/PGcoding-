@@ -619,7 +619,9 @@ impl Checker {
         for c in cands {
             let short = c.rsplit('.').next().unwrap_or(c);
             let d = edit_distance(name, short);
-            if d <= 2 && d * 2 <= name.chars().count() && best.as_ref().is_none_or(|b| d < b.0) {
+            // one edit for short names, two from five characters (`null` is not `all`)
+            if d <= 2 && d * 3 <= name.chars().count() + 1 && best.as_ref().is_none_or(|b| d < b.0)
+            {
                 best = Some((d, short.to_string()));
             }
         }
@@ -3377,11 +3379,32 @@ impl Checker {
                 return Err(d);
             }
         }
-        Err(err(
+        let mut d = err(
             span,
             "E0311",
             format!("type `{}` has no field `{}`", self.zonk(bt), name),
-        ))
+        );
+        // `xs.length`, `s.len`: a method read as a field
+        let rt = self.resolve(bt);
+        let names = calls::builtin_names(&rt);
+        let to = if names.contains(&name) {
+            Some(name)
+        } else {
+            match name {
+                "length" | "size" | "count" if names.contains(&"len") => Some("len"),
+                _ => None,
+            }
+        };
+        if let Some(to) = to {
+            d = d
+                .help(format!("`{to}` is a method: call it with `.{to}()`"))
+                .fix(Fix::Replace {
+                    at: span,
+                    from: name.to_string(),
+                    to: format!("{to}()"),
+                });
+        }
+        Err(d)
     }
 
     // ------------------------------------------------------------ expressions
@@ -3953,7 +3976,17 @@ impl Checker {
                 .filter(|k| k.matches('.').count() == 1)
                 .cloned(),
         );
-        if let Some(t) = type_alias(name).filter(|_| name.starts_with(char::is_uppercase)) {
+        if let Some((h, to)) = foreign_name(name) {
+            // `null`, `Math.max`, `True`: a name of another language, before any look-alike
+            d = d.help(h);
+            if let Some(to) = to {
+                d = d.fix(Fix::Replace {
+                    at: span,
+                    from: name.to_string(),
+                    to: to.to_string(),
+                });
+            }
+        } else if let Some(t) = type_alias(name).filter(|_| name.starts_with(char::is_uppercase)) {
             // `Vec.new()`, `String.from(...)`: a type of another language
             d = d.help(match name {
                 "Vec" | "List" | "Array" | "ArrayList" => {
@@ -3967,8 +4000,6 @@ impl Checker {
         } else if name == "print" || name == "println" {
             d = d
                 .help("printing needs the Io capability: take `io: Io` and call `io.println(...)`");
-        } else if name == "null" || name == "nil" {
-            d = d.help("PG has no null; use `None` (Option)");
         }
         Err(d)
     }
@@ -4430,19 +4461,49 @@ fn stmt_diverges(s: &TStmt) -> bool {
     }
 }
 
+/// Edit distance where swapping two adjacent characters is one edit (`lenght` is one
+/// edit from `length`).
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
     for i in 1..=a.len() {
-        let mut cur = vec![i; b.len() + 1];
         for j in 1..=b.len() {
             let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + c);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
         }
-        prev = cur;
     }
-    prev[b.len()]
+    d[a.len()][b.len()]
+}
+
+/// What PG writes for a name of another language, and the replacement when it is a plain
+/// rename.
+fn foreign_name(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match name {
+        "null" | "nil" | "NULL" | "undefined" | "nullptr" | "Nothing" => (
+            "PG has no null: a missing value is `None`, and a value that may be missing has type `Option[T]` (`Some(x)` or `None`)",
+            Some("None"),
+        ),
+        "True" | "TRUE" => ("PG writes booleans in lower case", Some("true")),
+        "False" | "FALSE" => ("PG writes booleans in lower case", Some("false")),
+        "Math" | "math" => (
+            "PG has no `Math` object: `max(a, b)` and `min(a, b)` are prelude functions, the rest are methods (`x.abs()`, `x.sqrt()`, `x.pow(2.0)`, `y.atan2(x)`), and constants such as `math.PI` need `import std.math`",
+            None,
+        ),
+        "this" => ("PG names the receiver `self`", Some("self")),
+        _ => return None,
+    })
 }
 
 /// Whether a type expression mentions `Self` (trait object safety).
