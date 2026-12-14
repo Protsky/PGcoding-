@@ -1,0 +1,65 @@
+// Random HashMap, Map and Set operations (set, remove, get, copies that must not change).
+// The expected output comes from tests/models/stress_maps.py.
+fn next(seed: Int) -> Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+fn main(io: Io) {
+    var seed = 42
+    var h: HashMap[Str, Int] = HashMap.new()
+    var m: Map[Int, Str] = Map.new()
+    var s: Set[Int] = Set.new()
+    var old = h
+    var old_show = old.show()
+    var acc = 0
+    for step in 0..30000 {
+        seed = next(seed)
+        let op = (seed / 65536) % 10
+        seed = next(seed)
+        let r = (seed / 65536) % 300
+        let k = "k" + r.to_str()
+        if op <= 2 {
+            h.set(k, r)
+            m.set(r, k)
+            s.insert(r)
+        } else if op == 3 {
+            match h.remove(k) {
+                Some(v) => acc = acc + v,
+                None => acc = acc + 1,
+            }
+        } else if op == 4 {
+            match m.remove(r) {
+                Some(v) => acc = acc + v.len(),
+                None => acc = acc + 2,
+            }
+        } else if op == 5 {
+            if s.remove(r) {
+                acc = acc + 3
+            }
+        } else if op == 6 {
+            acc = acc + h.get_or(k, 7) + m.get_or(r, "").len()
+            if s.contains(r) {
+                acc = acc + 5
+            }
+        } else if op == 7 {
+            if old.show() != old_show {
+                io.println("copy changed at step " + step.to_str())
+            }
+            old = h
+            old_show = old.show()
+        } else if op == 8 {
+            match h.get(k) {
+                Some(v) => h.set(k, v + 1),
+                None => {},
+            }
+        } else if op == 9 && r % 50 == 0 {
+            h = HashMap.new()
+        }
+        if step % 2000 == 0 {
+            io.println(step.to_str() + " " + h.len().to_str() + " " + m.len().to_str() + " " + s.len().to_str() + " " + acc.to_str())
+        }
+    }
+    io.println(h.show())
+    io.println(m.keys().show())
+    io.println(s.to_array().show())
+}
