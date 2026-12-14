@@ -1,0 +1,11 @@
+// Strings are quoted as elements of a collection, also behind `dyn Show`.
+fn main(io: Io) {
+    let plain: [Str] = ["two", "a b"]
+    let dyns: [dyn Show] = ["two", "a b"]
+    let mixed: [dyn Show] = [1, "1"]
+    io.println("{plain}")
+    io.println("{dyns}")
+    io.println("{mixed}")
+    let o: Option[dyn Show] = Some("x")
+    io.println("{o} {Some("x")}")
+}

@@ -1,0 +1,10 @@
+fn parse_port(s: Str) -> Result[Int, Str] {
+    match s.parse_int() {
+        Some(n) => Ok(n),
+        None => Err("not a number: '{s}'"),
+    }
+}
+
+fn main(io: Io) {
+    io.println("{parse_port("80x").unwrap()}")
+}

@@ -609,6 +609,22 @@ fn fixes() {
         })
         .collect();
     assert_eq!(codes, ["E0300", "E0309", "E0310", "E0300"], "{}", r);
+    // errors in impls do not hide the errors in the bodies
+    let r = check(
+        "trait Shape {\n    fn area(self) -> Float\n    fn name(self) -> Str\n}\n\nstruct Sq {\n    s: Float,\n}\n\nimpl Shape for Sq {\n    fn area(self) -> Int {\n        1\n    }\n\n    fn perimeter(self) -> Float {\n        4.0 * self.s\n    }\n}\n\nfn main(io: Io) {\n    let q = Sq { s: 1.0 }\n    let a: Float = q.area()\n    io.println(\"{a} {q.name()} {undefined_name}\")\n}\n",
+    );
+    let codes: Vec<&str> = r
+        .lines()
+        .map(|l| {
+            l.split("\"code\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(codes, ["E0216", "E0219", "E0217", "E0309"], "{}", r);
     // both branches of an `if` statement drop a copy: two errors
     let r = check(
         "fn main(io: Io) {\n    var xs = [3, 1, 2]\n    if xs.len() > 1 { xs.sorted() } else { xs.reversed() }\n    io.println(\"{xs}\")\n}\n",
@@ -729,6 +745,41 @@ fn fixes() {
     assert!(pg().arg("fix").arg(&h).output().unwrap().status.success());
     let o = pg().arg("run").arg(&h).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout), "{x} é {y}\n");
+    // names of other languages: no look-alike suggestion (`null` is not `all`)
+    let f = dir.join("foreign.pg");
+    std::fs::write(
+        &f,
+        "fn main(io: Io) {\n    let o: Option[Int] = null\n    let ok = True\n    let n = [1, 2].length\n    io.println(\"{o} {ok} {n} {[3].lne()}\")\n}\n",
+    )
+    .unwrap();
+    let o = pg().arg("fix").arg(&f).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let o = pg().arg("run").arg(&f).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "None true 2 1\n");
+    let r =
+        check("fn main(io: Io) {\n    let m = Math.max(1, 2)\n    let s = \"a\".to_string()\n}\n");
+    assert!(
+        r.contains("PG has no `Math` object")
+            && r.contains("already a `Str`")
+            && !r.contains("did you mean"),
+        "{}",
+        r
+    );
+    // helps for Options and type arguments
+    let r = check("fn main(io: Io) {\n    let n = \"5\".parse_int() + 1\n}\n");
+    assert!(
+        r.contains("the other operand is an `Option`") && !r.contains("Some(...)"),
+        "{}",
+        r
+    );
+    let r = check("fn main(io: Io) {\n    let n: Int = 1 + \"5\".parse_int()\n}\n");
+    assert!(r.contains("this is an `Option`"), "{}", r);
+    let r = check(
+        "enum Lookup {\n    Found(Int),\n    None,\n}\n\nfn f() -> Option[Int] {\n    None\n}\n",
+    );
+    assert!(r.contains("write `Option.None`"), "{}", r);
+    let r = check("fn main(io: Io) {\n    let e = empty_iter[Int]()\n}\n");
+    assert!(r.contains("let x: Iter[Int] = empty_iter(...)"), "{}", r);
     // an error without a fix: the file is left as it is and pg fix fails
     let g = dir.join("c.pg");
     let bad = "fn main() {\n    let x: Int = \"a\"\n}\n";
@@ -1632,6 +1683,53 @@ stack trace (most recent call first):
             err
         );
     }
+    // a failed postcondition is reported with the function's frame
+    let out = pg()
+        .args(["run", "tests/trace/ensures.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ensures result >= 0\nstack trace (most recent call first):\n  at main.half (tests/trace/ensures.pg:2)\n  at main.compute (tests/trace/ensures.pg:8)\n"),
+        "{}",
+        err
+    );
+    // a panic in the prelude is placed in the caller's code; `unwrap` shows the error
+    let out = pg()
+        .args(["run", "tests/trace/unwrap_none.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("panic at tests/trace/unwrap_none.pg:2: called `unwrap` on `None`\nstack trace (most recent call first):\n  at std.Option.unwrap (<prelude>:"),
+        "{}",
+        err
+    );
+    let out = pg()
+        .args(["run", "tests/trace/unwrap_err.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with(
+            "panic at tests/trace/unwrap_err.pg:9: called `unwrap` on `Err`: not a number: '80x'\n"
+        ),
+        "{}",
+        err
+    );
+    // deep recursion: identical frames are counted, long traces keep both ends
+    let out = pg()
+        .args(["run", "tests/trace/recursion.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 68, "{}", err);
+    assert!(
+        err.contains("  ... 139 more frames ...\n")
+            && err.ends_with("  at main.down (tests/trace/recursion.pg:4)\n  ... repeated 1000 more times\n  at main.main (tests/trace/recursion.pg:16)\n"),
+        "{}",
+        err
+    );
     // a string slice must not cut a UTF-8 character
     let out = pg().args(["run", "tests/trace/slice.pg"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
@@ -2708,6 +2806,11 @@ fn habit_hints() {
         (
             "io.println(\"{\\\"a\\\": 1}\")",
             "write a literal brace as `\\\\{`",
+        ),
+        ("io.println(\"a { b\")", "opened a nested string"),
+        (
+            "for (i, x) in [1, 2] {\n        io.println(\"{i} {x}\")\n    }",
+            "`.enumerate()` pairs each element with its index",
         ),
         ("let c = 'a'", "strings use double quotes"),
         (

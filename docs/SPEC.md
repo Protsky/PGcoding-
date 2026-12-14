@@ -19,7 +19,8 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}`, `\u{...}` (1 to 6 hex
   digits naming a Unicode scalar value, written as UTF-8: `"caf\u{e9}"`), and interpolation
   `"{expr}"`. Any expression is allowed inside braces, including nested string literals.
-  Interpolated values must implement `Show`. A string literal may span several lines; its
+  Interpolated values must implement `Show`. A string is shown as it is, and quoted when it
+  is part of a larger value (`["a b"]`, `Some("x")`), also when held by a `dyn Show`. A string literal may span several lines; its
   newlines (and the following lines' indentation) are part of the string.
 
 ### Automatic semicolons
@@ -346,7 +347,9 @@ Each obligation ends up in one of three states:
   reached indirectly (passed as a value, through a trait or `dyn`, or `main`).
 - **violated**: the condition is false on some path. A call that can never satisfy a
   precondition is error E0360. A return value that can never satisfy the postcondition is
-  E0361.
+  E0361. Only when the path to it can be taken: if what is known on the path involves a
+  product, `/` or `%` of non-constants, or a call result (`x * x % 7 == 3`), the procedure
+  may accept a path the program never takes, so the obligation is left unknown instead.
 - **unknown**: the run-time check stays. Values read from effects, strings, and facts
   the procedure cannot derive fall here.
 
@@ -661,7 +664,8 @@ let newest = sorted(versions).last()
   written as `null` and may be missing when decoding. Unit variants become strings
   (`"Dot"`), variants with a payload single-member objects (`{"Rect": [2, 3]}`). Fields can
   be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and other
-  types that implement `json.Codec` (derived or by hand). Decoding errors say where they happened:
+  types that implement `json.Codec` (derived or by hand). An option of an option is E0372:
+  `Some(None)` and `None` would both be `null`. An `Option[json.Json]` decodes `null` as `None`. Decoding errors say where they happened:
   `User.tags[1]: expected a string, found an integer`. `Int` fields round-trip exactly (also
   beyond 2^53); a `Float` is written with its point (`2.0`). JSON has no NaN or infinity,
   so such a `Float` is written as `null` and does not decode. The module must `import std.json`.
@@ -836,11 +840,22 @@ stack trace (most recent call first):
   at main.main (app.pg:13)
 ```
 
+A panic raised inside the prelude or the standard library (`unwrap` on `None`, for
+example) is reported at the line of the program's own code that called it, and the trace
+still lists the library frames. `unwrap()` and `expect(msg)` on an `Err` include the
+error's text: `called `unwrap` on `Err`: not a number: '80x'`.
+
+Deep recursion stays readable: a run of identical frames is printed once, followed by
+`... repeated N more times`, and when more than 64 lines remain only the 48 innermost and
+the 16 outermost are printed, around `... N more frames ...`. This also holds for the
+trace printed after a stack overflow.
+
 A panic inside a task of `concurrently`, `race`, `with_timeout` or a parallel function is
 re-raised where the tasks are awaited. Its trace lists the task's own frames first (down to
 the task's closure), then the frames that started it, through nested tasks.
 
-Release builds keep neither, so they pay nothing for them.
+Release builds keep neither, so they pay nothing for them (a panic in library code is then
+reported at its location in the library).
 
 ## 7. Effects: capabilities
 
@@ -1307,7 +1322,9 @@ Every independent error is reported: after an error in a statement, the check go
 with the next one (a binding that failed is given a type nothing contradicts), and errors
 that may only follow from an earlier one in the same function (uses of a binding that
 failed, a missing value, unreachable code) are left out. At most 20 are reported per
-function.
+function. An impl with a missing method, a method its trait does not declare or a method
+whose signature differs from the trait's is reported and the bodies are still checked
+(calls use the trait's signature); errors are listed in source order.
 
 `fixes` lists machine-applicable fixes, each a `title` and `edits` in the diagnostic's
 file: replace from `line`:`col` up to `end_line`:`end_col` (exclusive; lines and columns

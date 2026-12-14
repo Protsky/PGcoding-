@@ -831,6 +831,10 @@ impl<'a> Gen<'a> {
         if ms.is_empty() {
             fields.push_str(" int unused;");
         }
+        if k == "Show" {
+            // set for `Str`: an element of a collection is shown quoted
+            fields.push_str(" int quoted;");
+        }
         let _ = writeln!(
             self.helper_protos,
             "typedef struct {{{} }} {};",
@@ -900,6 +904,9 @@ impl<'a> Gen<'a> {
         }
         if entries.is_empty() {
             entries.push("0".into());
+        }
+        if k == "Show" {
+            entries.push(if *t == Ty::Str { "1" } else { "0" }.into());
         }
         let _ = writeln!(self.helper_protos, "static const {} {};", vt, name);
         let _ = writeln!(
@@ -1205,6 +1212,14 @@ impl<'a> Gen<'a> {
                     return format!("pg_buf_cstr({}, \"<dyn {}>\")", buf, k);
                 }
                 let call = self.dyn_call(k, "show", "d_", &[]);
+                if !top {
+                    // an element of a collection: a string is quoted, as a plain `Str` is
+                    let vt = self.vt_type(k);
+                    return format!(
+                        "do {{ PgDyn d_ = {}; PgStr *s_ = {}; if ((({}*)d_.vt)->quoted) pg_show_Str_quoted({}, s_); else pg_buf_str({}, s_); pg_str_release(s_); }} while (0)",
+                        v, call, vt, buf, buf
+                    );
+                }
                 format!(
                     "do {{ PgDyn d_ = {}; PgStr *s_ = {}; pg_buf_str({}, s_); pg_str_release(s_); }} while (0)",
                     v, call, buf
@@ -1822,8 +1837,29 @@ impl<'a> Gen<'a> {
             if let Some(rid) = f.result_local {
                 self.emit(format!("{} result_ = {};", ret_c, call));
                 self.locals[rid] = Some(LKind::Borrowed("result_".into()));
+                // the function's frame is back while its postcondition is checked, so a
+                // failure's trace starts at the function
+                let traced = self.opts.trace && !f.ensures.is_empty();
+                if traced {
+                    let file = self
+                        .p
+                        .file_names
+                        .get(f.span.file as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    let shown = if f.is_lambda { "<closure>" } else { name };
+                    self.emit(format!(
+                        "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; pg_top = &pg_fr;",
+                        c_escape(shown),
+                        c_escape(&file),
+                        f.ensures[0].span.line
+                    ));
+                }
                 for e in &f.ensures {
                     self.gen_contract(e, "postcondition");
+                }
+                if traced {
+                    self.emit("pg_top = pg_fr.prev;");
                 }
                 self.emit("return result_;");
             } else {

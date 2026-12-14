@@ -209,11 +209,12 @@ pub fn check_program(
     let mut pending = Vec::new();
     let mut tests = Vec::new();
     if let Err(e) = c.collect(&mods, &mut pending, &mut tests) {
-        return Err(vec![e]);
-    }
-    if !c.errors.is_empty() {
+        c.errors.push(e);
         return Err(c.errors);
     }
+    // errors of impls that leave every signature known (a missing method, a method the
+    // trait does not have, a signature that differs from the trait's) are in `c.errors`
+    // already; the bodies are still checked, so they are reported together
     // A trait's default bodies are checked once, as generic functions over
     // `Self: Trait + Show + Eq + Hash`, so they are checked without any impl, report an error
     // once, and can use only what the trait (and Show, Eq, Hash) provides. The copies made for each impl are then checked
@@ -331,6 +332,9 @@ pub fn check_program(
         }
     }
     if !c.errors.is_empty() {
+        // in source order: impl errors are found before the bodies
+        c.errors
+            .sort_by_key(|d| (d.span.file, d.span.line, d.span.col));
         return Err(c.errors);
     }
     let mut prog = Program {
@@ -619,7 +623,9 @@ impl Checker {
         for c in cands {
             let short = c.rsplit('.').next().unwrap_or(c);
             let d = edit_distance(name, short);
-            if d <= 2 && d * 2 <= name.chars().count() && best.as_ref().is_none_or(|b| d < b.0) {
+            // one edit for short names, two from five characters (`null` is not `all`)
+            if d <= 2 && d * 3 <= name.chars().count() + 1 && best.as_ref().is_none_or(|b| d < b.0)
+            {
                 best = Some((d, short.to_string()));
             }
         }
@@ -1602,12 +1608,23 @@ impl Checker {
         self.self_alias = Some(self_ty.clone());
         for f in &im.fns {
             let Some((tdecl, _)) = tinfo.methods.iter().find(|(d, _)| d.name == f.name) else {
-                self.self_alias = None;
-                return Err(err(
+                // reported, and the rest of the program is still checked
+                let mut d = err(
                     f.span,
                     "E0217",
                     format!("`{}` is not a method of trait `{}`", f.name, tname),
-                ));
+                );
+                let names: Vec<String> = tinfo.methods.iter().map(|m| m.0.name.clone()).collect();
+                if let Some(sg) = self.suggest(&f.name, names.iter()) {
+                    d = d.help(format!("did you mean `{}`?", sg));
+                } else {
+                    d = d.help(format!(
+                        "a method that is not part of `{}` goes in a separate `impl {} {{ ... }}`",
+                        tname, im.type_name
+                    ));
+                }
+                self.errors.push(d);
+                continue;
             };
             let q = format!("{}.{}", tykey, f.name);
             if self.sigs.contains_key(&q) {
@@ -1636,20 +1653,34 @@ impl Checker {
                     .zip(isig.params.iter())
                     .all(|(a, b)| a.1.subst(&sub) == b.1 && a.2 == b.2);
             if !same {
-                self.self_alias = None;
                 let _ = tdecl;
-                return Err(err(
-                    f.span,
-                    "E0219",
-                    format!(
-                        "`{}` does not match its declaration in trait `{}`",
-                        f.name, tname
-                    ),
-                )
-                .help(format!(
-                    "expected `{}`",
-                    self.sig_text(&tsig, &f.name, &sub)
-                )));
+                self.errors.push(
+                    err(
+                        f.span,
+                        "E0219",
+                        format!(
+                            "`{}` does not match its declaration in trait `{}`",
+                            f.name, tname
+                        ),
+                    )
+                    .help(format!(
+                        "expected `{}`",
+                        self.sig_text(&tsig, &f.name, &sub)
+                    )),
+                );
+                // callers are checked against the trait's signature; the body is not
+                // checked against either until the declaration is fixed
+                let mut fixed = isig.clone();
+                fixed.params = tsig
+                    .params
+                    .iter()
+                    .map(|(n, t, io)| (n.clone(), t.subst(&sub), *io))
+                    .collect();
+                fixed.ret = tsig.ret.subst(&sub);
+                self.sigs.insert(q.clone(), fixed);
+                self.methods
+                    .insert((tykey.clone(), f.name.clone()), q.clone());
+                continue;
             }
             self.methods
                 .insert((tykey.clone(), f.name.clone()), q.clone());
@@ -1672,12 +1703,14 @@ impl Checker {
                 continue;
             }
             if !has_default {
-                return Err(err(
-                    im.span,
-                    "E0216",
-                    format!("missing method `{}` of trait `{}`", tdecl.name, tname),
-                )
-                .help(format!("add `fn {}(...)` to this impl", tdecl.name)));
+                self.errors.push(
+                    err(
+                        im.span,
+                        "E0216",
+                        format!("missing method `{}` of trait `{}`", tdecl.name, tname),
+                    )
+                    .help(format!("add `fn {}(...)` to this impl", tdecl.name)),
+                );
             }
             let q = format!("{}.{}", tykey, tdecl.name);
             if self.sigs.contains_key(&q) {
@@ -1700,6 +1733,10 @@ impl Checker {
             r?;
             self.methods
                 .insert((tykey.clone(), tdecl.name.clone()), q.clone());
+            if !has_default {
+                // missing (reported above): callers are checked against the trait
+                continue;
+            }
             let mut decl = tdecl.clone();
             decl.type_params = im_tps.clone();
             pending.push(Pending {
@@ -1840,13 +1877,47 @@ impl Checker {
                     .fix(Fix::FloatLiteral { at: span });
             } else if e == Ty::Int && a == Ty::Float {
                 d = d.help("use `.to_int()` (truncates toward zero) or `.round()`");
-            } else if matches!(&e, Ty::Adt(n, _) if n == "std.Option")
-                && !matches!(&a, Ty::Adt(n, _) if n == "std.Option")
+            } else if let Some(v) = self.shadowing_variant(&a, &e) {
+                // `enum Lookup { Found(Int), None }`: a bare `None` is now `Lookup.None`
+                d = d.help(format!(
+                    "`{v}` here is the variant of `{}`, which hides the prelude's `{v}` in this module: rename the variant, or write `{}.{v}`",
+                    short(&a.to_string()),
+                    if v == "Ok" || v == "Err" { "Result" } else { "Option" }
+                ));
+            } else if let Ty::Adt(n, args) = &e
+                && n == "std.Option"
+                && !matches!(&a, Ty::Adt(m, _) if m == "std.Option")
             {
-                d = d.help("wrap the value with `Some(...)`");
+                if what.starts_with("operand of") {
+                    // `"5".parse_int() + 1`: the Option is the other operand
+                    d = d.help("the other operand is an `Option`: take its value out first, with `.unwrap_or(default)`, with `?` in a function that returns an `Option`, or with `match`");
+                } else if args.first().is_some_and(|t| self.zonk(t) == a) {
+                    d = d.help("wrap the value with `Some(...)`");
+                }
+            } else if let Ty::Adt(n, args) = &a
+                && n == "std.Option"
+                && args.first().is_some_and(|t| self.zonk(t) == e)
+            {
+                d = d.help("this is an `Option`: take its value out first, with `.unwrap_or(default)`, with `?` in a function that returns an `Option`, or with `match`");
             }
             Err(d)
         }
+    }
+
+    /// The name of a variant of the user's enum `found` that is also a prelude variant of
+    /// `expected` (`None`, `Some`, `Ok`, `Err`): written bare, it means the user's.
+    fn shadowing_variant(&self, found: &Ty, expected: &Ty) -> Option<&'static str> {
+        let (Ty::Adt(f, _), Ty::Adt(x, _)) = (found, expected) else {
+            return None;
+        };
+        if f.starts_with("std.") || (x != "std.Option" && x != "std.Result") {
+            return None;
+        }
+        let info = self.enums.get(f)?;
+        ["None", "Some", "Ok", "Err"]
+            .into_iter()
+            .filter(|v| (x == "std.Option") == (*v == "None" || *v == "Some"))
+            .find(|v| info.variants.iter().any(|(n, _)| n == v))
     }
 
     /// Does type `t` (after substitution) satisfy `bound`?
@@ -2707,6 +2778,28 @@ impl Checker {
     /// `for x in it` over a lazy `Iter[T]` (or a value with an `iter()` method):
     /// `{ var $it = it[.iter()]; while true { match $it.next() {
     ///     Some((x, $rest)) => { $it = $rest; body }, None => break } } }`
+    /// `for (a, b) in xs` (the parser names the element `$tN`) over elements that are not
+    /// tuples: one error at the loop instead of one per name.
+    fn for_tuple_elems(&mut self, var: &str, elem: &Ty, coll: &Ty, span: Span) -> Result<()> {
+        if !var.starts_with("$t") {
+            return Ok(());
+        }
+        let e = self.zonk(elem);
+        if matches!(e, Ty::Tuple(_) | Ty::Var(_)) {
+            return Ok(());
+        }
+        Err(err(
+            span,
+            "E0306",
+            format!(
+                "cannot take the elements of `{}` apart: they are `{}`, not tuples",
+                self.zonk(coll),
+                e
+            ),
+        )
+        .help("`.enumerate()` pairs each element with its index: `for (i, x) in xs.enumerate()`"))
+    }
+
     fn for_iter(
         &mut self,
         var: &str,
@@ -3154,6 +3247,13 @@ impl Checker {
                 let has_iter = !matches!(at, Ty::Array(_))
                     && ty_key(&at)
                         .is_some_and(|k| self.methods.contains_key(&(k, "iter".to_string())));
+                if is_iter {
+                    if let Ty::Adt(_, args) = &at {
+                        if let Some(e) = args.first() {
+                            self.for_tuple_elems(var, e, &at, iter.span)?;
+                        }
+                    }
+                }
                 if is_iter || has_iter {
                     return self.for_iter(var, a, is_iter, body, *span);
                 }
@@ -3178,6 +3278,7 @@ impl Checker {
                         return Err(d);
                     }
                 };
+                self.for_tuple_elems(var, &elem, &at, iter.span)?;
                 self.push_scope();
                 let v = self.new_local(var, elem, false);
                 self.ctx().loops.push(false);
@@ -3377,11 +3478,32 @@ impl Checker {
                 return Err(d);
             }
         }
-        Err(err(
+        let mut d = err(
             span,
             "E0311",
             format!("type `{}` has no field `{}`", self.zonk(bt), name),
-        ))
+        );
+        // `xs.length`, `s.len`: a method read as a field
+        let rt = self.resolve(bt);
+        let names = calls::builtin_names(&rt);
+        let to = if names.contains(&name) {
+            Some(name)
+        } else {
+            match name {
+                "length" | "size" | "count" if names.contains(&"len") => Some("len"),
+                _ => None,
+            }
+        };
+        if let Some(to) = to {
+            d = d
+                .help(format!("`{to}` is a method: call it with `.{to}()`"))
+                .fix(Fix::Replace {
+                    at: span,
+                    from: name.to_string(),
+                    to: format!("{to}()"),
+                });
+        }
+        Err(d)
     }
 
     // ------------------------------------------------------------ expressions
@@ -3548,6 +3670,30 @@ impl Checker {
                 }
             }
             ExprKind::Index { base, index } => {
+                // `empty_iter[Int]()`: type arguments written at a call
+                if let (ExprKind::Ident(f), ExprKind::Ident(t)) = (&base.kind, &index.kind)
+                    && self.lookup_var(f).is_none()
+                    && self.lookup_var(t).is_none()
+                    && t.starts_with(|c: char| c.is_ascii_uppercase())
+                    && let Some(fq) = self.resolve_fn(f)
+                {
+                    let sig = &self.sigs[&fq];
+                    let ret = if sig.type_params.len() == 1 {
+                        let sub: HashMap<String, Ty> =
+                            [(sig.type_params[0].0.clone(), Ty::Param(t.clone()))].into();
+                        short(&sig.ret.subst(&sub).to_string()).to_string()
+                    } else {
+                        "...".to_string()
+                    };
+                    return Err(err(
+                        index.span,
+                        "E0309",
+                        format!("`{f}` is a function: its type arguments are not written at the call"),
+                    )
+                    .help(format!(
+                        "they are inferred from the arguments and from where the result goes: write `{f}(...)` and annotate the binding, e.g. `let x: {ret} = {f}(...)`"
+                    )));
+                }
                 let b = self.check_expr(base, None)?;
                 self.indexable(&b.ty, span, false)?;
                 let i = self.check_expr(index, Some(&Ty::Int))?;
@@ -3953,7 +4099,17 @@ impl Checker {
                 .filter(|k| k.matches('.').count() == 1)
                 .cloned(),
         );
-        if let Some(t) = type_alias(name).filter(|_| name.starts_with(char::is_uppercase)) {
+        if let Some((h, to)) = foreign_name(name) {
+            // `null`, `Math.max`, `True`: a name of another language, before any look-alike
+            d = d.help(h);
+            if let Some(to) = to {
+                d = d.fix(Fix::Replace {
+                    at: span,
+                    from: name.to_string(),
+                    to: to.to_string(),
+                });
+            }
+        } else if let Some(t) = type_alias(name).filter(|_| name.starts_with(char::is_uppercase)) {
             // `Vec.new()`, `String.from(...)`: a type of another language
             d = d.help(match name {
                 "Vec" | "List" | "Array" | "ArrayList" => {
@@ -3967,8 +4123,6 @@ impl Checker {
         } else if name == "print" || name == "println" {
             d = d
                 .help("printing needs the Io capability: take `io: Io` and call `io.println(...)`");
-        } else if name == "null" || name == "nil" {
-            d = d.help("PG has no null; use `None` (Option)");
         }
         Err(d)
     }
@@ -4430,19 +4584,49 @@ fn stmt_diverges(s: &TStmt) -> bool {
     }
 }
 
+/// Edit distance where swapping two adjacent characters is one edit (`lenght` is one
+/// edit from `length`).
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
     for i in 1..=a.len() {
-        let mut cur = vec![i; b.len() + 1];
         for j in 1..=b.len() {
             let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + c);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
         }
-        prev = cur;
     }
-    prev[b.len()]
+    d[a.len()][b.len()]
+}
+
+/// What PG writes for a name of another language, and the replacement when it is a plain
+/// rename.
+fn foreign_name(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match name {
+        "null" | "nil" | "NULL" | "undefined" | "nullptr" | "Nothing" => (
+            "PG has no null: a missing value is `None`, and a value that may be missing has type `Option[T]` (`Some(x)` or `None`)",
+            Some("None"),
+        ),
+        "True" | "TRUE" => ("PG writes booleans in lower case", Some("true")),
+        "False" | "FALSE" => ("PG writes booleans in lower case", Some("false")),
+        "Math" | "math" => (
+            "PG has no `Math` object: `max(a, b)` and `min(a, b)` are prelude functions, the rest are methods (`x.abs()`, `x.sqrt()`, `x.pow(2.0)`, `y.atan2(x)`), and constants such as `math.PI` need `import std.math`",
+            None,
+        ),
+        "this" => ("PG names the receiver `self`", Some("self")),
+        _ => return None,
+    })
 }
 
 /// Whether a type expression mentions `Self` (trait object safety).

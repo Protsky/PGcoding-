@@ -504,6 +504,9 @@ for c in 5 {
 
 Use `0..5`, or `s.chars()` for a string.
 
+The same code reports `for (i, x) in xs` over elements that are not tuples: write
+`for (i, x) in xs.enumerate()` for each element with its index.
+
 ## E0307: `return` without a value
 
 A bare `return` was used in a function that returns a value.
@@ -535,7 +538,11 @@ let x = null
 ```
 
 Use `None` for an absent value. To use I/O, declare `fn main(io: Io)` and pass `io` (or a
-narrower capability) to the functions that need it.
+narrower capability) to the functions that need it. Names of other languages get their PG
+form before any look-alike suggestion: `null`, `nil` and `undefined` become `None`, `True`
+becomes `true`, `this` becomes `self` (`pg fix` applies these), and `Math.max` points to
+the prelude's `max`. A look-alike is suggested within one edit for names of up to four
+characters and two edits from five, a swap of neighbouring characters counting as one.
 
 ## E0310: cannot modify
 
@@ -1176,6 +1183,11 @@ struct P {
 ```
 
 `Show`, `Eq` and `Hash` need no derive: every type has them automatically.
+
+`@derive(Json)` also reports a field whose type has no JSON form: a tuple, a function, a
+`dyn` type, a map or set, or an option of an option (`Some(None)` and `None` would both be
+written as `null`, so decoding could not tell them apart; use an enum with one variant per
+case).
 
 ## E0600: capability not granted to a package
 

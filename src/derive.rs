@@ -63,6 +63,8 @@ fn json_unsupported(t: &TypeExpr) -> Option<&TypeExpr> {
     match t {
         TypeExpr::Tuple(..) | TypeExpr::Fn(..) | TypeExpr::Dyn(..) => Some(t),
         TypeExpr::Array(e, _) => json_unsupported(e),
+        // `Some(None)` and `None` are both written as `null`, so they cannot be told apart.
+        TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 && is_option(&a[0]) => Some(t),
         TypeExpr::Name(n, a, _) => {
             if matches!(
                 n.as_str(),
@@ -100,6 +102,9 @@ fn json_fields_supported(item: &Item) -> Result<(), Diag> {
         if let Some(bad) = json_unsupported(t) {
             let alt = match bad {
                 TypeExpr::Tuple(..) => "a struct with named fields",
+                TypeExpr::Name(n, ..) if n == "Option" => {
+                    "an enum with one variant per case (`Some(None)` and `None` would both be `null`)"
+                }
                 TypeExpr::Name(n, ..) if n == "Set" => "an array",
                 TypeExpr::Name(n, ..) if n == "HashMap" || n == "Map" => {
                     "an array of key/value structs, or a `json.Json` object"
