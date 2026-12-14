@@ -55,7 +55,15 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   that a pointer swap: binarytrees went from 1.27 s to 0.77 s (median of 10 interleaved
   runs). Strings up to about 100 bytes use the same lists (their capacity is rounded up to
   the size class, so a block's class always follows from its capacity): the strings
-  benchmark, which splits 300,000 lines into fields, went from 0.061 s to 0.052 s. Programs that start threads (`par`, `par_map`, `par_all`) have one set of lists per thread, so
+  benchmark, which splits 300,000 lines into fields, went from 0.061 s to 0.052 s. Array
+  headers and array buffers up to 128 bytes use them too (a buffer's class follows from
+  element size times capacity, and growth past 128 bytes moves it to `malloc`, where
+  `realloc` takes over): on the strings benchmark, whose `split` makes a header, a buffer
+  and three strings per line, that removed 600,000 `malloc`/`free` pairs and 13% of the
+  instructions (624 M to 542 M, callgrind); wall times of the other benchmarks stayed
+  within run-to-run noise in interleaved A/B runs. Sanitizers bypass the lists, so
+  `tests/memcheck_pools.sh` runs the `tests/run` programs on the pooled runtime under
+  valgrind memcheck (about a minute; not part of `cargo test`). Programs that start threads (`par`, `par_map`, `par_all`) have one set of lists per thread, so
   there is no locking: a node freed on another thread joins that thread's lists. A worker
   thread gives its lists back to `malloc` when it ends; without that, 300 rounds of
   `par_map` building trees grew to 1.25 GB instead of 13 MB (`tests/run/parallel_trees.pg`,

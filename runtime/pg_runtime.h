@@ -871,13 +871,37 @@ typedef struct {
     char *data;
 } PgArr;
 
+/* An array's header and, while it is small, its buffer come from the node free lists
+ * like small strings. A buffer's size class is always computed from `desc->size * cap`,
+ * so every buffer is allocated, resized and freed through these three helpers. */
+/* (at least 16 bytes: a block on a free list holds the list's link) */
+static inline char *pg_arr_buf_alloc(size_t bytes) { return pg_node_alloc(bytes < 16 ? 16 : bytes); }
+static inline void pg_arr_buf_free(char *p, size_t bytes) { pg_node_free(p, bytes < 16 ? 16 : bytes); }
+static char *pg_arr_buf_resize(char *p, size_t old, size_t want, size_t used) {
+    if (old < 16) old = 16;
+    if (want < 16) want = 16;
+#ifdef PG_NODE_POOL
+    if (old > (PG_NODE_CLASSES - 1) * 16 && want > (PG_NODE_CLASSES - 1) * 16) {
+#endif
+        /* neither buffer is on a free list: realloc may extend it in place */
+        char *q = realloc(p, want ? want : 1);
+        if (!q) pg_panic("out of memory", "runtime");
+        return q;
+#ifdef PG_NODE_POOL
+    }
+    char *q = pg_node_alloc(want);
+    memcpy(q, p, used);
+    pg_node_free(p, old);
+    return q;
+#endif
+}
 static PgArr *pg_arr_new(const PgTypeDesc *d, int64_t cap) {
-    PgArr *a = pg_alloc(sizeof(PgArr));
+    PgArr *a = pg_node_alloc(sizeof(PgArr));
     a->rc = 1;
     a->len = 0;
     a->cap = cap < 4 ? 4 : cap;
     a->desc = d;
-    a->data = pg_alloc(d->size * (size_t)a->cap);
+    a->data = pg_arr_buf_alloc(d->size * (size_t)a->cap);
     return a;
 }
 static inline void pg_arr_retain(PgArr *a) { PG_INC(a->rc); }
@@ -886,8 +910,8 @@ static void pg_arr_release(PgArr *a) {
         PG_RT("free");
         if (a->desc->release)
             for (int64_t i = 0; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
-        free(a->data);
-        free(a);
+        pg_arr_buf_free(a->data, a->desc->size * (size_t)a->cap);
+        pg_node_free(a, sizeof(PgArr));
     }
 }
 static PgArr *pg_arr_clone(PgArr *a) {
@@ -955,9 +979,9 @@ static inline void *pg_arr_mut_ix(PgArr **slot, int64_t i, size_t sz, const char
 static void pg_arr_reserve(PgArr *a, int64_t n) {
     PG_RT("array growth");
     if (n > a->cap) {
+        size_t old = a->desc->size * (size_t)a->cap;
         while (a->cap < n) a->cap *= 2;
-        a->data = realloc(a->data, a->desc->size * (size_t)a->cap);
-        if (!a->data) pg_panic("out of memory", "runtime");
+        a->data = pg_arr_buf_resize(a->data, old, a->desc->size * (size_t)a->cap, a->desc->size * (size_t)a->len);
     }
 }
 /* takes ownership of *elem */
@@ -1077,7 +1101,7 @@ static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
     int64_t n = a->len;
     if (n < 2) return;
     /* the scratch buffer may become the array's buffer, so it has the array's capacity */
-    char *src = a->data, *dst = pg_alloc(sz * (size_t)a->cap);
+    char *src = a->data, *dst = pg_arr_buf_alloc(sz * (size_t)a->cap);
     for (int64_t w = 1; w < n; w *= 2) {
         for (int64_t lo = 0; lo < n; lo += 2 * w) {
             int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
@@ -1091,7 +1115,8 @@ static void pg_arr_sort(PgArr **slot, int (*cmp)(const void *, const void *)) {
         }
         char *t = src; src = dst; dst = t;
     }
-    if (src != a->data) { free(a->data); a->data = src; } else free(dst);
+    if (src != a->data) { pg_arr_buf_free(a->data, sz * (size_t)a->cap); a->data = src; }
+    else pg_arr_buf_free(dst, sz * (size_t)a->cap);
 }
 /* [Int]: the same ascending order with typed comparisons and moves; runs of 32 are
    insertion-sorted first, then merged bottom-up */
@@ -1102,7 +1127,7 @@ static void pg_arr_sort_Int(PgArr **slot) {
     int64_t n = a->len;
     if (n < 2) return;
     /* the scratch buffer may become the array's buffer, so it has the array's capacity */
-    int64_t *src = (int64_t *)a->data, *dst = pg_alloc(sizeof(int64_t) * (size_t)a->cap);
+    int64_t *src = (int64_t *)a->data, *dst = (int64_t *)pg_arr_buf_alloc(sizeof(int64_t) * (size_t)a->cap);
     const int64_t run = 32;
     for (int64_t lo = 0; lo < n; lo += run) {
         int64_t hi = lo + run < n ? lo + run : n;
@@ -1122,7 +1147,8 @@ static void pg_arr_sort_Int(PgArr **slot) {
         }
         int64_t *t = src; src = dst; dst = t;
     }
-    if ((char *)src != a->data) { free(a->data); a->data = (char *)src; } else free(dst);
+    if ((char *)src != a->data) { pg_arr_buf_free(a->data, sizeof(int64_t) * (size_t)a->cap); a->data = (char *)src; }
+    else pg_arr_buf_free((char *)dst, sizeof(int64_t) * (size_t)a->cap);
 }
 static int pg_cmp_Int(const void *a, const void *b) {
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
