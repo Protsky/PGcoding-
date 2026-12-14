@@ -1,0 +1,23 @@
+// Int fields round-trip exactly through @derive(Json), also beyond 2^53.
+import std.json
+
+@derive(Json)
+struct P {
+    n: Int,
+    x: Float,
+}
+
+fn main(io: Io) {
+    let ps = [P { n: 9007199254740993, x: 2.0 }, P { n: -9223372036854775807 - 1, x: 0.5 }, P { n: 9007199254740992, x: -300.0 }]
+    for p in ps {
+        let text = p.to_json().stringify()
+        io.println(text)
+        match json.parse(text) {
+            Ok(j) => match P.from_json(j) {
+                Ok(q) => io.println("{q.n == p.n && q.x == p.x}"),
+                Err(e) => io.println(e),
+            },
+            Err(e) => io.println(e),
+        }
+    }
+}

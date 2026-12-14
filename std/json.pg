@@ -5,10 +5,13 @@
 //     v.get("name")          // Some(Text("pg"))
 //     v.stringify()          // compact text; v.pretty() indents
 
-/// A JSON value. Objects keep their keys in order.
+/// A JSON value. Objects keep their keys in order. A number written without a fraction
+/// or an exponent that fits an `Int` is an `Integer` (exact, also beyond 2^53); any
+/// other number is a `Number`.
 pub enum Json {
     Null,
     Boolean(Bool),
+    Integer(Int),
     Number(Float),
     Text(Str),
     Array([Json]),
@@ -27,9 +30,9 @@ pub fn parse(text: Str) -> Result[Json, Str] {
     Ok(v)
 }
 
-/// `Number` from an integer.
+/// A JSON integer (exact).
 pub fn int(n: Int) -> Json {
-    Number(n.to_float())
+    Integer(n)
 }
 
 /// An object from key/value pairs.
@@ -71,6 +74,7 @@ impl Json {
     pub fn as_float(self) -> Option[Float] {
         match self {
             Number(n) => Some(n),
+            Integer(n) => Some(n.to_float()),
             _ => None,
         }
     }
@@ -78,7 +82,9 @@ impl Json {
     /// The number, if it is an integer.
     pub fn as_int(self) -> Option[Int] {
         match self {
-            Number(n) => if n.floor() == n && n.abs() < 9007199254740992.0 { Some(n.to_int()) } else { None },
+            Integer(n) => Some(n),
+            // a float holds every integer exactly up to 2^53
+            Number(n) => if n.floor() == n && n.abs() <= 9007199254740992.0 { Some(n.to_int()) } else { None },
             _ => None,
         }
     }
@@ -159,6 +165,7 @@ fn write(inout b: StrBuilder, v: Json, indent: Int, depth: Int) {
     match v {
         Null => b.push("null"),
         Boolean(x) => b.push(if x { "true" } else { "false" }),
+        Integer(n) => b.push(n.to_str()),
         Number(n) => b.push(number_text(n)),
         Text(s) => b.push(quote(s)),
         Array(xs) => {
@@ -205,12 +212,11 @@ fn newline(inout b: StrBuilder, indent: Int, depth: Int) {
     }
 }
 
+// A float keeps its point (`2.0`), so that it reads back as a `Number`, not an `Integer`.
+// JSON has no NaN or infinity: they are written as `null`.
 fn number_text(n: Float) -> Str {
     if n.is_nan() || n - n != 0.0 {
         return "null"
-    }
-    if n.floor() == n && n.abs() < 1000000000000000.0 {
-        return n.to_int().to_str()
     }
     n.to_str()
 }
@@ -410,7 +416,14 @@ impl Parser {
             }
             self.i += e
         }
-        match self.s.slice(start, self.i).parse_float() {
+        let text = self.s.slice(start, self.i)
+        if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+            match text.parse_int() {
+                Some(k) => return Ok(Integer(k)),
+                None => {},
+            }
+        }
+        match text.parse_float() {
             Some(x) => Ok(Number(x)),
             None => Err(self.fail("malformed number")),
         }
@@ -629,6 +642,7 @@ pub fn decode_int(j: Json) -> Result[Int, Str] {
 pub fn decode_float(j: Json) -> Result[Float, Str] {
     match j {
         Number(n) => Ok(n),
+        Integer(n) => Ok(n.to_float()),
         _ => Err("expected a number, found {kind(j)}"),
     }
 }
@@ -682,6 +696,7 @@ pub fn kind(j: Json) -> Str {
         Null => "null",
         Boolean(_) => "a boolean",
         Number(_) => "a number",
+        Integer(_) => "an integer",
         Text(_) => "a string",
         Array(_) => "an array",
         Object(_) => "an object",
@@ -694,7 +709,7 @@ test "parse and print" {
     assert(v.get("a").unwrap().at(2).unwrap().as_int() == Some(-300))
     assert(v.get("b").unwrap().get("d") == Some(Boolean(true)))
     assert(v.get("e").unwrap().as_str() == Some("x\nyé😀"))
-    assert(v.stringify() == "\{\"a\":[1,2.5,-300],\"b\":\{\"c\":null,\"d\":true},\"e\":\"x\\nyé😀\"}")
+    assert(v.stringify() == "\{\"a\":[1,2.5,-300.0],\"b\":\{\"c\":null,\"d\":true},\"e\":\"x\\nyé😀\"}")
     assert(parse(v.pretty()) == Ok(v))
     assert(object([("k", int(1))]).with("j", Text("s")).stringify() == "\{\"k\":1,\"j\":\"s\"}")
 }
@@ -707,4 +722,18 @@ test "errors" {
     assert(parse("\"\\x\"").is_err())
     assert(parse("tru").is_err())
     assert(parse("") == Err("invalid JSON at byte 0: unexpected end of input"))
+}
+
+test "integers are exact" {
+    let big = 9007199254740993
+    assert(parse("9007199254740993") == Ok(Integer(big)))
+    assert(int(big).stringify() == "9007199254740993")
+    assert(parse("-9223372036854775808").unwrap().as_int() == Some(-9223372036854775807 - 1))
+    // beyond Int, and with a fraction or exponent: a Float
+    assert(parse("9223372036854775808") == Ok(Number(9223372036854775808.0)))
+    assert(parse("2.0").unwrap().as_int() == Some(2))
+    assert(parse("1e2").unwrap().as_int() == Some(100))
+    assert(parse("9007199254740992.0").unwrap().as_int() == Some(9007199254740992))
+    assert(parse("3").unwrap().as_float() == Some(3.0))
+    assert(decode_float(Integer(3)) == Ok(3.0))
 }

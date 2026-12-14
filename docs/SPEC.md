@@ -547,7 +547,9 @@ let newest = sorted(versions).last()
   (`"Dot"`), variants with a payload single-member objects (`{"Rect": [2, 3]}`). Fields can
   be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and other
   types that implement `json.Codec` (derived or by hand). Decoding errors say where they happened:
-  `User.tags[1]: expected a string, found a number`. The module must `import std.json`.
+  `User.tags[1]: expected a string, found an integer`. `Int` fields round-trip exactly (also
+  beyond 2^53); a `Float` is written with its point (`2.0`). JSON has no NaN or infinity,
+  so such a `Float` is written as `null` and does not decode. The module must `import std.json`.
 - `Ord` adds `impl Ord`: structs compare field by field in declaration order, enums by
   variant order and then by payload. Every field must itself be `Ord`. On a generic type
   every type parameter gets an `Ord` bound: `@derive(Ord) struct Pair[A, B]` writes
@@ -772,7 +774,7 @@ functions that do I/O take the capability as a parameter like any other code.
 
 | Module | Contents |
 |---|---|
-| `std.json` | `Json` enum (`Null Boolean Number Text Array Object`), `parse(text) -> Result[Json, Str]` (depth-limited, `\u` escapes and surrogate pairs), `stringify`, `pretty`, accessors `get at as_str as_float as_int as_bool as_array as_object is_null with`, constructors `int object` |
+| `std.json` | `Json` enum (`Null Boolean Integer Number Text Array Object`: a number without a fraction or exponent that fits an `Int` parses as an exact `Integer`, any other as a `Number(Float)`), `parse(text) -> Result[Json, Str]` (depth-limited, `\u` escapes and surrogate pairs), `stringify`, `pretty`, accessors `get at as_str as_float as_int as_bool as_array as_object is_null with`, constructors `int object` |
 | `std.regex` | `compile(pattern) -> Result[Regex, Str]`; `is_match matches_all find find_at find_all captures replace_all split` (`$1` in replacements), `escape`. A Pike VM: matching is linear in the input for every pattern, so there is no catastrophic backtracking. Classes, `\d \w \s`, anchors, groups `(…)`/`(?:…)`, `* + ? {m,n}` with lazy forms. Matches whole characters (code points); offsets are bytes |
 | `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`; `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
 | `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
