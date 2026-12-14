@@ -86,3 +86,28 @@ no machine-applicable edit, and the habits without a hint (`let mut`, `impl[T]`,
 `str(x)`) carry neither. Turning those hints into fix edits is the cheapest measured
 gain available: it would have solved 2 of the 3 failures of condition A here, and
 about 16 of the 18 in the easy set.
+
+## 2026-12-14, PG-Vericoding, 15 tasks (`tasks_verify.py`)
+
+The header and contract are given; a solution passes only if it keeps them, passes the
+hidden tests, and `pg verify` proves every obligation of the function.
+
+| Condition | Model | Pass | Not proved |
+|---|---|---|---|
+| B. card, no tools | Sonnet | 11/15 (73%) | 4 |
+| C. card + compiler (`pg check`, `pg verify`, `pg test`) | Sonnet | **15/15** | 0 |
+| C. card + compiler | Haiku | **15/15** | 0 |
+
+Of the four not proved in condition B, two (`sum_to`, `sum_odd`) are correct solutions
+with correct invariants, written as `while i <= n` / `while i < n` counting up. The
+verifier proves the invariant but not the `ensures` at the exit, because it does not
+substitute `i == n + 1` into `i * (i - 1)`
+(`notes/FOR_COMPILER_SESSION.md` §11.3). With the compiler, both models hit the same
+wall and got around it the same way, by counting down so that the last step is linear.
+The other two: `isqrt` added `r <= 1000` to the invariant (true, but its preservation
+needs non-linear reasoning), and `pow2` used `(2).pow(i)` in the invariant, which the
+verifier does not interpret.
+
+With `pg verify` in the loop, specification-given proofs of this size are within reach
+of a small model. The cost is a workaround for one verifier gap, which a person would
+have to know about.
