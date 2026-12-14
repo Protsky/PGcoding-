@@ -1,0 +1,11 @@
+// error: E0372
+import std.json
+
+@derive(Json)
+struct Point {
+    xy: (Int, Int),
+}
+
+fn main(io: Io) {
+    io.println(Point { xy: (1, 2) }.to_json().stringify())
+}

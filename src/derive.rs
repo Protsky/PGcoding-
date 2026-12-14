@@ -31,6 +31,7 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
                         err(*sp, "E0372", "`@derive(Json)` needs `import std.json`")
                             .help("add `import std.json` to this module")
                     })?;
+                    json_fields_supported(item)?;
                     out.push_str(&match item {
                         Item::Struct(s) => json_struct(s, j),
                         Item::Enum(e) => json_enum(e, j),
@@ -54,6 +55,71 @@ pub fn expand(m: &Module, json: Option<&str>) -> Result<String, Diag> {
         }
     }
     Ok(out)
+}
+
+/// The part of `t` that has no JSON form whatever the program defines: a tuple, a function,
+/// a trait object, or a prelude collection without `json.Codec`.
+fn json_unsupported(t: &TypeExpr) -> Option<&TypeExpr> {
+    match t {
+        TypeExpr::Tuple(..) | TypeExpr::Fn(..) | TypeExpr::Dyn(..) => Some(t),
+        TypeExpr::Array(e, _) => json_unsupported(e),
+        TypeExpr::Name(n, a, _) => {
+            if matches!(
+                n.as_str(),
+                "HashMap" | "Map" | "Set" | "Iter" | "Io" | "StrBuilder"
+            ) {
+                Some(t)
+            } else {
+                a.iter().find_map(json_unsupported)
+            }
+        }
+    }
+}
+
+/// E0372 at the first field whose type cannot be encoded, instead of errors in the
+/// generated code.
+fn json_fields_supported(item: &Item) -> Result<(), Diag> {
+    let fields: Vec<(String, &TypeExpr)> = match item {
+        Item::Struct(s) => s
+            .fields
+            .iter()
+            .map(|(f, t, _)| (format!("field `{f}`"), t))
+            .collect(),
+        Item::Enum(e) => e
+            .variants
+            .iter()
+            .flat_map(|v| {
+                v.fields
+                    .iter()
+                    .map(move |t| (format!("variant `{}`", v.name), t))
+            })
+            .collect(),
+        _ => vec![],
+    };
+    for (what, t) in fields {
+        if let Some(bad) = json_unsupported(t) {
+            let alt = match bad {
+                TypeExpr::Tuple(..) => "a struct with named fields",
+                TypeExpr::Name(n, ..) if n == "Set" => "an array",
+                TypeExpr::Name(n, ..) if n == "HashMap" || n == "Map" => {
+                    "an array of key/value structs, or a `json.Json` object"
+                }
+                _ => "a type that implements `json.Codec`",
+            };
+            return Err(err(
+                t.span(),
+                "E0372",
+                format!(
+                    "cannot derive `Json`: {what} has type `{}`, which has no JSON form",
+                    ty_text(bad)
+                ),
+            )
+            .help(format!(
+                "fields can be `Int`, `Float`, `Bool`, `Str`, `json.Json`, arrays and options of these, and types that implement `json.Codec`; use {alt}, or implement `json.Codec` by hand"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Source text of a type.

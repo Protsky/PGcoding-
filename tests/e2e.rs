@@ -2549,6 +2549,14 @@ fn habit_hints() {
             "var m: HashMap[Str, Int] = HashMap.new()\n    m.insert(\"a\", 1)",
             "PG calls this `set`",
         ),
+        (
+            "let m: HashMap[Str, Int] = HashMap.new()\n    let v = m[\"a\"]",
+            "a map is read with `m.get(key)`",
+        ),
+        (
+            "var m: Map[Str, Int] = Map.new()\n    m[\"a\"] = 1",
+            "a map is changed with `m.set(key, value)`",
+        ),
     ];
     for (code, want) in cases {
         let f = dir.join("h.pg");

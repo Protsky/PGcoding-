@@ -2399,6 +2399,26 @@ impl Checker {
 
     // ------------------------------------------------------------ blocks & statements
 
+    /// E0312 before the index is checked, for a map (indexed with methods, not `m[k]`).
+    fn indexable(&self, t: &Ty, span: Span, write: bool) -> Result<()> {
+        if let Ty::Adt(n, _) = self.resolve(t) {
+            if n == "std.HashMap" || n == "std.Map" {
+                let help = if write {
+                    "a map is changed with `m.set(key, value)`"
+                } else {
+                    "a map is read with `m.get(key)` (an `Option`) or `m.get_or(key, default)`"
+                };
+                return Err(err(
+                    span,
+                    "E0312",
+                    format!("cannot index into `{}`", self.zonk(t)),
+                )
+                .help(help));
+            }
+        }
+        Ok(())
+    }
+
     /// E0325 for a `Result` whose value is dropped.
     fn not_ignored(&mut self, te: &TExpr) -> Result<()> {
         if matches!(self.resolve(&te.ty), Ty::Adt(ref n, _) if n == "std.Result") {
@@ -3027,6 +3047,7 @@ impl Checker {
             }
             ExprKind::Index { base, index } => {
                 let mut p = self.check_place(base, for_write)?;
+                self.indexable(&p.ty, e.span, true)?;
                 let i = self.check_expr(index, Some(&Ty::Int))?;
                 self.expect_ty(&Ty::Int, &i.ty, index.span, "index")?;
                 match self.resolve(&p.ty) {
@@ -3229,6 +3250,7 @@ impl Checker {
             }
             ExprKind::Index { base, index } => {
                 let b = self.check_expr(base, None)?;
+                self.indexable(&b.ty, span, false)?;
                 let i = self.check_expr(index, Some(&Ty::Int))?;
                 self.expect_ty(&Ty::Int, &i.ty, index.span, "index")?;
                 match self.resolve(&b.ty) {
