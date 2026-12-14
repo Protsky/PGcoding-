@@ -1,0 +1,26 @@
+// Struct literal fields are evaluated in the order they are written.
+struct Pair {
+    first: Int,
+    second: Int,
+}
+
+fn tap(io: Io, label: Str, v: Int) -> Int {
+    io.println("evaluating {label}")
+    v
+}
+
+fn next(inout c: Int) -> Int {
+    c += 1
+    c
+}
+
+fn main(io: Io) {
+    let p = Pair { second: tap(io, "second", 2), first: tap(io, "first", 1) }
+    io.println("{p.first} {p.second}")
+    var c = 0
+    let q = Pair { second: next(&c), first: next(&c) }
+    io.println("second={q.second} first={q.first}")
+    // with a base: the base first, then the fields as written
+    let r = Pair { second: next(&c), ..Pair { first: next(&c), second: 0 } }
+    io.println("{r.first} {r.second}")
+}

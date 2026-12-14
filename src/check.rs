@@ -4121,6 +4121,8 @@ impl Checker {
             let id = self.new_local("$base", ty.clone(), false);
             base_let = Some((id, tb));
         }
+        // field positions in the order written
+        let mut order = Vec::new();
         for (fname, fe, fspan) in fields {
             let i = s
                 .fields
@@ -4152,6 +4154,32 @@ impl Checker {
                 None => te,
             };
             vals[i] = Some(te);
+            order.push(i);
+        }
+        // fields are evaluated in the order written: when that is not the declaration
+        // order, values that may have effects go to hidden locals first, in that order
+        let mut field_lets = Vec::new();
+        if order.windows(2).any(|w| w[0] > w[1]) {
+            for &i in &order {
+                let v = vals[i].take().unwrap();
+                if matches!(
+                    v.kind,
+                    TExprKind::Int(_)
+                        | TExprKind::Float(_)
+                        | TExprKind::Bool(_)
+                        | TExprKind::Str(_)
+                        | TExprKind::Unit
+                        | TExprKind::Local(_)
+                        | TExprKind::FnRef { .. }
+                ) {
+                    vals[i] = Some(v);
+                    continue;
+                }
+                self.decl_span = v.span;
+                let id = self.new_local(&format!("$field{}", i), v.ty.clone(), false);
+                vals[i] = Some(self.mk(TExprKind::Local(id), v.ty.clone(), v.span));
+                field_lets.push(TStmt::Let(id, v));
+            }
         }
         let missing: Vec<&str> = s
             .fields
@@ -4173,8 +4201,10 @@ impl Checker {
                 ty.clone(),
                 span,
             );
+            let mut stmts = vec![TStmt::Let(id, tb)];
+            stmts.extend(field_lets);
             let block = TBlock {
-                stmts: vec![TStmt::Let(id, tb)],
+                stmts,
                 tail: Some(Box::new(lit)),
                 ty: ty.clone(),
             };
@@ -4184,11 +4214,20 @@ impl Checker {
             return Err(err(span, "E0320", format!("missing field(s) in `{}`: {}", name, missing.join(", ")))
                 .help("PG has no default values; every field must be given; `..base` copies the rest from another value"));
         }
-        Ok(self.mk(
+        let lit = self.mk(
             TExprKind::StructLit(vals.into_iter().map(|v| v.unwrap()).collect()),
-            ty,
+            ty.clone(),
             span,
-        ))
+        );
+        if field_lets.is_empty() {
+            return Ok(lit);
+        }
+        let block = TBlock {
+            stmts: field_lets,
+            tail: Some(Box::new(lit)),
+            ty: ty.clone(),
+        };
+        Ok(self.mk(TExprKind::Block(block), ty, span))
     }
 
     fn check_lambda(

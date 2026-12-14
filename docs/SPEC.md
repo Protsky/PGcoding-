@@ -86,7 +86,8 @@ let p = Point { x: 1, y: 2 }
 ```
 
 Struct update syntax copies the remaining fields from another value of the same type:
-`Point { x: 5, ..p }` (the base is evaluated first).
+`Point { x: 5, ..p }` (the base is evaluated first). Field values are evaluated in the
+order they are written, whatever the order of the declaration.
 
 Fields are read with `p.x` and assigned with `p.x = 3` when `p` is a `var`. A struct may
 not contain itself directly (error E0206); recursion goes through an enum.
