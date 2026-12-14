@@ -291,6 +291,11 @@ pub fn index_of[T: Eq](xs: [T], x: T) -> Option[Int] {
     None
 }
 
+/// The element at index `i`, or `None` when `i` is out of bounds (`xs[i]` panics instead).
+pub fn get[T](xs: [T], i: Int) -> Option[T] {
+    if i >= 0 && i < xs.len() { Some(xs[i]) } else { None }
+}
+
 pub fn first[T](xs: [T]) -> Option[T] {
     if xs.len() == 0 { None } else { Some(xs[0]) }
 }

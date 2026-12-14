@@ -122,6 +122,11 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   loop over the array (`src/check/fuse.rs`): 0.11 s. Intermediate iterators of such a
   chain are never visible, and the loop evaluates everything in the order the lazy
   version does; `tests/run/iter_fusion.pg` holds the output of a compiler without fusion.
+- `s.chars()` allocated one string per character: counting commas and digits in a 12 MB
+  string took 0.66 s, two thirds of it in `malloc`. One-byte ASCII characters are now
+  128 immortal strings in the runtime, shared like literals (a change to a copy makes a
+  new string, as for any shared string), and string comparison decides on the first
+  byte before calling `memcmp`: 0.18 s, 5.0G to 1.7G instructions.
 - The same rules make parallelism safe: `par_map`, `par` and `par_all` give each task
   copies of what it captures, so tasks share no mutable state and there are no data
   races to check for. The calls are structured (fork-join, no detached tasks), in line

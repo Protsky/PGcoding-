@@ -932,7 +932,7 @@ spaces, `_` separators or hex.
 and `xs[i]` indexing with bounds checks.
 
 **Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position
-index_of first last is_empty sorted reversed swap sort_by_key sort_by take skip zip enumerate flatten range sum
+index_of get first last is_empty sorted reversed swap sort_by_key sort_by take skip zip enumerate flatten range sum
 sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_space` (ASCII) and `char_count pad_left pad_right pad_left_with pad_right_with` (counting code points: `price.to_fixed(2).pad_left(8)` right-aligns a column, `n.to_str().pad_left_with(5, "0")` pads with zeros),
 `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
@@ -944,6 +944,12 @@ steps, it iterates in key order, and `keys`, `values`, `entries` and `iter` walk
 insert remove contains len is_empty to_array iter union intersection difference is_subset`),
 `StrBuilder` (`new push push_line len to_str`: appends in amortized constant time), lazy
 iterators (below), and the parallel functions.
+
+A function whose first parameter takes a value can be called with method syntax on that
+value (`xs.sorted()`, `s.words()`). When the program defines a function with the same
+name as a prelude function, `x.name(...)` calls the program's function, unless its first
+parameter cannot take `x` (a different type) while the prelude's can: then it calls the
+prelude's. A plain call `name(...)` always calls the program's function.
 
 ### Standard library modules
 
@@ -1255,7 +1261,9 @@ Two more WASI targets:
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
   stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_run`,
-  `pg_test`, `pg_fmt`, `pg_verify`, `pg_facts`, `pg_explain`, `pg_doc` and `pg_audit`.
+  `pg_test`, `pg_fmt`, `pg_verify`, `pg_facts`, `pg_explain`, `pg_guide`, `pg_doc` and
+  `pg_audit`. `pg_guide` is `pg guide`: a one-page reference for writing PG
+  ([QUICKREF.md](QUICKREF.md)), whose examples the test suite runs.
   `pg_query` and `pg_rename` are `pg query`, `pg_facts` is `pg facts` (below; its
   `compare` argument takes an earlier result). `pg_fix` applies the fixes of §13
   (in place with `path`; with `source` it returns the fixed source). `pg_run` takes `release` (an optimized build),

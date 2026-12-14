@@ -2059,6 +2059,76 @@ fn error_index() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// docs/QUICKREF.md (`pg guide`): every program prints the output shown after it, and
+/// every snippet of the habits table gives the error code the table names.
+#[test]
+fn quick_reference() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join("docs/QUICKREF.md")).unwrap();
+    let guide = pg().arg("guide").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&guide.stdout), text);
+    let dir = std::env::temp_dir().join(format!("pg-quickref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    let mut programs = 0;
+    for (i, part) in text.split("```pg\n").skip(1).enumerate() {
+        let src = &part[..part.find("```").unwrap()];
+        let after = &part[part.find("```").unwrap() + 3..];
+        let Some(out_start) = after.strip_prefix("\n\n```text\n") else {
+            failures.push(format!("example {} has no output block", i));
+            continue;
+        };
+        let expected = &out_start[..out_start.find("```").unwrap()];
+        let f = dir.join(format!("q{}.pg", i));
+        std::fs::write(&f, src).unwrap();
+        let out = pg().arg("run").arg(&f).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout) != expected || !out.status.success() {
+            failures.push(format!(
+                "example {}:\n{}{}",
+                i,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        if src.contains("\ntest ") {
+            let t = pg().arg("test").arg(&f).output().unwrap();
+            if !t.status.success() {
+                failures.push(format!("example {}: pg test failed", i));
+            }
+        }
+        programs += 1;
+    }
+    assert!(programs >= 7);
+    let table = &text[text.find("## Habits").unwrap()..];
+    let mut rows = 0;
+    for line in table.lines().filter(|l| l.starts_with("| `")) {
+        let cells: Vec<&str> = line.split(" | ").collect();
+        let snippet = cells[0].trim_start_matches("| `").trim_end_matches('`');
+        let code = &cells[2][..5];
+        let src = format!(
+            "fn main(io: Io) {{\n    let xs = [1]\n    let x = 1.5\n    let c = true\n    {}\n}}\n",
+            snippet.replace("\\\\", "\\")
+        );
+        let f = dir.join(format!("h{}.pg", rows));
+        std::fs::write(&f, &src).unwrap();
+        let out = pg().args(["check", "--json"]).arg(&f).output().unwrap();
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let fix = cells[2].contains("with a fix");
+        if !first.contains(&format!("\"code\":\"{}\"", code))
+            || fix == first.contains("\"fixes\":[]")
+        {
+            failures.push(format!("habit `{}`: {}", snippet, first));
+        }
+        rows += 1;
+    }
+    assert!(rows >= 13);
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 /// `pg site`, `pg doc --html`, the playground's examples and the `pg playground` server.
 #[test]
 fn website_and_playground() {
@@ -2297,6 +2367,7 @@ fn mcp_server() {
         "pg_fmt",
         "pg_verify",
         "pg_explain",
+        "pg_guide",
         "pg_doc",
         "pg_audit",
         "pg_fix",

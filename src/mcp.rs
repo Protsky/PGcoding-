@@ -18,6 +18,7 @@ const PROTOCOL: &str = "2025-06-18";
 const CARD: &str = include_str!("../docs/CARD.md");
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
     ("pg://docs/card", "PG in one page", "The language card: examples first, with the habits from other languages that PG rejects. Read it before writing PG.", CARD),
+    ("pg://docs/quickref", "PG quick reference", "The longer one-page reference that pg_guide returns: every example and habit tested.", include_str!("../docs/QUICKREF.md")),
     ("pg://docs/agents", "Working on PG code as an agent", "The check, fix, test and review loop.", include_str!("../docs/AGENTS.md")),
     ("pg://docs/spec", "PG language specification", "The full reference.", include_str!("../docs/SPEC.md")),
     ("pg://docs/prelude", "PG prelude", "Every built-in function and type, with signatures.", include_str!("../docs/PRELUDE.md")),
@@ -126,6 +127,11 @@ const TOOLS: &[Tool] = &[
         name: "pg_verify",
         description: "Show which `requires`/`ensures` contracts, loop invariants and refinement types the compiler proved statically and which remain run-time checks.",
         args: &[PATH, SOURCE],
+    },
+    Tool {
+        name: "pg_guide",
+        description: "A one-page reference for writing PG: syntax, value semantics, errors, contracts, capabilities, and the habits from other languages the compiler rejects. Every example in it is tested. Read it before writing PG for the first time.",
+        args: &[],
     },
     Tool {
         name: "pg_explain",
@@ -259,7 +265,7 @@ pub fn run() -> std::process::ExitCode {
                     (
                         "instructions",
                         s(
-                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).\n\nThe PG language card follows (also the resource pg://docs/card; the full documentation is under pg://docs/).\n\n".to_string()
+                            "Tools for the PG programming language. If you have not written PG before, read pg_guide first. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).\n\nThe PG language card follows (also the resource pg://docs/card; the full documentation is under pg://docs/).\n\n".to_string()
                                 + CARD,
                         ),
                     ),
@@ -393,6 +399,9 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         Ok(e) => e,
         Err(e) => return (e.to_string(), true),
     };
+    if name == "pg_guide" {
+        return (crate::explain::GUIDE.to_string(), false);
+    }
     if name == "pg_explain" {
         return match args.get("code").str() {
             Some(c) => match crate::explain::explain(c) {

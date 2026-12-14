@@ -507,9 +507,10 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
 tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_test`,
-`pg_fmt`, `pg_verify`, `pg_explain`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
-`release`, `stdin` and `max_output_bytes`; `pg_doc` with `module: "language"` returns the
-language reference, a good first call for an agent new to PG). Diagnostics carry exact text edits for
+`pg_fmt`, `pg_verify`, `pg_explain`, `pg_guide`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
+`release`, `stdin` and `max_output_bytes`). `pg_guide` (and `pg guide`) returns
+[a one-page reference](docs/QUICKREF.md) whose every example is tested, the first call
+for an agent new to PG; `pg_doc` with `module: "language"` returns the full reference. Diagnostics carry exact text edits for
 mechanical fixes (`"fixes"` in `--json` output), shared by `pg fix`, `pg_fix` and the
 language server's quick fixes ([the recommended agent loop](docs/AGENTS.md)). `pg query` (and `pg_query`) gives symbols, types,
 definitions, references and call graphs (with the tests that reach a function) as JSON; `pg query rename` (and `pg_rename`) renames across
