@@ -609,6 +609,12 @@ fn fixes() {
         })
         .collect();
     assert_eq!(codes, ["E0300", "E0309", "E0310", "E0300"], "{}", r);
+    // a failed binding used in the block's last expression: no follow-on error
+    let r = check(
+        "struct CI {\n    s: Str,\n}\n\nimpl Eq for CI {\n    fn eq(self, other: CI) -> Bool {\n        self.s.to_lower() == other.s.to_lower()\n    }\n}\n\nfn main(io: Io) {\n    var m: HashMap[CI, Int] = HashMap.new()\n    io.println(\"{m.get(CI { s: \"a\" })}\")\n}\n",
+    );
+    assert_eq!(r.lines().count(), 1, "{}", r);
+    assert!(r.contains("E0301"), "{}", r);
     // pg fix applies the fixes of several errors at once
     let f = dir.join("several.pg");
     std::fs::write(

@@ -2573,7 +2573,16 @@ impl Checker {
             if i == n - 1 {
                 if let Stmt::Expr(e) = s {
                     self.discard_next = discards;
-                    let te = self.check_expr(e, expected)?;
+                    let te = match self.check_expr(e, expected) {
+                        Ok(te) => te,
+                        // a follow-on error of a statement that failed earlier: already
+                        // reported, so the block's value is left unknown
+                        Err(d) if self.mentions_poisoned(s) || self.cascade(&d) => {
+                            let t = self.fresh();
+                            self.mk(TExprKind::Unit, t, stmt_span(s))
+                        }
+                        Err(d) => return Err(d),
+                    };
                     if te.ty == Ty::Never {
                         diverges = true;
                     }
