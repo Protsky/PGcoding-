@@ -1584,7 +1584,7 @@ fn to_cli(j: &Json) -> Json {
                     "selectionRange" => {}
                     "uri" => {
                         let p = uri_to_path(v.str().unwrap_or(""));
-                        out.insert("file".into(), s(p.to_string_lossy().to_string()));
+                        out.insert("file".into(), s(display_path(&p)));
                     }
                     _ => {
                         out.insert(k.clone(), to_cli(v));
@@ -1629,6 +1629,28 @@ fn kind_names(j: Json) -> Json {
         Json::Arr(xs) => Json::Arr(xs.into_iter().map(kind_names).collect()),
         x => x,
     }
+}
+
+/// A path for output: relative to the current directory when it is inside it, and without
+/// Windows' verbatim `\\?\` prefix (which `canonicalize` adds).
+fn display_path(p: &Path) -> String {
+    let plain = |p: &Path| {
+        let t = p.to_string_lossy().to_string();
+        t.strip_prefix(r"\\?\").map(String::from).unwrap_or(t)
+    };
+    let full = plain(p);
+    if let Some(cwd) = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+    {
+        let base = plain(&cwd);
+        if let Some(rest) = full.strip_prefix(&base) {
+            if let Some(rel) = rest.strip_prefix(std::path::MAIN_SEPARATOR) {
+                return rel.to_string();
+            }
+        }
+    }
+    full
 }
 
 const QUERY_USAGE: &str = "usage:
@@ -1723,7 +1745,7 @@ pub fn query(args: &[String]) -> std::process::ExitCode {
                 .map(|sp| {
                     let f = a.files.get(sp.file as usize).cloned().unwrap_or_default();
                     obj(vec![
-                        ("file", s(f)),
+                        ("file", s(display_path(Path::new(&f)))),
                         ("line", n(sp.line)),
                         ("col", n(sp.col)),
                         ("end_line", n(sp.line)),
