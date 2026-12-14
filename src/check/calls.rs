@@ -1121,7 +1121,24 @@ impl Checker {
                 return self.call_sig(&fq, Some(r), args, span, expected);
             }
         }
-        if let Some(fq) = self.resolve_fn(name) {
+        if let Some(mut fq) = self.resolve_fn(name) {
+            // a function of the program whose first parameter cannot take the receiver
+            // leaves method syntax to the prelude's function of that name (`xs.get(i)`
+            // next to the program's own `fn get(k: Str)`)
+            let std_fq = format!("std.{name}");
+            if !fq.starts_with("std.") && self.sigs.contains_key(&std_fq) {
+                let mine = self.sigs[&fq]
+                    .params
+                    .first()
+                    .map(|p| receiver_may_fit(&p.1, &rt));
+                let theirs = self.sigs[&std_fq]
+                    .params
+                    .first()
+                    .map(|p| receiver_may_fit(&p.1, &rt));
+                if mine != Some(true) && theirs == Some(true) {
+                    fq = std_fq;
+                }
+            }
             let sig = self.sigs[&fq].clone();
             if !sig.params.is_empty() {
                 return self.call_sig(&fq, Some(r), args, span, expected);
@@ -1794,4 +1811,21 @@ fn writes_local(e: &TExpr, r: LocalId) -> Option<Span> {
         },
     );
     found.or(found_st)
+}
+
+/// Whether a parameter of type `p` (with type parameters left open) could take a receiver
+/// of type `r`; `true` when unsure.
+fn receiver_may_fit(p: &Ty, r: &Ty) -> bool {
+    match (p, r) {
+        (Ty::Param(_) | Ty::Var(_) | Ty::Dyn(_), _) | (_, Ty::Var(_) | Ty::Never) => true,
+        (Ty::Array(a), Ty::Array(b)) => receiver_may_fit(a, b),
+        (Ty::Adt(n, a), Ty::Adt(m, b)) => {
+            n == m && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| receiver_may_fit(x, y))
+        }
+        (Ty::Tuple(a), Ty::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| receiver_may_fit(x, y))
+        }
+        (Ty::Fn(..), Ty::Fn(..)) => true,
+        _ => p == r,
+    }
 }

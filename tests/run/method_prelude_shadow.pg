@@ -1,0 +1,10 @@
+// A program's own `get` and `first` do not hide the prelude's for receivers they cannot
+// take; a plain call still calls the program's function.
+fn get(key: Str) -> Int { key.len() }
+
+fn first(n: Int) -> Int { n * 10 }
+
+fn main(io: Io) {
+    let xs = [4, 5, 6]
+    io.println("{get("abc")} {xs.get(1)} {xs.get(3)} {xs.first()} {first(2)} {7.first()}")
+}

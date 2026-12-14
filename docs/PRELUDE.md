@@ -265,6 +265,14 @@ fn position[T](xs: [T], pred: fn(T) -> Bool) -> Option[Int]
 fn index_of[T: Eq](xs: [T], x: T) -> Option[Int]
 ```
 
+## fn `get`
+
+The element at index `i`, or `None` when `i` is out of bounds (`xs[i]` panics instead).
+
+```pg
+fn get[T](xs: [T], i: Int) -> Option[T]
+```
+
 ## fn `first`
 
 ```pg
