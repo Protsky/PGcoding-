@@ -560,20 +560,20 @@ output, are timed by [`bench/run.py`](bench/run.py). Median seconds of 5 runs on
 
 | Benchmark | PG | C | C++ | Rust | Zig | PG / C |
 |---|---|---|---|---|---|---|
-| fib | 0.001 | 0.015 | 0.015 | 0.022 | 0.021 | 0.08x |
-| sieve | 0.120 | 0.114 | 0.103 | 0.109 | 0.084 | 1.05x |
-| nbody | 0.224 | 0.212 | 0.211 | 0.161 | 0.166 | 1.06x |
-| spectral | 0.387 | 0.383 | 0.384 | 0.386 | 0.389 | 1.01x |
-| mandelbrot | 0.964 | 0.855 | 0.907 | 0.907 | 0.912 | 1.13x |
-| fannkuch | 0.207 | 0.184 | 0.186 | 0.183 | 0.210 | 1.12x |
-| binarytrees | 0.902 | 1.058 | 1.362 | 1.139 | 1.167 | 0.85x |
-| hashmap | 0.151 | 0.125 | 0.292 | 0.176 | 0.127 | 1.21x |
-| strings | 0.064 | 0.032 | 0.035 | 0.040 | 0.017 | 2.02x |
-| sort | 0.267 | 0.403 | 0.224 | 0.100 | 0.334 | 0.66x |
+| fib | 0.001 | 0.015 | 0.016 | 0.022 | 0.021 | 0.08x |
+| sieve | 0.130 | 0.106 | 0.088 | 0.081 | 0.106 | 1.23x |
+| nbody | 0.227 | 0.211 | 0.211 | 0.161 | 0.164 | 1.08x |
+| spectral | 0.382 | 0.381 | 0.380 | 0.385 | 0.384 | 1.00x |
+| mandelbrot | 0.929 | 0.866 | 0.862 | 0.895 | 0.890 | 1.07x |
+| fannkuch | 0.191 | 0.185 | 0.184 | 0.179 | 0.204 | 1.03x |
+| binarytrees | 0.767 | 1.019 | 1.352 | 1.139 | 1.120 | 0.75x |
+| hashmap | 0.115 | 0.118 | 0.267 | 0.121 | 0.101 | 0.98x |
+| strings | 0.053 | 0.031 | 0.037 | 0.032 | 0.016 | 1.72x |
+| sort | 0.260 | 0.402 | 0.225 | 0.107 | 0.312 | 0.65x |
 
 Apart from fib, PG ranges from faster than C (sort, where C's `qsort` calls its
 comparison through a pointer; binarytrees, where PG's runtime recycles freed nodes and
-the C version calls `malloc` for each) and as fast (spectral) to 2.0x slower (strings,
+the C version calls `malloc` for each) and as fast (spectral, hashmap) to 1.7x slower (strings,
 where it allocates a string for every line and field). It keeps checked arithmetic, bounds checks and reference counting in release builds (Zig's
 ReleaseFast and the C versions check nothing), leaving out only the checks its verifier
 proves can never fail; there is no garbage collector and no runtime beyond a small C
