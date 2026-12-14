@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""PG-Eval harness.
+
+    python3 evals/run.py check-tasks                 # references pass their hidden tests
+    python3 evals/run.py prompt [--card] > p.md      # the task sheet given to an agent
+    python3 evals/run.py score DIR [--json out.json] # score DIR/<task id>.pg solutions
+
+A solution passes when the file made of the solution followed by the task's
+hidden tests type-checks and `pg test` passes. Failures are classified as
+compile errors (with their codes) or test failures.
+"""
+import argparse, json, pathlib, re, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+from tasks import TASKS  # noqa: E402
+
+
+def run_tests(pg, code, tests):
+    with tempfile.TemporaryDirectory() as d:
+        f = pathlib.Path(d) / "sol.pg"
+        f.write_text(code.rstrip() + "\n\n" + tests + "\n")
+        c = subprocess.run([pg, "check", "--json", str(f)], capture_output=True, text=True, timeout=120)
+        if c.returncode != 0:
+            codes = sorted(set(re.findall(r'"code"\s*:\s*"(E\d+)"', c.stdout)))
+            return "compile_error", codes, c.stdout[-2000:]
+        t = subprocess.run([pg, "test", str(f)], capture_output=True, text=True, timeout=300,
+                           env={"PG_NO_PROPERTIES": "1", "PATH": "/usr/bin:/bin:/usr/local/bin"})
+        if t.returncode != 0:
+            return "test_fail", [], (t.stdout + t.stderr)[-2000:]
+        return "pass", [], ""
+
+
+def cmd_check(a):
+    bad = 0
+    for t in TASKS:
+        st, codes, log = run_tests(a.pg, t["reference"], t["tests"])
+        if st != "pass":
+            bad += 1
+            print(f"FAIL {t['id']}: {st} {codes}\n{log}")
+    print(f"{len(TASKS)} tasks: {bad} references fail")
+    return 1 if bad else 0
+
+
+def cmd_prompt(a):
+    out = ["# PG tasks", "",
+           "Write each function below in the PG programming language. For task ID, write a file",
+           "`ID.pg` that contains the function with exactly the signature given, plus any types or",
+           "helper functions it needs. Do not write `fn main` or tests: hidden tests are appended to",
+           "your file and run with `pg test`.", ""]
+    if a.card:
+        out += ["## PG reference card", "", (ROOT / "docs/CARD.md").read_text(), ""]
+    out.append("## Tasks")
+    for t in TASKS:
+        out += ["", f"### {t['id']}", "", t["prompt"], "", "```pg", t["signature"], "```"]
+    print("\n".join(out))
+    return 0
+
+
+def cmd_score(a):
+    d = pathlib.Path(a.dir)
+    res = {}
+    for t in TASKS:
+        f = d / f"{t['id']}.pg"
+        if not f.exists():
+            res[t["id"]] = dict(status="missing", codes=[])
+            continue
+        st, codes, log = run_tests(a.pg, f.read_text(), t["tests"])
+        res[t["id"]] = dict(status=st, codes=codes, log=log)
+    n = len(TASKS)
+    p = sum(r["status"] == "pass" for r in res.values())
+    ce = sum(r["status"] == "compile_error" for r in res.values())
+    tf = sum(r["status"] == "test_fail" for r in res.values())
+    for k, r in res.items():
+        print(f"{k:16} {r['status']:14} {' '.join(r['codes'])}")
+    print(f"pass {p}/{n} ({100 * p / n:.1f}%), compile errors {ce}, test failures {tf}")
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(dict(pass_=p, n=n, results=res), indent=1))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pg", default=str(ROOT / "target/release/pg"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check-tasks")
+    pp = sub.add_parser("prompt")
+    pp.add_argument("--card", action="store_true")
+    sp = sub.add_parser("score")
+    sp.add_argument("dir")
+    sp.add_argument("--json")
+    a = ap.parse_args()
+    return {"check-tasks": cmd_check, "prompt": cmd_prompt, "score": cmd_score}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
