@@ -1,0 +1,15 @@
+// iterator pipelines: map, filter and a sum over 5M integers, ten times. The length
+// comes from the command line's length (5M with no arguments), so no compiler can
+// compute the answer while compiling.
+fn main(io: Io) {
+    let n = 5000000 + io.args().len()
+    let xs = range_iter(0, n).to_array()
+    var total = 0
+    for r in 0..10 {
+        total += xs.iter()
+            .map(fn(x: Int) -> Int { x * 3 + r })
+            .filter(fn(y: Int) -> Bool { y % 2 == 0 })
+            .fold(0, fn(acc: Int, y: Int) -> Int { acc + y })
+    }
+    io.println(total)
+}

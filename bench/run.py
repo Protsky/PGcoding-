@@ -39,6 +39,7 @@ BENCHMARKS = [
     ("hashmap", "hash map: 1M inserts, 2M lookups"),
     ("strings", "string building, splitting, parsing: 300k lines"),
     ("sort", "sorting 3M integers"),
+    ("pipeline", "iterator pipelines: map, filter, sum over 5M integers, 10 times"),
 ]
 
 
@@ -218,6 +219,11 @@ def main():
             "  through a function pointer; PG's `[Int].sort()` is a merge sort specialized for",
             "  integers; C++'s `std::sort` is an inlined introsort, Rust's `sort` an inlined",
             "  driftsort and Zig's `std.mem.sort` an inlined block sort.",
+            "- **pipeline**: the PG version is an iterator chain (`xs.iter().map(f).filter(g)",
+            "  .fold(0, h)`), as is the Rust one; C, C++ (`std::accumulate`) and Zig use a loop.",
+            "  PG compiles such a chain into one loop over the array. Rust and Zig, both built",
+            "  on LLVM, run this loop about twice as fast as GCC runs the C loop, also at -O3;",
+            "  PG goes through GCC, so read this row as PG against the C it compiles to.",
             "",
         ]
         with open(os.path.join(BENCH, "RESULTS.md"), "w") as f:
