@@ -1,0 +1,40 @@
+// AWFY Permute: generate the permutations of 6 elements by swapping; expected 8660 calls
+fn swap(inout v: [Int], i: Int, j: Int) {
+    let t = v[i]
+    v[i] = v[j]
+    v[j] = t
+}
+
+fn permute(inout v: [Int], inout count: Int, n: Int) {
+    count += 1
+    if n != 0 {
+        let n1 = n - 1
+        permute(&v, &count, n1)
+        var i = n1
+        while i >= 0 {
+            swap(&v, n1, i)
+            permute(&v, &count, n1)
+            swap(&v, n1, i)
+            i -= 1
+        }
+    }
+}
+
+fn benchmark() -> Int {
+    var count = 0
+    var v = [0].repeat(6)
+    permute(&v, &count, 6)
+    count
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 8660 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

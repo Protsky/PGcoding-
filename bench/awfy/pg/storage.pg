@@ -1,0 +1,41 @@
+// AWFY Storage: build a tree of arrays of depth 7, leaves of random length; expected 5461 nodes
+struct Rand { seed: Int }
+
+impl Rand {
+    fn next(inout self) -> Int {
+        self.seed = ((self.seed * 1309) + 13849) & 65535
+        self.seed
+    }
+}
+
+enum Tree { Leaf([Int]), Node([Tree]) }
+
+fn build(depth: Int, inout r: Rand, inout count: Int) -> Tree {
+    count += 1
+    if depth == 1 {
+        Leaf([0].repeat(r.next() % 10 + 1))
+    } else {
+        var kids: [Tree] = []
+        for i in 0..4 { kids.push(build(depth - 1, &r, &count)) }
+        Node(kids)
+    }
+}
+
+fn benchmark() -> Int {
+    var r = Rand { seed: 74755 }
+    var count = 0
+    let t = build(7, &r, &count)
+    count
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 5461 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

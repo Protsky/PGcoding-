@@ -1,0 +1,62 @@
+// AWFY Towers: Towers of Hanoi with 13 disks kept as linked stacks; expected 8191 moves
+enum Pile { Empty, Disk(Int, Pile) }
+
+struct Towers { piles: [Pile], moves: Int }
+
+fn push_disk(inout t: Towers, size: Int, pile: Int) {
+    let top = t.piles[pile]
+    if let Disk(s, _) = top {
+        if size >= s { panic("cannot put a big disk on a smaller one") }
+    }
+    t.piles[pile] = Disk(size, top)
+}
+
+fn pop_disk(inout t: Towers, pile: Int) -> Int {
+    match t.piles[pile] {
+        Empty => panic("attempting to remove a disk from an empty pile"),
+        Disk(s, rest) => {
+            t.piles[pile] = rest
+            s
+        },
+    }
+}
+
+fn move_top(inout t: Towers, from: Int, to: Int) {
+    let s = pop_disk(&t, from)
+    push_disk(&t, s, to)
+    t.moves += 1
+}
+
+fn move_disks(inout t: Towers, disks: Int, from: Int, to: Int) {
+    if disks == 1 {
+        move_top(&t, from, to)
+    } else {
+        let other = 3 - from - to
+        move_disks(&t, disks - 1, from, other)
+        move_top(&t, from, to)
+        move_disks(&t, disks - 1, other, to)
+    }
+}
+
+fn benchmark() -> Int {
+    var t = Towers { piles: [Empty, Empty, Empty], moves: 0 }
+    var i = 12
+    while i >= 0 {
+        push_disk(&t, i, 0)
+        i -= 1
+    }
+    move_disks(&t, 13, 0, 1)
+    t.moves
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 8191 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

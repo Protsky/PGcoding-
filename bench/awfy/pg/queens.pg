@@ -1,0 +1,48 @@
+// AWFY Queens: place 8 queens by backtracking, 10 times; expected true
+struct Board { rows: [Bool], maxs: [Bool], mins: [Bool], queen: [Int] }
+
+fn free(b: Board, r: Int, c: Int) -> Bool {
+    b.rows[r] && b.maxs[c + r] && b.mins[c - r + 7]
+}
+
+fn set(inout b: Board, r: Int, c: Int, v: Bool) {
+    b.rows[r] = v
+    b.maxs[c + r] = v
+    b.mins[c - r + 7] = v
+}
+
+fn place(inout b: Board, c: Int) -> Bool {
+    for r in 0..8 {
+        if free(b, r, c) {
+            b.queen[r] = c
+            set(&b, r, c, false)
+            if c == 7 { return true }
+            if place(&b, c + 1) { return true }
+            set(&b, r, c, true)
+        }
+    }
+    false
+}
+
+fn queens() -> Bool {
+    var b = Board { rows: [true].repeat(8), maxs: [true].repeat(16), mins: [true].repeat(16), queen: [-1].repeat(8) }
+    place(&b, 0)
+}
+
+fn benchmark() -> Bool {
+    var ok = true
+    for i in 0..10 { ok = ok && queens() }
+    ok
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = false
+    for i in 0..iters {
+        r = benchmark()
+        if !r { io.println("wrong")
+            return }
+    }
+    io.println("{r}")
+}

@@ -1,0 +1,60 @@
+// AWFY List: the Takeuchi-style `tail` over linked lists; expected length 10
+enum List { Nil, Cons(Int, List) }
+
+fn make_list(n: Int) -> List {
+    if n == 0 { Nil } else { Cons(n, make_list(n - 1)) }
+}
+
+fn length(l: List) -> Int {
+    var n = 0
+    var cur = l
+    while let Cons(_, rest) = cur {
+        n += 1
+        cur = rest
+    }
+    n
+}
+
+fn next(l: List) -> List {
+    match l {
+        Nil => Nil,
+        Cons(_, rest) => rest,
+    }
+}
+
+fn is_shorter_than(x: List, y: List) -> Bool {
+    var xt = x
+    var yt = y
+    while let Cons(_, yr) = yt {
+        match xt {
+            Nil => return true,
+            Cons(_, xr) => xt = xr,
+        }
+        yt = yr
+    }
+    false
+}
+
+fn tail(x: List, y: List, z: List) -> List {
+    if is_shorter_than(y, x) {
+        tail(tail(next(x), y, z), tail(next(y), z, x), tail(next(z), x, y))
+    } else {
+        z
+    }
+}
+
+fn benchmark() -> Int {
+    length(tail(make_list(15), make_list(10), make_list(6)))
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 10 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

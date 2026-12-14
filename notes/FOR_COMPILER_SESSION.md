@@ -95,3 +95,50 @@ happens to optimize that shape about 4x better than the plain `a + b` of
 With clang -O2 the order flips: `bench/c/fib.c` 44 ms, PG's emitted C 60 ms, the
 overflow-checked C 56 ms. Suggestion: say so under the table (or add the checked C
 variant as a second C column for `fib`), so the 0.09x is not quoted as a PG result.
+
+## 6. Linked structures cost 1.2-4.4x C: reference counting on read-only walks
+
+`bench/awfy/` ports seven Are-We-Fast-Yet benchmarks (Marr et al., DLS 2016) to PG and to
+hand-written C (heap nodes, malloc/free). First run, GCC 13.3 -O2, machine shared with
+other jobs (ratios more reliable than seconds):
+
+| benchmark | PG / C (gcc) | instructions PG / C (callgrind) |
+|---|---|---|
+| bounce | 1.42x | |
+| list | 3.55x | 188.7M / 35.0M = 5.4x |
+| permute | 2.51x | |
+| queens | 1.63x | |
+| sieve | 1.59x | |
+| storage | 1.19x | |
+| towers | 4.41x | 274.5M / 47.2M = 5.8x |
+
+Where the instructions go (line-level callgrind on the emitted C, `-O2 -g`):
+
+- **list**: `rl_main_List` 31.9% + `rt_main_List` 24.2% of all instructions, nearly
+  all in `is_shorter_than(x: List, y: List)`, which only walks its two arguments
+  (`while let Cons(_, yr) = yt { ... yt = yr }`). Parameters are owned: the caller
+  retains, the callee releases, and each step of the walk retains the next node and
+  releases the current one. A read-only walk over a parameter needs no count at all.
+  Suggestion: borrowed parameters with inference, as in Lean 4 (Ullrich & de Moura,
+  "Counting Immutable Beans", IFL 2019): a parameter that is only read, matched and
+  walked (never stored, returned or passed to an owning position) is borrowed; the
+  caller does not retain it, the callee does not release it, and a local cursor
+  initialised from it and reassigned only to its own fields is borrowed too.
+  Removing the two functions' share would leave ~83M instructions, 2.4x C instead of 5.4x.
+- **towers**: `rl` 17.9% + `rt` 8.9%. `match t.piles[pile] { Disk(s, rest) => { t.piles[pile] = rest ... } }`
+  retains the scrutinee (count 2), so the `rc == 1` fast path that takes `rest` never
+  fires: `rest` is retained, the slot's old value released, then the node released and
+  freed; `push_disk` then allocates a new node. Suggestion: when an `inout` place is
+  matched and every arm overwrites that same place before reading it again, move the
+  value out of the place (leave it empty) instead of retaining it; the node is then
+  unique and its fields are taken without counts. (Writing it by hand,
+  `let top = t.piles[pile]; t.piles[pile] = Empty; match top { ... }`, is not faster
+  today: 1081 ms vs 906 ms.)
+- **permute**: no counting; 18.5% bounds checks in `swap(inout v: [Int], i, j)` (4 per
+  swap) plus the copy-on-write test of `pg_arr_mut_ix`, and the overflow check on
+  `count += 1`. This one is the price of the checks, as in Rust; the verifier could
+  remove them only with a `requires 0 <= i && i < v.len()` on `swap`.
+
+Splitting `rl_*` into an inline fast path and an out-of-line slow path (tried on the
+emitted C) changes nothing measurable: the cost is the count traffic itself, not the
+call.

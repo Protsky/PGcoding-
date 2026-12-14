@@ -1,0 +1,32 @@
+// AWFY Sieve: primes up to 5000; expected 669
+fn sieve(inout flags: [Bool], size: Int) -> Int {
+    var count = 0
+    for i in 2..size + 1 {
+        if flags[i - 1] {
+            count += 1
+            var k = i + i
+            while k <= size {
+                flags[k - 1] = false
+                k += i
+            }
+        }
+    }
+    count
+}
+
+fn benchmark() -> Int {
+    var flags = [true].repeat(5000)
+    sieve(&flags, 5000)
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 669 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}

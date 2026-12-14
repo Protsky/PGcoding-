@@ -1,0 +1,64 @@
+// AWFY Bounce: 100 balls bounce in a box for 50 steps; expected 1331 bounces
+struct Rand { seed: Int }
+
+impl Rand {
+    fn next(inout self) -> Int {
+        self.seed = ((self.seed * 1309) + 13849) & 65535
+        self.seed
+    }
+}
+
+struct Ball { x: Int, y: Int, xv: Int, yv: Int }
+
+fn new_ball(inout r: Rand) -> Ball {
+    let x = r.next() % 500
+    let y = r.next() % 500
+    let xv = (r.next() % 300) - 150
+    let yv = (r.next() % 300) - 150
+    Ball { x: x, y: y, xv: xv, yv: yv }
+}
+
+fn bounce(inout b: Ball) -> Bool {
+    let limit = 500
+    var bounced = false
+    b.x += b.xv
+    b.y += b.yv
+    if b.x > limit { b.x = limit
+        b.xv = 0 - b.xv.abs()
+        bounced = true }
+    if b.x < 0 { b.x = 0
+        b.xv = b.xv.abs()
+        bounced = true }
+    if b.y > limit { b.y = limit
+        b.yv = 0 - b.yv.abs()
+        bounced = true }
+    if b.y < 0 { b.y = 0
+        b.yv = b.yv.abs()
+        bounced = true }
+    bounced
+}
+
+fn benchmark() -> Int {
+    var r = Rand { seed: 74755 }
+    var balls: [Ball] = []
+    for i in 0..100 { balls.push(new_ball(&r)) }
+    var bounces = 0
+    for i in 0..50 {
+        for j in 0..balls.len() {
+            if bounce(&balls[j]) { bounces += 1 }
+        }
+    }
+    bounces
+}
+
+fn main(io: Io) {
+    let a = io.args()
+    let iters = if a.len() > 0 { a[0].parse_int().unwrap_or(1) } else { 1 }
+    var r = 0
+    for i in 0..iters {
+        r = benchmark()
+        if r != 1331 { io.println("wrong: {r}")
+            return }
+    }
+    io.println("{r}")
+}
