@@ -750,7 +750,8 @@ for (i, line) in text.lines().iter().enumerate() { ... }
 - `for x in v` works for any type whose `iter()` method returns an `Iter`. The loop
   calls `next()` until it returns `None`.
 - Each step of an iterator allocates a closure. A chain written in one expression from
-  `xs.iter()` on an array, through `map`, `filter` and `filter_map`, to `fold`, `count`,
+  `xs.iter()` on an array or `range_iter(lo, hi)`, through `map`, `filter`, `filter_map`
+  and `enumerate`, to `fold`, `count`,
   `sum_by`, `to_array`, `each`, `any`, `all`, `find` or a `for` loop is compiled as one
   loop over the array instead, with the same results and the same order of calls: the
   array, then the functions given to the chain (each once, left to right), then for each

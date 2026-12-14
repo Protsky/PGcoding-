@@ -16,6 +16,16 @@ enum Stage {
     Map,
     Filter,
     FilterMap,
+    /// pairs each element with a counter, which is a local of the loop
+    Enumerate,
+}
+
+/// Where a chain starts.
+enum Source<'a> {
+    /// `X.iter()`
+    Array(&'a Expr),
+    /// `range_iter(lo, hi)`
+    Range(&'a Expr, &'a Expr),
 }
 
 /// What consumes the chain.
@@ -72,12 +82,32 @@ fn if_then(cond: Expr, then: Vec<Stmt>, span: Span) -> Stmt {
 }
 
 impl Checker {
-    /// The array expression and the stages of `recv` when it is `X.iter()` followed by
-    /// `map`/`filter`/`filter_map` calls, each with one plain argument.
-    fn fusable_chain<'a>(recv: &'a Expr) -> Option<(&'a Expr, Vec<(Stage, &'a Expr)>)> {
+    /// The source and the stages of `recv` when it is `X.iter()` or `range_iter(lo, hi)`
+    /// followed by `map`/`filter`/`filter_map` calls with one plain argument each, and
+    /// `enumerate()` calls.
+    fn fusable_chain<'a>(
+        &mut self,
+        recv: &'a Expr,
+    ) -> Option<(Source<'a>, Vec<(Stage, Option<&'a Expr>)>)> {
         let mut stages = Vec::new();
         let mut cur = recv;
         loop {
+            if let ExprKind::Call { callee, args } = &cur.kind {
+                // the prelude's `range_iter`, not a local or a function of the program
+                let ExprKind::Ident(f) = &callee.kind else {
+                    return None;
+                };
+                if f != "range_iter"
+                    || args.len() != 2
+                    || args.iter().any(|a| a.inout)
+                    || self.lookup_var(f).is_some()
+                    || self.resolve_fn(f).as_deref() != Some("std.range_iter")
+                {
+                    return None;
+                }
+                stages.reverse();
+                return Some((Source::Range(&args[0].expr, &args[1].expr), stages));
+            }
             let ExprKind::Method { recv, name, args } = &cur.kind else {
                 return None;
             };
@@ -88,11 +118,18 @@ impl Checker {
                         return None;
                     }
                 }
-                if matches!(recv.kind, ExprKind::TypeApp { .. }) {
+                if matches!(recv.kind, ExprKind::TypeApp { .. })
+                    || !self.chain_source_is_value(recv)
+                {
                     return None;
                 }
                 stages.reverse();
-                return Some((recv, stages));
+                return Some((Source::Array(recv), stages));
+            }
+            if name == "enumerate" && args.is_empty() {
+                stages.push((Stage::Enumerate, None));
+                cur = recv;
+                continue;
             }
             let stage = match name.as_str() {
                 "map" => Stage::Map,
@@ -103,7 +140,7 @@ impl Checker {
             if args.len() != 1 || args[0].inout {
                 return None;
             }
-            stages.push((stage, &args[0].expr));
+            stages.push((stage, Some(&args[0].expr)));
             cur = recv;
         }
     }
@@ -140,10 +177,7 @@ impl Checker {
         if args.len() != arity || args.iter().any(|a| a.inout) {
             return None;
         }
-        let (x, stages) = Self::fusable_chain(recv)?;
-        if !self.chain_source_is_value(x) {
-            return None;
-        }
+        let (x, stages) = self.fusable_chain(recv)?;
         Some(self.fuse(x, stages, Sink::Method(name, args), recv, span))
     }
 
@@ -156,18 +190,15 @@ impl Checker {
         body: &Block,
         span: Span,
     ) -> Option<Result<TStmt>> {
-        let (x, stages) = Self::fusable_chain(iter)?;
-        if !self.chain_source_is_value(x) {
-            return None;
-        }
+        let (x, stages) = self.fusable_chain(iter)?;
         let r = self.fuse(x, stages, Sink::For(var, body), iter, span);
         Some(r.map(TStmt::Expr))
     }
 
     fn fuse(
         &mut self,
-        x: &Expr,
-        stages: Vec<(Stage, &Expr)>,
+        x: Source,
+        stages: Vec<(Stage, Option<&Expr>)>,
         sink: Sink,
         chain: &Expr,
         span: Span,
@@ -183,27 +214,45 @@ impl Checker {
     fn fuse_in_scope(
         &mut self,
         k: u32,
-        x: &Expr,
-        stages: Vec<(Stage, &Expr)>,
+        x: Source,
+        stages: Vec<(Stage, Option<&Expr>)>,
         sink: Sink,
         chain: &Expr,
         span: Span,
     ) -> Result<TExpr> {
-        let src = self.check_expr(x, None)?;
-        let src_ty = self.zonk(&src.ty);
         let src_name = format!("$fsrc{k}");
-        let sid = self.new_local(&src_name, src_ty.clone(), false);
-        let mut stmts = vec![TStmt::Let(sid, src)];
-        let elem = match &src_ty {
-            Ty::Array(e) => Some((**e).clone()),
-            _ => None,
+        let hi_name = format!("$fhi{k}");
+        let mut stmts = vec![];
+        let elem = match x {
+            Source::Range(lo, hi) => {
+                for (e, n, what) in [(lo, &src_name, "lo"), (hi, &hi_name, "hi")] {
+                    let te = self.check_expr(e, Some(&Ty::Int))?;
+                    self.expect_ty(&Ty::Int, &te.ty, e.span, &format!("argument `{what}`"))?;
+                    let id = self.new_local(n, Ty::Int, false);
+                    stmts.push(TStmt::Let(id, te));
+                }
+                Some(Ty::Int)
+            }
+            Source::Array(x) => {
+                let src = self.check_expr(x, None)?;
+                let src_ty = self.zonk(&src.ty);
+                let sid = self.new_local(&src_name, src_ty.clone(), false);
+                stmts.push(TStmt::Let(sid, src));
+                match &src_ty {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                }
+            }
         };
+        let range = hi_name.clone();
+        let is_range = matches!(x, Source::Range(..));
         // `.iter()` must be the prelude's array iterator, and every stage the prelude's
         let prelude = self.resolve_fn("iter").as_deref() == Some("std.iter")
             && [
                 "map",
                 "filter",
                 "filter_map",
+                "enumerate",
                 "fold",
                 "count",
                 "sum_by",
@@ -259,10 +308,27 @@ impl Checker {
         // the stage functions, in order, each checked as the argument of its call
         let mut names = Vec::new();
         for (i, (stage, f)) in stages.iter().enumerate() {
+            let n = format!("$fst{k}_{i}");
+            let Some(f) = f else {
+                // `enumerate`: the counter
+                let zero = self.check_expr(
+                    &Expr {
+                        kind: ExprKind::Int(0),
+                        span,
+                    },
+                    Some(&Ty::Int),
+                )?;
+                let id = self.new_local(&n, Ty::Int, true);
+                stmts.push(TStmt::Let(id, zero));
+                names.push(n);
+                cur = Ty::Tuple(vec![Ty::Int, cur]);
+                continue;
+            };
             let out = match stage {
                 Stage::Map => self.fresh(),
                 Stage::Filter => Ty::Bool,
                 Stage::FilterMap => opt_ty(self.fresh()),
+                Stage::Enumerate => unreachable!(),
             };
             let ft = Ty::Fn(vec![cur.clone()], Box::new(out.clone()));
             let te = self.check_expr(f, Some(&ft))?;
@@ -272,7 +338,6 @@ impl Checker {
                 "f"
             };
             self.expect_ty(&ft, &te.ty, f.span, &format!("argument `{what}`"))?;
-            let n = format!("$fst{k}_{i}");
             let id = self.new_local(&n, ft, false);
             stmts.push(TStmt::Let(id, te));
             names.push(n);
@@ -283,6 +348,7 @@ impl Checker {
                     Ty::Adt(_, a) => a[0].clone(),
                     _ => unreachable!(),
                 },
+                Stage::Enumerate => unreachable!(),
             };
         }
         // the consumer's arguments, and its result variable
@@ -461,6 +527,32 @@ impl Checker {
                     s.extend(inner);
                     s
                 }
+                Stage::Enumerate => {
+                    let pair = Expr {
+                        kind: ExprKind::Tuple(vec![ident(f, span), ident(&x, span)]),
+                        span,
+                    };
+                    let mut s = vec![
+                        Stmt::Let {
+                            name: y,
+                            mutable: false,
+                            ty: None,
+                            value: pair,
+                            span,
+                        },
+                        Stmt::Assign {
+                            target: ident(f, span),
+                            op: Some(BinOp::Add),
+                            value: Expr {
+                                kind: ExprKind::Int(1),
+                                span,
+                            },
+                            span,
+                        },
+                    ];
+                    s.extend(inner);
+                    s
+                }
                 Stage::Filter => {
                     let mut s = vec![Stmt::Let {
                         name: y.clone(),
@@ -503,9 +595,21 @@ impl Checker {
                 }
             };
         }
+        let iter = if is_range {
+            Expr {
+                kind: ExprKind::Range {
+                    lo: Box::new(ident(&src_name, span)),
+                    hi: Box::new(ident(&range, span)),
+                    inclusive: false,
+                },
+                span,
+            }
+        } else {
+            ident(&src_name, span)
+        };
         let lp = Stmt::For {
             var: v(0),
-            iter: ident(&src_name, span),
+            iter,
             invariants: vec![],
             body: block(inner, span),
             span,
