@@ -892,6 +892,9 @@ impl Checker {
         span: Span,
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
+        if let Some(r) = self.try_fuse_method(recv, name, args, span) {
+            return r;
+        }
         if let ExprKind::Ident(alias) = &recv.kind {
             if self.lookup_var(alias).is_none() && self.m().imports.contains_key(alias) {
                 return self.call_by_name(

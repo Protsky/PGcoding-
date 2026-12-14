@@ -143,6 +143,7 @@ struct TraitInfo {
 
 pub(crate) mod calls;
 mod consts;
+mod fuse;
 mod patterns;
 
 fn qual(prefix: &str, name: &str) -> String {
@@ -3240,6 +3241,9 @@ impl Checker {
                         "loop invariants need a `while` loop or a range loop",
                     )
                     .help("iterate over indices: `for i in 0..xs.len() invariant ... { let x = xs[i] ... }`"));
+                }
+                if let Some(r) = self.try_fuse_for(var, iter, body, *span) {
+                    return r;
                 }
                 let a = self.check_expr(iter, None)?;
                 let at = self.zonk(&a.ty);
