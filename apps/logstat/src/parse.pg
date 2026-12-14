@@ -1,0 +1,63 @@
+/// One request of an access log line in the common format, extended with the response
+/// time in seconds:
+/// `10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] "GET /a?b HTTP/1.1" 200 5123 0.0485`
+pub struct Rec { ip: Str, hour: Int, path: Str, status: Int, bytes: Int, latency: Float }
+
+fn all_digits(s: Str) -> Bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+/// The path without its query string, with every all-digit segment written `:id`, so
+/// `/api/users/42/orders?x=1` counts as `/api/users/:id/orders`.
+pub fn normalize(path: Str) -> Str {
+    let p = match path.find("?") {
+        Some(i) => path.slice(0, i),
+        None => path,
+    }
+    if !p.contains("/") { return p }
+    var segs = p.split("/")
+    for i in 0..segs.len() {
+        if all_digits(segs[i]) { segs[i] = ":id" }
+    }
+    segs.join("/")
+}
+
+/// `None` for a line that does not have exactly this shape.
+pub fn parse(line: Str) -> Option[Rec] {
+    let sp = line.split(" ")
+    if sp.len() != 11 || !sp[3].starts_with("[") || !sp[5].starts_with("\"") || !sp[7].ends_with("\"") {
+        return None
+    }
+    let ts = sp[3].slice(1, sp[3].len())
+    if ts.len() != 20 || !all_digits(ts.slice(12, 14)) { return None }
+    let hour = ts.slice(12, 14).parse_int()?
+    if hour > 23 || sp[8].len() != 3 || !all_digits(sp[8]) { return None }
+    if sp[9] != "-" && !all_digits(sp[9]) { return None }
+    let lat = sp[10].parse_float()?
+    if !(lat >= 0.0 && lat.is_finite()) { return None }
+    Some(Rec {
+        ip: sp[0],
+        hour: hour,
+        path: normalize(sp[6]),
+        status: sp[8].parse_int()?,
+        bytes: if sp[9] == "-" { 0 } else { sp[9].parse_int()? },
+        latency: lat,
+    })
+}
+
+test "parse" {
+    let r = parse("10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] \"GET /api/users/42/orders?x=1 HTTP/1.1\" 200 5123 0.0485").unwrap()
+    assert(r.ip == "10.0.0.1" && r.hour == 5 && r.status == 200 && r.bytes == 5123)
+    assert(r.path == "/api/users/:id/orders")
+    assert(parse("10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] \"GET / HTTP/1.1\" 304 - 0.01").unwrap().bytes == 0)
+    assert(parse("").is_none())
+    assert(parse("10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] \"GET / HTTP/1.1\" abc 1 0.01").is_none())
+    assert(parse("10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] \"GET / HTTP/1.1\" 200 1 fast").is_none())
+    assert(parse("10.0.0.1 - - [06/Aug/2026:05:39:16 +0000] \"GET / HTTP/1.1\" 200 1 nan").is_none())
+    assert(normalize("/search?q=1") == "/search")
+}

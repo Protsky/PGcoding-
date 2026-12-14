@@ -2,3 +2,4 @@
 /target
 pg-profile.folded
 .pg/
+__pycache__/

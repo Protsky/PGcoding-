@@ -1,0 +1,90 @@
+import parse
+
+pub struct Stats {
+    lines: Int,
+    bad: Int,
+    bytes: Int,
+    status: HashMap[Int, Int],
+    paths: HashMap[Str, Int],
+    ips: HashMap[Str, Int],
+    hours: [Int],
+    lats: [Float],
+}
+
+pub fn empty() -> Stats {
+    Stats {
+        lines: 0, bad: 0, bytes: 0,
+        status: HashMap.new(), paths: HashMap.new(), ips: HashMap.new(),
+        hours: [0].repeat(24), lats: [],
+    }
+}
+
+pub fn add(inout s: Stats, line: Str) {
+    s.lines += 1
+    match parse.parse(line) {
+        None => s.bad += 1,
+        Some(r) => {
+            s.status.update(r.status, 0, fn(c) { c + 1 })
+            s.paths.update(r.path, 0, fn(c) { c + 1 })
+            s.ips.update(r.ip, 0, fn(c) { c + 1 })
+            s.hours[r.hour] += 1
+            s.bytes += r.bytes
+            s.lats.push(r.latency)
+        },
+    }
+}
+
+/// The statistics of `lines`.
+pub fn of(lines: [Str]) -> Stats {
+    var s = empty()
+    for l in lines { add(&s, l) }
+    s
+}
+
+fn merge_counts[K: Hash](inout into: HashMap[K, Int], from: HashMap[K, Int]) {
+    for (k, v) in from { into.update(k, 0, fn(c) { c + v }) }
+}
+
+/// Combines the statistics of two parts of a log.
+pub fn merge(a: Stats, b: Stats) -> Stats {
+    var s = a
+    s.lines += b.lines
+    s.bad += b.bad
+    s.bytes += b.bytes
+    merge_counts(&s.status, b.status)
+    merge_counts(&s.paths, b.paths)
+    merge_counts(&s.ips, b.ips)
+    for h in 0..24 { s.hours[h] += b.hours[h] }
+    s.lats = s.lats + b.lats
+    s
+}
+
+/// The `k` largest counts, ties by key.
+fn top[K: Hash + Ord](m: HashMap[K, Int], k: Int) -> [(K, Int)] {
+    m.entries().sort_by(fn(a: (K, Int), b: (K, Int)) -> Int {
+        if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) }
+    }).take(k)
+}
+
+fn percentile(sorted: [Float], p: Float) -> Float {
+    if sorted.len() == 0 { return 0.0 }
+    let i = (p * sorted.len().to_float()).ceil().to_int() - 1
+    sorted[max(0, i)]
+}
+
+pub fn report(s: Stats) -> Str {
+    var sb = StrBuilder.new()
+    sb.push_line("lines {s.lines}")
+    sb.push_line("malformed {s.bad}")
+    sb.push_line("bytes {s.bytes}")
+    for (k, v) in s.status.entries().sort_by_key(fn(e: (Int, Int)) -> Int { e.0 }) { sb.push_line("status {k} {v}") }
+    sb.push_line("top paths")
+    for (k, v) in top(s.paths, 10) { sb.push_line("  {v} {k}") }
+    sb.push_line("top ips")
+    for (k, v) in top(s.ips, 5) { sb.push_line("  {v} {k}") }
+    sb.push_line("hours")
+    for (h, c) in s.hours.enumerate() { sb.push_line("  {h.to_str().pad_left_with(2, "0")} {c}") }
+    let l = s.lats.sorted()
+    sb.push_line("latency p50 {percentile(l, 0.5).to_fixed(4)} p95 {percentile(l, 0.95).to_fixed(4)} p99 {percentile(l, 0.99).to_fixed(4)}")
+    sb.to_str()
+}

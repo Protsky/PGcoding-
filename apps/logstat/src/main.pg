@@ -1,0 +1,27 @@
+// logstat: summary statistics of a web access log.
+//   logstat FILE.log [--par]
+import stats
+
+fn main(io: Io) -> Result[(), Str] {
+    let args = io.args()
+    if args.len() == 0 { return Err("usage: logstat FILE.log [--par]") }
+    let text = io.fs().read_file(args[0])?
+    var lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { let _ = lines.pop() }
+    let s = if args.contains("--par") {
+        // one chunk per worker and a few more, so that uneven chunks even out
+        let k = 16
+        let size = (lines.len() + k - 1) / k
+        var chunks: [[Str]] = []
+        var i = 0
+        while i < lines.len() {
+            chunks.push(lines.slice(i, min(i + size, lines.len())))
+            i += size
+        }
+        chunks.par_map(fn(c) { stats.of(c) }).fold(stats.empty(), fn(a, b) { stats.merge(a, b) })
+    } else {
+        stats.of(lines)
+    }
+    io.print(stats.report(s))
+    Ok(())
+}

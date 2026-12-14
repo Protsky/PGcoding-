@@ -14,6 +14,8 @@ friction met while writing them is listed here, with a reproducer.
 | 5 | ledger | missing feature | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
 | 6 | ledger | verifier gap | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
 | 7 | ledger | verifier gap | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
+| 8 | logstat | performance (runtime) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
+| 9 | logstat | performance (runtime) | `par_map` gives 1.6x on 4 threads for an evenly divided job |
 
 ## 1. Reading a `const` array rebuilds it at every use
 
@@ -79,6 +81,34 @@ for them if products are checked.
 `(7).to_str().pad_left_with(3, "0")` leaves `requires char_count(fill) == 1` to run time:
 the verifier does not evaluate `char_count("0")`. Folding pure prelude functions on
 literal arguments would remove such checks wherever a literal is passed.
+
+## 8. `split` copies every field
+
+Profiled on 100k lines, a third of logstat's time is `split` (each line becomes 11 new
+strings) and most of the rest is `pg_str_new`, `memcpy` and array growth. The Rust
+version of the same program borrows slices and runs 1.9x faster. A `split` that
+returns views into the original string (it is immutable and reference-counted, so a
+view can keep it alive), or a `fields(sep)` iterator that does not allocate, would close
+most of the gap for parsers, which are the common case.
+
+## 9. `par_map` scales poorly on an allocation-heavy job
+
+16 equal chunks over 4 threads: each worker runs the same number of instructions
+(callgrind with `--separate-threads`), yet the run is only 1.6x faster (1180 -> 740 ms;
+user time rises from 1.0 to 1.16 s). Of the rest, about 14% is the sequential read and
+split; the remaining loss looks like contention in `malloc` and on the reference counts
+of the line strings, which every chunk shares with the main thread (a program that uses
+parallelism gets atomic reference counts everywhere, `runtime/pg_runtime.h` line 110).
+A per-thread allocation arena in the runtime would be the first thing to try.
+
+## What worked well (logstat)
+
+- `top[K: Hash + Ord]` was first written with one bound; the error named the missing
+  `Ord` bound and the line that needed it.
+- The parallel version is three lines more than the sequential one and gave the same
+  output on the first run: the type checker knows a task sees copies, so there was no
+  data race to think about.
+- 2% malformed lines in five different ways were all counted the same as by Python.
 
 ## What worked well (ledger)
 
