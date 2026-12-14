@@ -1123,7 +1123,8 @@ impl HashMap[K: Hash, V] {
     }
 }
 
-/// A set of distinct values (a hash set; iterates in insertion order).
+/// A set of distinct values (a hash set; iterates in insertion order, and removal
+/// moves the last value into the hole).
 pub struct Set[T] {
     map: HashMap[T, Bool],
 }

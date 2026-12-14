@@ -27,6 +27,7 @@ impl Checker {
         arms: &[Arm],
         span: Span,
         expected: Option<&Ty>,
+        discard: bool,
     ) -> Result<TExpr> {
         let s = self.check_expr(scrut, None)?;
         let st = s.ty.clone();
@@ -50,11 +51,25 @@ impl Checker {
                     }
                     None => None,
                 };
+                if discard {
+                    // a statement: each arm's value is dropped, so the arms need not agree
+                    self.discard_next = true;
+                    let body = self.check_expr(&arm.body, None)?;
+                    self.not_ignored(&body)?;
+                    return Ok(TArm { pat, guard, body });
+                }
                 let body = self.check_expr(&arm.body, result_ty.as_ref())?;
                 Ok(TArm { pat, guard, body })
             })();
             self.pop_scope();
             let ta = r?;
+            if discard {
+                if self.resolve(&ta.body.ty) != Ty::Never {
+                    joined = Ty::Unit;
+                }
+                tarms.push(ta);
+                continue;
+            }
             joined = self.join(&joined, &ta.body.ty.clone(), arm.body.span, "match arms")?;
             if self.resolve(&joined) != Ty::Never && result_ty.is_none() {
                 result_ty = Some(joined.clone());

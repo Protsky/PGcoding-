@@ -1,0 +1,11 @@
+// error: E0325
+fn save(ok: Bool) -> Result[Int, Str] {
+    if ok { Ok(1) } else { Err("disk full") }
+}
+
+fn main(io: Io) {
+    match 3 {
+        1 => io.println("one"),
+        _ => save(true),
+    }
+}

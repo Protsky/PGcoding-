@@ -94,6 +94,11 @@ pub struct Checker {
     errors: Vec<Diag>,
     /// errors reported in the current function so far without stopping its check
     recovered: usize,
+    /// The next `if`/`match` checked is a statement: its branches' values are dropped,
+    /// so they need not have one type.
+    discard_next: bool,
+    /// The next block checked has its value dropped (so does its tail `if`/`match`).
+    block_discards: bool,
     /// names bound by statements that failed: later errors that mention them are not
     /// reported, since they would only repeat the first
     poisoned: HashSet<String>,
@@ -173,6 +178,8 @@ pub fn check_program(
         cur_mod: 0,
         errors: Vec::new(),
         recovered: 0,
+        discard_next: false,
+        block_discards: false,
         poisoned: HashSet::new(),
         file_names,
         lambda_buf: Vec::new(),
@@ -2127,6 +2134,7 @@ impl Checker {
             .map(|te| self.refinements(te))
             .unwrap_or_default();
         let ret = sig.ret.clone();
+        self.block_discards = ret == Ty::Unit;
         let mut body = self.check_block(&f.body, Some(&ret))?;
         body.stmts.splice(0..0, dec_lets);
         if ret != Ty::Unit {
@@ -2422,6 +2430,7 @@ impl Checker {
 
     /// A block whose value is dropped (a loop body, an `if` without `else`).
     fn check_discarded_block(&mut self, b: &Block) -> Result<TBlock> {
+        self.block_discards = true;
         let tb = self.check_block(b, None)?;
         if let Some(t) = &tb.tail {
             self.not_ignored(t)?;
@@ -2437,6 +2446,7 @@ impl Checker {
     }
 
     fn check_block_inner(&mut self, b: &Block, expected: Option<&Ty>) -> Result<TBlock> {
+        let discards = std::mem::take(&mut self.block_discards);
         let mut stmts = Vec::new();
         let mut tail = None;
         let mut diverges = false;
@@ -2448,6 +2458,7 @@ impl Checker {
             }
             if i == n - 1 {
                 if let Stmt::Expr(e) = s {
+                    self.discard_next = discards;
                     let te = self.check_expr(e, expected)?;
                     if te.ty == Ty::Never {
                         diverges = true;
@@ -2745,6 +2756,7 @@ impl Checker {
                 )))
             }
             Stmt::Expr(e) => {
+                self.discard_next = true;
                 let te = self.check_expr(e, None)?;
                 self.not_ignored(&te)?;
                 Ok(TStmt::Expr(te))
@@ -3125,6 +3137,7 @@ impl Checker {
 
     fn check_expr_inner(&mut self, e: &Expr, expected: Option<&Ty>) -> Result<TExpr> {
         let span = e.span;
+        let discard = std::mem::take(&mut self.discard_next);
         match &e.kind {
             ExprKind::Int(i) => {
                 if let Some(t) = expected {
@@ -3258,6 +3271,29 @@ impl Checker {
                         let t = self.check_discarded_block(then)?;
                         Ok(self.mk(TExprKind::If(Box::new(c), t, None), Ty::Unit, span))
                     }
+                    Some(el) if discard => {
+                        // a statement: each branch's value is dropped, as after `if` without `else`
+                        let t = self.check_discarded_block(then)?;
+                        let eb = match &el.kind {
+                            ExprKind::Block(b) => self.check_discarded_block(b)?,
+                            _ => {
+                                self.discard_next = true;
+                                let ee = self.check_expr(el, None)?;
+                                self.not_ignored(&ee)?;
+                                TBlock {
+                                    stmts: vec![],
+                                    ty: ee.ty.clone(),
+                                    tail: Some(Box::new(ee)),
+                                }
+                            }
+                        };
+                        let ty = if t.ty == Ty::Never && eb.ty == Ty::Never {
+                            Ty::Never
+                        } else {
+                            Ty::Unit
+                        };
+                        Ok(self.mk(TExprKind::If(Box::new(c), t, Some(eb)), ty, span))
+                    }
                     Some(el) => {
                         let t = self.check_block(then, expected)?;
                         let exp2 = if t.ty != Ty::Never {
@@ -3281,8 +3317,11 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::Match { scrut, arms } => self.check_match(scrut, arms, span, expected),
+            ExprKind::Match { scrut, arms } => {
+                self.check_match(scrut, arms, span, expected, discard)
+            }
             ExprKind::Block(b) => {
+                self.block_discards = discard;
                 let tb = self.check_block(b, expected)?;
                 let t = tb.ty.clone();
                 Ok(self.mk(TExprKind::Block(tb), t, span))

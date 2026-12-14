@@ -929,7 +929,8 @@ fn iter(self) -> Iter[(K, V)]
 
 ## struct `Set[T]`
 
-A set of distinct values (a hash set; iterates in insertion order).
+A set of distinct values (a hash set; iterates in insertion order, and removal
+moves the last value into the hole).
 
 ```pg
 struct Set[T] {

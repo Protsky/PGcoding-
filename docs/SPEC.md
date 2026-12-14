@@ -601,6 +601,12 @@ for (k, v) in m { ... }             // any value with an `iter()` method (Map, H
 break / continue / return e
 ```
 
+The branches of an `if`/`else` used as a value must have one type (E0300). An `if` or
+`match` whose value is dropped (a statement, the end of a loop body or of a function that
+returns nothing) is a statement: each branch's value is dropped on its own, so
+`if new { set.insert(x) } else { log.push(x) }` is fine although `insert` returns `Bool`.
+A dropped `Result` is still an error (E0325) in each branch.
+
 ### Lazy iterators
 
 `Iter[T]` (in the prelude) is a lazy sequence. Nothing is computed until it is consumed,
@@ -751,7 +757,8 @@ index_of first last is_empty sorted reversed swap sort_by_key zip enumerate flat
 sum_float minimum maximum`, `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
-keys values entries iter`; `HashMap` iterates in insertion order), `Set[T: Hash]` (`new from
+keys values entries iter`; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
+removed one's place), `Set[T: Hash]` (`new from
 insert remove contains len is_empty to_array iter union intersection difference is_subset`),
 `StrBuilder` (`new push push_line len to_str`: appends in amortized constant time), lazy
 iterators (below), and the parallel functions.

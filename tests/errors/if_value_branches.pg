@@ -1,0 +1,6 @@
+// error: E0300
+fn main(io: Io) {
+    let n = 3
+    let v = if n > 2 { "big" } else { n }
+    io.println(v)
+}

@@ -1,0 +1,39 @@
+// An if/else or match used as a statement: each branch's value is dropped, so the
+// branches need not have one type.
+fn note(inout xs: [Int], x: Int) -> Bool {
+    xs.push(x)
+    x > 2
+}
+
+fn main(io: Io) {
+    var s: Set[Int] = Set.new()
+    var xs: [Str] = []
+    var ns: [Int] = []
+    for i in 0..6 {
+        if i % 3 == 0 {
+            s.insert(i)
+        } else if i % 3 == 1 {
+            xs.push(i.to_str())
+        } else {
+            note(&ns, i)
+        }
+        match i % 2 {
+            0 => s.insert(i * 10),
+            _ => xs.pop(),
+        }
+    }
+    io.println(s.to_array().show())
+    io.println(xs.show())
+    io.println(ns.show())
+    let v = if s.len() > 2 { "big" } else { "small" }
+    io.println(v)
+    finish(io, s.len())
+}
+
+fn finish(io: Io, n: Int) {
+    if n > 3 {
+        io.println("many")
+    } else {
+        n * 2
+    }
+}
