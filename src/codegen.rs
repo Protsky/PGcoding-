@@ -107,6 +107,8 @@ pub struct Gen<'a> {
     /// `gen_match`), with the arms in which the local is live at the start
     restores: HashMap<String, HashMap<crate::lastuse::Key, Vec<bool>>>,
     cur_restores: HashMap<crate::lastuse::Key, Vec<bool>>,
+    /// the scrutinee temporary of the arm being bound, when its array may be taken over
+    take_slice_of: Option<String>,
     move_cands: HashSet<String>,
     /// > 0 while generating code that may run more than once for one evaluation
     /// (quantifier bodies, loop invariants): no last-use moves there
@@ -253,6 +255,7 @@ impl<'a> Gen<'a> {
             cur_moves: HashSet::new(),
             restores: HashMap::new(),
             cur_restores: HashMap::new(),
+            take_slice_of: None,
             move_cands: HashSet::new(),
             no_moves: 0,
             reuse: vec![],
@@ -3720,14 +3723,26 @@ impl<'a> Gen<'a> {
                 }
                 if let Some(Some(id)) = rest {
                     let name = self.local_names[*id].clone();
-                    self.emit(format!(
-                        "PgArr *{} = pg_arr_slice({}, {}, ({})->len - {}, \"\");",
-                        name,
+                    let slice = format!(
+                        "pg_arr_slice({}, {}, ({})->len - {}, \"\")",
                         v,
                         pre.len(),
                         v,
                         suf.len()
-                    ));
+                    );
+                    if pre.is_empty()
+                        && !self.managed(&et)
+                        && self.take_slice_of.as_deref() == Some(v)
+                    {
+                        // `[..rest, x]` on a unique scrutinee of scalars: `rest` takes the
+                        // buffer, shortened (the elements after it were copied out)
+                        self.emit(format!(
+                            "PgArr *{name}; if (PG_GET({v}->rc) == 1) {{ {name} = {v}; {name}->len -= {}; {v} = NULL; }} else {name} = {slice};",
+                            suf.len()
+                        ));
+                    } else {
+                        self.emit(format!("PgArr *{} = {};", name, slice));
+                    }
                     self.locals[*id] = Some(LKind::Owned(name.clone()));
                     self.scopes.last_mut().unwrap().push((name, t.clone()));
                 }
@@ -3846,7 +3861,14 @@ impl<'a> Gen<'a> {
                 }
                 _ => false,
             };
+            // an arm chosen without a guard may take the scrutinee array (see `pat_bind`)
+            self.take_slice_of = if arm.guard.is_none() && self.opts.moves {
+                Some(scr.clone())
+            } else {
+                None
+            };
             self.pat_bind(&arm.pat, &scr, &st);
+            self.take_slice_of = None;
             let slot = if put_back {
                 None
             } else if self.opts.moves

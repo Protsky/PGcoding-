@@ -233,6 +233,10 @@ how fast it runs:
   keeps `o`), the match takes the variable's reference and each arm that still needs it
   gets it back first; this applies when no arm has a guard and the arms that get it back
   bind nothing. Either way the payload stays unique, so updating it in a loop is linear.
+  A slice pattern `[..rest, x]` (the rest first) on an array of scalars that nothing
+  else holds gives `rest` the matched array's buffer, shortened, instead of a copy, so
+  `while let [..rest, top] = stack { stack = rest; ... }` is linear (not with a guard,
+  nor for elements that are strings, arrays or other managed values, which are copied).
 - **In-place string append.** Strings carry a capacity. `x = x + r`, where `x` is a local
   or a field path rooted in one (including an `inout` parameter) and `r` cannot write any
   variable, appends to `x`'s buffer in place when no other value holds that string,

@@ -1,0 +1,40 @@
+// `[..rest, last]` on an array nothing else holds gives `rest` the same buffer,
+// shortened, so draining a stack this way is linear; a shared array is copied.
+fn drain(n: Int) -> Int {
+    var stack = range(0, n)
+    var s = 0
+    while let [..rest, last] = stack {
+        stack = rest
+        s += last
+    }
+    s
+}
+
+fn main(io: Io) {
+    io.println(drain(200000))
+
+    // a copy held elsewhere keeps all its elements
+    var a = [1, 2, 3]
+    let keep = a
+    if let [..rest, x] = a {
+        a = rest + [x * 10]
+    }
+    io.println("{a} {keep}")
+
+    // two elements at the end, and strings (not taken, copied)
+    var words = ["a", "b", "c", "d"]
+    while let [..rest, x, y] = words {
+        io.println("{x}{y}")
+        words = rest
+    }
+    io.println(words)
+
+    // with a guard the scrutinee stays whole for the next arm
+    let xs = [4, 5, 6]
+    let r = match xs {
+        [..rest, z] if z > 100 => rest.len(),
+        [..rest, z] => rest.len() * 100 + z,
+        [] => 0,
+    }
+    io.println(r)
+}
