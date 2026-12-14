@@ -59,3 +59,22 @@ have taken it from 10% to about 90%.
 `tools/difftest/difftest.py` runs the same programs in release, with clang, with
 `--no-moves`, in 4 C units, without contracts and under ASan+UBSan: all 84 agree
 today (2026-12-14). Adding a release pass to `run_programs` would keep it so.
+
+## 4. Performance: `Map.remove` is 5-8x slower than `Map.set`
+
+`tools/perfprobe/perfprobe.py` (32 idiomatic loops, each run at N and 4N in release)
+finds no super-linear case today: every probe grows by 0.9-4.7x for a 4x input. One
+absolute outlier: `Map[Int, Int]`, N keys inserted in scrambled order, then N/2 removed.
+
+| N | set phase | remove phase (N/2 removals) | per removal |
+|---|---|---|---|
+| 200 000 | 0.14 s | 0.24 s | 2.4 µs |
+| 800 000 | 0.41 s | 1.58 s | 4.0 µs |
+
+Insertion costs ~0.5 µs per key. `MapTree.del` calls `rebalance()` at every level of
+the path, and `rebalance` rebuilds the node through `skew`, `skew_right2`, `split`,
+`split_right` even when the levels are already right: about six node constructions
+per level, ~20 levels. Suggestion: return the node unchanged when the child's level did
+not drop (compare `level()` before and after the recursive `del`), as the textbook AA
+delete does; and take the successor with a single `del_min` that returns it, instead
+of `r.first()` followed by `r.del(sk, ...)` (two walks).
