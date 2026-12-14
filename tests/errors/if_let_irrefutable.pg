@@ -1,0 +1,7 @@
+// error: E0341
+fn main(io: Io) {
+    let t = (1, 2)
+    if let (a, b) = t {
+        io.println(a + b)
+    }
+}

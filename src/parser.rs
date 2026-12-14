@@ -94,7 +94,7 @@ impl Parser {
         let prev = self.pos.checked_sub(1).map(|i| &self.toks[i].tok);
         match (self.peek(), what) {
             (Tok::Let, "expression") => Some(
-                "PG has no `if let` or `while let`: use `match`, e.g. `match o { Some(v) => ..., None => {} }`",
+                "`let` is a statement, not a value; in a condition write `if let PATTERN = value { ... }`",
             ),
             (Tok::LBrace, "end of statement") if matches!(prev, Some(Tok::Ident(n)) if n == "loop") => {
                 Some("PG has no `loop`: write `while true { ... }`")
@@ -819,7 +819,19 @@ impl Parser {
             }
             Tok::While => {
                 self.bump();
-                let cond = self.expr_no_struct()?;
+                // `while let P = e { body }` is `while true { match e { P => { body; () }, _ => break } }`
+                let head = if self.at(&Tok::Let) {
+                    Some(self.let_head()?)
+                } else {
+                    None
+                };
+                let cond = match head {
+                    Some(_) => Expr {
+                        span,
+                        kind: ExprKind::Bool(true),
+                    },
+                    None => self.expr_no_struct()?,
+                };
                 let mut invariants = self.invariants()?;
                 let mut decreases = None;
                 if self.at(&Tok::Semi) && matches!(self.peek_at(1), Tok::Decreases) {
@@ -830,7 +842,48 @@ impl Parser {
                     invariants.extend(self.invariants()?);
                     self.skip_semis();
                 }
-                let body = self.block()?;
+                let mut body = self.block()?;
+                if let Some((pat, scrut)) = head {
+                    let bspan = body.span;
+                    body.stmts.push(Stmt::Expr(Expr {
+                        span: bspan,
+                        kind: ExprKind::Unit,
+                    }));
+                    let m = Expr {
+                        span,
+                        kind: ExprKind::Match {
+                            scrut: Box::new(scrut),
+                            arms: vec![
+                                Arm {
+                                    span: pat.span(),
+                                    pat,
+                                    guard: None,
+                                    body: Expr {
+                                        span: bspan,
+                                        kind: ExprKind::Block(body),
+                                    },
+                                },
+                                Arm {
+                                    pat: Pattern::Wild(span),
+                                    guard: None,
+                                    span,
+                                    body: Expr {
+                                        span,
+                                        kind: ExprKind::Block(Block {
+                                            stmts: vec![Stmt::Break(span)],
+                                            span,
+                                        }),
+                                    },
+                                },
+                            ],
+                            if_let: true,
+                        },
+                    };
+                    body = Block {
+                        stmts: vec![Stmt::Expr(m)],
+                        span: bspan,
+                    };
+                }
                 Ok(Stmt::While {
                     cond,
                     invariants,
@@ -1296,6 +1349,7 @@ impl Parser {
                 ExprKind::Match {
                     scrut: Box::new(scrut),
                     arms,
+                    if_let: false,
                 }
             }
             Tok::Forall | Tok::Exists => {
@@ -1370,8 +1424,71 @@ impl Parser {
         }
     }
 
+    /// `let PAT = EXPR` after `if` / `while`: the pattern and the scrutinee.
+    fn let_head(&mut self) -> Result<(Pattern, Expr)> {
+        self.expect(&Tok::Let, "`let`")?;
+        let pat = self.pattern()?;
+        self.expect(&Tok::Eq, "`=`")?;
+        let scrut = self.expr_no_struct()?;
+        Ok((pat, scrut))
+    }
+
+    /// `if let P = e { A } else B` is `match e { P => { A }, _ => B }`, where a missing
+    /// `else` is `()`.
+    fn if_let(&mut self, span: Span) -> Result<Expr> {
+        let (pat, scrut) = self.let_head()?;
+        let then = self.block()?;
+        if self.at(&Tok::Semi) && self.peek_at(1) == &Tok::Else {
+            self.bump();
+        }
+        let else_ = if self.eat(&Tok::Else) {
+            if self.at(&Tok::If) {
+                self.if_expr()?
+            } else {
+                let b = self.block()?;
+                Expr {
+                    span: b.span,
+                    kind: ExprKind::Block(b),
+                }
+            }
+        } else {
+            Expr {
+                span,
+                kind: ExprKind::Unit,
+            }
+        };
+        let tspan = then.span;
+        Ok(Expr {
+            span,
+            kind: ExprKind::Match {
+                scrut: Box::new(scrut),
+                arms: vec![
+                    Arm {
+                        span: pat.span(),
+                        pat,
+                        guard: None,
+                        body: Expr {
+                            span: tspan,
+                            kind: ExprKind::Block(then),
+                        },
+                    },
+                    Arm {
+                        pat: Pattern::Wild(span),
+                        guard: None,
+                        span: else_.span,
+                        body: else_,
+                    },
+                ],
+                if_let: true,
+            },
+        })
+    }
+
     fn if_expr(&mut self) -> Result<Expr> {
         let span = self.expect(&Tok::If, "`if`")?;
+        if self.at(&Tok::Let) {
+            return self.if_let(span);
+        }
         let cond = self.expr_no_struct()?;
         let then = self.block()?;
         // allow `}` newline `else`

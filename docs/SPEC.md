@@ -661,6 +661,29 @@ naming a missing case, e.g. `[_, _, ..]`) and arms or alternatives that can neve
 (E0341). A name may be bound only once per pattern (E0346), and `..rest` cannot appear
 inside an or-pattern (E0347).
 
+`if let` and `while let` test one pattern:
+
+```pg
+if let Some(user) = find(id) {
+    greet(user)
+} else {
+    io.println("no such user")
+}
+
+while let [..rest, last] = stack {
+    stack = rest
+    handle(last)
+}
+```
+
+`if let P = e { A } else { B }` is exactly `match e { P => { A }, _ => { B } }`; without an
+`else` the other path is `()`, so the `if let` is then a statement. An `else if` or
+`else if let` may follow. `while let P = e { body }` is
+`while true { match e { P => { body }, _ => break } }`: `e` is evaluated again before each
+round, and `break` and `continue` work as in any loop. The bindings are visible only in
+the first branch or the loop body. A pattern that always matches (`if let (a, b) = t`) is
+E0341: use a plain `let`. Guards and `&&` chains after the scrutinee are not supported.
+
 ### Error propagation
 
 A `Result` cannot be dropped silently: an expression statement of type `Result` is an
@@ -1164,7 +1187,7 @@ start at 1 and count characters) by `text`. For example, assigning to a `let` bi
 "fixes":[{"title":"use `var` instead of `let`","edits":[{"line":2,"col":5,"end_line":2,"end_col":8,"text":"var"}]}]
 ```
 
-Code written as in another language gets a help line with the PG way: `if let`, `loop`,
+Code written as in another language gets a help line with the PG way: `let` used as a value, `loop`,
 `as` casts, `[x; n]`, `c ? a : b`, format specifiers in interpolation, character literals,
 and type and method names such as `String`, `Vec`, `.collect()`, `.size()` or `.split_whitespace()`.
 

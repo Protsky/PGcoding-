@@ -2597,6 +2597,7 @@ impl Checker {
             decreases: None,
             body: Block {
                 stmts: vec![Stmt::Expr(e(ExprKind::Match {
+                    if_let: false,
                     scrut: Box::new(e(ExprKind::Method {
                         recv: Box::new(id(&it_name)),
                         name: "next".into(),
@@ -3362,9 +3363,11 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::Match { scrut, arms } => {
-                self.check_match(scrut, arms, span, expected, discard)
-            }
+            ExprKind::Match {
+                scrut,
+                arms,
+                if_let,
+            } => self.check_match(scrut, arms, span, expected, discard, *if_let),
             ExprKind::Block(b) => {
                 self.block_discards = discard;
                 let tb = self.check_block(b, expected)?;

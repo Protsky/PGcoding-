@@ -28,6 +28,7 @@ impl Checker {
         span: Span,
         expected: Option<&Ty>,
         discard: bool,
+        if_let: bool,
     ) -> Result<TExpr> {
         let s = self.check_expr(scrut, None)?;
         let st = s.ty.clone();
@@ -70,7 +71,12 @@ impl Checker {
                 tarms.push(ta);
                 continue;
             }
-            joined = self.join(&joined, &ta.body.ty.clone(), arm.body.span, "match arms")?;
+            let what = if if_let {
+                "`if let` branches"
+            } else {
+                "match arms"
+            };
+            joined = self.join(&joined, &ta.body.ty.clone(), arm.body.span, what)?;
             if self.resolve(&joined) != Ty::Never && result_ty.is_none() {
                 result_ty = Some(joined.clone());
             }
@@ -116,6 +122,15 @@ impl Checker {
                         .help("remove this alternative"));
                     }
                 }
+            }
+            if dead == n_alts && if_let {
+                // only the synthetic `_` arm can be dead: the pattern always matches
+                return Err(err(
+                    arms[0].pat.span(),
+                    "E0341",
+                    "this `let` pattern always matches, so `if let` / `while let` never takes the other path",
+                )
+                .help("bind it with a plain `let` (for `while let`, use `while true`)"));
             }
             if dead == n_alts {
                 return Err(err(

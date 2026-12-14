@@ -858,6 +858,10 @@ match 1 {
 
 Remove it, or move it before the arm that covers it.
 
+The same code is reported for an `if let` or `while let` whose pattern always matches,
+such as `if let (a, b) = pair { ... }`: the other path can never run, so bind the value
+with a plain `let` (for a loop, `while true`).
+
 ## E0342: non-exhaustive `match`
 
 Some value of the matched type is not covered by any arm. The message names one.

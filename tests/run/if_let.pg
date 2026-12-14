@@ -1,0 +1,59 @@
+enum Shape {
+    Circle(Float)
+    Rect(Float, Float)
+}
+
+fn area_if_circle(s: Shape) -> Float {
+    if let Circle(r) = s {
+        3.0 * r * r
+    } else {
+        0.0
+    }
+}
+
+fn first_even(xs: [Int]) -> Option[Int] {
+    for x in xs {
+        if let 0 = x % 2 {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn main(io: Io) {
+    let o = Some(41)
+    if let Some(v) = o {
+        io.println("got {v + 1}")
+    }
+    if let None = o {
+        io.println("unreachable")
+    } else if let Some(v) = o {
+        io.println("else-if {v}")
+    }
+    let n = if let Some(v) = o { v } else { 0 }
+    io.println(n)
+    io.println(area_if_circle(Circle(1.0)))
+    io.println(area_if_circle(Rect(1.0, 2.0)))
+    io.println(first_even([3, 5, 8, 9]))
+    // while let drains a stack
+    var stack = [1, 2, 3]
+    var total = 0
+    while let [..rest, last] = stack {
+        total += last
+        stack = rest
+        if last == 2 {
+            continue
+        }
+        io.println("popped {last}")
+    }
+    io.println("total {total}")
+    var it = [10, 20, 30].iter()
+    while let Some((x, rest)) = it.next() {
+        io.println(x)
+        it = rest
+    }
+    let r: Result[Int, Str] = Err("bad")
+    if let Err(e) = r {
+        io.println("error: {e}")
+    }
+}

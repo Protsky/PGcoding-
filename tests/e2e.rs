@@ -2517,10 +2517,7 @@ fn habit_hints() {
     let dir = std::env::temp_dir().join(format!("pg-habits-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cases = [
-        (
-            "if let Some(v) = Some(1) {\n        io.println(v.show())\n    }",
-            "PG has no `if let`",
-        ),
+        ("let x = let y = 3", "`let` is a statement, not a value"),
         ("loop {\n        break\n    }", "PG has no `loop`"),
         ("let f = 3 as Float", "PG has no `as` casts"),
         ("let a = [0; 5]", "write `[x].repeat(n)`"),

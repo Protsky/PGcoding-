@@ -376,6 +376,8 @@ pub enum ExprKind {
     Match {
         scrut: Box<Expr>,
         arms: Vec<Arm>,
+        /// written `if let` / `while let`: the last arm is the synthetic `_` (else) arm
+        if_let: bool,
     },
     Block(Block),
     Array(Vec<Expr>),
