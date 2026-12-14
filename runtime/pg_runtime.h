@@ -2622,6 +2622,42 @@ static void pg_init(int argc, char **argv) {
     pg_ncpu = n < 1 ? 1 : n > 256 ? 256 : (int)n;
 }
 
+/* A program's `main` runs on a thread of its own with a 256 MiB stack (reserved, and
+ * committed only as it is touched), as the compiler itself does: deep recursion gets the
+ * same room in debug and release builds and on every platform (the main thread's stack
+ * is 8 MiB on Linux and 1 MiB on Windows, and tcc's frames are larger than gcc's).
+ * PG_STACK_MB sets another size; 0, or a thread that cannot be created, keeps `main` on
+ * the process's own stack. */
+typedef struct { int (*entry)(int, char **); int argc; char **argv; int ret; } PgEntry;
+#if !defined(PG_WASI)
+static void *pg_entry_thread(void *p) {
+    PgEntry *e = (PgEntry *)p;
+    /* exit here, not after a join: what the program's thread-local state still holds
+     * (the task scheduler, buffer pools) stays reachable while exit handlers run */
+    exit(e->entry(e->argc, e->argv));
+    return NULL;
+}
+#endif
+static int pg_run_entry(int (*entry)(int, char **), int argc, char **argv) {
+#if !defined(PG_WASI)
+    const char *s = getenv("PG_STACK_MB");
+    long mb = s ? atol(s) : 256;
+    pthread_attr_t a;
+    if (mb > 0 && pthread_attr_init(&a) == 0) {
+        PgEntry e = {entry, argc, argv, 0};
+        pthread_t th;
+        int ok = pthread_attr_setstacksize(&a, (size_t)mb << 20) == 0 &&
+                 pthread_create(&th, &a, pg_entry_thread, &e) == 0;
+        pthread_attr_destroy(&a);
+        if (ok) {
+            pthread_join(th, NULL); /* never returns: the thread exits the process */
+            return e.ret;
+        }
+    }
+#endif
+    return entry(argc, argv);
+}
+
 static inline int64_t pg_f2i(double x, const char *loc) {
     if (isnan(x) || x >= 9223372036854775808.0 || x < -9223372036854775808.0)
         pg_panic("float to int conversion out of range", loc);

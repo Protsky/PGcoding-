@@ -1,0 +1,7 @@
+// checked_add/sub/mul/pow return None instead of panicking on overflow, at every edge
+fn main(io: Io) {
+    io.println("{Int.MAX.checked_add(1)} {Int.MAX.checked_add(0)} {Int.MIN.checked_add(-1)} {5.checked_add(-7)}")
+    io.println("{Int.MIN.checked_sub(1)} {Int.MAX.checked_sub(-1)} {3.checked_sub(10)}")
+    io.println("{(1 << 62).checked_mul(2)} {(1 << 62).checked_mul(-2)} {Int.MIN.checked_mul(-1)} {Int.MIN.checked_mul(1)} {(-3).checked_mul(-4)} {0.checked_mul(Int.MIN)} {(-1).checked_mul(Int.MIN)}")
+    io.println("{2.checked_pow(62)} {2.checked_pow(63)} {(-2).checked_pow(63)} {10.checked_pow(0)}")
+}

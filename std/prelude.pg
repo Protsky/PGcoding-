@@ -616,6 +616,47 @@ pub fn pow(base: Int, exp: Int) -> Int
     result
 }
 
+/// `a + b`, or `None` if the sum overflows `Int`: `Int.MAX.checked_add(1) == None`.
+pub fn checked_add(a: Int, b: Int) -> Option[Int] {
+    if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { None } else { Some(a + b) }
+}
+
+/// `a - b`, or `None` if the difference overflows `Int`.
+pub fn checked_sub(a: Int, b: Int) -> Option[Int] {
+    if (b < 0 && a > Int.MAX + b) || (b > 0 && a < Int.MIN + b) { None } else { Some(a - b) }
+}
+
+/// `a * b`, or `None` if the product overflows `Int`: `(1 << 62).checked_mul(2) == None`.
+pub fn checked_mul(a: Int, b: Int) -> Option[Int] {
+    let over = if a > 0 {
+        if b > 0 { a > Int.MAX / b } else { b < Int.MIN / a }
+    } else if a < 0 {
+        if b > 0 { a < Int.MIN / b } else { b != 0 && a < Int.MAX / b }
+    } else {
+        false
+    }
+    if over { None } else { Some(a * b) }
+}
+
+/// `base` raised to `exp`, or `None` if the result overflows `Int`.
+pub fn checked_pow(base: Int, exp: Int) -> Option[Int]
+    requires exp >= 0
+{
+    if base == 0 || base == 1 { return Some(if exp == 0 { 1 } else { base }) }
+    if base == -1 { return Some(if exp % 2 == 0 { 1 } else { -1 }) }
+    if exp > 63 { return None }
+    var result = 1
+    var e = exp
+    while e > 0 {
+        match result.checked_mul(base) {
+            Some(r) => result = r,
+            None => return None,
+        }
+        e -= 1
+    }
+    Some(result)
+}
+
 // ------------------------------------------------------------------ ordering
 
 /// The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts

@@ -492,6 +492,39 @@ fn pow(base: Int, exp: Int) -> Int
     requires exp >= 0
 ```
 
+## fn `checked_add`
+
+`a + b`, or `None` if the sum overflows `Int`: `Int.MAX.checked_add(1) == None`.
+
+```pg
+fn checked_add(a: Int, b: Int) -> Option[Int]
+```
+
+## fn `checked_sub`
+
+`a - b`, or `None` if the difference overflows `Int`.
+
+```pg
+fn checked_sub(a: Int, b: Int) -> Option[Int]
+```
+
+## fn `checked_mul`
+
+`a * b`, or `None` if the product overflows `Int`: `(1 << 62).checked_mul(2) == None`.
+
+```pg
+fn checked_mul(a: Int, b: Int) -> Option[Int]
+```
+
+## fn `checked_pow`
+
+`base` raised to `exp`, or `None` if the result overflows `Int`.
+
+```pg
+fn checked_pow(base: Int, exp: Int) -> Option[Int]
+    requires exp >= 0
+```
+
 ## fn `min`
 
 The smaller of `a` and `b` by `cmp` (`a` if they are equal). For floats, `cmp` puts

@@ -8,8 +8,8 @@ friction met while writing them is listed here, with a reproducer.
 | # | Program | Kind | Finding |
 |---|---|---|---|
 | 1 | lisp | performance (compiler) | Reading a `const` array rebuilds it at every use |
-| 2 | lisp | behaviour differs by build | Deep recursion overflows the C stack ~2x sooner in debug builds |
-| 3 | lisp | missing API | No checked integer arithmetic |
+| 2 | lisp | behaviour differs by build (**fixed**) | Deep recursion overflows the C stack ~2x sooner in debug builds |
+| 3 | lisp | missing API (**fixed**) | No checked integer arithmetic |
 | 4 | ledger | **bug (fixed)** | `--link -lsqlite3` was placed before a package's `link` files, so linking failed |
 | 5 | ledger | missing feature (**fixed**) | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
 | 6 | ledger | verifier gap | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
@@ -43,6 +43,12 @@ bigger one (no `spawn` with a stack size), so the interpreter now stops at 2000 
 with a Lisp error, and a quicksort of 3000 elements written with non-tail `filter`
 cannot run.
 
+**Fixed:** a program's `main` now runs on a thread with a 256 MiB stack (reserved,
+committed as touched; `PG_STACK_MB` changes it), as the compiler already did for itself.
+A plain recursive function reaches 1,000,000 levels in debug and release; the
+interpreter's limit went from 2000 to 50,000 nested calls, and a runaway recursion still
+ends with the stack-overflow message and trace.
+
 ## 3. No checked integer arithmetic
 
 Overflow panics, which is right for most code, but an interpreter must report it as an
@@ -50,6 +56,10 @@ error of the interpreted program. Without `checked_add`/`checked_mul` (returning
 `Option[Int]`) the interpreter carries 25 lines of hand-written range checks
 (`lisp/src/interp.pg`, `add`/`sub`/`mul`). `wrapping_*` exist; `checked_*` would be
 the natural companion.
+
+**Fixed:** `checked_add`, `checked_sub`, `checked_mul` and `checked_pow` return
+`Option[Int]` (checked against Python's integers on 500 cases, every edge included); the
+interpreter's three hand-written overflow checks became one line each.
 
 ## 4. `--link -lNAME` came before the package's own C files (fixed)
 

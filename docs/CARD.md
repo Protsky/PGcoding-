@@ -109,7 +109,8 @@ fn main(io: Io) -> Result[(), Str] {
 | `a < b < c` | `a < b && b < c` |
 
 Integer overflow, out-of-bounds indexing and failed contracts panic with
-`file:line:col`; `/` and `%` follow C (truncate toward zero).
+`file:line:col`; `/` and `%` follow C (truncate toward zero). To handle overflow
+instead, `a.checked_add(b)` (and `_sub`, `_mul`, `_pow`) returns `Option[Int]`.
 
 ## Contracts and tests
 

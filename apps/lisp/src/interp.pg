@@ -42,7 +42,7 @@ pub struct Interp {
     prim_names: [Str],
 }
 
-const MAX_DEPTH: Int = 2000
+const MAX_DEPTH: Int = 50000
 
 pub fn new_interp() -> Interp {
     var g: HashMap[Str, value.Val] = HashMap.new()
@@ -399,28 +399,11 @@ fn mk_list(xs: [value.Val]) -> value.Val {
 }
 
 /// Integer arithmetic that reports overflow as a Lisp error instead of a panic.
-fn add(a: Int, b: Int) -> Result[Int, Str] {
-    if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { return Err("integer overflow in +") }
-    Ok(a + b)
-}
+fn add(a: Int, b: Int) -> Result[Int, Str] { a.checked_add(b).ok_or("integer overflow in +") }
 
-fn sub(a: Int, b: Int) -> Result[Int, Str] {
-    if (b < 0 && a > Int.MAX + b) || (b > 0 && a < Int.MIN + b) { return Err("integer overflow in -") }
-    Ok(a - b)
-}
+fn sub(a: Int, b: Int) -> Result[Int, Str] { a.checked_sub(b).ok_or("integer overflow in -") }
 
-fn mul(a: Int, b: Int) -> Result[Int, Str] {
-    if a == 0 || b == 0 { return Ok(0) }
-    if (a == -1 && b == Int.MIN) || (b == -1 && a == Int.MIN) { return Err("integer overflow in *") }
-    if a > 0 {
-        if b > 0 && a > Int.MAX / b { return Err("integer overflow in *") }
-        if b < 0 && b < Int.MIN / a { return Err("integer overflow in *") }
-    } else {
-        if b > 0 && a < Int.MIN / b { return Err("integer overflow in *") }
-        if b < 0 && a < Int.MAX / b { return Err("integer overflow in *") }
-    }
-    Ok(a * b)
-}
+fn mul(a: Int, b: Int) -> Result[Int, Str] { a.checked_mul(b).ok_or("integer overflow in *") }
 
 fn arity(name: Str, args: [value.Val], n: Int) -> Result[(), Str] {
     if args.len() != n { return Err("{name}: expected {n} argument(s), got {args.len()}") }

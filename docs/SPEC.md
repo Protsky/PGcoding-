@@ -857,6 +857,11 @@ Deep recursion stays readable: a run of identical frames is printed once, follow
 the 16 outermost are printed, around `... N more frames ...`. This also holds for the
 trace printed after a stack overflow.
 
+A native program's `main` runs on a thread with a 256 MiB stack (reserved, and used
+only as deep as the recursion goes), so debug and release builds allow about the same
+recursion depth on every platform. `PG_STACK_MB` sets another size; `PG_STACK_MB=0`
+keeps the process's own stack. Recursion beyond it ends in a stack-overflow panic.
+
 A panic inside a task of `concurrently`, `race`, `with_timeout` or a parallel function is
 re-raised where the tasks are awaited. Its trace lists the task's own frames first (down to
 the task's closure), then the frames that started it, through nested tasks.

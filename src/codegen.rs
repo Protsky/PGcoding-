@@ -485,7 +485,7 @@ impl<'a> Gen<'a> {
             }
             let _ = write!(
                 main_c,
-                "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    if (argc > 2 && strcmp(argv[1], \"--pg-test\") == 0) {{\n        switch (atoi(argv[2])) {{{} }}\n        return 2;\n    }}\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n    const char *pg_filter = getenv(\"PG_TEST_FILTER\");\n{}    if (pg_filter && total == 0) {{ printf(\"no test name contains a filter\\n\"); return 1; }}\n    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
+                "static int pg_entry(int argc, char **argv) {{\n    pg_init(argc, argv);\n    if (argc > 2 && strcmp(argv[1], \"--pg-test\") == 0) {{\n        switch (atoi(argv[2])) {{{} }}\n        return 2;\n    }}\n    pg_test_mode = 1;\n    int total = 0, passed = 0;\n    const char *pg_filter = getenv(\"PG_TEST_FILTER\");\n{}    if (pg_filter && total == 0) {{ printf(\"no test name contains a filter\\n\"); return 1; }}\n    printf(\"\\n%d passed, %d failed\\n\", passed, total - passed);\n    return passed == total ? 0 : 1;\n}}\n",
                 one, calls
             );
         } else if let Some(m) = self.p.main.clone() {
@@ -509,17 +509,23 @@ impl<'a> Gen<'a> {
                 };
                 let _ = write!(
                     main_c,
-                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r{ar}tag == {err_idx}) {{\n        {ect} e = r{ar}u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); pg_str_release(s); {rel} return 1;\n    }}\n    {rel}\n    return 0;\n}}\n"
+                    "static int pg_entry(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {ct} r = {c}({arg});\n    if (r{ar}tag == {err_idx}) {{\n        {ect} e = r{ar}u.v{err_idx}.f0;\n        PgBuf b; pg_buf_init(&b); pg_buf_cstr(&b, \"error: \"); {show};\n        PgStr *s = pg_buf_finish(&b); fflush(stdout); pg_io_print(s, 1, stderr); pg_str_release(s); {rel} return 1;\n    }}\n    {rel}\n    return 0;\n}}\n"
                 );
             } else {
                 let _ = write!(
                     main_c,
-                    "int main(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {c}({arg});\n    return 0;\n}}\n"
+                    "static int pg_entry(int argc, char **argv) {{\n    pg_init(argc, argv);\n    {c}({arg});\n    return 0;\n}}\n"
                 );
             }
         } else {
             main_c.push_str(
                 "int main(void) { fprintf(stderr, \"no main function\\n\"); return 1; }\n",
+            );
+        }
+        if main_c.contains("static int pg_entry(") {
+            // the program runs on a thread with a large stack (pg_run_entry in the runtime)
+            main_c.push_str(
+                "int main(int argc, char **argv) { return pg_run_entry(pg_entry, argc, argv); }\n",
             );
         }
         while let Some((name, targs, cname)) = self.work.pop_front() {
