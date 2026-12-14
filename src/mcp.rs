@@ -135,14 +135,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_query",
-        description: "Semantic navigation from the type-checked program: `symbols` (the file's declarations, nested), `hover` (type or signature and docs at a position), `definition` (where the name at a position is declared), `references` (every place naming the same symbol, across modules), `calls` (callers and callees of the function named at or enclosing a position, and the tests that reach it through calls: the tests to run first after changing it). Positions are 1-based `line` and `col`; results are JSON with `file`, `line`, `col`, `end_line`, `end_col`.",
+        description: "Semantic navigation from the type-checked program: `symbols` (the file's declarations, nested), `hover` (type or signature and docs at a position), `definition` (where the name at a position is declared), `references` (every place naming the same symbol, across modules), `members` (the type of the variable or field named at a position, and its fields and methods), `calls` (callers and callees of the function named at or enclosing a position, and the tests that reach it through calls: the tests to run first after changing it). Positions are 1-based `line` and `col`; results are JSON with `file`, `line`, `col`, `end_line`, `end_col`.",
         args: &[
             PATH,
             SOURCE,
             (
                 "query",
                 "string",
-                "`symbols`, `hover`, `definition`, `references` or `calls`",
+                "`symbols`, `hover`, `definition`, `references`, `members` or `calls`",
                 true,
             ),
             ("line", "number", "1-based line (not for `symbols`)", false),

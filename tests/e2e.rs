@@ -776,6 +776,17 @@ fn semantic_queries() {
         "{}",
         r
     );
+    // the members of a variable's type
+    let (ok, r) = q(&["members", m, "9", "9"]);
+    assert!(
+        ok && r.contains(r#""type":"Point""#)
+            && r.contains(r#"{"detail":"Int","kind":"field","label":"x"}"#)
+            && !r.contains("__"),
+        "{}",
+        r
+    );
+    let (ok, r) = q(&["members", m, "8", "1"]);
+    assert!(!ok && r.contains("no variable or field here"), "{}", r);
     // a local's definition is its name, and references are exact
     let (_, r) = q(&["definition", m, "14", "16"]);
     assert!(r.contains(r#""col":9,"end_col":10,"end_line":13"#), "{}", r);

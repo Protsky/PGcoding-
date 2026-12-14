@@ -90,7 +90,7 @@ doubled = [2, 4, 6], sum = 12
 | `pg test [FILE.pg] [--filter TEXT]...` | run the file's `test` blocks (those whose name contains one of the TEXTs) |
 | `pg fmt [FILE.pg] [--check]` | format in place (or check formatting) |
 | `pg fix [FILE.pg]` | apply the compiler's machine-applicable fixes until the file checks |
-| `pg query KIND FILE.pg ...` | symbols, hover, definition, references, calls (and the tests that reach a function), checked rename, as JSON |
+| `pg query KIND FILE.pg ...` | symbols, hover, definition, references, members of a value's type, calls (and the tests that reach a function), checked rename, as JSON |
 | `pg facts [FILE.pg] [--compare OLD.json]` | API, capabilities, contracts, proofs and tests as JSON; flags what a change weakened |
 | `pg doc [FILE.pg]` | print Markdown API docs from `///` comments |
 | `pg audit [FILE.pg]` | report which modules use `Io` and `unsafe extern`, and what each package is granted |

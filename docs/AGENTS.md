@@ -7,7 +7,7 @@ also works by hand.
 | Step | Command | MCP tool |
 |---|---|---|
 | 1. Snapshot | `pg facts FILE.pg > before.json` | `pg_facts` |
-| 2. Find your way | `pg query symbols/hover/definition/references/calls FILE.pg [LINE COL]` | `pg_query` |
+| 2. Find your way | `pg query symbols/hover/definition/references/members/calls FILE.pg [LINE COL]` | `pg_query` |
 | 3. Rename | `pg query rename FILE.pg LINE COL NEW --write` | `pg_rename` |
 | 4. Edit, then check | `pg check --json FILE.pg` | `pg_check` |
 | 5. Apply mechanical fixes | `pg fix FILE.pg` | `pg_fix` |

@@ -1068,6 +1068,9 @@ Two more WASI targets:
   file's declarations, nested, with `kind` such as `function`, `struct`, `field`),
   `hover` (type or signature and doc comment), `definition` (the declaration's name) and
   `references` (every place naming the same symbol; fields are told apart by struct).
+  `members` gives the type of the variable, parameter or field named at the position and
+  its fields and methods (with signatures), including prelude functions callable with
+  method syntax.
   `calls` takes the function named at the position, or the one whose body holds it, and
   gives its `callers` and `callees` (each the other function and the call site) and the
   `tests` that reach it through calls, which are the tests to run after changing it. A

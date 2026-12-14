@@ -1262,46 +1262,33 @@ fn completion(c: &Ctx) -> Json {
             .into_iter()
             .rev()
             .collect();
+        // the receiver's type: the local named right before the `.` (the exact binding in
+        // scope there), else any local of that name
+        let start = recv.chars().count() as u32 + 1 - rname.chars().count() as u32;
         let ty = c.a.prog.as_ref().and_then(|p| {
-            p.fns
-                .values()
-                .flat_map(|f| f.locals.iter())
-                .find(|l| l.name == rname)
-                .map(|l| l.ty.clone())
+            references(p)
+                .into_iter()
+                .find_map(|(sp, t)| match t {
+                    Target::Local { name, ty, .. }
+                        if sp.file == c.a.fid
+                            && sp.line == c.line
+                            && sp.col == start
+                            && name == rname =>
+                    {
+                        Some(ty)
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    p.fns
+                        .values()
+                        .flat_map(|f| f.locals.iter())
+                        .find(|l| l.name == rname)
+                        .map(|l| l.ty.clone())
+                })
         });
         if let (Some(ty), Some(p)) = (ty, c.a.prog.as_ref()) {
-            if let Ty::Adt(n, _) = &ty {
-                if let Some(st) = p.structs.get(n) {
-                    for (f, ft) in &st.fields {
-                        items.push((f.clone(), 5, show_ty(ft)));
-                    }
-                }
-            }
-            if let Some(k) = ty_key(&ty) {
-                for ((tk, m), fq) in &p.methods {
-                    if *tk == k {
-                        items.push((m.clone(), 2, fn_signature(p, fq).unwrap_or_default()));
-                    }
-                }
-            }
-            for m in crate::check::method_names(&ty) {
-                items.push((m.to_string(), 2, "built-in".into()));
-            }
-            // prelude functions callable with method syntax
-            for f in p
-                .fns
-                .keys()
-                .filter(|f| f.starts_with("std.") && f.matches('.').count() == 1)
-            {
-                let short = &f[4..];
-                let first = p.fns[f]
-                    .params
-                    .first()
-                    .map(|&id| p.fns[f].locals[id].ty.clone());
-                if first.is_some_and(|t| !matches!(t, Ty::Param(_)) && param_accepts(&t, &ty)) {
-                    items.push((short.to_string(), 3, fn_signature(p, f).unwrap_or_default()));
-                }
-            }
+            items.extend(members_of(p, &ty));
         }
     } else {
         for k in KEYWORDS {
@@ -1345,6 +1332,68 @@ fn completion(c: &Ctx) -> Json {
             .map(|(l, k, d)| obj(vec![("label", s(l)), ("kind", n(k)), ("detail", s(d))]))
             .collect(),
     )
+}
+
+/// The fields and methods of a value of type `ty`, as (label, LSP completion kind, detail).
+fn members_of(p: &Program, ty: &Ty) -> Vec<(String, u32, String)> {
+    let mut items = vec![];
+    if let Ty::Adt(n, _) = ty {
+        if let Some(st) = p.structs.get(n) {
+            for (f, ft) in &st.fields {
+                items.push((f.clone(), 5, show_ty(ft)));
+            }
+        }
+    }
+    if let Some(k) = ty_key(ty) {
+        for ((tk, m), fq) in &p.methods {
+            if *tk == k {
+                items.push((m.clone(), 2, fn_signature(p, fq).unwrap_or_default()));
+            }
+        }
+    }
+    for m in crate::check::method_names(ty) {
+        items.push((m.to_string(), 2, "built-in".into()));
+    }
+    // prelude functions callable with method syntax
+    for f in p
+        .fns
+        .keys()
+        .filter(|f| f.starts_with("std.") && f.matches('.').count() == 1)
+        .filter(|f| !f.starts_with("std.__"))
+    {
+        let short = &f[4..];
+        let first = p.fns[f]
+            .params
+            .first()
+            .map(|&id| p.fns[f].locals[id].ty.clone());
+        if first.is_some_and(|t| !matches!(t, Ty::Param(_)) && param_accepts(&t, ty)) {
+            items.push((short.to_string(), 3, fn_signature(p, f).unwrap_or_default()));
+        }
+    }
+    items
+}
+
+/// `pg query members`: the type of the variable, field or parameter named at a position,
+/// and its fields and methods.
+fn members(c: &Ctx) -> Result<Json, String> {
+    let p = c.a.prog.as_ref().ok_or("the program has errors")?;
+    let ty = match target_at(c).or_else(|| decl_target(c)) {
+        Some(Target::Local { ty, .. }) | Some(Target::Field { ty, .. }) => ty,
+        _ => return Err("no variable or field here".into()),
+    };
+    let mut items = members_of(p, &ty);
+    items.sort();
+    items.dedup_by(|a, b| a.0 == b.0);
+    let list = Json::Arr(
+        items
+            .into_iter()
+            .map(|(l, k, d)| obj(vec![("label", s(l)), ("kind", n(k)), ("detail", s(d))]))
+            .collect(),
+    );
+    Ok(obj(vec![
+        ("type", s(show_ty(&ty))),
+        ("members", completion_kinds(list)),
+    ]))
 }
 
 /// Could a value of type `actual` be passed where `param` (possibly generic) is expected?
@@ -1963,6 +2012,38 @@ fn to_cli(j: &Json) -> Json {
     }
 }
 
+/// LSP completion item kinds as words.
+fn completion_kinds(j: Json) -> Json {
+    match j {
+        Json::Arr(xs) => Json::Arr(
+            xs.into_iter()
+                .map(|x| match x {
+                    Json::Obj(mut m) => {
+                        let k = m.get("kind").and_then(|k| k.num()).unwrap_or(0.0) as u32;
+                        let w = match k {
+                            2 => "method",
+                            3 => "function",
+                            5 => "field",
+                            6 => "variable",
+                            8 => "trait",
+                            13 => "enum",
+                            14 => "keyword",
+                            20 => "variant",
+                            21 => "constant",
+                            22 => "type",
+                            _ => "other",
+                        };
+                        m.insert("kind".into(), s(w));
+                        Json::Obj(m)
+                    }
+                    x => x,
+                })
+                .collect(),
+        ),
+        x => x,
+    }
+}
+
 /// LSP symbol kinds as words.
 fn kind_names(j: Json) -> Json {
     match j {
@@ -2023,6 +2104,8 @@ const QUERY_USAGE: &str = "usage:
   pg query hover FILE.pg LINE COL               type or signature (and docs) at a position
   pg query definition FILE.pg LINE COL          where the name at a position is declared
   pg query references FILE.pg LINE COL          every place that names the same symbol
+  pg query members FILE.pg LINE COL             the type of the variable or field named at
+                                                a position, and its fields and methods
   pg query calls FILE.pg LINE COL               callers and callees of the function named or
                                                 enclosing a position, and the tests reaching it
   pg query rename FILE.pg LINE COL NEW [--write]
@@ -2092,6 +2175,10 @@ pub fn query(args: &[String]) -> std::process::ExitCode {
         "symbols" => kind_names(to_cli(&symbols(&c))),
         "definition" => to_cli(&definition(&c)),
         "references" => to_cli(&references_req(&c, &files, &Json::Null)),
+        "members" => match members(&c) {
+            Ok(j) => j,
+            Err(e) => return fail(e),
+        },
         "calls" => match calls(&c, &files) {
             Ok(j) => j,
             Err(e) => return fail(e.to_string()),
