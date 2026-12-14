@@ -19,7 +19,8 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}`, `\u{...}` (1 to 6 hex
   digits naming a Unicode scalar value, written as UTF-8: `"caf\u{e9}"`), and interpolation
   `"{expr}"`. Any expression is allowed inside braces, including nested string literals.
-  Interpolated values must implement `Show`. A string literal may span several lines; its
+  Interpolated values must implement `Show`. A string is shown as it is, and quoted when it
+  is part of a larger value (`["a b"]`, `Some("x")`), also when held by a `dyn Show`. A string literal may span several lines; its
   newlines (and the following lines' indentation) are part of the string.
 
 ### Automatic semicolons
