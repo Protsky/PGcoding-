@@ -110,7 +110,7 @@ def gen(r, idx):
     main = [f"    let in{idx}: [[Int]] = [{lits}]", f"    var bad{idx} = 0", f"    var acc{idx} = 0",
             f"    for xs in in{idx} {{", f"        let v = {name}(xs)", f"        acc{idx} += v",
             f"        if !({cond}) {{ bad{idx} += 1 }}", "    }", f'    io.println("{name} {{acc{idx}}} {{bad{idx}}}")']
-    return dict(name=name, src=src, main=main, expect=f"{name} {sum(vals)} {fails}",
+    return dict(shape=shape, kind=kind, name=name, src=src, main=main, expect=f"{name} {sum(vals)} {fails}",
                 truth=fails == 0, claim=claim, inv=inv)
 
 
@@ -141,12 +141,23 @@ def check(pg, seed, keep):
             f.write_text(src)
             rc, out = sh([pg, "verify", str(f)])
             refuted = set(re.findall(r"error\[E036[01]\]: `(a\d+)`", out))
+            # E0362: an invariant false on entry names the invariant, not the function
+            by_inv = set()
+            for inv in re.findall(r"error\[E0362\]: loop invariant does not hold on entry: `(.*)`", out):
+                for g in fs:
+                    if g["inv"] == inv:
+                        by_inv.add(g["name"])
+                        # on entry i = 0 and s = 0; the length is any allowed one
+                        e = inv.replace("&&", " and ").replace("xs.len()", "n")
+                        if all(eval(e, {"i": 0, "s": 0, "n": k}) for k in range(0, 7)):
+                            issues.append(f"seed {seed}: {g['name']} invariant refuted on entry but true there: {inv}")
+            refuted |= by_inv
             if rc != 0 and not refuted:
                 return [f"seed {seed}: verify failed:\n{out[-1500:]}"], stats, src
             for g in fs:
                 if g["name"] in refuted:
                     stats["refuted"] += 1
-                    if g["truth"]:
+                    if g["truth"] and g["name"] not in by_inv:
                         issues.append(f"seed {seed}: {g['name']} refuted but holds on every input: ensures {g['claim']}")
             if not refuted:
                 break
@@ -162,11 +173,16 @@ def check(pg, seed, keep):
             if g["name"] in proved:
                 if g["truth"]:
                     stats["proved_true"] += 1
+                    k = f"{g['shape']}/{g['kind']} proved"
+                    stats[k] = stats.get(k, 0) + 1
                 else:
                     issues.append(f"seed {seed}: OVERCLAIM {g['name']}: ensures {g['claim']} proved, fails on some input"
                                   + (f" (invariant {g['inv']})" if g["inv"] else ""))
             else:
                 stats["runtime_true" if g["truth"] else "runtime_false"] += 1
+                if g["truth"]:
+                    k = f"{g['shape']}/{g['kind']} runtime"
+                    stats[k] = stats.get(k, 0) + 1
         rc, out = sh([pg, "run", "--no-contracts", str(f)])
         want = "\n".join(g["expect"] for g in fs)
         if out.strip() != want:
@@ -196,7 +212,11 @@ def main():
             for i in issues:
                 print(i, flush=True)
                 bad += 1
-    print(f"{a.n} programs: {total}; {bad} issues")
+    main_keys = ["proved_true", "runtime_true", "refuted", "runtime_false"]
+    print("true claims by shape/claim:")
+    for k in sorted(k for k in total if k not in main_keys):
+        print(f"  {k}: {total[k]}")
+    print(f"{a.n} programs: { {k: total.get(k, 0) for k in main_keys} }; {bad} issues")
     return 1 if bad else 0
 
 

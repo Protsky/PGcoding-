@@ -142,3 +142,32 @@ Where the instructions go (line-level callgrind on the emitted C, `-O2 -g`):
 Splitting `rl_*` into an inline fast path and an out-of-line slow path (tried on the
 emitted C) changes nothing measurable: the cost is the count traffic itself, not the
 call.
+
+## 7. Verifier on arrays: sound, but proves 1 in 5 true claims
+
+`tools/soundness/arrays.py` generates functions over `xs: [Int]` with
+`requires xs.len() <= N` and `requires forall i in 0..xs.len(): LO <= xs[i] && xs[i] <= HI`,
+loops (`for i in 0..xs.len()`, `for x in xs`, `while` with an explicit invariant) and an
+`ensures` near the true bound, and runs each on the extreme and random arrays with
+`--no-contracts`. 100 programs (seeds 1-40 and 100-159), 500 functions: **no false
+claim proved, no wrong refutation** (E0360/E0361 on the `ensures`, E0362 on a false
+invariant, all checked against the inputs).
+
+Completeness, seeds 100-159 (true claims only, proved / left to run time):
+
+| shape | proved | run time | what a proof needs |
+|---|---|---|---|
+| `count` (`if x > T { k += 1 }` over `for x in xs`) | 0 | 22 | `0 <= k && k <= i` and `N`: the count is bounded by the length |
+| `sum_pos` (`if x > T { s += x - T } else { s += C }`) | 0 | 28 | `s >= min(0, C) * i`-style bounds from the branch |
+| `max` (`m = xs[0]`, `if xs[i] > m { m = xs[i] }`) | 8 | 19 | `LO <= m && m <= HI` from the `forall`; `result <= HI` proved 2 of 13 |
+| `sum` without invariant | 4 | 15 | `LO * i <= s && s <= HI * i`; `result >= LO * xs.len()` never proved |
+| `sum` with the right explicit invariant | 9 | 6 | |
+| `while` with an explicit invariant | 7 | 20 | |
+| `scaled` (`s += xs[i] * A + C`) | 5 | 19 | as `sum` |
+
+The pattern: Houdini does not seem to propose candidates that use the `forall` bounds
+(`LO <= xs[i] <= HI` instantiated at the loop index) or the loop index (`k <= i`,
+`s <= HI * i`), and `for x in xs` loops get no index at all. Adding those candidate
+templates (each bound of the `forall` times the index, and `0 <= acc <= i` for
+counters) would cover most of the table; every candidate is still checked, so this
+cannot make the verifier unsound.
