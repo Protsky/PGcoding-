@@ -807,15 +807,42 @@ static int64_t pg_str_parse_int(PgStr *s, bool *ok) {
     char *end;
     errno = 0;
     if (s->len == 0) { *ok = false; return 0; }
+    /* an optional sign, then decimal digits only (strtoll would also skip any leading space) */
+    char c0 = s->data[0];
+    if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-')) { *ok = false; return 0; }
     long long v = strtoll(s->data, &end, 10);
-    *ok = errno == 0 && end == s->data + s->len && !(s->data[0] == ' ' || s->data[0] == '\t');
+    *ok = errno == 0 && end == s->data + s->len && !(s->len > 1 && (s->data[1] == ' ' || s->data[1] == '\t' || s->data[1] == '\n'));
     return (int64_t)v;
 }
+/* whether p[0..n) is `w` (lowercase) in any letter case */
+static bool pg_ascii_ieq(const char *p, size_t n, const char *w) {
+    for (size_t i = 0; i < n; i++) {
+        char c = p[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != w[i] || w[i] == 0) return false;
+    }
+    return w[n] == 0;
+}
+/* decimal notation (`-1.5`, `.5`, `2e10`) or `inf`, `infinity`, `nan` in any case, with an
+   optional sign; no spaces, hex or `nan(...)` (which strtod would also take) */
 static double pg_str_parse_float(PgStr *s, bool *ok) {
     char *end;
-    if (s->len == 0) { *ok = false; return 0; }
+    *ok = false;
+    if (s->len == 0) return 0;
+    const char *p = s->data, *e = s->data + s->len;
+    if (*p == '+' || *p == '-') p++;
+    if (p == e) return 0;
+    if ((*p >= '0' && *p <= '9') || *p == '.') {
+        for (const char *q = p; q < e; q++)
+            if (!((*q >= '0' && *q <= '9') || *q == '.' || *q == 'e' || *q == 'E' || *q == '+' || *q == '-'))
+                return 0;
+    } else {
+        size_t n = (size_t)(e - p);
+        if (!(pg_ascii_ieq(p, n, "inf") || pg_ascii_ieq(p, n, "nan") || pg_ascii_ieq(p, n, "infinity")))
+            return 0;
+    }
     double v = strtod(s->data, &end);
-    *ok = end == s->data + s->len && !(s->data[0] == ' ' || s->data[0] == '\t');
+    *ok = end == e;
     return v;
 }
 static int64_t pg_str_byte_at(PgStr *s, int64_t i, const char *loc) {

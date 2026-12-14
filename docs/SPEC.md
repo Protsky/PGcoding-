@@ -6,8 +6,8 @@ Where the implementation and this text disagree, it is a bug in one of them.
 ## 1. Lexical structure
 
 - Source files are UTF-8 with the extension `.pg`.
-- Comments: `// line comment`. `/// doc comment` attaches to the next item and is
-  used by `pg doc`.
+- Comments: `// line comment` and `/* block comment */` (block comments nest).
+  `/// doc comment` attaches to the next item and is used by `pg doc`.
 - `@` starts an annotation (`@derive(...)`, §5).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants start with an uppercase
   letter by convention; struct literals require an uppercase name.
@@ -31,8 +31,9 @@ the newline is not inside `(` or `[`. Two exceptions keep common layouts working
 - a line that starts with `.` continues the previous expression (method chains);
 - `}` followed by a newline and `else` continues the `if`.
 
-`pg fmt` produces the canonical layout: four-space indentation, one blank line at most,
-trailing commas in multi-line lists.
+`pg fmt` produces the canonical layout: four-space indentation, one blank line at most
+between statements and items, one space around binary operators; a multi-line list keeps
+its line breaks and its trailing comma (or lack of one) as written.
 
 ## 2. Types
 
@@ -803,7 +804,7 @@ fn main(io: Io) {
 | `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
-| `Env` | `io.env()` | `args() -> [Str]`, `get(name) -> Option[Str]` |
+| `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |
 | `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr`; no shell is involved, and the call blocks its thread |
 | `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` |
 
@@ -832,7 +833,11 @@ overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UIn
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
 parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` is the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
-Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is).
+Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is). `parse_int` takes an optional sign
+and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;
+`parse_float` takes an optional sign and decimal notation (`"1.5"`, `".5"`, `"5."`,
+`"1e-3"`) or `inf`, `infinity`, `nan` in any letter case. Neither accepts surrounding
+spaces, `_` separators or hex.
 **[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.
 
@@ -1249,7 +1254,8 @@ variants with named fields, `**`, `~`, and type and method names such as `String
 `Vec.new()`, `.collect()`, `.size()` or `.split_whitespace()`.
 
 Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
-that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`
+that must be `var` (E0310), `var` that must be `let` because it holds a capability
+(E0305) or has a refinement type (E0363), and a missing `&`
 before a variable passed to an `inout` parameter (E0324), `inout` in the wrong place
 (E0100: `f(inout x)` becomes `f(&x)`, `xs: inout [T]` becomes `inout xs: [T]`), and an integer literal where a
 `Float` is expected (E0300: `2` becomes `2.0`, only when the literal is the whole argument,

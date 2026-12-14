@@ -425,7 +425,7 @@ let x: Float = 1
 ```
 
 Write the value in the right type (`1.0`), or convert explicitly: `n.to_float()`,
-`x.to_int()`, `UInt8.from(n)`.
+`x.to_int()`, `n.to_uint8()` (which panics if `n` does not fit).
 
 ## E0301: missing trait implementation
 

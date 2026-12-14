@@ -1,0 +1,12 @@
+// What parse_int and parse_float accept: decimal notation with an optional sign (and for
+// floats `inf`, `infinity`, `nan`), nothing around it.
+fn main(io: Io) {
+    let fs = ["1.5", "-0.25", "+.5", "5.", "1e3", "1E-2", "-inf", "Infinity", "NaN", "0x1F", " 1.5", "1.5 ", "\n1", "1e", "e5", "-", "", "1.2.3", "nan(1)", "1_0"]
+    for c in fs {
+        io.println("float {c.len()}: {c.parse_float()}")
+    }
+    let is = ["42", "-7", "+5", "007", "9223372036854775807", "9223372036854775808", " 5", "5 ", "\n5", "+ 5", "- 5", "0x10", "1e3", "", "-", "1_000"]
+    for c in is {
+        io.println("int {c.len()}: {c.parse_int()}")
+    }
+}
