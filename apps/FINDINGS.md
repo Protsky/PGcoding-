@@ -14,7 +14,7 @@ friction met while writing them is listed here, with a reproducer.
 | 5 | ledger | missing feature (**fixed**) | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
 | 6 | ledger | verifier gap (**fixed**) | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
 | 7 | ledger | verifier gap (**fixed**) | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
-| 8 | logstat | performance (runtime) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
+| 8 | logstat | performance (runtime, **improved**) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
 | 9 | logstat | performance (runtime) | `par_map` gives 1.6x on 4 threads for an evenly divided job |
 
 ## 1. Reading a `const` array rebuilds it at every use
@@ -124,6 +124,15 @@ version of the same program borrows slices and runs 1.9x faster. A `split` that
 returns views into the original string (it is immutable and reference-counted, so a
 view can keep it alive), or a `fields(sep)` iterator that does not allocate, would close
 most of the gap for parsers, which are the common case.
+
+**Improved:** `split` and `lines` store pieces directly while the array has room (it
+starts at 16), skip the byte comparison for one-byte separators, and return the shared
+immortal strings for empty and one-character ASCII pieces. A split-heavy benchmark (1M
+lines split into fields three times) went from 807 to 601 ms, logstat from 853 to 790 ms
+(Rust: 461 ms). Two attempts measured slower and were dropped: counting the pieces first
+to allocate once, and plain byte loops instead of `memchr`. What remains is one
+allocation and copy per field; closing it needs strings that can point into another
+string (a `PgStr` layout change across the runtime).
 
 ## 9. `par_map` scales poorly on an allocation-heavy job
 

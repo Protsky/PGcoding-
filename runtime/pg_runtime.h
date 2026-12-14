@@ -1332,13 +1332,20 @@ static PgStr *pg_arr_join(PgArr *a, PgStr *sep) {
     }
     return pg_buf_finish(&b);
 }
+/* A piece cut by split or lines: the empty string and one-byte ASCII pieces (`-`, `,`,
+ * digits) are the immortal shared strings, so they cost no allocation. */
+static inline PgStr *pg_str_piece(const char *data, int64_t len) {
+    if (len == 0) return PG_EMPTY_STR;
+    if (len == 1 && (unsigned char)data[0] < 128) return PG_ASCII_STR(data[0]);
+    return pg_str_new(data, len);
+}
 static PgArr *pg_str_split(PgStr *s, PgStr *sep) {
     PG_RT("Str.split");
-    PgArr *a = pg_arr_new(&pg_desc_Str, 4);
+    PgArr *a = pg_arr_new(&pg_desc_Str, 16);
     if (sep->len == 0) {
         for (int64_t i = 0; i < s->len; i++) {
-            PgStr *p = pg_str_new(s->data + i, 1);
-            pg_arr_push(&a, &p);
+            PgStr *p = pg_str_piece(s->data + i, 1);
+            if (a->len < a->cap) ((PgStr **)a->data)[a->len++] = p; else pg_arr_push(&a, &p);
         }
         return a;
     }
@@ -1348,19 +1355,19 @@ static PgArr *pg_str_split(PgStr *s, PgStr *sep) {
         const char *hit = memchr(s->data + i, sep->data[0], (size_t)(s->len - sep->len + 1 - i));
         if (!hit) break;
         i = hit - s->data;
-        if (memcmp(s->data + i, sep->data, (size_t)sep->len) == 0) {
-            PgStr *p = pg_str_new(s->data + start, i - start);
-            pg_arr_push(&a, &p);
+        if (sep->len == 1 || memcmp(s->data + i, sep->data, (size_t)sep->len) == 0) {
+            PgStr *p = pg_str_piece(s->data + start, i - start);
+            if (a->len < a->cap) ((PgStr **)a->data)[a->len++] = p; else pg_arr_push(&a, &p);
             i += sep->len;
             start = i;
         } else i++;
     }
-    PgStr *p = pg_str_new(s->data + start, s->len - start);
-    pg_arr_push(&a, &p);
+    PgStr *p = pg_str_piece(s->data + start, s->len - start);
+    if (a->len < a->cap) ((PgStr **)a->data)[a->len++] = p; else pg_arr_push(&a, &p);
     return a;
 }
 static PgArr *pg_str_lines(PgStr *s) {
-    PgArr *a = pg_arr_new(&pg_desc_Str, 4);
+    PgArr *a = pg_arr_new(&pg_desc_Str, 16);
     int64_t start = 0;
     for (int64_t i = 0; i < s->len; i++) {
         const char *nl = memchr(s->data + i, '\n', (size_t)(s->len - i));
@@ -1369,14 +1376,14 @@ static PgArr *pg_str_lines(PgStr *s) {
         {
             int64_t e = i;
             if (e > start && s->data[e - 1] == '\r') e--;
-            PgStr *p = pg_str_new(s->data + start, e - start);
-            pg_arr_push(&a, &p);
+            PgStr *p = pg_str_piece(s->data + start, e - start);
+            if (a->len < a->cap) ((PgStr **)a->data)[a->len++] = p; else pg_arr_push(&a, &p);
             start = i + 1;
         }
     }
     if (start < s->len) {
-        PgStr *p = pg_str_new(s->data + start, s->len - start);
-        pg_arr_push(&a, &p);
+        PgStr *p = pg_str_piece(s->data + start, s->len - start);
+        if (a->len < a->cap) ((PgStr **)a->data)[a->len++] = p; else pg_arr_push(&a, &p);
     }
     return a;
 }
