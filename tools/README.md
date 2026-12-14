@@ -16,3 +16,13 @@ needed to build or use PG; they look for bugs and measure.
 | `card/check_card.py` | checks that `docs/CARD.md` fits in 8 KiB, that its examples compile, run and pass their tests, and that the claims of its table hold (`card/claims/`) |
 
 Run from the repository root after `cargo build --release`.
+
+## Runs (2026-12-14)
+
+| Tool | Run | Result |
+|---|---|---|
+| `difftest` | 88 programs of `tests/run` and `examples` x 8 configurations | 0 failures |
+| `soundness` | 300 programs (seeds 100-399): 1200 `ensures` with known truth, plus bounds and overflow functions | 358 true claims proved, **0 false claims proved**; the 16 programs with E0361 refutations re-checked: every refuted claim is false on every input |
+| `soundness/arrays` | 100 programs, 500 array functions | 0 false proofs, 0 wrong refutations; 1 in 5 true claims proved (see `notes/FOR_COMPILER_SESSION.md` §7) |
+| `perfprobe` | 32 probes | 0 super-linear |
+| `vacuity` | 42 contracts (repository and PG-Eval solutions) | 0 findings |
