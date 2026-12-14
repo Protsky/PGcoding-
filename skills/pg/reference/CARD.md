@@ -192,7 +192,8 @@ fn main(io: Io) {
 ```
 
 `impl Stack[T]`, never `impl[T]`. Variants of an imported enum are qualified
-(`json.Array`, `json.Text(s)`; `json.Object` holds `[(Str, Json)]`). `Str` methods:
+(`json.Text(s)`). `Json` is exactly `Null`, `Boolean(Bool)`, `Integer(Int)`,
+`Number(Float)`, `Text(Str)`, `Array([Json])`, `Object([(Str, Json)])`. `Str` methods:
 `len split trim contains starts_with ends_with find` (`Option[Int]`) `to_lower to_upper
 parse_int parse_float` (`Option`) `chars` (each a one-character `Str`) `words lines
 replace repeat slice`; a free `parse_int(s)` or `str(x)` does not exist.

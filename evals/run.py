@@ -63,7 +63,10 @@ def cmd_prompt(a):
            "`ID.pg` that contains the function with exactly the signature given, plus any types or",
            "helper functions it needs. Do not write `fn main` or tests: hidden tests are appended to",
            "your file and run with `pg test`.", ""]
-    if a.card:
+    if a.skill:
+        body = (ROOT / "skills/pg/SKILL.md").read_text().split("---", 2)[2]
+        out += ["## PG skill", "", body.strip(), ""]
+    if a.card or a.skill:
         out += ["## PG reference card", "", (ROOT / "docs/CARD.md").read_text(), ""]
     out.append("## Tasks")
     for t in TASKS:
@@ -105,6 +108,7 @@ def main():
     sub.add_parser("check-tasks")
     pp = sub.add_parser("prompt")
     pp.add_argument("--card", action="store_true")
+    pp.add_argument("--skill", action="store_true", help="skills/pg/SKILL.md, then the card")
     sp = sub.add_parser("score")
     sp.add_argument("dir")
     sp.add_argument("--json")
