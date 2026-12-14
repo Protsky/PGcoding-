@@ -149,3 +149,27 @@ What remains on the hard set without documentation:
 - one ambiguous task (`percent`);
 - `json_names`, a type error after the variant fix;
 - `tokenize`, a parse error from a `match` on characters.
+
+### Unseen solutions: the overfitting check
+
+To test the rules on solutions they were not written from, Haiku took condition A
+(no documentation) on the hard and held-out sets after the rules were frozen. These
+numbers are not an upper bound: no rule was changed after these runs.
+
+| Set | Condition | Model | As written | + `pg fix` | + `fix_habits` |
+|---|---|---|---|---|---|
+| hard | A. no documentation | Haiku | 2/20 | 2/20 | **13/20** |
+| held-out | A. no documentation | Haiku | 3/15 | 3/15 | **14/15** |
+
+What the frozen rules miss, by first remaining diagnostic:
+
+| Habit | Tasks | The compiler's message |
+|---|---|---|
+| `Map::new()` | 2 | E0100 already says "PG writes paths with `.`, not `::`" |
+| `format("{:.2}", x)` | 2 | E0100 "expected expression, found `:`" (no hint) |
+| `\|x: Int\| x + k` closures | 1 | E0100 "expected expression, found `\|`" (no hint) |
+| `xs[0..n - 1]` slicing | 1 | E0316, help names `range(a, b)`, not `xs.slice(a, b)` |
+| `ord(c)` | 2 | E0309 "unknown name `ord`" (no hint) |
+
+The first row is a rewrite the message already spells out; the other four need a hint
+in the diagnostic before a fix edit can be safe.
