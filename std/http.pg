@@ -327,26 +327,27 @@ fn parse_hex(s: Str) -> Option[Int] {
     Some(n)
 }
 
-/// Decodes `%XX` escapes and `+` (as a space).
+/// Decodes `%XX` escapes and `+` (as a space). The decoded bytes are read as UTF-8; a byte
+/// that does not start a valid UTF-8 sequence becomes U+FFFD.
 pub fn url_decode(s: Str) -> Str {
-    var out = StrBuilder.new()
+    var out: [UInt8] = []
     var i = 0
     while i < s.len() {
         let c = s.byte_at(i)
         if c == 37 && i + 2 < s.len() {
             match parse_hex(s.slice(i + 1, i + 3)) {
                 Some(b) => {
-                    out.push(chr(b))
+                    out.push(b.to_uint8())
                     i += 3
                     continue
                 }
                 None => {}
             }
         }
-        out.push(if c == 43 { " " } else { chr(c) })
+        out.push(if c == 43 { 32.to_uint8() } else { c.to_uint8() })
         i += 1
     }
-    out.to_str()
+    out.utf8_lossy()
 }
 
 /// Escapes everything but unreserved characters as `%XX`.

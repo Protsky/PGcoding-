@@ -147,7 +147,7 @@ impl Checker {
                 let a = self.plain_args(args, &[Ty::Int], span, "chr")?;
                 return Ok(self.mk(
                     TExprKind::Builtin {
-                        op: Builtin::StrFromByte,
+                        op: Builtin::StrFromChar,
                         args: a,
                     },
                     Ty::Str,
@@ -1216,7 +1216,7 @@ impl Checker {
             StrChars | StrLines => s(false, vec![], Ty::Array(Box::new(Ty::Str))),
             StrReplace => s(false, vec![Ty::Str, Ty::Str], Ty::Str),
             StrRepeat => s(false, vec![Ty::Int], Ty::Str),
-            StrFromByte => s(false, vec![Ty::Int], Ty::Str),
+            StrFromChar => s(false, vec![Ty::Int], Ty::Str),
             IntToFloat => s(false, vec![], Ty::Float),
             IntAbs => s(false, vec![], Ty::Int),
             IntToW(w) => s(false, vec![], Ty::IntN(w)),
@@ -1225,6 +1225,7 @@ impl Checker {
             IntWrapAdd | IntWrapSub | IntWrapMul => s(false, vec![Ty::Int], Ty::Int),
             StrBytes => s(false, vec![], Ty::Array(Box::new(Ty::IntN(IntW::U8)))),
             BytesUtf8 => s(false, vec![], opt_ty(Ty::Str)),
+            BytesUtf8Lossy => s(false, vec![], Ty::Str),
             FloatToInt => s(false, vec![], Ty::Int),
             FloatSqrt | FloatFloor | FloatCeil | FloatRound | FloatSin | FloatCos | FloatLn
             | FloatAbs => s(false, vec![], Ty::Float),
@@ -1322,6 +1323,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "repeat" => ArrRepeat,
             "join" if **t == Ty::Str => ArrJoin,
             "utf8" if **t == Ty::IntN(IntW::U8) => BytesUtf8,
+            "utf8_lossy" if **t == Ty::IntN(IntW::U8) => BytesUtf8Lossy,
             _ => return None,
         },
         Ty::Str => match name {

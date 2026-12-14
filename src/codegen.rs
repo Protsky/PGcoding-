@@ -4133,7 +4133,8 @@ impl<'a> Gen<'a> {
                 format!("pg_str_replace({}, {}, {})", v(0), v(1), v(2)),
             ),
             StrRepeat => owned_result(self, format!("pg_str_repeat({}, {}, {})", v(0), v(1), loc)),
-            StrFromByte => owned_result(self, format!("pg_str_from_byte({}, {})", v(0), loc)),
+            StrFromChar => owned_result(self, format!("pg_str_from_char({}, {})", v(0), loc)),
+            BytesUtf8Lossy => owned_result(self, format!("pg_bytes_utf8_lossy({})", v(0))),
             IntToFloat => Val {
                 code: format!("((double){})", v(0)),
                 owned: false,

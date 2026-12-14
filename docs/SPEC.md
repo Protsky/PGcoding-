@@ -777,11 +777,12 @@ Rules that keep authority visible in signatures:
 conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min max
 clamp` from the prelude.
 **Int8 … UInt32:** `to_int to_float to_str`.
-**[UInt8]:** `utf8` (to `Option[Str]`), plus every array method.
+**[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` builds a
-one-byte string. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is).
+parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` is the
+one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
+Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is).
 **[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.
 

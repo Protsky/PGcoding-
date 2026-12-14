@@ -1,0 +1,21 @@
+import std.http
+import std.regex
+import std.json
+
+fn main(io: Io) {
+    let s = "x" + chr(233) + "y" + chr(0x1F600) + chr(65)
+    io.println("{s} {s.len()} {s.char_count()} {s.chars().len()} {s.bytes().utf8()}")
+    io.println([0xE2.to_uint8(), 0x82.to_uint8(), 0xAC.to_uint8()].utf8_lossy())
+    io.println([0x61.to_uint8(), 0xFF.to_uint8(), 0xC3.to_uint8(), 0x62.to_uint8()].utf8_lossy())
+    io.println(http.url_decode("caf%C3%A9+au+lait%21"))
+    io.println(http.url_decode("bad%FFbyte"))
+    io.println(regex.escape("prix: 5€ (env.)"))
+    match regex.compile("(\\w+)@") {
+        Ok(r) => io.println(r.replace_all("née@x é@y", "<$1>€")),
+        Err(e) => io.println(e),
+    }
+    match json.parse("\"\\u00e9\\ud83d\\ude00\\u20ac\"") {
+        Ok(j) => io.println(j.as_str()),
+        Err(e) => io.println(e),
+    }
+}

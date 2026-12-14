@@ -74,13 +74,18 @@ pub fn compile(pattern: Str) -> Result[Regex, Str] {
 /// Escapes every character that has a meaning in a pattern.
 pub fn escape(text: Str) -> Str {
     var out = StrBuilder.new()
+    // copy runs of text between special characters (all ASCII, so the cuts fall between
+    // characters)
+    var start = 0
     for i in 0..text.len() {
         let b = text.byte_at(i)
-        if "\\.+*?()|[]\{}^$".contains(chr(b)) {
+        if b < 128 && "\\.+*?()|[]\{}^$".contains(chr(b)) {
+            out.push(text.slice(start, i))
             out.push("\\")
+            start = i
         }
-        out.push(chr(b))
     }
+    out.push(text.slice(start, text.len()))
     out.to_str()
 }
 
@@ -602,29 +607,35 @@ impl Regex {
 
 fn expand(with: Str, text: Str, caps: [Int]) -> Str {
     var out = StrBuilder.new()
+    // `with` is copied in runs between `$` references (ASCII, so cuts fall between characters)
+    var start = 0
     var i = 0
     while i < with.len() {
         let b = with.byte_at(i)
         if b == 36 && i + 1 < with.len() {
             let d = with.byte_at(i + 1)
             if d == 36 {
+                out.push(with.slice(start, i))
                 out.push("$")
                 i += 2
+                start = i
                 continue
             }
             if is_digit(d) && 2 * (d - 48) + 1 < caps.len() {
+                out.push(with.slice(start, i))
                 let a = caps[2 * (d - 48)]
                 let e = caps[2 * (d - 48) + 1]
                 if a >= 0 && e >= a {
                     out.push(text.slice(a, e))
                 }
                 i += 2
+                start = i
                 continue
             }
         }
-        out.push(chr(b))
         i += 1
     }
+    out.push(with.slice(start, with.len()))
     out.to_str()
 }
 

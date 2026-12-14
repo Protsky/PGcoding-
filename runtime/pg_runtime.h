@@ -826,10 +826,24 @@ static int64_t pg_str_byte_at(PgStr *s, int64_t i, const char *loc) {
     }
     return (unsigned char)s->data[i];
 }
-static PgStr *pg_str_from_byte(int64_t b, const char *loc) {
-    if (b < 0 || b > 255) pg_panic("chr: byte must be in 0..=255", loc);
-    char c = (char)b;
-    return pg_str_new(&c, 1);
+/* chr(n): the character with code point n, as UTF-8 */
+static PgStr *pg_str_from_char(int64_t cp, const char *loc) {
+    char b[4];
+    int n;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "chr: %lld is not a Unicode scalar value (0 to 0x10FFFF, without surrogates)", (long long)cp);
+        pg_panic(msg, loc);
+    }
+    if (cp < 0x80) { b[0] = (char)cp; n = 1; }
+    else if (cp < 0x800) { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
+    else if (cp < 0x10000) {
+        b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
+    } else {
+        b[0] = (char)(0xF0 | (cp >> 18)); b[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        b[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
+    }
+    return pg_str_new(b, n);
 }
 static PgStr *pg_str_replace(PgStr *s, PgStr *from, PgStr *to) {
     PG_RT("Str.replace");
@@ -1256,31 +1270,50 @@ static PgArr *pg_str_bytes(PgStr *s) {
     a->len = s->len;
     return a;
 }
+/* the length of the valid UTF-8 sequence at p[i], or 0 if none starts there */
+static int pg_utf8_seq(const unsigned char *p, int64_t n, int64_t i) {
+    unsigned c = p[i];
+    int k;
+    if (c < 0x80) return 1;
+    else if (c >= 0xC2 && c <= 0xDF) k = 1;
+    else if ((c & 0xF0) == 0xE0) k = 2;
+    else if (c >= 0xF0 && c <= 0xF4) k = 3;
+    else return 0;
+    if (i + k >= n) return 0;
+    for (int j = 1; j <= k; j++)
+        if ((p[i + j] & 0xC0) != 0x80) return 0;
+    if (k == 2) {
+        unsigned cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    } else if (k == 3) {
+        unsigned cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) return 0;
+    }
+    return k + 1;
+}
 /* a string from UTF-8 bytes; NULL if they are not valid UTF-8 */
 static PgStr *pg_bytes_utf8(PgArr *a) {
     const unsigned char *p = (const unsigned char *)a->data;
     int64_t n = a->len, i = 0;
     while (i < n) {
-        unsigned c = p[i];
-        int k;
-        if (c < 0x80) k = 0;
-        else if (c >= 0xC2 && c <= 0xDF) k = 1;
-        else if ((c & 0xF0) == 0xE0) k = 2;
-        else if (c >= 0xF0 && c <= 0xF4) k = 3;
-        else return NULL;
-        if (i + k >= n) return NULL;
-        for (int j = 1; j <= k; j++)
-            if ((p[i + j] & 0xC0) != 0x80) return NULL;
-        if (k == 2) {
-            unsigned cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
-            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return NULL;
-        } else if (k == 3) {
-            unsigned cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
-            if (cp < 0x10000 || cp > 0x10FFFF) return NULL;
-        }
-        i += k + 1;
+        int k = pg_utf8_seq(p, n, i);
+        if (!k) return NULL;
+        i += k;
     }
     return pg_str_new(a->data, n);
+}
+/* a string from bytes, each byte that does not start a valid UTF-8 sequence replaced by U+FFFD */
+static PgStr *pg_bytes_utf8_lossy(PgArr *a) {
+    const unsigned char *p = (const unsigned char *)a->data;
+    int64_t n = a->len, i = 0;
+    PgBuf b;
+    pg_buf_init(&b);
+    while (i < n) {
+        int k = pg_utf8_seq(p, n, i);
+        if (k) { pg_buf_bytes(&b, (const char *)p + i, k); i += k; }
+        else { pg_buf_bytes(&b, "\xEF\xBF\xBD", 3); i++; }
+    }
+    return pg_buf_finish(&b);
 }
 /* split into UTF-8 code points */
 static PgArr *pg_str_chars(PgStr *s) {

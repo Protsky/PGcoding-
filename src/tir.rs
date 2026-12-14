@@ -394,7 +394,7 @@ pub enum Builtin {
     StrReplace,
     StrRepeat,
     StrLines,
-    StrFromByte,
+    StrFromChar,
     // numbers
     IntToFloat,
     FloatToInt,
@@ -431,6 +431,7 @@ pub enum Builtin {
     FsWriteBytes,
     /// `bs.utf8()`: a string from UTF-8 bytes, `None` if they are not valid UTF-8
     BytesUtf8,
+    BytesUtf8Lossy,
     // generic
     Show,
     Panic,

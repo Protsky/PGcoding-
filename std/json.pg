@@ -507,26 +507,13 @@ impl Parser {
                 } else if cp >= 0xDC00 && cp <= 0xDFFF {
                     return Err(self.fail("unpaired surrogate"))
                 }
-                b.push(utf8(cp))
+                b.push(chr(cp))
             } else {
                 self.i -= 1
                 return Err(self.fail("bad escape"))
             }
             start = self.i
         }
-    }
-}
-
-/// The UTF-8 encoding of a code point.
-fn utf8(cp: Int) -> Str {
-    if cp < 0x80 {
-        chr(cp)
-    } else if cp < 0x800 {
-        chr(0xC0 | (cp >> 6)) + chr(0x80 | (cp & 0x3F))
-    } else if cp < 0x10000 {
-        chr(0xE0 | (cp >> 12)) + chr(0x80 | ((cp >> 6) & 0x3F)) + chr(0x80 | (cp & 0x3F))
-    } else {
-        chr(0xF0 | (cp >> 18)) + chr(0x80 | ((cp >> 12) & 0x3F)) + chr(0x80 | ((cp >> 6) & 0x3F)) + chr(0x80 | (cp & 0x3F))
     }
 }
 
