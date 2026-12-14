@@ -1307,7 +1307,9 @@ Every independent error is reported: after an error in a statement, the check go
 with the next one (a binding that failed is given a type nothing contradicts), and errors
 that may only follow from an earlier one in the same function (uses of a binding that
 failed, a missing value, unreachable code) are left out. At most 20 are reported per
-function.
+function. An impl with a missing method, a method its trait does not declare or a method
+whose signature differs from the trait's is reported and the bodies are still checked
+(calls use the trait's signature); errors are listed in source order.
 
 `fixes` lists machine-applicable fixes, each a `title` and `edits` in the diagnostic's
 file: replace from `line`:`col` up to `end_line`:`end_col` (exclusive; lines and columns

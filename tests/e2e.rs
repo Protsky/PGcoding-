@@ -609,6 +609,22 @@ fn fixes() {
         })
         .collect();
     assert_eq!(codes, ["E0300", "E0309", "E0310", "E0300"], "{}", r);
+    // errors in impls do not hide the errors in the bodies
+    let r = check(
+        "trait Shape {\n    fn area(self) -> Float\n    fn name(self) -> Str\n}\n\nstruct Sq {\n    s: Float,\n}\n\nimpl Shape for Sq {\n    fn area(self) -> Int {\n        1\n    }\n\n    fn perimeter(self) -> Float {\n        4.0 * self.s\n    }\n}\n\nfn main(io: Io) {\n    let q = Sq { s: 1.0 }\n    let a: Float = q.area()\n    io.println(\"{a} {q.name()} {undefined_name}\")\n}\n",
+    );
+    let codes: Vec<&str> = r
+        .lines()
+        .map(|l| {
+            l.split("\"code\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(codes, ["E0216", "E0219", "E0217", "E0309"], "{}", r);
     // both branches of an `if` statement drop a copy: two errors
     let r = check(
         "fn main(io: Io) {\n    var xs = [3, 1, 2]\n    if xs.len() > 1 { xs.sorted() } else { xs.reversed() }\n    io.println(\"{xs}\")\n}\n",

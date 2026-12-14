@@ -209,11 +209,12 @@ pub fn check_program(
     let mut pending = Vec::new();
     let mut tests = Vec::new();
     if let Err(e) = c.collect(&mods, &mut pending, &mut tests) {
-        return Err(vec![e]);
-    }
-    if !c.errors.is_empty() {
+        c.errors.push(e);
         return Err(c.errors);
     }
+    // errors of impls that leave every signature known (a missing method, a method the
+    // trait does not have, a signature that differs from the trait's) are in `c.errors`
+    // already; the bodies are still checked, so they are reported together
     // A trait's default bodies are checked once, as generic functions over
     // `Self: Trait + Show + Eq + Hash`, so they are checked without any impl, report an error
     // once, and can use only what the trait (and Show, Eq, Hash) provides. The copies made for each impl are then checked
@@ -331,6 +332,9 @@ pub fn check_program(
         }
     }
     if !c.errors.is_empty() {
+        // in source order: impl errors are found before the bodies
+        c.errors
+            .sort_by_key(|d| (d.span.file, d.span.line, d.span.col));
         return Err(c.errors);
     }
     let mut prog = Program {
@@ -1604,12 +1608,23 @@ impl Checker {
         self.self_alias = Some(self_ty.clone());
         for f in &im.fns {
             let Some((tdecl, _)) = tinfo.methods.iter().find(|(d, _)| d.name == f.name) else {
-                self.self_alias = None;
-                return Err(err(
+                // reported, and the rest of the program is still checked
+                let mut d = err(
                     f.span,
                     "E0217",
                     format!("`{}` is not a method of trait `{}`", f.name, tname),
-                ));
+                );
+                let names: Vec<String> = tinfo.methods.iter().map(|m| m.0.name.clone()).collect();
+                if let Some(sg) = self.suggest(&f.name, names.iter()) {
+                    d = d.help(format!("did you mean `{}`?", sg));
+                } else {
+                    d = d.help(format!(
+                        "a method that is not part of `{}` goes in a separate `impl {} {{ ... }}`",
+                        tname, im.type_name
+                    ));
+                }
+                self.errors.push(d);
+                continue;
             };
             let q = format!("{}.{}", tykey, f.name);
             if self.sigs.contains_key(&q) {
@@ -1638,20 +1653,34 @@ impl Checker {
                     .zip(isig.params.iter())
                     .all(|(a, b)| a.1.subst(&sub) == b.1 && a.2 == b.2);
             if !same {
-                self.self_alias = None;
                 let _ = tdecl;
-                return Err(err(
-                    f.span,
-                    "E0219",
-                    format!(
-                        "`{}` does not match its declaration in trait `{}`",
-                        f.name, tname
-                    ),
-                )
-                .help(format!(
-                    "expected `{}`",
-                    self.sig_text(&tsig, &f.name, &sub)
-                )));
+                self.errors.push(
+                    err(
+                        f.span,
+                        "E0219",
+                        format!(
+                            "`{}` does not match its declaration in trait `{}`",
+                            f.name, tname
+                        ),
+                    )
+                    .help(format!(
+                        "expected `{}`",
+                        self.sig_text(&tsig, &f.name, &sub)
+                    )),
+                );
+                // callers are checked against the trait's signature; the body is not
+                // checked against either until the declaration is fixed
+                let mut fixed = isig.clone();
+                fixed.params = tsig
+                    .params
+                    .iter()
+                    .map(|(n, t, io)| (n.clone(), t.subst(&sub), *io))
+                    .collect();
+                fixed.ret = tsig.ret.subst(&sub);
+                self.sigs.insert(q.clone(), fixed);
+                self.methods
+                    .insert((tykey.clone(), f.name.clone()), q.clone());
+                continue;
             }
             self.methods
                 .insert((tykey.clone(), f.name.clone()), q.clone());
@@ -1674,12 +1703,14 @@ impl Checker {
                 continue;
             }
             if !has_default {
-                return Err(err(
-                    im.span,
-                    "E0216",
-                    format!("missing method `{}` of trait `{}`", tdecl.name, tname),
-                )
-                .help(format!("add `fn {}(...)` to this impl", tdecl.name)));
+                self.errors.push(
+                    err(
+                        im.span,
+                        "E0216",
+                        format!("missing method `{}` of trait `{}`", tdecl.name, tname),
+                    )
+                    .help(format!("add `fn {}(...)` to this impl", tdecl.name)),
+                );
             }
             let q = format!("{}.{}", tykey, tdecl.name);
             if self.sigs.contains_key(&q) {
@@ -1702,6 +1733,10 @@ impl Checker {
             r?;
             self.methods
                 .insert((tykey.clone(), tdecl.name.clone()), q.clone());
+            if !has_default {
+                // missing (reported above): callers are checked against the trait
+                continue;
+            }
             let mut decl = tdecl.clone();
             decl.type_params = im_tps.clone();
             pending.push(Pending {
