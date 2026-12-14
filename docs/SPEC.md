@@ -718,6 +718,10 @@ stack trace (most recent call first):
   at main.main (app.pg:13)
 ```
 
+A panic inside a task of `concurrently`, `race`, `with_timeout` or a parallel function is
+re-raised where the tasks are awaited. Its trace lists the task's own frames first (down to
+the task's closure), then the frames that started it, through nested tasks.
+
 Release builds keep neither, so they pay nothing for them.
 
 ## 7. Effects: capabilities

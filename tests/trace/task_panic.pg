@@ -1,0 +1,15 @@
+// A panic inside a task is re-raised where the task was awaited; its stack trace lists
+// the task's own frames first, then the frames that started it, through nested tasks.
+fn work(n: Int) -> Int {
+    let xs = [1, 2, 3]
+    xs[n]
+}
+
+fn sum_all(ns: [Int]) -> Int {
+    par_map(ns, fn(n: Int) -> Int { work(n) }).sum()
+}
+
+fn main(io: Io) {
+    let tasks = [fn(io: Io) -> Int { sum_all([0, 1]) }, fn(io: Io) -> Int { sum_all([2, 7]) }]
+    io.println(concurrently(io, tasks))
+}

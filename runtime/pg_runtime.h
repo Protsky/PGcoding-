@@ -131,6 +131,7 @@ typedef struct PgParJob {
     struct PgCancel *cancel; /* the submitting task's cancellation scope */
     char msg[512];
     char loc[256];
+    char trace[4096]; /* the panicking task's own frames, printed before the caller's */
 } PgParJob;
 
 /* Cancellation scopes: a task is cancelled when its scope or any enclosing one is, by a
@@ -170,17 +171,30 @@ typedef struct PgFrame {
     struct PgFrame *prev;
 } PgFrame;
 PG_STATE(__thread PgFrame *pg_top, );
+/* frames of a task that panicked, carried to the panic re-raised in the code that waited
+ * for it: they come first in its stack trace */
+PG_STATE(__thread const char *pg_trace_in, );
 
-static void pg_print_trace(void) {
+/* the frames of a panic: those carried from a task, then this thread's own */
+static void pg_trace_fmt(char *buf, size_t cap) {
+    size_t len = 0;
+    buf[0] = 0;
+    if (pg_trace_in) len = (size_t)snprintf(buf, cap, "%s", pg_trace_in);
+    pg_trace_in = NULL;
     int n = 0;
-    for (PgFrame *f = pg_top; f; f = f->prev) {
-        if (n == 0) fprintf(stderr, "stack trace (most recent call first):\n");
+    for (PgFrame *f = pg_top; f && len < cap; f = f->prev) {
         if (++n > 64) {
-            fprintf(stderr, "  ...\n");
+            len += (size_t)snprintf(buf + len, cap - len, "  ...\n");
             break;
         }
-        fprintf(stderr, "  at %s (%s:%d)\n", f->fn, f->file, f->line);
+        len += (size_t)snprintf(buf + len, cap - len, "  at %s (%s:%d)\n", f->fn, f->file, f->line);
     }
+}
+
+static void pg_print_trace(void) {
+    char buf[8192];
+    pg_trace_fmt(buf, sizeof buf);
+    if (buf[0]) fprintf(stderr, "stack trace (most recent call first):\n%s", buf);
 }
 
 /* `pg run --profile`: SIGPROF samples the shadow stack of whichever thread is using
@@ -345,15 +359,21 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
 #endif
     if (pg_cur_job) {
         /* inside a parallel task: record the first panic and unwind to the job */
-        if (pg_cur_job->lenient && pg_scope_cancelled(pg_cur_job->lenient)) longjmp(*pg_cur_jmp, 1);
+        if (pg_cur_job->lenient && pg_scope_cancelled(pg_cur_job->lenient)) {
+            pg_trace_in = NULL;
+            longjmp(*pg_cur_jmp, 1);
+        }
         int z = 0;
         if (__atomic_compare_exchange_n(&pg_cur_job->panicked, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             snprintf(pg_cur_job->msg, sizeof pg_cur_job->msg, "%s", msg);
             snprintf(pg_cur_job->loc, sizeof pg_cur_job->loc, "%s", loc);
+            pg_trace_fmt(pg_cur_job->trace, sizeof pg_cur_job->trace);
         }
+        pg_trace_in = NULL;
         longjmp(*pg_cur_jmp, 1);
     }
     if (pg_quiet) {
+        pg_trace_in = NULL;
         snprintf(pg_caught, sizeof pg_caught, "%s (at %s)", msg, loc);
         longjmp(pg_test_jmp, 1);
     }
@@ -363,6 +383,12 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
     pg_top = NULL;
     if (pg_test_mode) longjmp(pg_test_jmp, 1);
     exit(101);
+}
+
+/* re-raise a task's panic in the code that waited for it, with the task's frames */
+__attribute__((noreturn)) static void pg_panic_job(PgParJob *j) {
+    pg_trace_in = j->trace[0] ? j->trace : NULL;
+    pg_panic(j->msg, j->loc);
 }
 
 static void *pg_alloc(size_t n) {
@@ -1859,7 +1885,7 @@ static int64_t pg_tasks_run(int64_t n, void (*body)(void *, int64_t), void *ctx,
     } else {
         pg_loop_until(&g);
     }
-    if (g.job.panicked) pg_panic(g.job.msg, g.job.loc);
+    if (g.job.panicked) pg_panic_job(&g.job);
     if (mode == 1) return g.winner;
     return g.timed_out ? -1 : 0;
 }
@@ -2412,6 +2438,7 @@ static void pg_par_run(PgParJob *j) {
     pg_cur_job = j;
     pg_cur_jmp = &jb;
     pg_cur_cancel = j->cancel;
+    pg_top = NULL;
     if (setjmp(jb) == 0) {
         for (;;) {
             if (__atomic_load_n(&j->stop, __ATOMIC_RELAXED)) break;
@@ -2461,7 +2488,7 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     }
     pg_par_run(&j);
     for (int k = 0; k < got; k++) pthread_join(th[k], NULL);
-    if (j.panicked) pg_panic(j.msg, j.loc);
+    if (j.panicked) pg_panic_job(&j);
 }
 
 #endif
