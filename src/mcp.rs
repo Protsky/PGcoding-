@@ -115,6 +115,11 @@ const TOOLS: &[Tool] = &[
         args: &[PATH, SOURCE],
     },
     Tool {
+        name: "pg_guide",
+        description: "A one-page reference for writing PG: syntax, value semantics, errors, contracts, capabilities, and the habits from other languages the compiler rejects. Every example in it is tested. Read it before writing PG for the first time.",
+        args: &[],
+    },
+    Tool {
         name: "pg_explain",
         description: "Explain a PG error code (such as E0300) with an example and the usual fix. Without a code, lists every code with its title.",
         args: &[("code", "string", "error code, e.g. E0342", false)],
@@ -243,7 +248,7 @@ pub fn run() -> std::process::ExitCode {
                     (
                         "instructions",
                         s(
-                            "Tools for the PG programming language. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
+                            "Tools for the PG programming language. If you have not written PG before, read pg_guide first. Source can be passed inline (`source`) or as a file `path`. Before changing code, take a pg_facts snapshot; navigate with pg_query (`calls` lists the tests that reach a function) and rename with pg_rename (checked, unlike text replacement); check with pg_check (diagnostics carry stable codes that pg_explain explains, and exact fix edits that pg_fix applies); run pg_test; finally call pg_facts with `compare` set to the snapshot and justify every warning (a removed test or ensures, a check moved to run time, a new capability).",
                         ),
                     ),
                 ]),
@@ -340,6 +345,9 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
         Ok(e) => e,
         Err(e) => return (e.to_string(), true),
     };
+    if name == "pg_guide" {
+        return (crate::explain::GUIDE.to_string(), false);
+    }
     if name == "pg_explain" {
         return match args.get("code").str() {
             Some(c) => match crate::explain::explain(c) {

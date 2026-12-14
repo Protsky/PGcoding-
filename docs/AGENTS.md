@@ -2,7 +2,8 @@
 
 PG's tools answer in JSON and are available as commands and as MCP tools (`pg mcp`). This
 page is the recommended loop for an agent changing a PG program. Every command below
-also works by hand.
+also works by hand. New to PG? Read `pg guide` (MCP: `pg_guide`), the one-page
+reference in [QUICKREF.md](QUICKREF.md), before writing code.
 
 | Step | Command | MCP tool |
 |---|---|---|

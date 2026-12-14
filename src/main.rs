@@ -104,6 +104,7 @@ usage:
                               --compare, what changed since OLD (warnings exit 1)
   pg emit-c FILE.pg           print the generated C
   pg explain E0300            explain an error code (`pg explain --list` lists them)
+  pg guide                    a one-page reference for writing PG (for people and AI agents)
   pg lsp                      run the language server (stdin/stdout)
   pg query KIND FILE.pg [LINE COL] [NEW] [--write]
                               semantic queries as JSON: symbols, hover, definition,
@@ -212,6 +213,10 @@ fn real_main() -> ExitCode {
             return regserver::run(&args[1..]);
         }
         "explain" => return explain_cmd(&args),
+        "guide" => {
+            print!("{}", explain::GUIDE);
+            return ExitCode::SUCCESS;
+        }
         "bindgen" => return bindgen::run(&args),
         "site" => return site_cmd(&args),
         "playground" => return playground::run(&args),

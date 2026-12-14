@@ -2,6 +2,9 @@
 
 const INDEX: &str = include_str!("../docs/ERRORS.md");
 
+/// `pg guide`: the one-page reference for writing PG (docs/QUICKREF.md).
+pub const GUIDE: &str = include_str!("../docs/QUICKREF.md");
+
 /// Every (code, title, body) entry of the error index, in order.
 pub fn entries() -> Vec<(&'static str, &'static str, &'static str)> {
     INDEX

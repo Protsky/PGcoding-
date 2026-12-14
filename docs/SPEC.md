@@ -1261,7 +1261,9 @@ Two more WASI targets:
   environment, a time limit and at most 64 KiB of output per stream.
 - `pg mcp` is a Model Context Protocol server (JSON-RPC 2.0, one message per line on
   stdin/stdout) with the tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_run`,
-  `pg_test`, `pg_fmt`, `pg_verify`, `pg_facts`, `pg_explain`, `pg_doc` and `pg_audit`.
+  `pg_test`, `pg_fmt`, `pg_verify`, `pg_facts`, `pg_explain`, `pg_guide`, `pg_doc` and
+  `pg_audit`. `pg_guide` is `pg guide`: a one-page reference for writing PG
+  ([QUICKREF.md](QUICKREF.md)), whose examples the test suite runs.
   `pg_query` and `pg_rename` are `pg query`, `pg_facts` is `pg facts` (below; its
   `compare` argument takes an earlier result). `pg_fix` applies the fixes of §13
   (in place with `path`; with `source` it returns the fixed source). `pg_run` takes `release` (an optimized build),
