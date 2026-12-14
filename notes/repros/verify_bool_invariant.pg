@@ -1,0 +1,31 @@
+// pg verify: e2 and e3 should be proved (a Bool loop invariant is never preserved today)
+fn e1(x: Int) -> Bool
+    requires x >= 0
+    ensures result
+{
+    var ok = true
+    if x < 0 { ok = false }
+    ok
+}
+
+fn e2(n: Int) -> Bool
+    requires n >= 0
+    ensures result
+{
+    var ok = true
+    for i in 0..n invariant ok {
+        if i < 0 { ok = false }
+    }
+    ok
+}
+
+fn e3(n: Int) -> Bool
+    requires n >= 0
+    ensures result
+{
+    var ok = true
+    for i in 0..n invariant ok {
+        ok = ok && i >= 0
+    }
+    ok
+}

@@ -1,0 +1,21 @@
+// pg verify: all three should be proved (xs[j] with j == 0 is not known to equal xs[0] today)
+fn f1(xs: [Int]) -> Int
+    requires xs.len() >= 1
+    ensures forall j in 0..1: xs[j] <= result
+{
+    xs[0]
+}
+
+fn f2(xs: [Int], j: Int) -> Int
+    requires xs.len() >= 1 && j == 0
+    ensures xs[j] <= result
+{
+    xs[0]
+}
+
+fn f3(xs: [Int]) -> Int
+    requires xs.len() >= 2
+    ensures forall j in 0..2: xs[j] <= result
+{
+    max(xs[0], xs[1])
+}

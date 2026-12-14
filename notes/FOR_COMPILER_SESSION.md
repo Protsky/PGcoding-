@@ -234,3 +234,25 @@ scrutinee, and on every path `P` is assigned before it is read again and nothing
 it in between, move out of `P` instead of retaining it (leave a placeholder that is
 never observed). It would also give the `rc == 1` fast path in towers' `pop_disk`, and
 it is the in-place counterpart of what `get_or`/`set` needs in §9.
+
+## 11. Two verifier gaps that block textbook proofs (repros in `notes/repros/`)
+
+Found while writing reference solutions for verified-code tasks (no false proof in
+either case; both leave the check at run time).
+
+1. **A `Bool` loop invariant is never preserved.** `verify_bool_invariant.pg`:
+   `var ok = true; for i in 0..n invariant ok { if i < 0 { ok = false } }; ok` with
+   `ensures result`: on entry proved, after an iteration `runtime`, also for
+   `ok = ok && i >= 0`. The same loop with `var bad = 0 ... bad = 1` and
+   `invariant bad == 0` is proved, and the `Bool` version without a loop (`e1`) too.
+   So the invariant `ok` seems not to be assumed at the start of the iteration when it is
+   a bare `Bool` variable. Agents write "all elements satisfy P" exactly this way.
+2. **Reads of the same array at equal indexes are not known to be equal.**
+   `verify_array_read_congruence.pg`: `requires j == 0`, `ensures xs[j] <= result` with
+   body `xs[0]` is not proved; nor is `ensures forall j in 0..1: xs[j] <= result`. This
+   is why the invariant `forall j in 0..i: xs[j] <= m` of max-of-array (`m = xs[0]`,
+   `i = 1`) fails on entry, and why the max-of-array proof does not go through at all
+   (`max_w` in the same family: entry and preservation both `runtime`). Wanted: treat
+   `xs[a]` and `xs[b]` as the same term when `a == b` is known (congruence over reads of
+   an unchanged array), and after `xs[i] = v`, `xs[j] == v` for `j == i` and unchanged
+   for `j != i`.
