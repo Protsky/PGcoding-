@@ -2,7 +2,8 @@
 //!
 //! For every function of the main module that has a `requires` or `ensures` clause, takes
 //! no type parameters, capabilities or `inout` parameters, and whose parameter types can
-//! be generated (`Int Bool Float Str`, arrays, `Option`, pairs of these), `pg test` adds a
+//! be generated (`Int Bool Float Str`, arrays, `Option`, pairs, and non-generic structs of
+//! the main module whose fields are all of these), `pg test` adds a
 //! test that calls it with 100 pseudo-random inputs. Inputs that violate the function's own
 //! `requires` are discarded; any other panic (a failed `ensures`, an overflow, an index out
 //! of bounds, a nested contract) is a failure, which is then shrunk to a small
@@ -13,6 +14,10 @@ use std::collections::HashMap;
 
 const CASES: u32 = 100;
 
+/// Non-generic structs of the main module whose fields are not refined, with every field
+/// type alias-expanded, so a value can be built field by field: name -> fields.
+type Structs = HashMap<String, Vec<(String, TypeExpr)>>;
+
 /// PG source text holding one `test` block per eligible function.
 pub fn property_tests(m: &Module, file: &str) -> String {
     // the module's type aliases: name -> (underlying type, is a refinement)
@@ -22,10 +27,23 @@ pub fn property_tests(m: &Module, file: &str) -> String {
             aliases.insert(a.name.clone(), (a.ty.clone(), a.pred.is_some()));
         }
     }
+    let mut structs: Structs = HashMap::new();
+    for item in &m.items {
+        if let Item::Struct(sd) = item {
+            if sd.type_params.is_empty() && !sd.fields.iter().any(|f| refined(&f.1, &aliases)) {
+                let fields = sd
+                    .fields
+                    .iter()
+                    .map(|f| (f.0.clone(), expand(&f.1, &aliases, 0)))
+                    .collect();
+                structs.insert(sd.name.clone(), fields);
+            }
+        }
+    }
     let mut out = String::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
-            if let Some(t) = property_test(f, file, &aliases) {
+            if let Some(t) = property_test(f, file, &aliases, &structs) {
                 out.push_str(&t);
             }
         }
@@ -76,6 +94,7 @@ fn property_test(
     f: &FnDecl,
     file: &str,
     aliases: &HashMap<String, (TypeExpr, bool)>,
+    structs: &Structs,
 ) -> Option<String> {
     let refined_sig = f
         .params
@@ -107,8 +126,10 @@ fn property_test(
             t,
             &format!("__prop_mix(seed, {})", gens.len()),
             "z",
+            structs,
+            0,
         )?);
-        shrinks.push(shrink(t)?);
+        shrinks.push(shrink(t, structs, 0)?);
         tys.push(t);
     }
     let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
@@ -219,64 +240,91 @@ fn ty_text(t: &TypeExpr) -> Option<String> {
 }
 
 /// An expression generating a value of type `t` from seed `s` and size `z`.
-fn generator(t: &TypeExpr, s: &str, z: &str) -> Option<String> {
+fn generator(t: &TypeExpr, s: &str, z: &str, st: &Structs, depth: u32) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let d = depth + 1;
     Some(match t {
         TypeExpr::Name(n, a, _) if a.is_empty() => match n.as_str() {
             "Int" => format!("__prop_int({s}, {z})"),
             "Bool" => format!("__prop_bool({s})"),
             "Float" => format!("__prop_float({s}, {z})"),
             "Str" => format!("__prop_str({s}, {z})"),
-            _ => return None,
+            name => {
+                let fields = st.get(name)?;
+                let mut parts = Vec::new();
+                for (k, (f, ft)) in fields.iter().enumerate() {
+                    let g = generator(ft, &format!("__prop_mix({s}, {})", k + 3), z, st, d)?;
+                    parts.push(format!("{f}: {g}"));
+                }
+                format!("{name} {{ {} }}", parts.join(", "))
+            }
         },
         TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 => format!(
             "__prop_option({s}, {z}, fn(s: Int, z: Int) -> {} {{ {} }})",
             ty_text(&a[0])?,
-            generator(&a[0], "s", "z")?
+            generator(&a[0], "s", "z", st, d)?
         ),
         TypeExpr::Array(e, _) => format!(
             "__prop_array({s}, {z}, fn(s: Int, z: Int) -> {} {{ {} }})",
             ty_text(e)?,
-            generator(e, "s", "z")?
+            generator(e, "s", "z", st, d)?
         ),
         TypeExpr::Tuple(es, _) if es.len() == 2 => format!(
             "({}, {})",
-            generator(&es[0], &format!("__prop_mix({s}, 1)"), z)?,
-            generator(&es[1], &format!("__prop_mix({s}, 2)"), z)?
+            generator(&es[0], &format!("__prop_mix({s}, 1)"), z, st, d)?,
+            generator(&es[1], &format!("__prop_mix({s}, 2)"), z, st, d)?
         ),
         _ => return None,
     })
 }
 
 /// A function value that lists simpler candidates for a value of type `t`.
-fn shrink(t: &TypeExpr) -> Option<String> {
+fn shrink(t: &TypeExpr, st: &Structs, depth: u32) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let d = depth + 1;
     Some(match t {
         TypeExpr::Name(n, a, _) if a.is_empty() => match n.as_str() {
             "Int" => "__prop_shrink_int".into(),
             "Bool" => "__prop_shrink_bool".into(),
             "Float" => "__prop_shrink_float".into(),
             "Str" => "__prop_shrink_str".into(),
-            _ => return None,
+            name => {
+                // one field at a time, the others kept: `S { f: c, ..v }`
+                let fields = st.get(name)?;
+                let mut body = String::new();
+                for (f, ft) in fields {
+                    body.push_str(&format!(
+                        " for c in ({})(v.{f}) {{ out.push({name} {{ {f}: c, ..v }}) }};",
+                        shrink(ft, st, d)?
+                    ));
+                }
+                format!("fn(v: {name}) -> [{name}] {{ var out: [{name}] = [];{body} out }}")
+            }
         },
         TypeExpr::Name(n, a, _) if n == "Option" && a.len() == 1 => {
             let tt = ty_text(t)?;
             format!(
                 "fn(o: {tt}) -> [{tt}] {{ __prop_shrink_option(o, {}) }}",
-                shrink(&a[0])?
+                shrink(&a[0], st, d)?
             )
         }
         TypeExpr::Array(e, _) => {
             let tt = ty_text(t)?;
             format!(
                 "fn(xs: {tt}) -> [{tt}] {{ __prop_shrink_array(xs, {}) }}",
-                shrink(e)?
+                shrink(e, st, d)?
             )
         }
         TypeExpr::Tuple(es, _) if es.len() == 2 => {
             let tt = ty_text(t)?;
             format!(
                 "fn(p: {tt}) -> [{tt}] {{ __prop_shrink_pair(p, {}, {}) }}",
-                shrink(&es[0])?,
-                shrink(&es[1])?
+                shrink(&es[0], st, d)?,
+                shrink(&es[1], st, d)?
             )
         }
         _ => return None,

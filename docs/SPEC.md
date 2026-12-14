@@ -756,7 +756,7 @@ functions that do I/O take the capability as a parameter like any other code.
 | Module | Contents |
 |---|---|
 | `std.json` | `Json` enum (`Null Boolean Number Text Array Object`), `parse(text) -> Result[Json, Str]` (depth-limited, `\u` escapes and surrogate pairs), `stringify`, `pretty`, accessors `get at as_str as_float as_int as_bool as_array as_object is_null with`, constructors `int object` |
-| `std.regex` | `compile(pattern) -> Result[Regex, Str]`; `is_match matches_all find find_at find_all captures replace_all split` (`$1` in replacements), `escape`. A Pike VM: matching is linear in the input for every pattern, so there is no catastrophic backtracking. Classes, `\d \w \s`, anchors, groups `(…)`/`(?:…)`, `* + ? {m,n}` with lazy forms. Byte-oriented |
+| `std.regex` | `compile(pattern) -> Result[Regex, Str]`; `is_match matches_all find find_at find_all captures replace_all split` (`$1` in replacements), `escape`. A Pike VM: matching is linear in the input for every pattern, so there is no catastrophic backtracking. Classes, `\d \w \s`, anchors, groups `(…)`/`(?:…)`, `* + ? {m,n}` with lazy forms. Matches whole characters (code points); offsets are bytes |
 | `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`; `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
 | `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
 | `std.path` | `join join_all base_name dir_name extension stem with_extension is_absolute normalize components` (pure string operations, `/` separated) |
@@ -914,7 +914,8 @@ test "parsing" {
 `pg test` also derives a test from every function of the main file that has a
 `requires` or `ensures` clause, no type parameters, no `inout` or capability parameters,
 and parameters of generatable types (`Int`, `Bool`, `Float`, `Str`, arrays and `Option`s
-of these, and pairs). The test calls the function with 100 pseudo-random inputs that grow
+of these, pairs, and non-generic structs of the main file whose fields are all generatable
+and not refined; a struct shrinks one field at a time). The test calls the function with 100 pseudo-random inputs that grow
 in size; inputs rejected by the function's own `requires` are discarded. Any other panic
 (a violated `ensures`, an overflow, an index out of bounds, a contract of a function it
 calls) fails the test, and the failing input is shrunk to a minimal counterexample.

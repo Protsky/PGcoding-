@@ -1545,7 +1545,8 @@ fn property_tests() {
         "contract of `third` fails for third(xs = [0, 0, 0])",
         "contract of `ident` fails for ident(x = NaN)",
         "test contract of `scaled` (100 generated cases) ... ok",
-        "2 passed, 3 failed",
+        "contract of `end` fails for end(s = Interval { start: 0, len: -1 })",
+        "2 passed, 4 failed",
     ];
     for w in want {
         assert!(all.contains(w), "missing `{}` in:\n{}", w, all);

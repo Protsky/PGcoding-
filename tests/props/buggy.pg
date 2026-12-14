@@ -36,3 +36,16 @@ fn scaled(x: Float) -> Float
 {
     x + x
 }
+
+struct Interval {
+    start: Int,
+    len: Int,
+}
+
+/// Forgets that `len` can be negative: a struct parameter is generated field by field.
+fn end(s: Interval) -> Int
+    requires s.start >= 0
+    ensures result >= s.start
+{
+    s.start + s.len
+}
