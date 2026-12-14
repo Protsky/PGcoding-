@@ -997,13 +997,29 @@ fn verify_report(prog: &tir::Program, sm: &diag::SourceMap) -> String {
         .map(|f| f.trim_start_matches("main.").to_string())
         .collect();
     dropped.sort();
-    let n_inv = prog.invariants_static.len();
-    if n_inv > 0 {
-        dropped.push(format!(
-            "{} invariant, refinement and termination check{}",
-            n_inv,
-            if n_inv == 1 { "" } else { "s" }
-        ));
+    // in the program's own files (not the prelude, the standard library or derived code),
+    // by what each check is: the obligations at the same position say
+    let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+    for k in &prog.invariants_static {
+        if sm.path(k.0).starts_with('<') {
+            continue;
+        }
+        let kind = prog
+            .contracts
+            .iter()
+            .find(|o| (o.span.file, o.span.line, o.span.col) == *k)
+            .and_then(|o| o.invariant);
+        let name = match kind {
+            Some("refinement") => "refinement check",
+            Some("termination") | Some("loop termination") => "termination check",
+            Some("unreachable") => "unreachable-code check",
+            Some("assert") => "assertion",
+            _ => "loop invariant",
+        };
+        *kinds.entry(name).or_default() += 1;
+    }
+    for (name, n) in kinds {
+        dropped.push(format!("{} {}{}", n, name, if n == 1 { "" } else { "s" }));
     }
     // integer overflow checks proved unnecessary, outside the standard library
     let n_ops = prog
