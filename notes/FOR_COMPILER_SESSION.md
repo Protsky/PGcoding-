@@ -78,3 +78,20 @@ per level, ~20 levels. Suggestion: return the node unchanged when the child's le
 not drop (compare `level()` before and after the recursive `del`), as the textbook AA
 delete does; and take the successor with a single `del_min` that returns it, instead
 of `r.first()` followed by `r.del(sk, ...)` (two walks).
+
+## 5. `bench/RESULTS.md`: the `fib` row (PG/C 0.09x) is a GCC artifact
+
+PG's `fib` is not faster than C because of anything PG does. The emitted C is the
+same recursion with `pg_add_i` (`__builtin_add_overflow`) on the sum. GCC 13.3 at -O2
+happens to optimize that shape about 4x better than the plain `a + b` of
+`bench/c/fib.c`:
+
+| program (GCC 13.3 -O2, 3 runs) | ms |
+|---|---|
+| `bench/c/fib.c` | 23, 36, 27 |
+| the same C with `__builtin_add_overflow` + `abort()` | 7, 11, 7 |
+| PG `--release` | 7 |
+
+With clang -O2 the order flips: `bench/c/fib.c` 44 ms, PG's emitted C 60 ms, the
+overflow-checked C 56 ms. Suggestion: say so under the table (or add the checked C
+variant as a second C column for `fib`), so the 0.09x is not quoted as a PG result.
