@@ -746,7 +746,7 @@ conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min 
 clamp` from the prelude.
 **Int8 … UInt32:** `to_int to_float to_str`.
 **[UInt8]:** `utf8` (to `Option[Str]`), plus every array method.
-**Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms.
+**Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
 parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` builds a
 one-byte string. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is).
@@ -1151,6 +1151,10 @@ start at 1 and count characters) by `text`. For example, assigning to a `let` bi
 ```json
 "fixes":[{"title":"use `var` instead of `let`","edits":[{"line":2,"col":5,"end_line":2,"end_col":8,"text":"var"}]}]
 ```
+
+Code written as in another language gets a help line with the PG way: `if let`, `loop`,
+`as` casts, `[x; n]`, `c ? a : b`, format specifiers in interpolation, character literals,
+and type and method names such as `String`, `Vec`, `.collect()`, `.size()` or `.sort_by`.
 
 Fixes are offered for a misspelled name with one close match ("did you mean"), `let`
 that must be `var` (E0310), `var` that is never changed (E0305, E0363) and a missing `&`

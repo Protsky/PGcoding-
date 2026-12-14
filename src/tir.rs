@@ -412,6 +412,8 @@ pub enum Builtin {
     FloatMath(&'static str),
     /// `y.atan2(x)`, `x.hypot(y)`: two-argument C math functions
     FloatMath2(&'static str),
+    /// `x.to_fixed(digits)`: decimal text with a fixed number of digits after the point
+    FloatToFixed,
     FloatIsInf,
     FloatIsFinite,
     IntAbs,

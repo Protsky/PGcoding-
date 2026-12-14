@@ -73,6 +73,9 @@ impl Parser {
             "E0100",
             format!("expected {}, found {}", what, self.peek().describe()),
         );
+        if let Some(h) = self.habit(what) {
+            return d.help(h);
+        }
         if self.at(&Tok::Inout) {
             return match what {
                 "type" => d
@@ -85,6 +88,29 @@ impl Parser {
             };
         }
         d
+    }
+    /// A hint for code written as in another language, at the token that stopped the parse.
+    fn habit(&self, what: &str) -> Option<&'static str> {
+        let prev = self.pos.checked_sub(1).map(|i| &self.toks[i].tok);
+        match (self.peek(), what) {
+            (Tok::Let, "expression") => Some(
+                "PG has no `if let` or `while let`: use `match`, e.g. `match o { Some(v) => ..., None => {} }`",
+            ),
+            (Tok::LBrace, "end of statement") if matches!(prev, Some(Tok::Ident(n)) if n == "loop") => {
+                Some("PG has no `loop`: write `while true { ... }`")
+            }
+            (Tok::As, "end of statement") => Some(
+                "PG has no `as` casts: convert with a method, e.g. `n.to_float()`, `x.to_int()`, `n.to_str()`",
+            ),
+            (_, "end of statement") if matches!(prev, Some(Tok::Question)) => Some(
+                "`?` passes on an error (`f()?`); there is no `c ? a : b`: write `if c { a } else { b }`",
+            ),
+            (Tok::Semi, "`]`") => Some("PG has no `[x; n]`: write `[x].repeat(n)`"),
+            (Tok::Colon, "`}` closing interpolation") => Some(
+                "interpolation takes no format specifier: format the value first, e.g. `{x.to_fixed(2)}`",
+            ),
+            _ => None,
+        }
     }
     fn expect(&mut self, t: &Tok, what: &str) -> Result<Span> {
         if self.at(t) {

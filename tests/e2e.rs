@@ -2503,3 +2503,59 @@ fn worker_pools_are_freed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Code written as in another language gets a hint with the PG way.
+#[test]
+fn habit_hints() {
+    let dir = std::env::temp_dir().join(format!("pg-habits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        (
+            "if let Some(v) = Some(1) {\n        io.println(v.show())\n    }",
+            "PG has no `if let`",
+        ),
+        ("loop {\n        break\n    }", "PG has no `loop`"),
+        ("let f = 3 as Float", "PG has no `as` casts"),
+        ("let a = [0; 5]", "write `[x].repeat(n)`"),
+        (
+            "let x = 1.5\n    io.println(\"{x:.2}\")",
+            "`{x.to_fixed(2)}`",
+        ),
+        (
+            "io.println(\"{\\\"a\\\": 1}\")",
+            "write a literal brace as `\\\\{`",
+        ),
+        ("let c = 'a'", "strings use double quotes"),
+        (
+            "let x = true\n    let s = x ? 1 : 2",
+            "there is no `c ? a : b`",
+        ),
+        ("let n: String = \"a\"", "PG calls this type `Str`"),
+        ("let v: Vec[Int] = []", "PG writes an array type `[T]`"),
+        ("let k = [1].size()", "PG calls this `len`"),
+        (
+            "let ys = [2, 1].iter().collect()",
+            "PG calls this `to_array`",
+        ),
+        (
+            "var xs = [3, 1]\n    xs.sort_by(fn(a: Int) -> Int { a })",
+            "PG calls this `sort_by_key`",
+        ),
+        (
+            "var s: Set[Int] = Set.new()\n    s.add(3)",
+            "PG calls this `insert`",
+        ),
+        (
+            "var m: HashMap[Str, Int] = HashMap.new()\n    m.insert(\"a\", 1)",
+            "PG calls this `set`",
+        ),
+    ];
+    for (code, want) in cases {
+        let f = dir.join("h.pg");
+        std::fs::write(&f, format!("fn main(io: Io) {{\n    {}\n}}\n", code)).unwrap();
+        let o = pg().arg("check").arg("--json").arg(&f).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains(want), "{}\n=> {}", code, out);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

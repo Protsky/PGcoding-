@@ -1019,7 +1019,11 @@ impl Checker {
                     .map(|(_, m)| m.clone()),
             );
         }
-        if let Some(s) = self.suggest(name, cands.iter()) {
+        // a free function of the prelude can be called as a method too (`xs.sort_by_key(f)`)
+        let has = |m: &str| cands.iter().any(|c| c == m) || self.resolve_fn(m).is_some();
+        if let Some(h) = method_alias(name, has) {
+            d = d.help(h);
+        } else if let Some(s) = self.suggest(name, cands.iter()) {
             d = d.help(format!("did you mean `{}`?", s));
         } else if matches!(rt, Ty::Var(_)) {
             d = d.help("the type of the receiver is not known yet; add a type annotation");
@@ -1219,6 +1223,7 @@ impl Checker {
             FloatPow => s(false, vec![Ty::Float], Ty::Float),
             FloatMath(_) => s(false, vec![], Ty::Float),
             FloatMath2(_) => s(false, vec![Ty::Float], Ty::Float),
+            FloatToFixed => s(false, vec![Ty::Int], Ty::Str),
             FloatIsNan | FloatIsInf | FloatIsFinite => s(false, vec![], Ty::Bool),
             Show => BSig {
                 recv_inout: false,
@@ -1383,6 +1388,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "trunc" => FloatMath("trunc"),
             "atan2" => FloatMath2("atan2"),
             "hypot" => FloatMath2("hypot"),
+            "to_fixed" => FloatToFixed,
             _ => return None,
         },
         _ => return None,
@@ -1478,6 +1484,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "log10",
             "cbrt",
             "hypot",
+            "to_fixed",
             "is_nan",
             "is_inf",
             "is_finite",
@@ -1591,4 +1598,32 @@ fn args_text(args: &[Arg]) -> String {
 
 fn std_ty(n: &str) -> Ty {
     Ty::Adt(format!("std.{}", n), vec![])
+}
+
+/// The PG name for a method that other languages call `name`, if the receiver has it.
+fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    let (to, note) = match name {
+        "collect" | "to_vec" | "to_list" | "into_iter" => ("to_array", ""),
+        "sort_by" | "sort_with" => (
+            "sort_by_key",
+            " (it sorts by a key: `xs.sort_by_key(fn(p) { p.1 })`; for descending order, `.reversed()` the result or negate a numeric key)",
+        ),
+        "size" | "length" | "count" => ("len", ""),
+        "append" | "push_back" | "add" => ("push", ""),
+        "to_string" | "toString" => ("to_str", ""),
+        "toUpperCase" | "upper" | "to_uppercase" => ("to_upper", ""),
+        "toLowerCase" | "lower" | "to_lowercase" => ("to_lower", ""),
+        "strip" => ("trim", ""),
+        "indexOf" | "index" => ("find", ""),
+        "has" | "includes" | "contains_key" => ("contains", ""),
+        "put" | "insert" => ("set", ""),
+        _ => return None,
+    };
+    // sets add with `insert`
+    let to = if to == "push" && !has("push") && has("insert") {
+        "insert"
+    } else {
+        to
+    };
+    has(to).then(|| format!("PG calls this `{}`{}", to, note))
 }

@@ -4189,6 +4189,10 @@ impl<'a> Gen<'a> {
                 code: format!("{}({}, {})", f, v(0), v(1)),
                 owned: false,
             },
+            FloatToFixed => owned_result(
+                self,
+                format!("pg_float_to_fixed({}, {}, {})", v(0), v(1), loc),
+            ),
             Show => {
                 let buf = self.fresh();
                 self.emit(format!("PgBuf {}; pg_buf_init(&{});", buf, buf));

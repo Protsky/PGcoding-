@@ -657,6 +657,19 @@ static void pg_show_Int(PgBuf *b, int64_t v) {
     if (v < 0) *--p = '-';
     pg_buf_bytes(b, p, end - p);
 }
+/* `x.to_fixed(d)`: `d` digits after the point, rounded to nearest (as printf rounds the
+ * exact binary value); NaN and infinities as `show` writes them */
+static PgStr *pg_float_to_fixed(double v, int64_t d, const char *loc) {
+    if (d < 0 || d > 30) pg_panic("to_fixed: digits must be between 0 and 30", loc);
+    if (isnan(v)) return pg_str_from_c("NaN");
+    if (isinf(v)) return pg_str_from_c(v > 0 ? "inf" : "-inf");
+    int n = snprintf(NULL, 0, "%.*f", (int)d, v);
+    char *tmp = pg_alloc((size_t)n + 1);
+    snprintf(tmp, (size_t)n + 1, "%.*f", (int)d, v);
+    PgStr *s = pg_str_new(tmp, n);
+    free(tmp);
+    return s;
+}
 static void pg_show_Float(PgBuf *b, double v) {
     PG_RT("float formatting");
     char tmp[64];

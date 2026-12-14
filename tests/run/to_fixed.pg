@@ -1,0 +1,11 @@
+// Float.to_fixed(digits): decimal text with a fixed number of digits after the point.
+fn main(io: Io) {
+    let xs = [3.14159, 2.5, -1.005, 0.0, 1234567.891, 1e21, 0.000001]
+    for x in xs {
+        io.println("{x.to_fixed(0)} {x.to_fixed(2)} {x.to_fixed(4)}")
+    }
+    let total = 10.0 / 3.0
+    io.println("total: {total.to_fixed(2)}")
+    let nan = 0.0 / 0.0
+    io.println("{nan.to_fixed(2)} {(1.0 / 0.0).to_fixed(1)} {(-1.0 / 0.0).to_fixed(1)}")
+}

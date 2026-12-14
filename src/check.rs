@@ -458,7 +458,9 @@ impl Checker {
             .resolve_name(name, &|q| self.typedefs.contains_key(q))
             .ok_or_else(|| {
                 let mut d = err(span, "E0200", format!("unknown type `{}`", name));
-                if let Some(s) = self.suggest(name, self.typedefs.keys()) {
+                if let Some(t) = type_alias(name) {
+                    d = d.help(t);
+                } else if let Some(s) = self.suggest(name, self.typedefs.keys()) {
                     d = d.help(format!("did you mean `{}`?", s));
                 }
                 d
@@ -4117,4 +4119,24 @@ fn unknown_operand(span: Span) -> Diag {
         "the type of this operand is not known here",
     )
     .help("annotate the lambda's parameter (`fn(x: Int) { ... }`): its type comes from where the lambda is passed, not from later calls")
+}
+
+/// What PG calls a type that other languages call `name`.
+fn type_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "String" | "string" | "str" | "char" | "Char" => "PG calls this type `Str`",
+        "int" | "i64" | "i32" | "isize" | "usize" | "u64" | "long" | "Integer" | "integer" => {
+            "PG calls this type `Int` (fixed widths: `Int32`, `UInt8`, ...)"
+        }
+        "float" | "f64" | "f32" | "double" | "Double" | "number" => "PG calls this type `Float`",
+        "bool" | "boolean" | "Boolean" => "PG calls this type `Bool`",
+        "Vec" | "List" | "list" | "Array" | "ArrayList" | "slice" => {
+            "PG writes an array type `[T]`, e.g. `[Int]`"
+        }
+        "Dict" | "dict" | "HashTable" | "Dictionary" => "PG calls this type `HashMap`",
+        "HashSet" | "set" | "BTreeSet" => "PG calls this type `Set`",
+        "BTreeMap" | "TreeMap" | "SortedMap" => "PG calls this type `Map` (ordered by key)",
+        "void" | "unit" => "PG writes the unit type `()`",
+        _ => return None,
+    })
 }

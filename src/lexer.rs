@@ -496,11 +496,15 @@ impl<'a> Lexer<'a> {
                     b'&' => two(&mut self, b'&', Tok::AndAnd, Tok::Amp),
                     b'|' => two(&mut self, b'|', Tok::OrOr, Tok::Pipe),
                     _ => {
-                        return Err(err(
+                        let d = err(
                             span,
                             "E0002",
                             format!("unexpected character `{}`", c as char),
-                        ));
+                        );
+                        return Err(match c {
+                            b'\'' => d.help("strings use double quotes, and there is no character type: write `\"a\"`"),
+                            _ => d,
+                        });
                     }
                 }
             };
@@ -616,7 +620,8 @@ impl<'a> Lexer<'a> {
                                     span,
                                     "E0004",
                                     "unterminated `{` in string interpolation",
-                                ));
+                                )
+                                .help("`{` in a string starts an interpolation; write a literal brace as `\\{`"));
                             }
                             b'{' => depth += 1,
                             b'}' => {
