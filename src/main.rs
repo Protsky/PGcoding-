@@ -491,6 +491,9 @@ fn real_main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    // a link failure in a program with `unsafe extern` functions is most likely a missing
+    // library, not a compiler bug
+    let has_externs = !prog.externs.is_empty();
     let units = codegen::Gen::new(
         &prog,
         codegen::Options {
@@ -517,7 +520,7 @@ fn real_main() -> ExitCode {
     // native code declared by packages; only packages granted `unsafe` may bring any
     if let Some(p) = project {
         for pk in &p.packages {
-            if !pk.link.is_empty() && !pkg::holds(&pk.allow, "unsafe") {
+            if (!pk.link.is_empty() || !pk.libs.is_empty()) && !pkg::holds(&pk.allow, "unsafe") {
                 eprintln!(
                     "error[E0601]: package `{}` links native code but was not granted `unsafe`",
                     pk.name
@@ -529,6 +532,7 @@ fn real_main() -> ExitCode {
             }
             opts.link
                 .extend(pk.link.iter().map(|f| f.to_string_lossy().to_string()));
+            opts.link.extend(pk.libs.iter().map(|l| format!("-l{}", l)));
         }
     }
     let stem = match project {
@@ -682,6 +686,13 @@ fn real_main() -> ExitCode {
         Err(build::Error::Failed(c_path)) => {
             if !opts.link.is_empty() {
                 eprintln!("error: the C compiler failed (check the files passed with --link)");
+                eprintln!("  generated C kept at {}", c_path.display());
+                return ExitCode::from(1);
+            }
+            if has_externs {
+                eprintln!(
+                    "error: the C compiler failed (if it names an undefined `unsafe extern` symbol, link its library: `libs = [\"NAME\"]` in pg.toml or `--link -lNAME`)"
+                );
                 eprintln!("  generated C kept at {}", c_path.display());
                 return ExitCode::from(1);
             }
@@ -1149,6 +1160,7 @@ fn load_modules(
             deps: HashMap::new(),
             is_root: true,
             link: vec![],
+            libs: vec![],
         }],
     };
     // the standard library is a package of its own: trusted, it holds no capability but
@@ -1162,6 +1174,7 @@ fn load_modules(
         deps: HashMap::new(),
         is_root: false,
         link: vec![],
+        libs: vec![],
     });
     let mut mods: Vec<check::ModuleSrc> = Vec::new();
     let mut loaded: HashMap<String, usize> = HashMap::new();

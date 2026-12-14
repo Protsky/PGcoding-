@@ -406,6 +406,8 @@ pub struct Manifest {
     pub deps: Vec<DepSpec>,
     /// native C sources/objects linked into programs that use the package
     pub link: Vec<String>,
+    /// system libraries linked into programs that use the package (`"sqlite3"` -> `-lsqlite3`)
+    pub libs: Vec<String>,
 }
 
 pub const CAPABILITIES: [&str; 9] = [
@@ -480,6 +482,20 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
                 _ => {
                     return Err(format!(
                         "{}: `link` entries must be paths inside the package (e.g. \"native/lib.c\")",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    let mut libs = vec![];
+    if let Some(Value::Array(a)) = pkg.get("libs") {
+        for v in a {
+            match v.as_str() {
+                Some(l) if valid_lib(l) => libs.push(l.to_string()),
+                _ => {
+                    return Err(format!(
+                        "{}: `libs` entries are system library names, as in `-l` (e.g. \"sqlite3\", \"z\")",
                         path.display()
                     ));
                 }
@@ -580,7 +596,16 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
         entry,
         deps,
         link,
+        libs,
     })
+}
+
+/// A library name as `cc -l` takes it: no flags, paths or shell characters.
+fn valid_lib(l: &str) -> bool {
+    !l.is_empty()
+        && !l.starts_with('-')
+        && l.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
 }
 
 fn valid_name(n: &str) -> bool {
@@ -620,6 +645,8 @@ pub struct Package {
     pub is_root: bool,
     /// native files from the manifest's `link`, as absolute paths
     pub link: Vec<PathBuf>,
+    /// system libraries from the manifest's `libs`
+    pub libs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -748,6 +775,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
         deps: HashMap::new(),
         is_root: true,
         link: m.link.iter().map(|f| root.join(f)).collect(),
+        libs: m.libs.clone(),
     }];
     let mut by_name: HashMap<String, (usize, String)> = HashMap::new();
     // breadth-first over manifests
@@ -917,6 +945,7 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                 deps: HashMap::new(),
                 is_root: false,
                 link: dm.link.iter().map(|f| pkg_dir.join(f)).collect(),
+                libs: dm.libs.clone(),
             });
             by_name.insert(d.name.clone(), (idx, source_id));
             packages[pi].deps.insert(d.name.clone(), idx);

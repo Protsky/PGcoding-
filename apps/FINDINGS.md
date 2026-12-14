@@ -10,8 +10,8 @@ friction met while writing them is listed here, with a reproducer.
 | 1 | lisp | performance (compiler) | Reading a `const` array rebuilds it at every use |
 | 2 | lisp | behaviour differs by build | Deep recursion overflows the C stack ~2x sooner in debug builds |
 | 3 | lisp | missing API | No checked integer arithmetic |
-| 4 | ledger | **bug (fixed on this branch)** | `--link -lsqlite3` was placed before a package's `link` files, so linking failed |
-| 5 | ledger | missing feature | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
+| 4 | ledger | **bug (fixed)** | `--link -lsqlite3` was placed before a package's `link` files, so linking failed |
+| 5 | ledger | missing feature (**fixed**) | A manifest cannot name a system library (`link = ["-lsqlite3"]` is refused) |
 | 6 | ledger | verifier gap | Constants of 2^60 and above are never used: `requires c > Int.MIN` is never proved |
 | 7 | ledger | verifier gap | Calls on literal arguments are not evaluated: `char_count("0") == 1` is not proved |
 | 8 | logstat | performance (runtime) | `split` copies every field: 1.9x slower than Rust on string-heavy work |
@@ -67,6 +67,11 @@ dependency, but the root package of an application that uses SQLite must then be
 with `--link -lsqlite3` on every `pg run`, `pg build` and `pg test`. A `libs = ["sqlite3"]`
 key (allowed for the root package, or for dependencies granted `unsafe`) would let
 `pg test` work with no flags.
+
+**Fixed:** `libs = ["sqlite3"]` under `[package]` passes `-lsqlite3` after the package's
+files (a dependency needs the `unsafe` grant, E0601); `apps/ledger` now builds and tests
+with no flags. A link failure in a program with `unsafe extern` functions now says to
+link the library instead of calling it a compiler bug. Test: `tests/pkg_libs.rs`.
 
 ## 6. The verifier ignores constants of 2^60 and above
 

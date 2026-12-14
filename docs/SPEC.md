@@ -1195,8 +1195,10 @@ preprocessor.
 
 C code is compiled and linked with `--link`, which takes C sources, objects, archives,
 `-lNAME` and `-LDIR`: `pg run --link native/vec.c main.pg`. A package lists its native
-files in its manifest, `link = ["native/vec.c"]` under `[package]`. A dependency that
-links native code must be granted `unsafe` (E0601).
+files in its manifest, `link = ["native/vec.c"]` under `[package]`, and the system
+libraries it needs as `libs = ["sqlite3"]` (passed as `-lsqlite3`, after the package's
+files). A dependency that links native code or system libraries must be granted
+`unsafe` (E0601).
 
 ### WebAssembly
 

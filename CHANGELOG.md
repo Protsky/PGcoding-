@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `libs = ["sqlite3"]` in `pg.toml` links system libraries (dependencies need `unsafe`).
 - `if let`, `while let`, the unit pattern `()`, `\u{...}` escapes, `Self` in impl
   expressions, explicit type arguments on static calls (`Page[User].from_json(j)`).
 - Prelude: `xs.get(i) -> Option`, `HashMap.update`, `Int.MIN`/`MAX` for every integer type,

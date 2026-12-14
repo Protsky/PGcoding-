@@ -1,6 +1,6 @@
 # ledger: double-entry bookkeeping on SQLite
 
-    pg build --release src/main.pg --link -lsqlite3 -o ledger
+    pg build --release src/main.pg -o ledger
     ./ledger books.db init
     ./ledger books.db add 2026-12-01 "Groceries" expenses:food=45.20 assets:bank
     ./ledger books.db import journal.csv     # date,memo,"account=amount;account..."
@@ -19,7 +19,7 @@ quotes inside (`csv.pg`). SQLite is reached through the bindings `pg bindgen` wr
 
 - `./run_tests.sh [N]`: all of the below in one step (unit tests, import of N generated
   transactions, comparison with the Python model, audit).
-- `pg test src/journal.pg --link -lsqlite3`: unit tests of amounts, dates, postings, CSV.
+- `pg test src/journal.pg`: unit tests of amounts, dates, postings, CSV.
 - `python3 tests/gen.py N PREFIX` writes a reproducible journal of N transactions (quoted
   memos, thousands separators, open postings) and the balances and March report
   computed in Python from the CSV alone. For N = 2,000 and N = 100,000 the program's

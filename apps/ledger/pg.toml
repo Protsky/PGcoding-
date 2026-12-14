@@ -3,3 +3,4 @@ name = "ledger"
 version = "0.1.0"
 entry = "src/main.pg"
 link = ["native/sqlite_shim.c"]
+libs = ["sqlite3"]
