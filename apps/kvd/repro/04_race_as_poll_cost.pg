@@ -1,0 +1,77 @@
+// Findings 4 and 5: a server that owns shared state cannot give each connection its own
+// task (tasks get copies of what they capture, and `concurrently` takes a fixed list),
+// and there is no poll/select. The only way to wait for "whichever connection speaks
+// first" is `race` over one reading task per connection, rebuilt for every event. Each
+// task costs an mmap + mprotect + munmap of its 1 MiB stack and, with glibc's
+// swapcontext, several rt_sigprocmask calls, so each event costs ~6 us per open
+// connection.
+//
+// run:      pg build --release repro/04_race_as_poll_cost.pg -o /tmp/r4
+//           for n in 1 8 64 256; do /tmp/r4 $n 20000; done
+//           strace -f -c /tmp/r4 64 2000      (syscall counts)
+// expected: the cost of an event independent of the number of idle connections
+// actual (4-core VM, 2026-12-15): n=1 11 us/round, n=8 58, n=64 432, n=256 1988;
+//           strace for n=64, 2000 rounds: 651884 rt_sigprocmask, 128005 munmap,
+//           128078 mprotect, 128012 mmap, 140065 poll for 4000 send/recv.
+//           Building with -DPG_ASM_CTX (own context switch, no sigprocmask) gives
+//           n=64 379 us/round: the mmap/munmap per task remains.
+enum Ev {
+    Got(Int, [UInt8]),
+    Fail(Int, Str),
+}
+
+fn wait_any(io: Io, conns: [TcpConn]) -> Ev {
+    var tasks: [fn(Io) -> Ev] = []
+    for i in 0..conns.len() {
+        let c = conns[i]
+        tasks.push(fn(io: Io) -> Ev {
+            match c.read_bytes(65536) {
+                Ok(s) => Got(i, s),
+                Err(e) => Fail(i, e),
+            }
+        })
+    }
+    race(io, tasks)
+}
+
+fn main(io: Io) {
+    let args = io.args()
+    let n = args[0].parse_int().unwrap()
+    let rounds = args[1].parse_int().unwrap()
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let _ = concurrently(io, [fn(io: Io) -> Int {
+        var conns: [TcpConn] = []
+        for _ in 0..n {
+            conns.push(l.accept().unwrap())
+        }
+        var served = 0
+        while served < rounds {
+            match wait_any(io, conns) {
+                Got(i, s) => {
+                    if s.len() == 0 {
+                        break
+                    }
+                    let _ = conns[i].write_bytes(s)
+                    served += 1
+                }
+                Fail(_, _) => break,
+            }
+        }
+        served
+    }, fn(io: Io) -> Int {
+            var cs: [TcpConn] = []
+            for _ in 0..n {
+                cs.push(io.net().tcp_connect("127.0.0.1", port).unwrap())
+            }
+            let t0 = io.clock().now_ms()
+            for r in 0..rounds {
+                let c = cs[r % n]
+                let _ = c.write("ping")
+                let _ = c.read_bytes(100)
+            }
+            let dt = io.clock().now_ms() - t0
+            io.println("n={n} rounds={rounds} ms={dt} us/round={dt * 1000 / rounds}")
+            0
+    }])
+}

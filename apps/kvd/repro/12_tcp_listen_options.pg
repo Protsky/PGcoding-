@@ -1,0 +1,15 @@
+// Finding 11: `Net.tcp_listen(port)` always binds 0.0.0.0 (all interfaces) with a backlog
+// of 64, and neither listener nor connection has options: no bind address (a local
+// service cannot keep itself off the network), no TCP_NODELAY, no SO_RCVBUF/SO_SNDBUF, no
+// peer address for logging or limits. kvd listens on every interface and cannot log who
+// connected; with more than 64 clients connecting at once, some see delays or refusals.
+//
+// run:      pg run repro/12_tcp_listen_options.pg & sleep 1; ss -ltn | grep 0.0.0.0
+// expected: a way to listen on 127.0.0.1 only, e.g. `tcp_listen_on("127.0.0.1", 0)`
+// actual:   the port is open on 0.0.0.0; the program prints "listening on 0.0.0.0:<port>"
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    io.println("listening on 0.0.0.0:{l.port()} (the only choice)")
+    io.clock().sleep_ms(3000)
+    l.close()
+}

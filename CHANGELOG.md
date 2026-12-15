@@ -229,6 +229,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg test --coverage` works when two packages link C files of the same name.
 - Under valgrind a leak-free program reported "possibly lost" blocks (the storage of the
   thread that runs `main`, and slab interiors), so `valgrind --error-exitcode` failed
   every PG program; it now gets a clean report.

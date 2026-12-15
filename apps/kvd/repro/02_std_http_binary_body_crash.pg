@@ -1,0 +1,30 @@
+// Finding 2 (FIXED in the compiler rebuilt on 2026-12-15 during this work: the std.http
+// server now reads bytes and answers 415 to a body that is not UTF-8).
+//
+// Original finding: a std.http server was crashed by any request whose body starts with
+// a byte in 0x80-0xBF. std.http.parse_request sliced the received text at the end of the
+// head (`text.slice(end + 4, text.len())`), and Str.slice panics there, which took the
+// whole server down (remote denial of service). The original program had to build the
+// body by reading a file with read_file; this version sends it with write_bytes.
+//
+// run:      pg run repro/02_std_http_binary_body_crash.pg
+// expected: the server answers (now: 415 Unsupported Media Type)
+// actual before the fix: panic "string slice [47, 49) does not fall on character
+//           boundaries" at std/http.pg:260 (split_head), called from http.serve
+import std.http
+
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let out = concurrently(io, [fn(io: Io) -> Str {
+        let n = http.serve(l, fn(req) { http.response(200, "got {req.body.len()} bytes") }, 1)
+        "server answered {n}"
+    }, fn(io: Io) -> Str {
+            let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+            let _ = c.write_bytes("PUT /x HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n".bytes().concat([128, 1]))
+            let r = c.read(1000).unwrap_or("")
+            c.close()
+            r.lines()[0]
+    }])
+    io.println("{out}")
+}

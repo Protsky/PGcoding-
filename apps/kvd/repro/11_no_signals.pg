@@ -1,0 +1,17 @@
+// Finding 10: there is no way to handle SIGTERM or SIGINT. A server cannot shut down
+// gracefully on `kill` or Ctrl-C (finish the requests in flight, close the log); it just
+// dies. kvd offers POST /admin/shutdown instead, and relies on its log tolerating a torn
+// last record when it is killed.
+//
+// run:      pg build repro/11_no_signals.pg -o /tmp/r11 && (/tmp/r11 & sleep 1; kill $!)
+// expected: some API (e.g. `io.signals()` or a cancellation on SIGTERM) so that the loop
+//           below can stop and print "clean shutdown"
+// actual:   the process is terminated by the signal; "clean shutdown" is never printed
+fn main(io: Io) {
+    var ticks = 0
+    while !io.cancelled() && ticks < 100 {
+        io.clock().sleep_ms(50)
+        ticks += 1
+    }
+    io.println("clean shutdown after {ticks} ticks")
+}

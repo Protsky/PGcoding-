@@ -1,0 +1,15 @@
+// Finding 13: `Map` (an ordered tree) has no range or lower-bound lookup, and `iter()`
+// first collects every entry into an array. A prefix listing (`GET /kv?prefix=p&limit=n`)
+// therefore costs O(size of the map) instead of O(log n + n). kvd walks the map's
+// internal `MapTree` nodes (MapLeaf/MapBranch, public by accident?) to get O(log n + n).
+//
+// run:      pg check repro/13_map_no_range.pg
+// expected: compiles (some `range_from(k)` / `lower_bound(k)` iterator)
+// actual:   error[E0333]: no method `range_from` on type `std.Map[Str, Int]`
+fn main(io: Io) {
+    var m: Map[Str, Int] = Map.new()
+    m.set("a/1", 1)
+    for (k, v) in m.range_from("a/") {
+        io.println("{k} {v}")
+    }
+}

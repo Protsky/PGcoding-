@@ -1,0 +1,128 @@
+// kvd: an HTTP/1.1 key-value server with an append-only log.
+//
+//     kvd --dir DATA [--port 8080] [--port-file F] [limits and timeouts...]
+//
+// See README.md for the API.
+
+import std.cli
+import proto
+import server
+import wal
+
+fn spec() -> cli.Spec {
+    cli.app("kvd", "an HTTP/1.1 key-value server with an append-only log")
+        .option("dir", "d", "data directory (must exist)", None)
+        .option("port", "p", "TCP port to listen on (0: any free port)", Some("8080"))
+        .option("port-file", "", "write the port to this file once listening", None)
+        .option("max-body", "", "largest request body in bytes", Some("67108864"))
+        .option("max-header-bytes", "", "largest request head in bytes", Some("16384"))
+        .option("max-headers", "", "most header fields per request", Some("100"))
+        .option("max-conns", "", "most open connections", Some("256"))
+        .option("idle-timeout-ms", "", "close a keep-alive connection idle this long", Some("30000"))
+        .option("header-timeout-ms", "", "time allowed to receive a request head", Some("10000"))
+        .option("body-timeout-ms", "", "longest gap while receiving a body", Some("10000"))
+        .option("write-timeout-ms", "", "time allowed to send a response", Some("10000"))
+        .option("compact-min-bytes", "", "do not compact a log smaller than this", Some("16777216"))
+        .flag("repair", "", "drop damaged log records instead of refusing to start")
+        .flag("sync", "", "fsync the log after every write, before answering")
+        .flag("verbose", "v", "log every request to stderr")
+}
+
+fn int_opt(a: cli.Args, name: Str, lo: Int) -> Result[Int, Str] {
+    match a.int(name)? {
+        Some(n) if n >= lo => Ok(n),
+        Some(n) => Err("--{name} must be at least {lo}, got {n}"),
+        None => Err("--{name} is required"),
+    }
+}
+
+fn config_of(a: cli.Args) -> Result[server.Config, Str] {
+    var cfg = server.default_config()
+    cfg.dir = match a.value("dir") {
+        Some(d) => d,
+        None => return Err("--dir is required"),
+    }
+    cfg.port = int_opt(a, "port", 0)?
+    if cfg.port > 65535 {
+        return Err("--port must be at most 65535")
+    }
+    cfg.port_file = a.value("port-file").unwrap_or("")
+    cfg.limits = proto.Limits {
+        max_request_line: 8192,
+        max_header_bytes: int_opt(a, "max-header-bytes", 256)?,
+        max_headers: int_opt(a, "max-headers", 1)?,
+        max_body: int_opt(a, "max-body", 0)?,
+        max_chunk_line: 1024,
+    }
+    cfg.max_conns = int_opt(a, "max-conns", 1)?
+    cfg.idle_timeout_ms = int_opt(a, "idle-timeout-ms", 1)?
+    cfg.header_timeout_ms = int_opt(a, "header-timeout-ms", 1)?
+    cfg.body_timeout_ms = int_opt(a, "body-timeout-ms", 1)?
+    cfg.write_timeout_ms = int_opt(a, "write-timeout-ms", 1)?
+    cfg.compact_min_bytes = int_opt(a, "compact-min-bytes", 0)?
+    cfg.repair = a.flag("repair")
+    cfg.sync = a.flag("sync")
+    cfg.verbose = a.flag("verbose")
+    Ok(cfg)
+}
+
+fn start(io: Io, cfg: server.Config) -> Result[(), Str] {
+    let fs = io.fs()
+    let (w0, st, rec) = wal.open(fs, cfg.dir, cfg.repair, io.clock().unix_ms())?
+    var w = w0
+    w.sync = cfg.sync
+    if rec.problem != "" {
+        io.eprintln("kvd: recovery: {rec.problem}; dropped {rec.dropped_bytes} bytes, continuing with generation {rec.generation}")
+    }
+    for f in rec.removed {
+        io.eprintln("kvd: recovery: removed {f}")
+    }
+    let l = io.net().tcp_listen(cfg.port)?
+    let port = l.port()
+    if cfg.port_file != "" {
+        fs.write_file(cfg.port_file, "{port}\n")?
+    }
+    io.eprintln("kvd: listening on port {port}, {st.len()} keys, log generation {w.gen} ({w.bytes} bytes)")
+    var srv = server.new_server(cfg, st, w, rec, l, io.clock().now_ms())
+    server.run(io, &srv)
+    io.eprintln("kvd: shut down after {srv.stats.requests} requests")
+    Ok(())
+}
+
+// The exit status. Errors are printed here, so that no string is live when main calls
+// `io.exit` (a sanitizer build reports such strings as leaks, FINDINGS.md 16).
+fn run_main(io: Io) -> Int {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            return 2
+        }
+    }
+    if a.flag("help") {
+        io.println(s.usage())
+        return 0
+    }
+    let cfg = match config_of(a) {
+        Ok(c) => c,
+        Err(msg) => {
+            io.eprintln("kvd: {msg}")
+            return 2
+        }
+    }
+    match start(io, cfg) {
+        Ok(()) => 0,
+        Err(e) => {
+            io.eprintln("kvd: {e}")
+            1
+        }
+    }
+}
+
+fn main(io: Io) {
+    let code = run_main(io)
+    if code != 0 {
+        io.exit(code)
+    }
+}

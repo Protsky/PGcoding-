@@ -1,0 +1,1115 @@
+// proto: an incremental HTTP/1.1 parser and serializer for both sides of a connection.
+//
+// The server keeps one receive buffer per connection and calls `parse_head` and then
+// `read_body` on it each time bytes arrive. Nothing is consumed until a whole request
+// is present, so a request split at any byte boundary parses exactly as the same request
+// in one piece, and several pipelined requests are taken one after another. The buffer
+// and the bodies are bytes (`[UInt8]`, from `TcpConn.read_bytes`); head lines must be
+// valid UTF-8 (obs-text that is not is refused with 400) and become `Str`.
+
+import bytes
+
+/// Size limits that protect the server from oversized or endless input.
+pub struct Limits {
+    max_request_line: Int,
+    max_header_bytes: Int,
+    max_headers: Int,
+    max_body: Int,
+    max_chunk_line: Int,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_request_line: 8192,
+        max_header_bytes: 16384,
+        max_headers: 100,
+        max_body: 64 * 1024 * 1024,
+        max_chunk_line: 1024,
+    }
+}
+
+/// How the body of a message is delimited.
+pub enum Framing {
+    NoBody,
+    Length(Int),
+    Chunked,
+}
+
+/// A parsed request head. Header names are lower-cased; `body_start` is the offset in the
+/// buffer of the first byte after the blank line.
+pub struct Head {
+    method: Str,
+    target: Str,
+    minor: Int,
+    headers: [(Str, Str)],
+    body_start: Int,
+    framing: Framing,
+    keep_alive: Bool,
+    expect_continue: Bool,
+}
+
+pub enum HeadResult {
+    HeadNeed,
+    HeadDone(Head),
+    HeadFail(Int, Str),
+}
+
+/// Where a chunked body has got to: `pos` is the offset of the next chunk-size line.
+pub struct ChunkState {
+    pos: Int,
+    body: [UInt8],
+}
+
+pub fn chunk_start(h: Head) -> ChunkState {
+    ChunkState { pos: h.body_start, body: [] }
+}
+
+pub enum BodyResult {
+    BodyNeed(ChunkState),
+    BodyDone([UInt8], Int),
+    BodyFail(Int, Str),
+}
+
+/// A whole request.
+pub struct Request {
+    method: Str,
+    target: Str,
+    minor: Int,
+    headers: [(Str, Str)],
+    body: [UInt8],
+    keep_alive: Bool,
+}
+
+impl Request {
+    /// The value of header `name` (lower case), the first if there are several.
+    pub fn header(self, name: Str) -> Option[Str] {
+        find_header(self.headers, name)
+    }
+
+    /// The path part of the target (before `?`), still percent-encoded.
+    pub fn path(self) -> Str {
+        match self.target.find("?") {
+            Some(i) => self.target.slice(0, i),
+            None => self.target,
+        }
+    }
+
+    /// The query string (after `?`), or "".
+    pub fn query(self) -> Str {
+        match self.target.find("?") {
+            Some(i) => self.target.slice(i + 1, self.target.len()),
+            None => "",
+        }
+    }
+}
+
+pub fn find_header(headers: [(Str, Str)], name: Str) -> Option[Str] {
+    for (k, v) in headers {
+        if k == name {
+            return Some(v)
+        }
+    }
+    None
+}
+
+pub fn request_of(h: Head, body: [UInt8]) -> Request {
+    Request {
+        method: h.method,
+        target: h.target,
+        minor: h.minor,
+        headers: h.headers,
+        body: body,
+        keep_alive: h.keep_alive,
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Character classes (RFC 9110 section 5.6.2)
+
+/// A `tchar`: the characters allowed in a token (methods, header names).
+pub fn is_tchar(b: Int) -> Bool {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+        return true
+    }
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+fn is_token(s: Str) -> Bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_tchar(s.byte_at(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// A byte allowed in a field value: HTAB, SP, visible ASCII and obs-text (0x80-0xFF).
+fn is_field_byte(b: Int) -> Bool {
+    b == 9 || (b >= 32 && b != 127)
+}
+
+fn trim_ows(s: Str) -> Str {
+    var a = 0
+    var b = s.len()
+    while a < b && (s.byte_at(a) == 32 || s.byte_at(a) == 9) {
+        a += 1
+    }
+    while b > a && (s.byte_at(b - 1) == 32 || s.byte_at(b - 1) == 9) {
+        b -= 1
+    }
+    if a == 0 && b == s.len() { s } else { s.slice(a, b) }
+}
+
+/// A decimal number of digits only (no sign, no spaces), `None` if it is malformed;
+/// numbers too large for an `Int` give `Some(-1)` so that the caller can answer 413.
+pub fn parse_decimal(s: Str) -> Option[Int] {
+    if s.len() == 0 {
+        return None
+    }
+    var n = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        if n > 92233720368547757 {
+            // keep scanning so that a later non-digit still makes this malformed
+            n = -1
+        } else if n >= 0 {
+            n = n * 10 + (b - 48)
+        }
+    }
+    Some(n)
+}
+
+/// A hexadecimal chunk size: `None` if malformed, `Some(-1)` if it is too large.
+pub fn parse_hex_size(s: Str) -> Option[Int] {
+    if s.len() == 0 {
+        return None
+    }
+    var n = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        let d = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else {
+            return None
+        }
+        if n > 576460752303423487 {
+            n = -1
+        } else if n >= 0 {
+            n = n * 16 + d
+        }
+    }
+    Some(n)
+}
+
+fn has_token(list: Str, tok: Str) -> Bool {
+    for part in list.split(",") {
+        if trim_ows(part).to_lower() == tok {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------
+// Request head
+
+// Checks a request line that has not been completely received yet, so that garbage is
+// refused at once instead of after the size limit or the read timeout.
+fn check_partial_line(buf: [UInt8], start: Int) -> Option[(Int, Str)] {
+    var i = start
+    var spaces = 0
+    while i < buf.len() {
+        let b = buf[i].to_int()
+        if b == 13 {
+            // only the first byte of a CRLF that is still arriving
+            if i + 1 < buf.len() {
+                return Some((400, "malformed line ending in the request line"))
+            }
+        } else if b == 32 {
+            spaces += 1
+            if spaces > 2 {
+                return Some((400, "malformed request line"))
+            }
+        } else if spaces == 0 && !is_tchar(b) {
+            return Some((400, "invalid character in the method"))
+        } else if b < 32 || b == 127 {
+            return Some((400, "control character in the request line"))
+        } else if spaces == 1 && b > 127 {
+            return Some((400, "non-ASCII byte in the request target"))
+        }
+        i += 1
+    }
+    None
+}
+
+fn parse_request_line(line: Str) -> Result[(Str, Str, Int), (Int, Str)] {
+    let parts = line.split(" ")
+    if parts.len() != 3 {
+        return Err((400, "malformed request line"))
+    }
+    let method = parts[0]
+    let target = parts[1]
+    let version = parts[2]
+    if !is_token(method) {
+        return Err((400, "invalid method"))
+    }
+    if target.len() == 0 {
+        return Err((400, "empty request target"))
+    }
+    for i in 0..target.len() {
+        let b = target.byte_at(i)
+        if b <= 32 || b >= 127 {
+            return Err((400, "invalid byte in the request target"))
+        }
+    }
+    if !target.starts_with("/") && target != "*" {
+        return Err((400, "request target must be an absolute path"))
+    }
+    if version == "HTTP/1.1" {
+        return Ok((method, target, 1))
+    }
+    if version == "HTTP/1.0" {
+        return Ok((method, target, 0))
+    }
+    if version.len() == 8 && version.starts_with("HTTP/") && version.byte_at(5) >= 48 && version.byte_at(5) <= 57 && version.byte_at(6) == 46 && version.byte_at(7) >= 48 && version.byte_at(7) <= 57 {
+        return Err((505, "HTTP version not supported"))
+    }
+    Err((400, "malformed HTTP version"))
+}
+
+fn parse_header_line(line: Str) -> Result[(Str, Str), Str] {
+    if line.len() > 0 && (line.byte_at(0) == 32 || line.byte_at(0) == 9) {
+        return Err("obsolete line folding is not accepted")
+    }
+    let colon = match line.find(":") {
+        Some(i) => i,
+        None => return Err("header line without a colon"),
+    }
+    let name = line.slice(0, colon)
+    if !is_token(name) {
+        return Err("invalid header name")
+    }
+    let value = line.slice(colon + 1, line.len())
+    for i in 0..value.len() {
+        if !is_field_byte(value.byte_at(i)) {
+            return Err("control character in a header value")
+        }
+    }
+    Ok((name.to_lower(), trim_ows(value)))
+}
+
+// Decides how the body is framed from the headers (RFC 9112 section 6.3).
+fn framing_of(headers: [(Str, Str)], lim: Limits) -> Result[Framing, (Int, Str)] {
+    var te: Option[Str] = None
+    var cl: Option[Int] = None
+    for (k, v) in headers {
+        if k == "transfer-encoding" {
+            if te.is_some() {
+                return Err((400, "several Transfer-Encoding headers"))
+            }
+            te = Some(v.to_lower())
+        } else if k == "content-length" {
+            for part in v.split(",") {
+                let n = match parse_decimal(trim_ows(part)) {
+                    Some(n) => n,
+                    None => return Err((400, "invalid Content-Length")),
+                }
+                match cl {
+                    Some(old) if old != n => return Err((400, "conflicting Content-Length values")),
+                    _ => cl = Some(n),
+                }
+            }
+        }
+    }
+    match te {
+        Some(t) => {
+            if cl.is_some() {
+                return Err((400, "both Transfer-Encoding and Content-Length"))
+            }
+            if trim_ows(t) != "chunked" {
+                return Err((501, "unsupported Transfer-Encoding: {t}"))
+            }
+            Ok(Chunked)
+        }
+        None => match cl {
+            Some(n) if n < 0 || n > lim.max_body => Err((413, "body larger than {lim.max_body} bytes")),
+            Some(0) => Ok(NoBody),
+            Some(n) => Ok(Length(n)),
+            None => Ok(NoBody),
+        },
+    }
+}
+
+/// Parses the head of the request that starts at `start` in `buf`. `HeadNeed` means
+/// more bytes are needed; `HeadFail(status, why)` means the request is malformed or too
+/// large and the connection should be answered with `status` and closed.
+pub fn parse_head(buf: [UInt8], start: Int, lim: Limits) -> HeadResult {
+    // RFC 9112 2.2: empty lines before the request line are ignored.
+    var pos = start
+    while pos + 1 < buf.len() && buf[pos].to_int() == 13 && buf[pos + 1].to_int() == 10 && pos - start < lim.max_header_bytes {
+        pos += 2
+    }
+    let head_limit = start + lim.max_header_bytes
+    let line_end = bytes.find_crlf(buf, pos, buf.len())
+    if line_end == -2 {
+        return HeadFail(400, "malformed line ending in the request line")
+    }
+    if line_end == -1 {
+        if let Some((st, why)) = check_partial_line(buf, pos) {
+            return HeadFail(st, why)
+        }
+        if buf.len() - pos > lim.max_request_line {
+            return HeadFail(414, "request line longer than {lim.max_request_line} bytes")
+        }
+        if buf.len() > head_limit {
+            return HeadFail(431, "request head larger than {lim.max_header_bytes} bytes")
+        }
+        return HeadNeed
+    }
+    if line_end - pos > lim.max_request_line {
+        return HeadFail(414, "request line longer than {lim.max_request_line} bytes")
+    }
+    let request_line = match bytes.text(buf, pos, line_end) {
+        Some(l) => l,
+        None => return HeadFail(400, "request line is not valid UTF-8"),
+    }
+    let (method, target, minor) = match parse_request_line(request_line) {
+        Ok(t) => t,
+        Err((st, why)) => return HeadFail(st, why),
+    }
+    var headers: [(Str, Str)] = []
+    var p = line_end + 2
+    while true {
+        let e = bytes.find_crlf(buf, p, buf.len())
+        if e == -2 {
+            return HeadFail(400, "malformed line ending in the headers")
+        }
+        if e == -1 {
+            // check what has arrived of the current line, then wait for the rest
+            for i in p..buf.len() {
+                let b = buf[i].to_int()
+                if b != 13 && !is_field_byte(b) {
+                    return HeadFail(400, "control character in a header line")
+                }
+            }
+            if buf.len() > head_limit {
+                return HeadFail(431, "request head larger than {lim.max_header_bytes} bytes")
+            }
+            return HeadNeed
+        }
+        if e + 2 > head_limit {
+            return HeadFail(431, "request head larger than {lim.max_header_bytes} bytes")
+        }
+        if e == p {
+            p = e + 2
+            break
+        }
+        if headers.len() >= lim.max_headers {
+            return HeadFail(431, "more than {lim.max_headers} header fields")
+        }
+        let line = match bytes.text(buf, p, e) {
+            Some(l) => l,
+            None => return HeadFail(400, "header field is not valid UTF-8"),
+        }
+        match parse_header_line(line) {
+            Ok(h) => headers.push(h),
+            Err(why) => return HeadFail(400, why),
+        }
+        p = e + 2
+    }
+    let framing = match framing_of(headers, lim) {
+        Ok(f) => f,
+        Err((st, why)) => return HeadFail(st, why),
+    }
+    var hosts = 0
+    for (k, _) in headers {
+        if k == "host" {
+            hosts += 1
+        }
+    }
+    if minor == 1 && hosts != 1 {
+        return HeadFail(400, "an HTTP/1.1 request needs exactly one Host header")
+    }
+    let conn = find_header(headers, "connection").unwrap_or("")
+    let keep_alive = if minor == 1 { !has_token(conn, "close") } else { has_token(conn, "keep-alive") }
+    var expect_continue = false
+    if let Some(ex) = find_header(headers, "expect") {
+        if ex.to_lower() == "100-continue" {
+            expect_continue = minor == 1
+        } else {
+            return HeadFail(417, "unsupported Expect: {ex}")
+        }
+    }
+    HeadDone(Head {
+        method: method,
+        target: target,
+        minor: minor,
+        headers: headers,
+        body_start: p,
+        framing: framing,
+        keep_alive: keep_alive,
+        expect_continue: expect_continue,
+    })
+}
+
+/// Reads the body of the request whose head is `h`. For chunked bodies `st` carries the
+/// chunks decoded so far, so each call only looks at the bytes that are new.
+/// `BodyDone(body, end)` gives the body and the offset just after the request.
+pub fn read_body(buf: [UInt8], h: Head, st: ChunkState, lim: Limits) -> BodyResult {
+    match h.framing {
+        NoBody => BodyDone([], h.body_start),
+        Length(n) => {
+            if buf.len() - h.body_start >= n {
+                BodyDone(buf.slice(h.body_start, h.body_start + n), h.body_start + n)
+            } else {
+                BodyNeed(st)
+            }
+        }
+        Chunked => read_chunks(buf, st, lim),
+    }
+}
+
+fn read_chunks(buf: [UInt8], st0: ChunkState, lim: Limits) -> BodyResult {
+    var st = st0
+    while true {
+        let e = bytes.find_crlf(buf, st.pos, buf.len())
+        if e == -2 {
+            return BodyFail(400, "malformed line ending in a chunk size line")
+        }
+        if e == -1 {
+            if buf.len() - st.pos > lim.max_chunk_line {
+                return BodyFail(400, "chunk size line too long")
+            }
+            return BodyNeed(st)
+        }
+        if e - st.pos > lim.max_chunk_line {
+            return BodyFail(400, "chunk size line too long")
+        }
+        for i in st.pos..e {
+            let b = buf[i].to_int()
+            if !is_field_byte(b) || b >= 128 {
+                return BodyFail(400, "invalid byte in a chunk size line")
+            }
+        }
+        let line = bytes.text(buf, st.pos, e).unwrap_or("")
+        let size_text = match line.find(";") {
+            Some(i) => trim_ows(line.slice(0, i)),
+            None => line,
+        }
+        let size = match parse_hex_size(size_text) {
+            Some(s) => s,
+            None => return BodyFail(400, "invalid chunk size"),
+        }
+        if size < 0 || size > lim.max_body || st.body.len() + size > lim.max_body {
+            return BodyFail(413, "body larger than {lim.max_body} bytes")
+        }
+        let data = e + 2
+        if size == 0 {
+            // trailer fields, then the final empty line
+            var p = data
+            while true {
+                let te = bytes.find_crlf(buf, p, buf.len())
+                if te == -2 {
+                    return BodyFail(400, "malformed line ending in the trailers")
+                }
+                if te == -1 {
+                    if buf.len() - data > lim.max_header_bytes {
+                        return BodyFail(431, "trailers too large")
+                    }
+                    return BodyNeed(st)
+                }
+                if te == p {
+                    return BodyDone(st.body, te + 2)
+                }
+                let line = match bytes.text(buf, p, te) {
+                    Some(l) => l,
+                    None => return BodyFail(400, "trailer is not valid UTF-8"),
+                }
+                if let Err(why) = parse_header_line(line) {
+                    return BodyFail(400, "bad trailer: {why}")
+                }
+                p = te + 2
+                if p - data > lim.max_header_bytes {
+                    return BodyFail(431, "trailers too large")
+                }
+            }
+        }
+        if buf.len() < data + size + 2 {
+            return BodyNeed(st)
+        }
+        if buf[data + size].to_int() != 13 || buf[data + size + 1].to_int() != 10 {
+            return BodyFail(400, "chunk data not followed by CRLF")
+        }
+        st.body = st.body.concat(buf.slice(data, data + size))
+        st.pos = data + size + 2
+    }
+}
+
+/// Parses one complete request from `text` (all of it must be there): for tests and
+/// tools. The offset is where the next request would start.
+pub fn parse_one(text: [UInt8], lim: Limits) -> Result[(Request, Int), (Int, Str)] {
+    match parse_head(text, 0, lim) {
+        HeadNeed => Err((0, "incomplete head")),
+        HeadFail(st, why) => Err((st, why)),
+        HeadDone(h) => match read_body(text, h, chunk_start(h), lim) {
+            BodyNeed(_) => Err((0, "incomplete body")),
+            BodyFail(st, why) => Err((st, why)),
+            BodyDone(body, end) => Ok((request_of(h, body), end)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Responses
+
+pub struct Response {
+    status: Int,
+    headers: [(Str, Str)],
+    body: [UInt8],
+    // HEAD: the length announced (that of the GET body), with no body sent
+    head_length: Int,
+}
+
+pub fn response(status: Int, body: Str) -> Response {
+    Response { status: status, headers: [], body: body.bytes(), head_length: -1 }
+}
+
+pub fn response_bytes(status: Int, body: [UInt8]) -> Response {
+    Response { status: status, headers: [], body: body, head_length: -1 }
+}
+
+impl Response {
+    pub fn with_header(self, name: Str, value: Str) -> Response {
+        var r = self
+        r.headers.push((name, value))
+        r
+    }
+}
+
+pub fn reason(status: Int) -> Str {
+    match status {
+        100 => "Continue",
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Content",
+        428 => "Precondition Required",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Status",
+    }
+}
+
+// Statuses whose responses never have a body.
+fn bodiless(status: Int) -> Bool {
+    (status >= 100 && status < 200) || status == 204 || status == 304
+}
+
+/// The bytes of a response; `keep_alive` decides the `Connection` header.
+pub fn serialize(r: Response, keep_alive: Bool) -> [UInt8] {
+    var out = StrBuilder.new()
+    out.push("HTTP/1.1 {r.status} {reason(r.status)}\r\n")
+    for (k, v) in r.headers {
+        out.push("{k}: {v}\r\n")
+    }
+    if !bodiless(r.status) {
+        let n = if r.head_length >= 0 { r.head_length } else { r.body.len() }
+        out.push("Content-Length: {n}\r\n")
+    }
+    if !keep_alive {
+        out.push("Connection: close\r\n")
+    }
+    out.push("\r\n")
+    let head = out.to_str().bytes()
+    if r.head_length < 0 && !bodiless(r.status) {
+        head.concat(r.body)
+    } else {
+        head
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The client side: requests out, responses in
+
+/// The bytes of a request with a `Content-Length` body (none for an empty GET/HEAD/DELETE).
+pub fn request_bytes(method: Str, target: Str, host: Str, headers: [(Str, Str)], body: [UInt8]) -> [UInt8] {
+    var out = StrBuilder.new()
+    out.push("{method} {target} HTTP/1.1\r\nHost: {host}\r\n")
+    for (k, v) in headers {
+        out.push("{k}: {v}\r\n")
+    }
+    if body.len() > 0 || method == "PUT" || method == "POST" {
+        out.push("Content-Length: {body.len()}\r\n")
+    }
+    out.push("\r\n")
+    out.to_str().bytes().concat(body)
+}
+
+pub struct ClientResponse {
+    status: Int,
+    headers: [(Str, Str)],
+    body: [UInt8],
+    keep_alive: Bool,
+}
+
+impl ClientResponse {
+    pub fn header(self, name: Str) -> Option[Str] {
+        find_header(self.headers, name)
+    }
+}
+
+pub enum RespResult {
+    RespNeed,
+    RespDone(ClientResponse, Int),
+    RespFail(Str),
+}
+
+/// Parses the response that starts at `start` in `buf`. `head_request` says whether it
+/// answers a HEAD request (no body follows whatever Content-Length says). Interim 1xx
+/// responses are skipped.
+pub fn parse_response(buf: [UInt8], start: Int, head_request: Bool) -> RespResult {
+    var s = start
+    while true {
+        let end = match bytes.find(buf, [13, 10, 13, 10], s) {
+            Some(e) => e,
+            None => {
+                if buf.len() - s > 65536 {
+                    return RespFail("response head too large")
+                }
+                return RespNeed
+            }
+        }
+        let head = match bytes.text(buf, s, end) {
+            Some(h) => h,
+            None => return RespFail("response head is not valid UTF-8"),
+        }
+        let lines = head.split("\r\n")
+        let status_line = lines[0]
+        if !status_line.starts_with("HTTP/1.") || status_line.len() < 12 || status_line.byte_at(8) != 32 {
+            return RespFail("malformed status line")
+        }
+        let status = match parse_decimal(status_line.slice(9, 12)) {
+            Some(n) if n >= 100 && n < 600 => n,
+            _ => return RespFail("malformed status code"),
+        }
+        var headers: [(Str, Str)] = []
+        for line in lines.slice(1, lines.len()) {
+            match line.find(":") {
+                Some(i) => headers.push((line.slice(0, i).to_lower(), trim_ows(line.slice(i + 1, line.len())))),
+                None => return RespFail("malformed header line"),
+            }
+        }
+        let body_start = end + 4
+        if status >= 100 && status < 200 {
+            s = body_start
+            continue
+        }
+        let conn = find_header(headers, "connection").unwrap_or("")
+        let keep_alive = !has_token(conn, "close") && status_line.starts_with("HTTP/1.1")
+        if head_request || bodiless(status) {
+            return RespDone(ClientResponse { status: status, headers: headers, body: [], keep_alive: keep_alive }, body_start)
+        }
+        let n = match find_header(headers, "content-length") {
+            Some(t) => match parse_decimal(t) {
+                Some(n) if n >= 0 => n,
+                _ => return RespFail("invalid Content-Length in the response"),
+            },
+            None => return RespFail("response without Content-Length"),
+        }
+        if buf.len() - body_start < n {
+            return RespNeed
+        }
+        return RespDone(ClientResponse { status: status, headers: headers, body: buf.slice(body_start, body_start + n), keep_alive: keep_alive }, body_start + n)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+fn lim() -> Limits {
+    default_limits()
+}
+
+fn small_lim() -> Limits {
+    Limits { max_request_line: 64, max_header_bytes: 256, max_headers: 4, max_body: 100, max_chunk_line: 32 }
+}
+
+fn status_of(text: Str, l: Limits) -> Int {
+    status_of_bytes(text.bytes(), l)
+}
+
+fn status_of_bytes(b: [UInt8], l: Limits) -> Int {
+    match parse_one(b, l) {
+        Ok(_) => 200,
+        Err((st, _)) => st,
+    }
+}
+
+fn one(text: Str) -> (Request, Int) {
+    parse_one(text.bytes(), lim()).unwrap()
+}
+
+fn head_of(text: Str, l: Limits) -> HeadResult {
+    parse_head(text.bytes(), 0, l)
+}
+
+// Gives the parser the first `at` bytes, then all of them, as a connection would.
+fn feed_split(b: [UInt8], at: Int) -> Result[Request, (Int, Str)] {
+    let first = b.slice(0, at)
+    match parse_head(first, 0, lim()) {
+        HeadDone(h) => match read_body(first, h, chunk_start(h), lim()) {
+            BodyDone(body, _) => return Ok(request_of(h, body)),
+            BodyFail(st, why) => return Err((st, why)),
+            BodyNeed(st) => match read_body(b, h, st, lim()) {
+                BodyDone(body, _) => return Ok(request_of(h, body)),
+                BodyFail(st2, why) => return Err((st2, why)),
+                BodyNeed(_) => return Err((0, "still incomplete")),
+            },
+        },
+        HeadFail(st, why) => return Err((st, why)),
+        HeadNeed => {}
+    }
+    match parse_one(b, lim()) {
+        Ok((r, _)) => Ok(r),
+        Err(e) => Err(e),
+    }
+}
+
+test "a simple GET" {
+    let (r, end) = one("GET /kv/a?x=1 HTTP/1.1\r\nHost: h\r\nX-Thing:  v  \r\n\r\n")
+    assert(r.method == "GET" && r.target == "/kv/a?x=1" && r.minor == 1)
+    assert(r.path() == "/kv/a" && r.query() == "x=1")
+    assert(r.header("x-thing") == Some("v") && r.header("host") == Some("h"))
+    assert(r.keep_alive && r.body == [])
+    assert(end == 50)
+}
+
+test "bodies with Content-Length and chunked" {
+    let (r, _) = one("PUT /kv/a HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello")
+    assert(r.body == "hello".bytes())
+    let (c, end) = one("POST /b HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\nNEXT")
+    assert(c.body == "hello world".bytes())
+    assert(end == 97)
+    let (z, _) = one("POST /b HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n")
+    assert(z.body == [])
+}
+
+test "split at every byte boundary gives the same request" {
+    let texts = [
+        "PUT /kv/k%20x HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\nIf-Match: \"3\"\r\n\r\nhello world",
+        "POST /batch HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1;x\r\nd\r\n0\r\nT: v\r\n\r\n",
+        "\r\nGET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+    ]
+    for tx in texts {
+        let b = tx.bytes()
+        let (whole, _) = parse_one(b, lim()).unwrap()
+        for at in 0..b.len() + 1 {
+            assert(feed_split(b, at) == Ok(whole))
+        }
+    }
+}
+
+test "incomplete input asks for more" {
+    let full = "PUT /kv/a HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello".bytes()
+    for n in 0..full.len() {
+        let part = full.slice(0, n)
+        let need = match parse_head(part, 0, lim()) {
+            HeadNeed => true,
+            HeadDone(h) => match read_body(part, h, chunk_start(h), lim()) {
+                BodyNeed(_) => true,
+                _ => false,
+            },
+            HeadFail(_, _) => false,
+        }
+        assert(need)
+    }
+}
+
+test "pipelined requests are taken one by one" {
+    let text = "GET /a HTTP/1.1\r\nHost: h\r\n\r\nPUT /b HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nxyDELETE /c HTTP/1.1\r\nHost: h\r\n\r\n".bytes()
+    var pos = 0
+    var seen: [Str] = []
+    while pos < text.len() {
+        match parse_head(text, pos, lim()) {
+            HeadDone(h) => match read_body(text, h, chunk_start(h), lim()) {
+                BodyDone(b, end) => {
+                    seen.push("{h.method} {h.target} {b.utf8().unwrap()}")
+                    pos = end
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    assert(seen == ["GET /a ", "PUT /b xy", "DELETE /c "])
+}
+
+test "malformed request lines" {
+    assert(status_of("GET\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1 extra\r\nHost: h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET  / HTTP/1.1\r\nHost: h\r\n\r\n", lim()) == 400)
+    assert(status_of("G(T / HTTP/1.1\r\nHost: h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/2.0\r\nHost: h\r\n\r\n", lim()) == 505)
+    assert(status_of("GET / HTTX/1.1\r\nHost: h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET relative HTTP/1.1\r\nHost: h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\nHost: h\n\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\r\n\r\n", lim()) == 400)
+    // garbage is refused before the line is complete
+    match parse_head([1, 2, 98, 105, 110], 0, lim()) {
+        HeadFail(400, _) => {}
+        _ => assert(false),
+    }
+    match parse_head("GET /a".bytes().concat([0]), 0, lim()) {
+        HeadFail(400, _) => {}
+        _ => assert(false),
+    }
+}
+
+test "malformed headers" {
+    assert(status_of("GET / HTTP/1.1\r\nHost h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nBad Name: v\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n  folded\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nX: a\u{1}b\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost : h\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", lim()) == 400)
+    assert(status_of("GET / HTTP/1.0\r\n\r\n", lim()) == 200)
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nExpect: something\r\n\r\n", lim()) == 417)
+}
+
+test "Content-Length edge cases" {
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: -1\r\n\r\n", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: +1\r\n\r\nx", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 1x\r\n\r\nx", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: \r\n\r\nx", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999999999999999999999\r\n\r\n", lim()) == 413)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 9223372036854775807\r\n\r\n", lim()) == 413)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxy", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 2, 2\r\n\r\nxy", lim()) == 200)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", lim()) == 400)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n", lim()) == 501)
+    assert(status_of("PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 101\r\n\r\n", small_lim()) == 413)
+    assert(parse_decimal("007") == Some(7))
+    assert(parse_decimal("") == None)
+    assert(parse_decimal("12a") == None)
+    assert(parse_decimal("99999999999999999999") == Some(-1))
+}
+
+test "chunked edge cases" {
+    let base = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert(status_of(base + "zz\r\nab\r\n0\r\n\r\n", lim()) == 400)
+    assert(status_of(base + "2\r\nabX\r\n0\r\n\r\n", lim()) == 400)
+    assert(status_of(base + "-2\r\nab\r\n0\r\n\r\n", lim()) == 400)
+    assert(status_of(base + "fffffffffffffffffffff\r\n", lim()) == 413)
+    assert(status_of(base + "65\r\n" + "x".repeat(101) + "\r\n0\r\n\r\n", small_lim()) == 413)
+    assert(status_of(base + "40\r\n" + "x".repeat(64) + "\r\n40\r\n" + "x".repeat(64) + "\r\n0\r\n\r\n", small_lim()) == 413)
+    assert(status_of(base + "2\nab\r\n0\r\n\r\n", lim()) == 400)
+    assert(status_of(base + "0\r\nbad trailer\r\n\r\n", lim()) == 400)
+    assert(parse_hex_size("1F") == Some(31))
+    assert(parse_hex_size("g") == None)
+    // an endless chunk-size line is cut off
+    let endless = (base + "1".repeat(40)).bytes()
+    match parse_head(endless, 0, small_lim()) {
+        HeadDone(h) => match read_body(endless, h, chunk_start(h), small_lim()) {
+            BodyFail(400, _) => {}
+            _ => assert(false),
+        },
+        _ => assert(false),
+    }
+}
+
+test "limits on the head" {
+    let l = small_lim()
+    // a request line that never ends
+    match head_of("GET /" + "a".repeat(100), l) {
+        HeadFail(414, _) => {}
+        _ => assert(false),
+    }
+    // a header that never ends (slowloris)
+    match head_of("GET / HTTP/1.1\r\nHost: h\r\nX: " + "a".repeat(300), l) {
+        HeadFail(431, _) => {}
+        _ => assert(false),
+    }
+    // too many headers
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\n\r\n", l) == 431)
+    // a huge complete head
+    assert(status_of("GET / HTTP/1.1\r\nHost: h\r\nX: " + "a".repeat(300) + "\r\n\r\n", l) == 431)
+    // endless empty lines
+    match head_of("\r\n".repeat(200), l) {
+        HeadFail(_, _) => {}
+        _ => assert(false),
+    }
+    // a partial head below the limits just waits
+    match head_of("GET / HTTP/1.1\r\nHo", l) {
+        HeadNeed => {}
+        _ => assert(false),
+    }
+}
+
+test "UTF-8 header values are kept, a UTF-8 target is not" {
+    let (r, _) = one("GET / HTTP/1.1\r\nHost: h\r\nX: caf\u{e9}\r\n\r\n")
+    assert(r.header("x") == Some("caf\u{e9}"))
+    assert(status_of("GET /caf\u{e9} HTTP/1.1\r\nHost: h\r\n\r\n", lim()) == 400)
+}
+
+test "keep-alive rules" {
+    let (a, _) = one("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+    assert(!a.keep_alive)
+    let (b, _) = one("GET / HTTP/1.0\r\n\r\n")
+    assert(!b.keep_alive)
+    let (c, _) = one("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")
+    assert(c.keep_alive)
+    let (d, _) = one("GET / HTTP/1.1\r\nHost: h\r\nConnection: upgrade, CLOSE\r\n\r\n")
+    assert(!d.keep_alive)
+}
+
+test "responses round trip" {
+    let r = response(200, "abc").with_header("ETag", "\"7\"")
+    let text = serialize(r, true)
+    assert(text == "HTTP/1.1 200 OK\r\nETag: \"7\"\r\nContent-Length: 3\r\n\r\nabc".bytes())
+    match parse_response(text.concat("HTTP/1.1 204 No Content\r\n\r\n".bytes()), 0, false) {
+        RespDone(c, end) => {
+            assert(c.status == 200 && c.body == "abc".bytes() && c.header("etag") == Some("\"7\"") && c.keep_alive)
+            assert(end == text.len())
+        }
+        _ => assert(false),
+    }
+    let head = Response { status: 200, headers: [], body: [], head_length: 10 }
+    assert(serialize(head, false) == "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".bytes())
+    match parse_response(serialize(head, false), 0, true) {
+        RespDone(c, _) => assert(c.body == [] && !c.keep_alive),
+        _ => assert(false),
+    }
+    assert(serialize(response(204, "ignored"), true) == "HTTP/1.1 204 No Content\r\n\r\n".bytes())
+    match parse_response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".bytes(), 0, false) {
+        RespDone(c, _) => assert(c.status == 201),
+        _ => assert(false),
+    }
+    match parse_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab".bytes(), 0, false) {
+        RespNeed => {}
+        _ => assert(false),
+    }
+    match parse_response("garbage\r\n\r\n".bytes(), 0, false) {
+        RespFail(_) => {}
+        _ => assert(false),
+    }
+    match parse_response("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n".bytes(), 0, false) {
+        RespFail(_) => {}
+        _ => assert(false),
+    }
+    match parse_response("HTTP/1.1 200 OK\r\nX: ".bytes().concat([128, 255]).concat("\r\nContent-Length: 0\r\n\r\n".bytes()), 0, false) {
+        RespFail(_) => {}
+        _ => assert(false),
+    }
+}
+
+test "request bytes" {
+    let t = request_bytes("PUT", "/kv/a", "h", [("X-TTL", "5")], "v".bytes())
+    assert(t == "PUT /kv/a HTTP/1.1\r\nHost: h\r\nX-TTL: 5\r\nContent-Length: 1\r\n\r\nv".bytes())
+    let (r, _) = parse_one(t, lim()).unwrap()
+    assert(r.body == "v".bytes() && r.header("x-ttl") == Some("5"))
+    assert(request_bytes("GET", "/", "h", [], []) == "GET / HTTP/1.1\r\nHost: h\r\n\r\n".bytes())
+}
+
+fn all_bytes() -> [UInt8] {
+    var bs: [UInt8] = []
+    for i in 0..256 {
+        bs.push(((i + 128) % 256).to_uint8())
+    }
+    bs
+}
+
+test "binary bodies, whatever their bytes" {
+    let bs = all_bytes()
+    let req = request_bytes("PUT", "/kv/bin", "h", [], bs)
+    let (r, end) = parse_one(req, lim()).unwrap()
+    assert(r.body == bs && end == req.len())
+    // pipelined after a binary body, and split at every byte
+    let two = req.concat("GET /kv/bin HTTP/1.1\r\nHost: h\r\n\r\n".bytes())
+    for at in 0..two.len() + 1 {
+        assert(feed_split(two, at).unwrap().body == bs)
+    }
+    // chunked binary
+    let ch = "PUT /kv/bin HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n80\r\n".bytes().concat(bs.slice(0, 128)).concat("\r\n80\r\n".bytes()).concat(bs.slice(128, 256)).concat("\r\n0\r\n\r\n".bytes())
+    let (c, _) = parse_one(ch, lim()).unwrap()
+    assert(c.body == bs)
+    match parse_response(serialize(response_bytes(200, bs), true), 0, false) {
+        RespDone(cr, _) => assert(cr.body == bs),
+        _ => assert(false),
+    }
+}
+
+test "invalid UTF-8 in the head is refused" {
+    let bad: [UInt8] = [128, 255]
+    let s = fn(a: Str, b: Str) -> Int { status_of_bytes(a.bytes().concat(bad).concat(b.bytes()), lim()) }
+    assert(s("GET / HTTP/1.1\r\nHost: h\r\nX: ", "\r\n\r\n") == 400)
+    assert(s("GET / HTTP/1.1\r\nHost: h\r\n", ": v\r\n\r\n") == 400)
+    assert(s("", "GET / HTTP/1.1\r\nHost: h\r\n\r\n") == 400)
+    assert(s("GET /", " HTTP/1.1\r\nHost: h\r\n\r\n") == 400)
+    let base = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert(s(base + "1;", "\r\nx\r\n0\r\n\r\n") == 400)
+    assert(s(base + "0\r\nT: ", "\r\n\r\n") == 400)
+}
+
+test "random bytes never crash the parser" {
+    let seeds = [
+        "GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+        "PUT /kv/a HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc",
+        "POST /b HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+    ]
+    var x = 12345
+    for round in 0..3000 {
+        var bs = seeds[round % 3].bytes()
+        // flip, insert or delete a few bytes
+        for _ in 0..1 + round % 4 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let pos = x % (bs.len() + 1)
+            x = (x * 1103515245 + 12345) % 2147483648
+            let b = (x % 256).to_uint8()
+            if round % 3 == 0 && pos < bs.len() {
+                bs[pos] = b
+            } else if round % 3 == 1 {
+                bs.insert(pos, b)
+            } else if pos < bs.len() {
+                let _ = bs.remove(pos)
+            }
+        }
+        // must give a request, a failure or "need more", for every prefix too
+        for cut in [bs.len(), bs.len() / 2, 1] {
+            let part = bs.slice(0, cut.min(bs.len()))
+            match parse_head(part, 0, lim()) {
+                HeadDone(h) => {
+                    let _ = read_body(part, h, chunk_start(h), lim())
+                }
+                _ => {}
+            }
+            let _ = parse_response(part, 0, false)
+        }
+    }
+}

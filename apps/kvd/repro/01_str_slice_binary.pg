@@ -1,0 +1,24 @@
+// Finding 1 (FIXED in the compiler rebuilt on 2026-12-15 during this work: read_file
+// now returns Err for non-UTF-8 files, TcpConn.read replaces invalid bytes, and
+// read_bytes/write_bytes exist for binary data; this program now stops at the unwrap).
+//
+// Original finding: Str values produced by the runtime (Fs.read_file, TcpConn.read) may hold
+// any bytes, but Str.slice panics on them, and chars() miscounts.
+//
+// SPEC section 8 says "every Str stays valid UTF-8", yet read_file (and TcpConn.read)
+// return the raw bytes unchecked. Slicing such a string at a byte that looks like a
+// UTF-8 continuation byte (0x80-0xBF) panics, so code that slices a received body at
+// an offset computed from the protocol (as std.http does) crashes on binary input.
+//
+// run: pg run repro/01_str_slice_binary.pg
+// expected: either read_file refuses non-UTF-8 (Err) or slice works on byte offsets
+// actual:   read_file returns Ok with 4 bytes; chars() has 3 elements for 4 bytes;
+//           then "panic: string slice [1, 2) does not fall on character boundaries"
+fn main(io: Io) {
+    let fs = io.fs()
+    let path = "/tmp/pg-repro-01.bin"
+    fs.write_bytes(path, [65.to_uint8(), 128.to_uint8(), 200.to_uint8(), 10.to_uint8()]).unwrap()
+    let s = fs.read_file(path).unwrap()
+    io.println("read_file: Ok, len {s.len()}, bytes {s.bytes()}, chars {s.chars().len()}, utf8 valid: {s.bytes().utf8().is_some()}")
+    io.println("{s.slice(1, 2).len()}")
+}

@@ -1,0 +1,108 @@
+// client: one keep-alive HTTP/1.1 connection to kvd, used by kvload.
+
+import proto
+
+pub struct Client {
+    host: Str,
+    port: Int,
+    sock: TcpConn,
+    buf: [UInt8],
+}
+
+pub fn connect(net: Net, host: Str, port: Int) -> Result[Client, Str] {
+    let sock = net.tcp_connect(host, port)?
+    Ok(Client { host: host, port: port, sock: sock, buf: [] })
+}
+
+/// Connects, retrying `retries` times with a growing pause (connection refused while the
+/// server starts, or a full backlog).
+pub fn connect_retry(io: Io, host: Str, port: Int, retries: Int) -> Result[Client, Str] {
+    var last = ""
+    for attempt in 0..retries + 1 {
+        match connect(io.net(), host, port) {
+            Ok(c) => return Ok(c),
+            Err(e) => last = e,
+        }
+        if attempt < retries {
+            io.clock().sleep_ms(20 * (attempt + 1))
+        }
+    }
+    Err(last)
+}
+
+/// Sends one request and reads its response. The client comes back with the bytes
+/// that followed the response; on an error the connection should be dropped.
+pub fn exchange(c: Client, method: Str, target: Str, headers: [(Str, Str)], body: [UInt8]) -> Result[(proto.ClientResponse, Client), Str] {
+    var cl = c
+    cl.sock.write_bytes(proto.request_bytes(method, target, cl.host, headers, body))?
+    let head_req = method == "HEAD"
+    while true {
+        match proto.parse_response(cl.buf, 0, head_req) {
+            proto.RespDone(r, end) => {
+                cl.buf = cl.buf.slice(end, cl.buf.len())
+                return Ok((r, cl))
+            }
+            proto.RespFail(why) => return Err("bad response: {why}"),
+            proto.RespNeed => {
+                let more = cl.sock.read_bytes(1048576)?
+                if more.len() == 0 {
+                    return Err("connection closed by the server")
+                }
+                cl.buf = cl.buf.concat(more)
+            }
+        }
+    }
+}
+
+/// `exchange` with a deadline: `Err("timed out ...")` if no response came in `ms`.
+pub fn exchange_within(io: Io, c: Client, ms: Int, method: Str, target: Str, headers: [(Str, Str)], body: [UInt8]) -> Result[(proto.ClientResponse, Client), Str] {
+    match with_timeout(io, ms, fn(io: Io) -> Result[(proto.ClientResponse, Client), Str] { exchange(c, method, target, headers, body) }) {
+        Some(r) => r,
+        None => Err("timed out after {ms} ms"),
+    }
+}
+
+test "a request to a port where nothing listens fails cleanly" (io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    l.close()
+    assert(connect_retry(io, "127.0.0.1", port, 1).is_err())
+}
+
+test "an exchange with a server that closes, answers garbage or stays silent" (io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let replies = ["", "garbage\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "silent"]
+    for reply in replies {
+        let out = concurrently(io, [fn(io: Io) -> Str {
+            let s = l.accept().unwrap()
+            let _ = s.read_bytes(4096)
+            if reply == "silent" {
+                io.clock().sleep_ms(300)
+            } else {
+                let _ = s.write(reply)
+            }
+            s.close()
+            ""
+        }, fn(io: Io) -> Str {
+                let c = connect(io.net(), "127.0.0.1", port).unwrap()
+                let r = exchange_within(io, c, 100, "GET", "/x", [], [])
+                c.sock.close()
+                match r {
+                    Ok((resp, _)) => "ok {resp.status} {resp.body.utf8().unwrap()}",
+                    Err(e) => "err {e}",
+                }
+        }])
+        let got = out[1]
+        if reply == "" {
+            assert(got == "err connection closed by the server")
+        } else if reply == "silent" {
+            assert(got == "err timed out after 100 ms")
+        } else if reply.starts_with("HTTP") {
+            assert(got == "ok 200 ok")
+        } else {
+            assert(got.starts_with("err bad response"))
+        }
+    }
+    l.close()
+}

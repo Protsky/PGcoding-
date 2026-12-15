@@ -48,6 +48,7 @@ jobs:
           apps/snap/run_tests.sh 20000
           apps/tracker/run_tests.sh 50
           apps/colq/run_tests.sh 50000
+          apps/kvd/run_tests.sh 500
       - name: Instruction counts (perfci)
         if: always()
         # Counts depend on the compiler and libc of the runner: the committed baseline was

@@ -1,0 +1,1158 @@
+// server: the kvd event loop and the HTTP handlers.
+//
+// PG offers no way to share a mutable store between concurrent tasks (tasks get copies
+// of what they capture) and no readiness API such as poll(2) (FINDINGS.md 4).
+// So one loop owns all state and waits for "the first thing to happen" with `race`:
+// one task per open connection reads from it, one accepts, one sleeps until the next
+// deadline. The winner's event is handled, the others are cancelled (a cancelled read
+// has read nothing), and the loop starts over. A response is written in one call under
+// `with_timeout`: PG has no partial write (FINDINGS.md 15), so a client that stops
+// reading stalls the loop for up to the write timeout, then is disconnected.
+
+import std.json
+import std.encoding
+import proto
+import store
+import wal
+
+pub struct Config {
+    port: Int,
+    dir: Str,
+    limits: proto.Limits,
+    idle_timeout_ms: Int,
+    header_timeout_ms: Int,
+    body_timeout_ms: Int,
+    write_timeout_ms: Int,
+    max_conns: Int,
+    compact_min_bytes: Int,
+    max_key_bytes: Int,
+    max_batch_ops: Int,
+    max_list: Int,
+    repair: Bool,
+    sync: Bool,
+    port_file: Str,
+    verbose: Bool,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        port: 8080,
+        dir: ".",
+        limits: proto.default_limits(),
+        idle_timeout_ms: 30000,
+        header_timeout_ms: 10000,
+        body_timeout_ms: 10000,
+        write_timeout_ms: 10000,
+        max_conns: 256,
+        compact_min_bytes: 16 * 1024 * 1024,
+        max_key_bytes: 1024,
+        max_batch_ops: 10000,
+        max_list: 10000,
+        repair: false,
+        sync: false,
+        port_file: "",
+        verbose: false,
+    }
+}
+
+struct Conn {
+    id: Int,
+    sock: TcpConn,
+    buf: [UInt8],
+    head: Option[proto.Head],
+    chunks: proto.ChunkState,
+    // when the first byte of the request being received arrived; -1 between requests
+    req_started: Int,
+    last_read: Int,
+    continue_sent: Bool,
+    requests: Int,
+    // the loop round in which it last had data: the race lists the least recently
+    // served connections first, since the first ready task in the list wins
+    turn: Int,
+}
+
+pub struct Stats {
+    started_ms: Int,
+    requests: Int,
+    by_status: Map[Int, Int],
+    conns_accepted: Int,
+    conns_closed: Int,
+    accept_errors: Int,
+    bytes_in: Int,
+    bytes_out: Int,
+    timeouts: Int,
+    write_failures: Int,
+    gets: Int,
+    puts: Int,
+    deletes: Int,
+    lists: Int,
+    batches: Int,
+    loop_rounds: Int,
+}
+
+pub struct Server {
+    cfg: Config,
+    st: store.Store,
+    w: wal.Wal,
+    listener: TcpListener,
+    conns: HashMap[Int, Conn],
+    next_id: Int,
+    stats: Stats,
+    shutting_down: Bool,
+    recovery: wal.Recovery,
+}
+
+enum Ev {
+    EvAccept(TcpConn),
+    EvAcceptErr(Str),
+    EvData(Int, [UInt8]),
+    EvReadErr(Int, Str),
+    EvTick,
+}
+
+pub fn new_server(cfg: Config, st: store.Store, w: wal.Wal, rec: wal.Recovery, l: TcpListener, now: Int) -> Server {
+    Server {
+        cfg: cfg,
+        st: st,
+        w: w,
+        listener: l,
+        conns: HashMap.new(),
+        next_id: 1,
+        stats: Stats {
+            started_ms: now,
+            requests: 0,
+            by_status: Map.new(),
+            conns_accepted: 0,
+            conns_closed: 0,
+            accept_errors: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            timeouts: 0,
+            write_failures: 0,
+            gets: 0,
+            puts: 0,
+            deletes: 0,
+            lists: 0,
+            batches: 0,
+            loop_rounds: 0,
+        },
+        shutting_down: false,
+        recovery: rec,
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Responses
+
+fn json_response(status: Int, j: json.Json) -> proto.Response {
+    proto.response(status, j.stringify() + "\n").with_header("Content-Type", "application/json")
+}
+
+fn error_response(status: Int, why: Str) -> proto.Response {
+    json_response(status, json.object([("error", json.Text(why)), ("status", json.Integer(status))]))
+}
+
+fn method_not_allowed(allow: Str) -> proto.Response {
+    error_response(405, "method not allowed").with_header("Allow", allow)
+}
+
+// ---------------------------------------------------------------------------------
+// Request helpers
+
+/// The decoded key of a `/kv/<key>` path, or an error response.
+pub fn key_of(path: Str, max_key: Int) -> Result[Str, proto.Response] {
+    let raw = path.slice(4, path.len())
+    let key = match encoding.percent_decode(raw) {
+        Ok(k) => k,
+        Err(e) => return Err(error_response(400, "bad key encoding: {e}")),
+    }
+    if key.len() == 0 {
+        return Err(error_response(400, "empty key"))
+    }
+    if key.len() > max_key {
+        return Err(error_response(400, "key longer than {max_key} bytes"))
+    }
+    Ok(key)
+}
+
+/// The query parameters (`+` is a space, `%XX` escapes decoded); an error for bad escapes.
+pub fn query_params(q: Str) -> Result[[(Str, Str)], Str] {
+    var out: [(Str, Str)] = []
+    if q == "" {
+        return Ok(out)
+    }
+    for part in q.split("&") {
+        if part == "" {
+            continue
+        }
+        let (k, v) = match part.find("=") {
+            Some(i) => (part.slice(0, i), part.slice(i + 1, part.len())),
+            None => (part, ""),
+        }
+        let dk = encoding.percent_decode(k.replace("+", " "))?
+        let dv = encoding.percent_decode(v.replace("+", " "))?
+        out.push((dk, dv))
+    }
+    Ok(out)
+}
+
+fn param(ps: [(Str, Str)], name: Str) -> Option[Str] {
+    for (k, v) in ps {
+        if k == name {
+            return Some(v)
+        }
+    }
+    None
+}
+
+/// The expiry time for a TTL header value (seconds), or an error message.
+pub fn expiry_of(ttl: Option[Str], now_unix: Int) -> Result[Int, Str] {
+    match ttl {
+        None => Ok(0),
+        Some(t) => match proto.parse_decimal(t.trim()) {
+            Some(n) if n >= 1 && n <= 315360000 => Ok(now_unix + n * 1000),
+            _ => Err("X-TTL must be a whole number of seconds from 1 to 315360000"),
+        },
+    }
+}
+
+/// Whether an `If-Match` / `If-None-Match` value matches the current entry (strong
+/// comparison: weak tags never match).
+pub fn tag_matches(cond: Str, current: Option[store.Entry]) -> Bool {
+    let c = cond.trim()
+    match current {
+        None => false,
+        Some(e) => {
+            if c == "*" {
+                return true
+            }
+            let tag = store.etag(e.version)
+            for part in c.split(",") {
+                if part.trim() == tag {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Checks `If-Match` and `If-None-Match` for a write; `Some(response)` if they fail.
+fn check_preconditions(req: proto.Request, current: Option[store.Entry]) -> Option[proto.Response] {
+    if let Some(m) = req.header("if-match") {
+        if !tag_matches(m, current) {
+            return Some(error_response(412, "If-Match does not match"))
+        }
+    }
+    if let Some(m) = req.header("if-none-match") {
+        if tag_matches(m, current) {
+            return Some(error_response(412, "If-None-Match matches"))
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------
+// Handlers
+
+fn handle_get(srv: Server, req: proto.Request, key: Str, now_unix: Int) -> proto.Response {
+    match srv.st.get(key, now_unix) {
+        None => error_response(404, "no such key"),
+        Some(e) => {
+            let tag = store.etag(e.version)
+            if let Some(m) = req.header("if-none-match") {
+                if tag_matches(m, Some(e)) {
+                    return proto.response(304, "").with_header("ETag", tag)
+                }
+            }
+            var r = proto.response_bytes(200, e.value).with_header("Content-Type", "application/octet-stream").with_header("ETag", tag)
+            if e.expires != 0 {
+                r = r.with_header("X-Expires-At", e.expires.to_str())
+            }
+            if req.method == "HEAD" {
+                r.head_length = e.value.len()
+                r.body = []
+            }
+            r
+        }
+    }
+}
+
+fn handle_put(fs: Fs, inout srv: Server, req: proto.Request, key: Str, now_unix: Int) -> proto.Response {
+    let current = srv.st.get(key, now_unix)
+    if let Some(r) = check_preconditions(req, current) {
+        return r
+    }
+    let expires = match expiry_of(req.header("x-ttl"), now_unix) {
+        Ok(e) => e,
+        Err(why) => return error_response(400, why),
+    }
+    let seq = srv.st.take_seq()
+    let op = wal.OpPut(key, req.body, expires, seq)
+    if let Err(e) = wal.append(fs, &srv.w, wal.encode_op(op)) {
+        return error_response(500, "cannot write the log: {e}")
+    }
+    let fresh = srv.st.put(key, req.body, expires, seq)
+    srv.stats.puts += 1
+    proto.response(if fresh { 201 } else { 200 }, "").with_header("ETag", store.etag(seq))
+}
+
+fn handle_delete(fs: Fs, inout srv: Server, req: proto.Request, key: Str, now_unix: Int) -> proto.Response {
+    let current = srv.st.get(key, now_unix)
+    if let Some(r) = check_preconditions(req, current) {
+        return r
+    }
+    if current.is_none() {
+        // an expired entry may still be in the map: drop it without logging
+        let _ = srv.st.delete(key)
+        return error_response(404, "no such key")
+    }
+    let seq = srv.st.take_seq()
+    if let Err(e) = wal.append(fs, &srv.w, wal.encode_op(wal.OpDel(key, seq))) {
+        return error_response(500, "cannot write the log: {e}")
+    }
+    let _ = srv.st.delete(key)
+    srv.stats.deletes += 1
+    proto.response(204, "")
+}
+
+fn handle_list(srv: Server, req: proto.Request, now_unix: Int) -> proto.Response {
+    let ps = match query_params(req.query()) {
+        Ok(p) => p,
+        Err(e) => return error_response(400, "bad query string: {e}"),
+    }
+    let prefix = param(ps, "prefix").unwrap_or("")
+    let after = param(ps, "after").unwrap_or("")
+    let limit = match param(ps, "limit") {
+        None => 100,
+        Some(t) => match proto.parse_decimal(t) {
+            Some(n) if n >= 1 && n <= srv.cfg.max_list => n,
+            _ => return error_response(400, "limit must be from 1 to {srv.cfg.max_list}"),
+        },
+    }
+    let (items, more) = srv.st.list(prefix, after, limit, now_unix)
+    var arr: [json.Json] = []
+    for it in items {
+        var fields = [("key", json.Text(it.key)), ("size", json.Integer(it.size)), ("etag", json.Text(store.etag(it.version)))]
+        if it.expires != 0 {
+            fields.push(("expires_at", json.Integer(it.expires)))
+        }
+        arr.push(json.object(fields))
+    }
+    var out = [("keys", json.Array(arr)), ("count", json.Integer(items.len())), ("truncated", json.Boolean(more))]
+    if more {
+        out.push(("next_after", json.Text(items.last().unwrap().key)))
+    }
+    json_response(200, json.object(out))
+}
+
+/// One operation of a batch, validated.
+struct BatchOp {
+    kind: Str,
+    key: Str,
+    value: [UInt8],
+    ttl: Option[Str],
+    if_match: Option[Str],
+    if_none_match: Option[Str],
+}
+
+fn str_field(o: json.Json, name: Str) -> Result[Option[Str], Str] {
+    match o.get(name) {
+        None => Ok(None),
+        Some(json.Null) => Ok(None),
+        Some(json.Text(s)) => Ok(Some(s)),
+        Some(json.Integer(n)) if name == "ttl" => Ok(Some(n.to_str())),
+        Some(_) => Err("field {name} must be a string"),
+    }
+}
+
+fn parse_batch_op(o: json.Json, max_key: Int) -> Result[BatchOp, Str] {
+    match o {
+        json.Object(_) => {}
+        _ => return Err("each operation must be an object"),
+    }
+    let kind = str_field(o, "op")?.unwrap_or("")
+    if kind != "put" && kind != "delete" && kind != "check" {
+        return Err("op must be put, delete or check")
+    }
+    let key = str_field(o, "key")?.unwrap_or("")
+    if key == "" || key.len() > max_key {
+        return Err("key must be a non-empty string of at most {max_key} bytes")
+    }
+    let text = str_field(o, "value")?
+    let b64 = str_field(o, "value_b64")?
+    let value = match (text, b64) {
+        (Some(_), Some(_)) => return Err("give value or value_b64, not both"),
+        (Some(v), None) => v.bytes(),
+        (None, Some(b)) => match encoding.base64_decode(b) {
+            Ok(bs) => bs,
+            Err(e) => return Err("bad value_b64: {e}"),
+        },
+        (None, None) => {
+            if kind == "put" {
+                return Err("put needs value or value_b64")
+            }
+            []
+        }
+    }
+    Ok(BatchOp {
+        kind: kind,
+        key: key,
+        value: value,
+        ttl: str_field(o, "ttl")?,
+        if_match: str_field(o, "if_match")?,
+        if_none_match: str_field(o, "if_none_match")?,
+    })
+}
+
+fn batch_error(status: Int, index: Int, why: Str) -> proto.Response {
+    json_response(status, json.object([("error", json.Text(why)), ("index", json.Integer(index)), ("status", json.Integer(status))]))
+}
+
+// Applies a JSON array of operations atomically: every precondition is checked against
+// the state the earlier operations of the batch leave behind, and only if all hold are
+// the operations logged (as one record) and applied.
+fn handle_batch(fs: Fs, inout srv: Server, req: proto.Request, now_unix: Int) -> proto.Response {
+    let text = match req.body.utf8() {
+        Some(t) => t,
+        None => return error_response(400, "body is not UTF-8 JSON"),
+    }
+    let doc = match json.parse(text) {
+        Ok(d) => d,
+        Err(e) => return error_response(400, "body is not JSON: {e}"),
+    }
+    let items = match doc {
+        json.Array(xs) => xs,
+        _ => return error_response(400, "body must be a JSON array of operations"),
+    }
+    if items.len() > srv.cfg.max_batch_ops {
+        return error_response(413, "more than {srv.cfg.max_batch_ops} operations")
+    }
+    var ops: [BatchOp] = []
+    for (i, it) in items.enumerate() {
+        match parse_batch_op(it, srv.cfg.max_key_bytes) {
+            Ok(op) => ops.push(op),
+            Err(why) => return batch_error(400, i, why),
+        }
+    }
+    // what the batch has done so far to each key it touches
+    var view: HashMap[Str, Option[store.Entry]] = HashMap.new()
+    var next = srv.st.next_seq
+    var logged: [wal.Op] = []
+    var results: [json.Json] = []
+    for (i, op) in ops.enumerate() {
+        let current = match view.get(op.key) {
+            Some(v) => v,
+            None => srv.st.get(op.key, now_unix),
+        }
+        if let Some(m) = op.if_match {
+            if !tag_matches(m, current) {
+                return batch_error(412, i, "if_match does not match")
+            }
+        }
+        if let Some(m) = op.if_none_match {
+            if tag_matches(m, current) {
+                return batch_error(412, i, "if_none_match matches")
+            }
+        }
+        if op.kind == "put" {
+            let expires = match expiry_of(op.ttl, now_unix) {
+                Ok(e) => e,
+                Err(why) => return batch_error(400, i, why),
+            }
+            logged.push(wal.OpPut(op.key, op.value, expires, next))
+            view.set(op.key, Some(store.Entry { value: op.value, version: next, expires: expires }))
+            results.push(json.object([("key", json.Text(op.key)), ("etag", json.Text(store.etag(next))), ("created", json.Boolean(current.is_none()))]))
+            next += 1
+        } else if op.kind == "delete" {
+            if current.is_some() {
+                logged.push(wal.OpDel(op.key, next))
+                next += 1
+            }
+            view.set(op.key, None)
+            results.push(json.object([("key", json.Text(op.key)), ("deleted", json.Boolean(current.is_some()))]))
+        } else {
+            let tag = match current {
+                Some(e) => json.Text(store.etag(e.version)),
+                None => json.Null,
+            }
+            results.push(json.object([("key", json.Text(op.key)), ("exists", json.Boolean(current.is_some())), ("etag", tag)]))
+        }
+    }
+    if logged.len() > 0 {
+        let batch_seq = next
+        if let Err(e) = wal.append(fs, &srv.w, wal.encode_batch(logged, batch_seq)) {
+            return error_response(500, "cannot write the log: {e}")
+        }
+        for op in logged {
+            wal.apply(&srv.st, op, now_unix)
+        }
+        srv.st.saw_seq(batch_seq)
+    }
+    srv.stats.batches += 1
+    json_response(200, json.object([("results", json.Array(results)), ("applied", json.Integer(logged.len()))]))
+}
+
+fn open_fds(fs: Fs) -> Int {
+    match fs.list_dir("/proc/self/fd") {
+        Ok(xs) => xs.len() - 1,
+        Err(_) => -1,
+    }
+}
+
+fn handle_stats(io: Io, srv: Server) -> proto.Response {
+    let now = io.clock().now_ms()
+    var statuses: [(Str, json.Json)] = []
+    for (k, v) in srv.stats.by_status {
+        statuses.push((k.to_str(), json.Integer(v)))
+    }
+    let s = srv.stats
+    json_response(200, json.object([
+        ("keys", json.Integer(srv.st.len())),
+        ("data_bytes", json.Integer(srv.st.bytes)),
+        ("next_seq", json.Integer(srv.st.next_seq)),
+        ("expired", json.Integer(srv.st.expired)),
+        ("requests", json.Integer(s.requests)),
+        ("by_status", json.Object(statuses)),
+        ("gets", json.Integer(s.gets)),
+        ("puts", json.Integer(s.puts)),
+        ("deletes", json.Integer(s.deletes)),
+        ("lists", json.Integer(s.lists)),
+        ("batches", json.Integer(s.batches)),
+        // the connection asking is out of the map while its request is handled
+        ("connections_open", json.Integer(srv.conns.len() + 1)),
+        ("connections_accepted", json.Integer(s.conns_accepted)),
+        ("connections_closed", json.Integer(s.conns_closed)),
+        ("accept_errors", json.Integer(s.accept_errors)),
+        ("timeouts", json.Integer(s.timeouts)),
+        ("write_failures", json.Integer(s.write_failures)),
+        ("bytes_in", json.Integer(s.bytes_in)),
+        ("bytes_out", json.Integer(s.bytes_out)),
+        ("loop_rounds", json.Integer(s.loop_rounds)),
+        ("log_generation", json.Integer(srv.w.gen)),
+        ("log_bytes", json.Integer(srv.w.bytes)),
+        ("log_appends", json.Integer(srv.w.appends)),
+        ("compactions", json.Integer(srv.w.compactions)),
+        ("recovered_records", json.Integer(srv.recovery.records)),
+        ("recovery_dropped_bytes", json.Integer(srv.recovery.dropped_bytes)),
+        ("recovery_problem", json.Text(srv.recovery.problem)),
+        ("open_fds", json.Integer(open_fds(io.fs()))),
+        ("uptime_ms", json.Integer(now - s.started_ms)),
+    ]))
+}
+
+/// Answers one request. `close` in the result asks to close the connection afterwards.
+pub fn handle(io: Io, inout srv: Server, req: proto.Request) -> (proto.Response, Bool) {
+    let fs = io.fs()
+    let now_unix = io.clock().unix_ms()
+    let path = req.path()
+    let m = req.method
+    if path.starts_with("/kv/") {
+        let key = match key_of(path, srv.cfg.max_key_bytes) {
+            Ok(k) => k,
+            Err(r) => return (r, false),
+        }
+        if m == "GET" || m == "HEAD" {
+            srv.stats.gets += 1
+            return (handle_get(srv, req, key, now_unix), false)
+        }
+        if m == "PUT" {
+            return (handle_put(fs, &srv, req, key, now_unix), false)
+        }
+        if m == "DELETE" {
+            return (handle_delete(fs, &srv, req, key, now_unix), false)
+        }
+        return (method_not_allowed("GET, HEAD, PUT, DELETE"), false)
+    }
+    if path == "/kv" {
+        if m == "GET" || m == "HEAD" {
+            srv.stats.lists += 1
+            var r = handle_list(srv, req, now_unix)
+            if m == "HEAD" {
+                r.head_length = r.body.len()
+                r.body = []
+            }
+            return (r, false)
+        }
+        return (method_not_allowed("GET, HEAD"), false)
+    }
+    if path == "/batch" {
+        if m == "POST" {
+            return (handle_batch(fs, &srv, req, now_unix), false)
+        }
+        return (method_not_allowed("POST"), false)
+    }
+    if path == "/health" {
+        if m == "GET" || m == "HEAD" {
+            let status = if srv.shutting_down { "shutting down" } else { "ok" }
+            return (json_response(if srv.shutting_down { 503 } else { 200 }, json.object([("status", json.Text(status))])), false)
+        }
+        return (method_not_allowed("GET, HEAD"), false)
+    }
+    if path == "/stats" {
+        if m == "GET" {
+            return (handle_stats(io, srv), false)
+        }
+        return (method_not_allowed("GET"), false)
+    }
+    if path == "/admin/shutdown" {
+        if m == "POST" {
+            srv.shutting_down = true
+            return (json_response(200, json.object([("status", json.Text("shutting down"))])), true)
+        }
+        return (method_not_allowed("POST"), false)
+    }
+    if path == "/admin/compact" {
+        if m == "POST" {
+            return match wal.compact(fs, &srv.w, srv.st, now_unix) {
+                Ok(_) => (json_response(200, json.object([("generation", json.Integer(srv.w.gen)), ("log_bytes", json.Integer(srv.w.bytes))])), false),
+                Err(e) => (error_response(500, "compaction failed: {e}"), false),
+            }
+        }
+        return (method_not_allowed("POST"), false)
+    }
+    (error_response(404, "no such resource"), false)
+}
+
+// ---------------------------------------------------------------------------------
+// Connections
+
+fn count_status(inout srv: Server, status: Int) {
+    srv.stats.requests += 1
+    let n = srv.stats.by_status.get_or(status, 0)
+    srv.stats.by_status.set(status, n + 1)
+}
+
+/// Writes `data` with a deadline; false if it failed or timed out.
+fn send(io: Io, inout srv: Server, sock: TcpConn, data: [UInt8]) -> Bool {
+    if data.len() == 0 {
+        return true
+    }
+    let r = with_timeout(io, srv.cfg.write_timeout_ms, fn(io: Io) -> Result[(), Str] { sock.write_bytes(data) })
+    match r {
+        Some(Ok(_)) => {
+            srv.stats.bytes_out += data.len()
+            true
+        }
+        _ => {
+            srv.stats.write_failures += 1
+            false
+        }
+    }
+}
+
+fn close_conn(inout srv: Server, c: Conn) {
+    c.sock.close()
+    srv.stats.conns_closed += 1
+}
+
+// The read size: large while a big body is arriving, small otherwise.
+fn read_size(c: Conn) -> Int {
+    match c.head {
+        Some(h) => match h.framing {
+            proto.Length(n) if n > 65536 => 1048576,
+            proto.Chunked => 262144,
+            _ => 65536,
+        },
+        None => 65536,
+    }
+}
+
+// Handles new bytes on a connection: answers every complete request in the buffer.
+// Returns the connection if it stays open.
+fn on_data(io: Io, inout srv: Server, c0: Conn, data: [UInt8]) -> Option[Conn] {
+    var c = c0
+    let now = io.clock().now_ms()
+    c.buf = c.buf.concat(data)
+    c.last_read = now
+    if c.req_started < 0 {
+        c.req_started = now
+    }
+    srv.stats.bytes_in += data.len()
+    let lim = srv.cfg.limits
+    var out: [UInt8] = []
+    var pos = 0
+    var close = false
+    while true {
+        if c.head.is_none() {
+            if pos >= c.buf.len() {
+                break
+            }
+            match proto.parse_head(c.buf, pos, lim) {
+                proto.HeadNeed => break,
+                proto.HeadFail(st, why) => {
+                    out = out.concat(proto.serialize(error_response(st, why), false))
+                    count_status(&srv, st)
+                    close = true
+                    break
+                }
+                proto.HeadDone(h) => {
+                    c.head = Some(h)
+                    c.chunks = proto.chunk_start(h)
+                    c.continue_sent = false
+                }
+            }
+        }
+        let h = c.head.unwrap()
+        match proto.read_body(c.buf, h, c.chunks, lim) {
+            proto.BodyNeed(st) => {
+                c.chunks = st
+                if h.expect_continue && !c.continue_sent {
+                    out = out.concat("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+                    c.continue_sent = true
+                }
+                break
+            }
+            proto.BodyFail(st, why) => {
+                out = out.concat(proto.serialize(error_response(st, why), false))
+                count_status(&srv, st)
+                close = true
+                break
+            }
+            proto.BodyDone(body, end) => {
+                let req = proto.request_of(h, body)
+                let (res, want_close) = handle(io, &srv, req)
+                count_status(&srv, res.status)
+                let keep = req.keep_alive && !want_close && !srv.shutting_down
+                out = out.concat(proto.serialize(res, keep))
+                if srv.cfg.verbose {
+                    io.eprintln("kvd: conn {c.id} {req.method} {req.target} -> {res.status}")
+                }
+                c.requests += 1
+                c.head = None
+                c.continue_sent = false
+                pos = end
+                c.req_started = if pos < c.buf.len() { now } else { -1 }
+                if !keep {
+                    close = true
+                    break
+                }
+                // pipelined requests for large values: send as we go, so that memory
+                // stays bounded by one response, not by the number of requests
+                if out.len() >= 1048576 {
+                    let sent = send(io, &srv, c.sock, out)
+                    out = []
+                    if !sent {
+                        close = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !send(io, &srv, c.sock, out) {
+        close = true
+    }
+    if close {
+        close_conn(&srv, c)
+        return None
+    }
+    if pos > 0 {
+        // drop the requests answered; offsets kept in the pending head move with the data
+        c.buf = c.buf.slice(pos, c.buf.len())
+        c.chunks.pos -= pos
+        if let Some(h) = c.head {
+            var h2 = h
+            h2.body_start -= pos
+            c.head = Some(h2)
+        }
+    }
+    Some(c)
+}
+
+// The time of the next timeout, given what each connection is doing.
+fn deadline_of(cfg: Config, c: Conn) -> Int {
+    if c.req_started < 0 {
+        c.last_read + cfg.idle_timeout_ms
+    } else if c.head.is_none() {
+        c.req_started + cfg.header_timeout_ms
+    } else {
+        c.last_read + cfg.body_timeout_ms
+    }
+}
+
+// Closes connections whose timeout has passed (408 if a request was under way), and
+// idle connections once shutdown has started.
+fn expire_conns(io: Io, inout srv: Server) {
+    let now = io.clock().now_ms()
+    var dead: [Int] = []
+    for (id, c) in srv.conns {
+        let idle = c.req_started < 0
+        if now >= deadline_of(srv.cfg, c) || (srv.shutting_down && idle) {
+            dead.push(id)
+        }
+    }
+    for id in dead {
+        if let Some(c) = srv.conns.remove(id) {
+            if c.req_started >= 0 {
+                srv.stats.timeouts += 1
+                count_status(&srv, 408)
+                let _ = send(io, &srv, c.sock, proto.serialize(error_response(408, "request not received in time"), false))
+            }
+            close_conn(&srv, c)
+        }
+    }
+}
+
+fn next_wait(srv: Server, now: Int) -> Int {
+    var wait = 1000
+    for (_, c) in srv.conns {
+        wait = wait.min(deadline_of(srv.cfg, c) - now)
+    }
+    wait.max(1)
+}
+
+// Periodic work: expired keys and compaction.
+fn housekeeping(io: Io, inout srv: Server) {
+    let now_unix = io.clock().unix_ms()
+    let _ = srv.st.sweep(now_unix, 1000)
+    if wal.should_compact(srv.w, srv.st, srv.cfg.compact_min_bytes) {
+        match wal.compact(io.fs(), &srv.w, srv.st, now_unix) {
+            Ok(_) => {
+                if srv.cfg.verbose {
+                    io.eprintln("kvd: compacted the log into generation {srv.w.gen} ({srv.w.bytes} bytes)")
+                }
+            }
+            Err(e) => io.eprintln("kvd: compaction failed: {e}"),
+        }
+    }
+}
+
+fn wait_event(io: Io, srv: Server) -> Ev {
+    var tasks: [fn(Io) -> Ev] = []
+    if !srv.shutting_down && srv.conns.len() < srv.cfg.max_conns {
+        let l = srv.listener
+        tasks.push(fn(io: Io) -> Ev {
+            match l.accept() {
+                Ok(c) => EvAccept(c),
+                Err(e) => EvAcceptErr(e),
+            }
+        })
+    }
+    let order = srv.conns.entries().sort_by_key(fn(e) { e.1.turn })
+    for (id, c) in order {
+        let sock = c.sock
+        let max = read_size(c)
+        tasks.push(fn(io: Io) -> Ev {
+            match sock.read_bytes(max) {
+                Ok(s) => EvData(id, s),
+                Err(e) => EvReadErr(id, e),
+            }
+        })
+    }
+    let wait = next_wait(srv, io.clock().now_ms())
+    tasks.push(fn(io: Io) -> Ev {
+        io.clock().sleep_ms(wait)
+        EvTick
+    })
+    race(io, tasks)
+}
+
+/// Serves until shutdown is requested and every connection has closed.
+pub fn run(io: Io, inout srv: Server) {
+    var last_house = io.clock().now_ms()
+    while !(srv.shutting_down && srv.conns.is_empty()) {
+        srv.stats.loop_rounds += 1
+        match wait_event(io, srv) {
+            EvAccept(sock) => {
+                let now = io.clock().now_ms()
+                let id = srv.next_id
+                srv.next_id += 1
+                srv.stats.conns_accepted += 1
+                srv.conns.set(id, Conn {
+                    id: id,
+                    sock: sock,
+                    buf: [],
+                    head: None,
+                    chunks: proto.ChunkState { pos: 0, body: [] },
+                    req_started: -1,
+                    last_read: now,
+                    continue_sent: false,
+                    requests: 0,
+                    turn: srv.stats.loop_rounds,
+                })
+            }
+            EvAcceptErr(e) => {
+                srv.stats.accept_errors += 1
+                io.eprintln("kvd: accept failed: {e}")
+                // e.g. out of descriptors: back off instead of spinning
+                io.clock().sleep_ms(50)
+            }
+            EvData(id, data) => {
+                if let Some(c0) = srv.conns.remove(id) {
+                    var c = c0
+                    c.turn = srv.stats.loop_rounds
+                    if data.len() == 0 {
+                        close_conn(&srv, c)
+                    } else {
+                        match on_data(io, &srv, c, data) {
+                            Some(c2) => srv.conns.set(id, c2),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            EvReadErr(id, _) => {
+                if let Some(c) = srv.conns.remove(id) {
+                    close_conn(&srv, c)
+                }
+            }
+            EvTick => {}
+        }
+        expire_conns(io, &srv)
+        let now = io.clock().now_ms()
+        if now - last_house >= 1000 || wal.should_compact(srv.w, srv.st, srv.cfg.compact_min_bytes) {
+            housekeeping(io, &srv)
+            last_house = now
+        }
+    }
+    srv.listener.close()
+}
+
+// ---------------------------------------------------------------------------------
+// Tests (handlers without sockets)
+
+test "keys and query strings" {
+    assert(key_of("/kv/abc", 10) == Ok("abc"))
+    assert(key_of("/kv/a%2Fb%20c", 10) == Ok("a/b c"))
+    assert(key_of("/kv/a/b", 10) == Ok("a/b"))
+    assert(key_of("/kv/", 10).is_err())
+    assert(key_of("/kv/%zz", 10).is_err())
+    assert(key_of("/kv/%ff", 10).is_err())
+    assert(key_of("/kv/" + "x".repeat(11), 10).is_err())
+    assert(query_params("prefix=a%20b&limit=5&x") == Ok([("prefix", "a b"), ("limit", "5"), ("x", "")]))
+    assert(query_params("a=b+c") == Ok([("a", "b c")]))
+    assert(query_params("a=%g1").is_err())
+    assert(query_params("") == Ok([]))
+}
+
+test "TTL and preconditions" {
+    assert(expiry_of(None, 1000) == Ok(0))
+    assert(expiry_of(Some("5"), 1000) == Ok(6000))
+    assert(expiry_of(Some("0"), 1000).is_err())
+    assert(expiry_of(Some("-5"), 1000).is_err())
+    assert(expiry_of(Some("abc"), 1000).is_err())
+    assert(expiry_of(Some("99999999999999999999"), 1000).is_err())
+    let e = store.Entry { value: [118], version: 7, expires: 0 }
+    assert(tag_matches("*", Some(e)))
+    assert(!tag_matches("*", None))
+    assert(tag_matches("\"7\"", Some(e)))
+    assert(tag_matches("\"1\", \"7\"", Some(e)))
+    assert(!tag_matches("W/\"7\"", Some(e)))
+    assert(!tag_matches("\"8\"", Some(e)))
+}
+
+fn test_server(io: Io, dir: Str) -> Server {
+    let (w, st, rec) = wal.open(io.fs(), dir, false, io.clock().unix_ms()).unwrap()
+    let l = io.net().tcp_listen(0).unwrap()
+    var cfg = default_config()
+    cfg.dir = dir
+    new_server(cfg, st, w, rec, l, io.clock().now_ms())
+}
+
+fn req(method: Str, target: Str, headers: [(Str, Str)], body: Str) -> proto.Request {
+    proto.Request { method: method, target: target, minor: 1, headers: headers, body: body.bytes(), keep_alive: true }
+}
+
+fn call(io: Io, inout srv: Server, r: proto.Request) -> proto.Response {
+    let (res, _) = handle(io, &srv, r)
+    res
+}
+
+fn temp_dir(io: Io) -> Str {
+    let d = "/tmp/kvd-server-test-{io.clock().unix_ms()}-{io.random_int(0, 1000000000)}"
+    io.fs().create_dir_all(d).unwrap()
+    d
+}
+
+test "the key-value handlers" (io: Io) {
+    let d = temp_dir(io)
+    var srv = test_server(io, d)
+    assert(call(io, &srv, req("GET", "/kv/a", [], "")).status == 404)
+    let p = call(io, &srv, req("PUT", "/kv/a", [], "hello"))
+    assert(p.status == 201)
+    let tag = proto.find_header(p.headers, "ETag").unwrap()
+    let g = call(io, &srv, req("GET", "/kv/a", [], ""))
+    assert(g.status == 200 && g.body == "hello".bytes() && proto.find_header(g.headers, "ETag") == Some(tag))
+    let h = call(io, &srv, req("HEAD", "/kv/a", [], ""))
+    assert(h.status == 200 && h.body == [] && h.head_length == 5)
+    assert(call(io, &srv, req("GET", "/kv/a", [("if-none-match", tag)], "")).status == 304)
+    // conditional writes
+    assert(call(io, &srv, req("PUT", "/kv/a", [("if-match", "\"999\"")], "x")).status == 412)
+    assert(call(io, &srv, req("PUT", "/kv/a", [("if-none-match", "*")], "x")).status == 412)
+    assert(call(io, &srv, req("PUT", "/kv/new", [("if-match", "*")], "x")).status == 412)
+    let p2 = call(io, &srv, req("PUT", "/kv/a", [("if-match", tag)], "world"))
+    assert(p2.status == 200)
+    assert(call(io, &srv, req("DELETE", "/kv/a", [("if-match", tag)], "")).status == 412)
+    assert(call(io, &srv, req("DELETE", "/kv/a", [], "")).status == 204)
+    assert(call(io, &srv, req("DELETE", "/kv/a", [], "")).status == 404)
+    // TTL
+    assert(call(io, &srv, req("PUT", "/kv/t", [("x-ttl", "nope")], "x")).status == 400)
+    let tp = call(io, &srv, req("PUT", "/kv/t", [("x-ttl", "100")], "x"))
+    assert(tp.status == 201)
+    assert(proto.find_header(call(io, &srv, req("GET", "/kv/t", [], "")).headers, "X-Expires-At").is_some())
+    // errors
+    assert(call(io, &srv, req("POST", "/kv/a", [], "")).status == 405)
+    assert(call(io, &srv, req("GET", "/kv/", [], "")).status == 400)
+    assert(call(io, &srv, req("GET", "/nope", [], "")).status == 404)
+    assert(call(io, &srv, req("GET", "/health", [], "")).status == 200)
+    assert(call(io, &srv, req("GET", "/stats", [], "")).status == 200)
+    assert(call(io, &srv, req("DELETE", "/stats", [], "")).status == 405)
+    srv.listener.close()
+    wal.rm_dir(io, d)
+}
+
+test "listing and batches" (io: Io) {
+    let d = temp_dir(io)
+    var srv = test_server(io, d)
+    for k in ["a/1", "a/2", "a/3", "b/1"] {
+        assert(call(io, &srv, req("PUT", "/kv/" + k, [], "v")).status == 201)
+    }
+    let l = call(io, &srv, req("GET", "/kv?prefix=a/&limit=2", [], ""))
+    let j = json.parse(l.body.utf8().unwrap()).unwrap()
+    assert(j.get("count") == Some(json.Integer(2)) && j.get("truncated") == Some(json.Boolean(true)))
+    assert(j.get("next_after") == Some(json.Text("a/2")))
+    let l2 = json.parse(call(io, &srv, req("GET", "/kv?prefix=a/&after=a/2", [], "")).body.utf8().unwrap()).unwrap()
+    assert(l2.get("count") == Some(json.Integer(1)))
+    assert(call(io, &srv, req("GET", "/kv?limit=0", [], "")).status == 400)
+    assert(call(io, &srv, req("GET", "/kv?limit=x", [], "")).status == 400)
+    // a batch that fails a precondition changes nothing
+    let bad = call(io, &srv, req("POST", "/batch", [], "[\{\"op\":\"put\",\"key\":\"x\",\"value\":\"1\"\},\{\"op\":\"delete\",\"key\":\"a/1\",\"if_match\":\"\\\"999\\\"\"\}]"))
+    assert(bad.status == 412)
+    assert(json.parse(bad.body.utf8().unwrap()).unwrap().get("index") == Some(json.Integer(1)))
+    assert(call(io, &srv, req("GET", "/kv/x", [], "")).status == 404)
+    // a good one applies everything; later operations see earlier ones
+    let good = call(io, &srv, req("POST", "/batch", [], "[\{\"op\":\"put\",\"key\":\"x\",\"value\":\"1\"\},\{\"op\":\"check\",\"key\":\"x\",\"if_match\":\"*\"\},\{\"op\":\"delete\",\"key\":\"a/1\"\},\{\"op\":\"put\",\"key\":\"bin\",\"value_b64\":\"gAD/\"\}]"))
+    assert(good.status == 200)
+    assert(call(io, &srv, req("GET", "/kv/x", [], "")).body == "1".bytes())
+    assert(call(io, &srv, req("GET", "/kv/a/1", [], "")).status == 404)
+    assert(call(io, &srv, req("GET", "/kv/bin", [], "")).body == [128, 0, 255])
+    // malformed batches
+    assert(call(io, &srv, req("POST", "/batch", [], "not json")).status == 400)
+    assert(call(io, &srv, req("POST", "/batch", [], "\{\}")).status == 400)
+    assert(call(io, &srv, req("POST", "/batch", [], "[1]")).status == 400)
+    assert(call(io, &srv, req("POST", "/batch", [], "[\{\"op\":\"zap\",\"key\":\"k\"\}]")).status == 400)
+    assert(call(io, &srv, req("POST", "/batch", [], "[\{\"op\":\"put\",\"key\":\"k\"\}]")).status == 400)
+    assert(call(io, &srv, req("POST", "/batch", [], "[\{\"op\":\"put\",\"key\":\"k\",\"value_b64\":\"!!\"\}]")).status == 400)
+    assert(call(io, &srv, req("GET", "/batch", [], "")).status == 405)
+    // the state survives a restart
+    srv.listener.close()
+    let srv2 = test_server(io, d)
+    assert(srv2.st.map == srv.st.map && srv2.st.next_seq == srv.st.next_seq)
+    srv2.listener.close()
+    wal.rm_dir(io, d)
+}
+
+// Reads one response from `sock`, keeping what follows it in `buf`.
+fn read_response(sock: TcpConn, buf: [UInt8], head_req: Bool) -> Result[(proto.ClientResponse, [UInt8]), Str] {
+    var b = buf
+    while true {
+        match proto.parse_response(b, 0, head_req) {
+            proto.RespDone(r, end) => return Ok((r, b.slice(end, b.len()))),
+            proto.RespFail(why) => return Err(why),
+            proto.RespNeed => {
+                let more = sock.read_bytes(65536)?
+                if more.len() == 0 {
+                    return Err("closed")
+                }
+                b = b.concat(more)
+            }
+        }
+    }
+}
+
+// Sends `data` on a new connection and returns the statuses of the responses, in order,
+// until the server closes the connection or `n` have arrived.
+fn statuses(io: Io, port: Int, data: [UInt8], n: Int) -> [Int] {
+    let sock = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    sock.write_bytes(data).unwrap()
+    var got: [Int] = []
+    var buf: [UInt8] = []
+    while got.len() < n {
+        match read_response(sock, buf, false) {
+            Ok((r, rest)) => {
+                got.push(r.status)
+                buf = rest
+            }
+            Err(_) => break,
+        }
+    }
+    sock.close()
+    got
+}
+
+// The client side of the event-loop test; "ok" or what went wrong.
+fn loop_client(io: Io, port: Int) -> Str {
+    let put = proto.request_bytes("PUT", "/kv/a", "t", [], [0, 128, 255])
+    let get = proto.request_bytes("GET", "/kv/a", "t", [], [])
+    // pipelined requests on one connection, then one split in two writes
+    if statuses(io, port, put.concat(get).concat(get), 3) != [201, 200, 200] {
+        return "pipelining"
+    }
+    let sock = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    sock.write_bytes(get.slice(0, 7)).unwrap()
+    io.clock().sleep_ms(20)
+    sock.write_bytes(get.slice(7, get.len())).unwrap()
+    match read_response(sock, [], false) {
+        Ok((r, _)) if r.status == 200 && r.body == [0, 128, 255] => {}
+        _ => return "split request",
+    }
+    sock.close()
+    // Expect: 100-continue, and a chunked body
+    let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    c.write_bytes("PUT /kv/c HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n".bytes()).unwrap()
+    let interim = c.read_bytes(100).unwrap()
+    if !interim.utf8().unwrap_or("").starts_with("HTTP/1.1 100 Continue") {
+        return "100 Continue"
+    }
+    c.write_bytes("3\r\nabc\r\n0\r\n\r\n".bytes()).unwrap()
+    match read_response(c, [], false) {
+        Ok((r, _)) if r.status == 201 => {}
+        _ => return "chunked PUT",
+    }
+    c.close()
+    // a malformed request is answered and the connection closed
+    if statuses(io, port, "BAD\r\n\r\n".bytes(), 5) != [400] {
+        return "malformed request"
+    }
+    if statuses(io, port, "PUT /kv/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".bytes(), 5) != [400] {
+        return "bad chunk"
+    }
+    // a head that never ends gets 408 at the header timeout (300 ms here)
+    if statuses(io, port, "GET / HTTP/1.1\r\nHo".bytes(), 5) != [408] {
+        return "header timeout"
+    }
+    // a connection closed by the client mid-request is dropped
+    let gone = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    gone.write_bytes("PUT /kv/y HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabc".bytes()).unwrap()
+    gone.close()
+    // Connection: close is honoured
+    if statuses(io, port, proto.request_bytes("GET", "/kv/a", "t", [("Connection", "close")], []).concat(get), 5) != [200] {
+        return "Connection: close"
+    }
+    // an idle keep-alive connection stays open while the server shuts down gracefully
+    let idle = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    let down = statuses(io, port, proto.request_bytes("POST", "/admin/shutdown", "t", [], []), 5)
+    idle.close()
+    if down != [200] {
+        return "shutdown"
+    }
+    "ok"
+}
+
+test "the event loop over real sockets" (io: Io) {
+    let d = temp_dir(io)
+    var srv0 = test_server(io, d)
+    srv0.cfg.header_timeout_ms = 300
+    srv0.cfg.verbose = false
+    let port = srv0.listener.port()
+    let out = concurrently(io, [fn(io: Io) -> Str {
+        var s = srv0
+        run(io, &s)
+        "{s.stats.requests} {s.stats.timeouts} {s.conns.len()}"
+    }, fn(io: Io) -> Str { loop_client(io, port) }])
+    assert(out[1] == "ok")
+    let parts = out[0].split(" ")
+    assert(parts[1] == "1" && parts[2] == "0")
+    wal.rm_dir(io, d)
+}

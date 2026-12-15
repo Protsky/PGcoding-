@@ -3298,3 +3298,39 @@ fn valgrind_clean() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `pg test --coverage` with two linked C files of the same name (two packages'
+/// `native/shim.c`): each gets its own coverage data file
+#[test]
+fn coverage_two_shims() {
+    let has = |t: &str| {
+        Command::new(t)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !cfg!(unix) || !has("gcov") || !has("gcc") {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-cov2-{}", std::process::id()));
+    for sub in ["a", "b"] {
+        let _ = std::fs::create_dir_all(d.join(sub));
+    }
+    std::fs::write(d.join("a/shim.c"), "long long fa(long long x) { return x + 1; }\n").unwrap();
+    std::fs::write(d.join("b/shim.c"), "long long fb(long long x) { return x * 2; }\n").unwrap();
+    std::fs::write(
+        d.join("t.pg"),
+        "unsafe extern fn fa(x: Int) -> Int = \"fa\"\nunsafe extern fn fb(x: Int) -> Int = \"fb\"\n\nfn main() {}\n\ntest \"both\" {\n    assert(fa(1) + fb(2) == 6)\n}\n",
+    )
+    .unwrap();
+    let o = pg()
+        .args(["test", "--coverage", "--link", "a/shim.c", "--link", "b/shim.c", "t.pg"])
+        .env("CC", "gcc")
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{}", out);
+    assert!(out.contains("1 passed") && out.contains("t.pg") && !out.contains("error"), "{}", out);
+}

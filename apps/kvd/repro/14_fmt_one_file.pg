@@ -1,0 +1,11 @@
+// Finding 14: `pg fmt` and `pg check` take exactly one file. `pg fmt --check src/*.pg`
+// fails with "unknown option `src/b.pg`", and a directory is "Is a directory". A quality
+// gate over a project needs a shell loop (see run_tests.sh).
+//
+// run:      pg fmt --check repro/14_fmt_one_file.pg repro/13_map_no_range.pg
+// expected: both files checked
+// actual:   "unknown option `repro/13_map_no_range.pg`" followed by the whole usage text,
+//           exit status 2
+fn main(io: Io) {
+    io.println("formatted")
+}

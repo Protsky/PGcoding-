@@ -1,0 +1,21 @@
+// Finding 17: the runtime keeps Map/Set tree nodes in 64 KiB slabs that are never freed,
+// and only interior pointers (the free list) point into them at exit. valgrind
+// --leak-check=full therefore reports every slab as "possibly lost" and counts it as an
+// error, although the map was released when main returned. kvd under valgrind: 0 bytes
+// definitely or indirectly lost, but 147,744 bytes "possibly lost" (two slabs, the
+// lazily built 16 KiB constant CRC table and the TLS block of the entry thread), so
+// `valgrind --error-exitcode=N` fails. A suppression file shipped with the runtime, or
+// freeing the slabs at exit, would make valgrind usable as a gate.
+//
+// run:      pg build --release repro/09_valgrind_node_pool.pg -o /tmp/r09 &&
+//           valgrind --leak-check=full /tmp/r09
+// expected: "possibly lost: 0 bytes", ERROR SUMMARY: 0 errors
+// actual:   "possibly lost: 655,648 bytes in 11 blocks" (ten 65,536-byte blocks from
+//           pg_node_alloc_slow and 288 bytes of thread TLS), ERROR SUMMARY: 11 errors
+fn main(io: Io) {
+    var m: Map[Str, Int] = Map.new()
+    for i in 0..5000 {
+        m.set("key{i}", i)
+    }
+    io.println("{m.len()}")
+}

@@ -1,0 +1,15 @@
+// Finding 9: `Fs` can append only text (`append_file(p, s: Str)`); there is no
+// `append_bytes` and no file handle to write through. A log of binary values must
+// either rewrite the whole file per record or encode the bytes as text. kvd stores
+// values that are not UTF-8 in Base64 (a third larger on disk, plus the encoding time).
+// (Fs gained rename, sync, create_dir, stat and truncate while this work was going on;
+// kvd now uses sync and create_dir_all.)
+//
+// run:      pg check repro/10_no_append_bytes.pg
+// expected: compiles; appends three bytes
+// actual:   error[E0333]: no method `append_bytes` on type `std.Fs`
+fn main(io: Io) {
+    let fs = io.fs()
+    let r = fs.append_bytes("/tmp/r10.bin", [0, 128, 255])
+    io.println("{r}")
+}

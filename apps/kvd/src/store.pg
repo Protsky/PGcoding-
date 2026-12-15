@@ -1,0 +1,248 @@
+// store: the in-memory key-value map, with versions (for ETags), expiry times and
+// ordered prefix listing.
+
+/// One stored value. `version` is the sequence number of the write that made it (the
+/// ETag is `"<version>"`); `expires` is a wall-clock time in Unix milliseconds, 0 for never.
+pub struct Entry {
+    value: [UInt8],
+    version: Int,
+    expires: Int,
+}
+
+/// Bytes counted per entry on top of its key and value, for the compaction heuristic.
+pub const ENTRY_OVERHEAD: Int = 48
+
+pub struct Store {
+    map: Map[Str, Entry],
+    // bytes of keys and values plus ENTRY_OVERHEAD per entry
+    bytes: Int,
+    // the next sequence number to hand out (always larger than every version stored)
+    next_seq: Int,
+    expired: Int,
+}
+
+pub fn new_store() -> Store {
+    Store { map: Map.new(), bytes: 0, next_seq: 1, expired: 0 }
+}
+
+pub fn is_live(e: Entry, now: Int) -> Bool {
+    e.expires == 0 || e.expires > now
+}
+
+pub fn etag(version: Int) -> Str {
+    "\"{version}\""
+}
+
+/// One listed key.
+pub struct Listed {
+    key: Str,
+    size: Int,
+    version: Int,
+    expires: Int,
+}
+
+impl Store {
+    pub fn len(self) -> Int {
+        self.map.len()
+    }
+
+    /// The live entry of `key`, if any (an expired entry is treated as absent).
+    pub fn get(self, key: Str, now: Int) -> Option[Entry] {
+        match self.map.get(key) {
+            Some(e) if is_live(e, now) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Takes a new sequence number.
+    pub fn take_seq(inout self) -> Int {
+        let s = self.next_seq
+        self.next_seq += 1
+        s
+    }
+
+    /// Notes that sequence number `seq` was used (when replaying the log).
+    pub fn saw_seq(inout self, seq: Int) {
+        if seq >= self.next_seq {
+            self.next_seq = seq + 1
+        }
+    }
+
+    /// Stores `value` under `key` with version `seq`; returns whether the key was new.
+    pub fn put(inout self, key: Str, value: [UInt8], expires: Int, seq: Int) -> Bool {
+        let added = key.len() + value.len() + ENTRY_OVERHEAD
+        let old = self.map.remove(key)
+        let fresh = match old {
+            Some(e) => {
+                self.bytes -= key.len() + e.value.len() + ENTRY_OVERHEAD
+                false
+            }
+            None => true,
+        }
+        self.map.set(key, Entry { value: value, version: seq, expires: expires })
+        self.bytes += added
+        self.saw_seq(seq)
+        fresh
+    }
+
+    /// Removes `key`; returns whether it was there.
+    pub fn delete(inout self, key: Str) -> Bool {
+        match self.map.remove(key) {
+            Some(e) => {
+                self.bytes -= key.len() + e.value.len() + ENTRY_OVERHEAD
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes up to `max` expired entries; returns how many were removed.
+    pub fn sweep(inout self, now: Int, max: Int) -> Int {
+        var dead: [Str] = []
+        for (k, e) in self.map {
+            if !is_live(e, now) {
+                dead.push(k)
+                if dead.len() >= max {
+                    break
+                }
+            }
+        }
+        for k in dead {
+            let _ = self.delete(k)
+        }
+        self.expired += dead.len()
+        dead.len()
+    }
+
+    /// The live keys that start with `prefix` and sort after `after` (all of them when
+    /// `after` is ""), in order, at most `limit` of them; and whether more remain.
+    /// Walks only the part of the tree that can hold such keys.
+    pub fn list(self, prefix: Str, after: Str, limit: Int, now: Int) -> ([Listed], Bool) {
+        var out: [Listed] = []
+        let from = if after > prefix { after } else { prefix }
+        let more = walk(self.map.root, prefix, from, after, limit, now, &out)
+        (out, more == WalkFull)
+    }
+
+    /// All live entries in key order (for compaction).
+    pub fn entries(self, now: Int) -> [(Str, Entry)] {
+        self.map.entries().filter(fn(p) { is_live(p.1, now) })
+    }
+}
+
+enum Walk {
+    WalkGo,
+    WalkStop,
+    WalkFull,
+}
+
+// In-order walk of the AA tree that skips subtrees below `from` and stops at the first
+// key past the prefix range. WalkFull: the limit was reached and another key matched.
+fn walk(t: MapTree[Str, Entry], prefix: Str, from: Str, after: Str, limit: Int, now: Int, inout out: [Listed]) -> Walk {
+    match t {
+        MapLeaf => WalkGo,
+        MapBranch(_, left, k, e, right) => {
+            if k >= from {
+                let w = walk(left, prefix, from, after, limit, now, &out)
+                if w != WalkGo {
+                    return w
+                }
+            }
+            if k >= from && k != after {
+                if !k.starts_with(prefix) {
+                    return WalkStop
+                }
+                if is_live(e, now) {
+                    if out.len() >= limit {
+                        return WalkFull
+                    }
+                    out.push(Listed { key: k, size: e.value.len(), version: e.version, expires: e.expires })
+                }
+            }
+            walk(right, prefix, from, after, limit, now, &out)
+        }
+    }
+}
+
+test "put, get, delete and versions" {
+    var s = new_store()
+    let v1 = s.take_seq()
+    assert(s.put("a", "1".bytes(), 0, v1))
+    let v2 = s.take_seq()
+    assert(!s.put("a", "22".bytes(), 0, v2))
+    assert(s.get("a", 0).unwrap().value == "22".bytes())
+    assert(s.get("a", 0).unwrap().version == v2)
+    assert(s.bytes == 1 + 2 + ENTRY_OVERHEAD)
+    assert(s.delete("a"))
+    assert(!s.delete("a"))
+    assert(s.bytes == 0 && s.len() == 0)
+    s.saw_seq(100)
+    assert(s.take_seq() == 101)
+    assert(etag(7) == "\"7\"")
+}
+
+test "expiry" {
+    var s = new_store()
+    let _ = s.put("t", "x".bytes(), 1000, 1)
+    let _ = s.put("u", "y".bytes(), 0, 2)
+    assert(s.get("t", 999).is_some())
+    assert(s.get("t", 1000).is_none())
+    assert(s.entries(2000).len() == 1)
+    assert(s.sweep(2000, 10) == 1)
+    assert(s.len() == 1 && s.expired == 1)
+}
+
+test "prefix listing" {
+    var s = new_store()
+    let keys = ["a", "ab", "abc", "abd", "ac", "b", "ba", "", "zz"]
+    var seq = 1
+    for k in keys {
+        if k != "" {
+            let _ = s.put(k, (k + k).bytes(), 0, seq)
+            seq += 1
+        }
+    }
+    let _ = s.put("abe", "gone".bytes(), 5, seq)
+    let (all, more) = s.list("", "", 100, 10)
+    assert(all.map(fn(l) { l.key }) == ["a", "ab", "abc", "abd", "ac", "b", "ba", "zz"])
+    assert(!more)
+    let (ab, m2) = s.list("ab", "", 100, 10)
+    assert(ab.map(fn(l) { l.key }) == ["ab", "abc", "abd"])
+    assert(!m2)
+    assert(ab[1].size == 6)
+    let (two, m3) = s.list("ab", "", 2, 10)
+    assert(two.map(fn(l) { l.key }) == ["ab", "abc"] && m3)
+    let (rest, m4) = s.list("ab", "abc", 2, 10)
+    assert(rest.map(fn(l) { l.key }) == ["abd"] && !m4)
+    let (none, _) = s.list("q", "", 10, 10)
+    assert(none.len() == 0)
+    let (exact, m5) = s.list("ab", "", 3, 10)
+    assert(exact.len() == 3 && !m5)
+    // the expired key is listed only before it expires
+    let (early, _) = s.list("ab", "", 10, 1)
+    assert(early.len() == 4)
+}
+
+test "listing a large store matches a filter" {
+    var s = new_store()
+    for i in 0..2000 {
+        let _ = s.put("k{i % 37}/{i}", "v".bytes(), 0, i + 1)
+    }
+    let (got, more) = s.list("k1/", "", 10000, 0)
+    let want = s.map.keys().filter(fn(k) { k.starts_with("k1/") })
+    assert(got.map(fn(l) { l.key }) == want && !more)
+    // paging through gives the same keys
+    var paged: [Str] = []
+    var after = ""
+    while true {
+        let (page, m) = s.list("k1/", after, 7, 0)
+        for l in page {
+            paged.push(l.key)
+        }
+        if !m {
+            break
+        }
+        after = page.last().unwrap().key
+    }
+    assert(paged == want)
+}

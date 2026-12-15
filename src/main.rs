@@ -731,6 +731,34 @@ fn real_main() -> ExitCode {
         }
         cflags.push("--coverage".into());
         ldflags.push("--coverage".into());
+        // gcov names a source's data file after the output and the source's base name, so
+        // two packages' `native/shim.c` would share one: compile each C file to an object
+        // of its own name first
+        let _ = std::fs::create_dir_all(&build_dir);
+        let mut n = 0;
+        for f in ldflags.iter_mut() {
+            if !f.ends_with(".c") {
+                continue;
+            }
+            let base = Path::new(f.as_str())
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let obj = build_dir.join(format!("link{}_{}.o", n, base));
+            n += 1;
+            let st = Command::new(&compiler)
+                .args(&cflags)
+                .arg("-c")
+                .arg(f.as_str())
+                .arg("-o")
+                .arg(&obj)
+                .status();
+            if !matches!(st, Ok(s) if s.success()) {
+                eprintln!("error: the C compiler failed on {}", f);
+                return ExitCode::from(1);
+            }
+            *f = obj.to_string_lossy().to_string();
+        }
     }
     if let Some(kind) = &opts.sanitize {
         let flags: &[&str] = match kind.as_str() {

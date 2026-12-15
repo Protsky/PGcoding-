@@ -1,0 +1,41 @@
+// Finding 15: `TcpConn.write_bytes` sends the whole buffer or fails, and when the task is
+// cancelled (by `race` or `with_timeout`) it returns Err("cancelled") without saying how
+// many bytes already went out. There is no partial or non-blocking write. So a
+// single-threaded server cannot interleave a large response to a slow reader with other
+// work: a cancelled write leaves the stream at an unknown position, and the connection
+// can only be closed. kvd therefore writes each response in one call bounded by
+// --write-timeout-ms, and one client that stops reading stalls every other client for up
+// to that long (tests/integration.py measures it).
+//
+// run:      pg run --release repro/07_no_partial_write.pg
+// expected: some way to learn how much was sent (a count in the error, or a
+//           `write_some(bs) -> Result[Int, Str]` that sends what fits without blocking)
+// actual:   "cancelled after 200 ms; bytes sent: unknown" and the 8 MiB buffer is
+//           partly in the socket
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let client = io.net().tcp_connect("127.0.0.1", l.port()).unwrap()
+    let conn = l.accept().unwrap()
+    // the client never reads, so the write fills the socket buffers and blocks
+    let data: [UInt8] = [120].repeat(8 * 1024 * 1024)
+    let t0 = io.clock().now_ms()
+    let r = with_timeout(io, 200, fn(io: Io) -> Result[(), Str] {
+        conn.write_bytes(data)
+    })
+    let ms = io.clock().now_ms() - t0
+    match r {
+        None => io.println("cancelled after {ms} ms; bytes sent: unknown"),
+        Some(Err(e)) => io.println("Err({e}) after {ms} ms; bytes sent: unknown"),
+        Some(Ok(())) => io.println("all sent"),
+    }
+    // what arrived shows that part of the buffer went out
+    var got = 0
+    while got < 65536 {
+        let chunk = client.read_bytes(65536).unwrap()
+        if chunk.len() == 0 {
+            break
+        }
+        got += chunk.len()
+    }
+    io.println("client could read at least {got} bytes")
+}

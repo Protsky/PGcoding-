@@ -1,0 +1,94 @@
+// bytes: helpers for byte buffers (`[UInt8]`), which is what kvd's connections carry.
+//
+// Values are arbitrary bytes, so connections use `TcpConn.read_bytes` / `write_bytes`
+// and requests are parsed out of a `[UInt8]` buffer. Only head lines, which must be
+// valid UTF-8, become `Str`.
+
+/// The offset of the first `\r\n` at or after `from` and before `end`, -1 if there is
+/// none yet, or -2 if a bare `\r` or `\n` comes first (a malformed line ending).
+pub fn find_crlf(b: [UInt8], from: Int, end: Int) -> Int {
+    var i = from
+    let stop = end.min(b.len())
+    while i < stop {
+        let c = b[i]
+        if c == 10 {
+            return -2
+        }
+        if c == 13 {
+            if i + 1 >= b.len() {
+                return -1
+            }
+            if b[i + 1] == 10 {
+                return i
+            }
+            return -2
+        }
+        i += 1
+    }
+    -1
+}
+
+/// The offset of `pat` in `b` at or after `from`, if any.
+pub fn find(b: [UInt8], pat: [UInt8], from: Int) -> Option[Int] {
+    let n = pat.len()
+    if n == 0 {
+        return Some(from)
+    }
+    let first = pat[0]
+    var i = from.max(0)
+    while i + n <= b.len() {
+        if b[i] == first {
+            var ok = true
+            var k = 1
+            while k < n {
+                if b[i + k] != pat[k] {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok {
+                return Some(i)
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+/// Bytes `a` to `e` of `b` as text, `None` unless they are valid UTF-8.
+pub fn text(b: [UInt8], a: Int, e: Int) -> Option[Str]
+    requires 0 <= a && a <= e && e <= b.len()
+{
+    b.slice(a, e).utf8()
+}
+
+/// Whether bytes `a` to `e` of `b` are all ASCII.
+pub fn is_ascii(b: [UInt8], a: Int, e: Int) -> Bool {
+    for i in a..e {
+        if b[i] >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+test "find_crlf" {
+    let b = "ab\r\ncd".bytes()
+    assert(find_crlf(b, 0, 6) == 2)
+    assert(find_crlf("ab\ncd".bytes(), 0, 5) == -2)
+    assert(find_crlf("ab\r".bytes(), 0, 3) == -1)
+    assert(find_crlf("ab\rx".bytes(), 0, 4) == -2)
+    assert(find_crlf("abcd".bytes(), 0, 4) == -1)
+    assert(find_crlf(b, 3, 6) == -2)
+}
+
+test "find and text" {
+    assert(find("abcabc".bytes(), "bc".bytes(), 2) == Some(4))
+    assert(find("abc".bytes(), "x".bytes(), 0) == None)
+    assert(find("abc".bytes(), [], 1) == Some(1))
+    assert(text("héllo".bytes(), 0, 6) == Some("héllo"))
+    assert(text("héllo".bytes(), 0, 2) == None)
+    assert(text([128, 1], 0, 2) == None)
+    assert(is_ascii("abc".bytes(), 0, 3) && !is_ascii("é".bytes(), 0, 2))
+}

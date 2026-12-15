@@ -1,0 +1,621 @@
+// wal: persistence as an append-only log, with compaction into a new generation and
+// recovery that tolerates a torn last record.
+//
+// Files: `<dir>/kv-<generation, 8 digits>.log`. Each starts with `KVDLOG 2\n`, then the
+// snapshot of the store as put records, then an `S` record that marks the snapshot as
+// complete, then the records appended since. A record is
+//
+//     @<op> <seq> <expires> <klen> <enc> <vlen> <crc32 hex>\n<key><value as stored>\n
+//
+// where op is P (put), D (delete), B (a batch: its value holds P and D records, applied
+// all or none) or S (snapshot end: seq is the next sequence number). `enc` is `t` when the
+// value is stored as it is (it is valid UTF-8) and `b` when it is stored in Base64:
+// `Fs` can append only text (`append_file` takes a `Str`; there is no `append_bytes`,
+// FINDINGS.md), so binary values cost a third more on disk. `vlen` is the stored length.
+// The CRC covers the header fields, the key and the original value bytes.
+//
+// Compaction never rewrites a file in place: it writes generation g+1, fsyncs it and
+// removes g only after g+1 holds its `S` marker; recovery takes the newest generation
+// whose snapshot is complete. (This was designed when `Fs` had no rename or fsync; it
+// needs no rename, and fsync is now used.) Appends go through `Fs.append_file` (open,
+// write, close; PG has no file handles) and are fsynced only with `kvd --sync`: without
+// it an acknowledged write survives a crash of kvd but not necessarily of the machine.
+// Recovery reads files with `read_bytes`, so a torn multi-byte character at the
+// end is just another torn record.
+
+import std.encoding
+import bytes
+import crc
+import store
+
+pub const MAGIC: Str = "KVDLOG 2\n"
+
+pub enum Op {
+    OpPut(Str, [UInt8], Int, Int),
+    OpDel(Str, Int),
+}
+
+pub struct Wal {
+    dir: Str,
+    gen: Int,
+    path: Str,
+    bytes: Int,
+    appends: Int,
+    compactions: Int,
+    // fsync after every append (`kvd --sync`); compaction always syncs
+    sync: Bool,
+}
+
+/// What recovery found.
+pub struct Recovery {
+    generation: Int,
+    records: Int,
+    dropped_bytes: Int,
+    problem: Str,
+    removed: [Str],
+    compacted: Bool,
+}
+
+pub fn file_name(gen: Int) -> Str {
+    "kv-{gen.to_str().pad_left_with(8, "0")}.log"
+}
+
+/// The generation of a log file name, if it is one.
+pub fn gen_of(name: Str) -> Option[Int] {
+    if name.len() != 15 || !name.starts_with("kv-") || !name.ends_with(".log") {
+        return None
+    }
+    let digits = name.slice(3, 11)
+    for i in 0..digits.len() {
+        let b = digits.byte_at(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+    }
+    digits.parse_int()
+}
+
+fn hex8(n: Int) -> Str {
+    let digits = "0123456789abcdef"
+    var out = StrBuilder.new()
+    var shift = 28
+    while shift >= 0 {
+        let d = (n >> shift) & 15
+        out.push(digits.slice(d, d + 1))
+        shift -= 4
+    }
+    out.to_str()
+}
+
+fn crc_of(fields: Str, key: Str, value: [UInt8]) -> Int {
+    let head = (fields + "\n").bytes()
+    let k = key.bytes()
+    crc.update(crc.update(crc.update(0, head, 0, head.len()), k, 0, k.len()), value, 0, value.len())
+}
+
+/// One record, as log text.
+pub fn encode_record(op: Str, seq: Int, expires: Int, key: Str, value: [UInt8]) -> Str {
+    let (enc, stored) = match value.utf8() {
+        Some(text) => ("t", text),
+        None => ("b", encoding.base64_encode_bytes(value)),
+    }
+    let fields = "{op} {seq} {expires} {key.len()} {enc} {stored.len()}"
+    var out = StrBuilder.new()
+    out.push("@")
+    out.push(fields)
+    out.push(" ")
+    out.push(hex8(crc_of(fields, key, value)))
+    out.push("\n")
+    out.push(key)
+    out.push(stored)
+    out.push("\n")
+    out.to_str()
+}
+
+pub fn encode_op(op: Op) -> Str {
+    match op {
+        OpPut(k, v, exp, seq) => encode_record("P", seq, exp, k, v),
+        OpDel(k, seq) => encode_record("D", seq, 0, k, []),
+    }
+}
+
+/// A batch: all its operations in one record, so a torn write loses all of them.
+pub fn encode_batch(ops: [Op], seq: Int) -> Str {
+    var inner = StrBuilder.new()
+    for op in ops {
+        inner.push(encode_op(op))
+    }
+    encode_record("B", seq, 0, "", inner.to_str().bytes())
+}
+
+/// How decoding a record went.
+pub enum Rec {
+    RecOk(Str, Int, Int, Str, [UInt8], Int),
+    RecEnd,
+    RecTorn(Str),
+    RecBad(Str),
+}
+
+// Decodes the record at `p`: RecOk(op, seq, expires, key, value, next offset). RecTorn
+// means the data ends inside the record (a torn final write); RecBad means it is
+// damaged with more data after it.
+pub fn decode_at(b: [UInt8], p: Int) -> Rec {
+    if p >= b.len() {
+        return RecEnd
+    }
+    if b[p] != 64 {
+        return RecBad("record does not start with @")
+    }
+    var nl = -1
+    var i = p + 1
+    while i < b.len() && i - p < 160 {
+        let c = b[i]
+        if c == 10 {
+            nl = i
+            break
+        }
+        if c < 32 || c > 126 {
+            return if p + 160 > b.len() { RecTorn("damaged record header at the end") } else { RecBad("damaged record header") }
+        }
+        i += 1
+    }
+    if nl < 0 {
+        return if b.len() - p < 160 { RecTorn("incomplete record header") } else { RecBad("record header too long") }
+    }
+    let parts = bytes.text(b, p + 1, nl).unwrap_or("").split(" ")
+    if parts.len() != 7 || parts[0].len() != 1 || parts[6].len() != 8 || (parts[4] != "t" && parts[4] != "b") {
+        return RecBad("malformed record header")
+    }
+    let nums = [parts[1].parse_int(), parts[2].parse_int(), parts[3].parse_int(), parts[5].parse_int()]
+    if nums.any(fn(n) { n.is_none() || n.unwrap() < 0 }) {
+        return RecBad("malformed number in a record header")
+    }
+    let seq = nums[0].unwrap()
+    let exp = nums[1].unwrap()
+    let klen = nums[2].unwrap()
+    let vlen = nums[3].unwrap()
+    let kstart = nl + 1
+    // checked: a damaged length must not overflow
+    let end = match kstart.checked_add(klen).and_then(fn(x) { x.checked_add(vlen) }) {
+        Some(e) => e,
+        None => return RecBad("record length overflows"),
+    }
+    if end + 1 > b.len() {
+        return RecTorn("record cut short")
+    }
+    // a damaged last record is a torn write; one with data after it is corruption
+    let last = end + 1 == b.len()
+    let bad = fn(why: Str) -> Rec { if last { RecTorn("{why} in the last record") } else { RecBad(why) } }
+    let key = match bytes.text(b, kstart, kstart + klen) {
+        Some(k) => k,
+        None => return bad("key is not UTF-8"),
+    }
+    let stored = b.slice(kstart + klen, end)
+    let value = if parts[4] == "t" {
+        stored
+    } else {
+        match bytes.text(stored, 0, stored.len()) {
+            Some(t) => match encoding.base64_decode(t) {
+                Ok(v) => v,
+                Err(_) => return bad("bad Base64 value"),
+            },
+            None => return bad("bad Base64 value"),
+        }
+    }
+    let fields = "{parts[0]} {parts[1]} {parts[2]} {parts[3]} {parts[4]} {parts[5]}"
+    if b[end] != 10 || hex8(crc_of(fields, key, value)) != parts[6] {
+        return bad("checksum mismatch")
+    }
+    RecOk(parts[0], seq, exp, key, value, end + 1)
+}
+
+/// The operations of a batch record's value; `None` if it is damaged.
+pub fn decode_batch(payload: [UInt8]) -> Option[[Op]] {
+    var ops: [Op] = []
+    var p = 0
+    while true {
+        match decode_at(payload, p) {
+            RecEnd => return Some(ops),
+            RecOk(op, seq, exp, key, value, next) => {
+                if op == "P" {
+                    ops.push(OpPut(key, value, exp, seq))
+                } else if op == "D" {
+                    ops.push(OpDel(key, seq))
+                } else {
+                    return None
+                }
+                p = next
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub fn apply(inout s: store.Store, op: Op, now: Int) {
+    match op {
+        OpPut(k, v, exp, seq) => {
+            if exp != 0 && exp <= now {
+                // already expired: the put still replaced any older value
+                let _ = s.delete(k)
+                s.saw_seq(seq)
+            } else {
+                let _ = s.put(k, v, exp, seq)
+            }
+        }
+        OpDel(k, seq) => {
+            let _ = s.delete(k)
+            s.saw_seq(seq)
+        }
+    }
+}
+
+/// The outcome of replaying one file.
+pub struct Replay {
+    store: store.Store,
+    complete: Bool,
+    records: Int,
+    good_end: Int,
+    problem: Str,
+    torn: Bool,
+}
+
+fn starts_with_bytes(b: [UInt8], p: [UInt8]) -> Bool {
+    p.len() <= b.len() && b.slice(0, p.len()) == p
+}
+
+/// Replays a whole log file into a fresh store.
+pub fn replay(b: [UInt8], now: Int) -> Replay {
+    var s = store.new_store()
+    let magic = MAGIC.bytes()
+    if !starts_with_bytes(b, magic) {
+        let torn = starts_with_bytes(magic, b)
+        return Replay { store: s, complete: false, records: 0, good_end: 0, problem: if torn { "incomplete file header" } else { "not a kvd log" }, torn: torn }
+    }
+    var p = magic.len()
+    var complete = false
+    var records = 0
+    while true {
+        match decode_at(b, p) {
+            RecEnd => return Replay { store: s, complete: complete, records: records, good_end: p, problem: "", torn: false },
+            RecTorn(why) => return Replay { store: s, complete: complete, records: records, good_end: p, problem: why, torn: true },
+            RecBad(why) => return Replay { store: s, complete: complete, records: records, good_end: p, problem: why, torn: false },
+            RecOk(op, seq, exp, key, value, next) => {
+                if op == "P" {
+                    apply(&s, OpPut(key, value, exp, seq), now)
+                } else if op == "D" {
+                    apply(&s, OpDel(key, seq), now)
+                } else if op == "B" {
+                    match decode_batch(value) {
+                        Some(ops) => {
+                            for o in ops {
+                                apply(&s, o, now)
+                            }
+                            s.saw_seq(seq)
+                        }
+                        None => return Replay { store: s, complete: complete, records: records, good_end: p, problem: "damaged batch record", torn: false },
+                    }
+                } else if op == "S" {
+                    s.saw_seq(seq - 1)
+                    complete = true
+                } else {
+                    return Replay { store: s, complete: complete, records: records, good_end: p, problem: "unknown record type {op}", torn: false }
+                }
+                records += 1
+                p = next
+            }
+        }
+    }
+}
+
+fn join_path(dir: Str, name: Str) -> Str {
+    if dir.ends_with("/") { dir + name } else { dir + "/" + name }
+}
+
+/// Writes the live contents of `s` as generation `gen` (the snapshot, then the `S`
+/// marker), in pieces of about 4 MiB.
+fn write_snapshot(fs: Fs, path: Str, s: store.Store, now: Int) -> Result[Int, Str] {
+    fs.write_file(path, MAGIC)?
+    var total = MAGIC.len()
+    var buf = StrBuilder.new()
+    for (k, e) in s.entries(now) {
+        buf.push(encode_record("P", e.version, e.expires, k, e.value))
+        if buf.len() >= 4194304 {
+            let piece = buf.to_str()
+            fs.append_file(path, piece)?
+            total += piece.len()
+            buf = StrBuilder.new()
+        }
+    }
+    buf.push(encode_record("S", s.next_seq, 0, "", []))
+    let piece = buf.to_str()
+    fs.append_file(path, piece)?
+    Ok(total + piece.len())
+}
+
+/// Rewrites the log as a new generation holding only the live entries, then removes the
+/// old one.
+pub fn compact(fs: Fs, inout w: Wal, s: store.Store, now: Int) -> Result[(), Str] {
+    let gen = w.gen + 1
+    let path = join_path(w.dir, file_name(gen))
+    let size = write_snapshot(fs, path, s, now)?
+    // the new generation must be on disk before the old one goes
+    fs.sync(path)?
+    let old = w.path
+    w.gen = gen
+    w.path = path
+    w.bytes = size
+    w.compactions += 1
+    if old != "" && fs.exists(old) {
+        fs.remove_file(old)?
+    }
+    // and the directory entries with it
+    fs.sync(w.dir)?
+    Ok(())
+}
+
+/// Appends records (already encoded) to the log.
+pub fn append(fs: Fs, inout w: Wal, rec: Str) -> Result[(), Str] {
+    fs.append_file(w.path, rec)?
+    if w.sync {
+        fs.sync(w.path)?
+    }
+    w.bytes += rec.len()
+    w.appends += 1
+    Ok(())
+}
+
+/// Whether the log has grown enough past the live data to be worth compacting.
+pub fn should_compact(w: Wal, s: store.Store, min_bytes: Int) -> Bool {
+    w.bytes > min_bytes && w.bytes > 2 * (s.bytes + 4096)
+}
+
+/// Opens the log in `dir` (which must exist): replays the newest complete generation,
+/// removes the others, and if the end of the log was torn or damaged (`repair`), writes
+/// a clean new generation. Damage before the end is an error unless `repair` is set.
+pub fn open(fs: Fs, dir: Str, repair: Bool, now: Int) -> Result[(Wal, store.Store, Recovery), Str] {
+    if !fs.is_dir(dir) {
+        return Err("data directory {dir} does not exist")
+    }
+    var gens: [Int] = []
+    for name in fs.list_dir(dir)? {
+        if let Some(g) = gen_of(name) {
+            gens.push(g)
+        }
+    }
+    gens = gens.sorted().reversed()
+    var removed: [Str] = []
+    var w = Wal { dir: dir, gen: 0, path: "", bytes: 0, appends: 0, compactions: 0, sync: false }
+    var chosen: Option[Replay] = None
+    for (gi, g) in gens.enumerate() {
+        let path = join_path(dir, file_name(g))
+        if chosen.is_some() {
+            // superseded by a newer complete generation
+            fs.remove_file(path)?
+            removed.push(file_name(g))
+            continue
+        }
+        let text = fs.read_bytes(path)?
+        let r = replay(text, now)
+        if r.complete {
+            w.gen = g
+            w.path = path
+            w.bytes = text.len()
+            chosen = Some(r)
+        } else if gi + 1 < gens.len() || (r.records == 0 && r.torn) {
+            // every generation starts with a snapshot ended by S, and the older one is
+            // removed only after that: so this is an unfinished compaction, and the older
+            // generation is intact (or, with nothing older, a first start that died
+            // before its empty snapshot was written)
+            fs.remove_file(path)?
+            removed.push(file_name(g))
+        } else if repair {
+            // the only generation, with its snapshot damaged: keep what is readable
+            w.gen = g
+            w.path = path
+            w.bytes = text.len()
+            chosen = Some(r)
+        } else {
+            return Err("{path}: no complete snapshot ({r.problem}); run with --repair to keep the records before the damage")
+        }
+    }
+    match chosen {
+        None => {
+            var s = store.new_store()
+            compact(fs, &w, s, now)?
+            w.compactions = 0
+            Ok((w, s, Recovery { generation: w.gen, records: 0, dropped_bytes: 0, problem: "", removed: removed, compacted: true }))
+        }
+        Some(r) => {
+            let dropped = w.bytes - r.good_end
+            let problem = if r.problem == "" && !r.complete { "no complete snapshot" } else { r.problem }
+            var rec = Recovery { generation: w.gen, records: r.records, dropped_bytes: dropped, problem: problem, removed: removed, compacted: false }
+            if problem != "" {
+                if !r.torn && !repair {
+                    return Err("{w.path}: damaged record at byte {r.good_end} ({r.problem}) with {dropped} bytes after it; run with --repair to drop them")
+                }
+                // write the good prefix as a new generation, which drops the bad tail
+                compact(fs, &w, r.store, now)?
+                w.compactions = 0
+                rec.compacted = true
+                rec.generation = w.gen
+            }
+            Ok((w, r.store, rec))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+// A fresh directory for a test.
+fn temp_dir(io: Io) -> Str {
+    let d = "/tmp/kvd-wal-test-{io.clock().unix_ms()}-{io.random_int(0, 1000000000)}"
+    io.fs().create_dir_all(d).unwrap()
+    d
+}
+
+pub fn rm_dir(io: Io, d: Str) {
+    let fs = io.fs()
+    for name in fs.list_dir(d).unwrap_or([]) {
+        let _ = fs.remove_file(d + "/" + name)
+    }
+    let _ = fs.remove_dir(d)
+}
+
+fn put(k: Str, v: Str, exp: Int, seq: Int) -> Op {
+    OpPut(k, v.bytes(), exp, seq)
+}
+
+test "records round trip, text and binary" {
+    let bin: [UInt8] = [128, 10, 0, 255]
+    for v in [bin, "text \u{e9}".bytes(), []] {
+        let r = encode_record("P", 7, 0, "key", v).bytes()
+        match decode_at(r, 0) {
+            RecOk(op, seq, exp, k, got, next) => {
+                assert(op == "P" && seq == 7 && exp == 0 && k == "key" && got == v && next == r.len())
+            }
+            _ => assert(false),
+        }
+        assert(decode_at(r, r.len()) == RecEnd)
+        // every truncation is torn, never ok and never a crash
+        for n in 0..r.len() {
+            match decode_at(r.slice(0, n), 0) {
+                RecTorn(_) => {}
+                RecEnd => assert(n == 0),
+                _ => assert(false),
+            }
+        }
+    }
+    assert(encode_record("P", 1, 0, "k", bin).contains(" b "))
+    assert(encode_record("P", 1, 0, "k", "x".bytes()).contains(" t "))
+    // a changed byte is caught by the checksum
+    let r = encode_record("P", 7, 0, "key", "value".bytes())
+    let bad = r.replace("value", "valuf")
+    match decode_at((bad + r).bytes(), 0) {
+        RecBad(_) => {}
+        _ => assert(false),
+    }
+    assert(file_name(12) == "kv-00000012.log")
+    assert(gen_of("kv-00000012.log") == Some(12))
+    assert(gen_of("kv-0000001x.log") == None)
+    assert(gen_of("other.txt") == None)
+    assert(hex8(255) == "000000ff")
+}
+
+test "batches are all or nothing" {
+    let ops = [put("a", "1", 0, 5), OpDel("b", 6), OpPut("c", [200, 201], 0, 7)]
+    let b = encode_batch(ops, 8)
+    match decode_at(b.bytes(), 0) {
+        RecOk(op, _, _, _, v, _) => {
+            assert(op == "B")
+            assert(decode_batch(v) == Some(ops))
+        }
+        _ => assert(false),
+    }
+    let text = (MAGIC + encode_record("S", 1, 0, "", []) + encode_op(put("b", "old", 0, 2)) + b).bytes()
+    let r = replay(text, 0)
+    assert(r.complete && r.problem == "" && r.records == 3)
+    assert(r.store.get("a", 0).unwrap().value == "1".bytes() && r.store.get("b", 0).is_none())
+    assert(r.store.next_seq == 9)
+    // the same batch cut short: none of it is applied
+    let cut = replay(text.slice(0, text.len() - 3), 0)
+    assert(cut.torn && cut.store.get("a", 0).is_none() && cut.store.get("b", 0).unwrap().value == "old".bytes())
+}
+
+test "replay applies expiry and deletes" {
+    let text = MAGIC + encode_record("S", 1, 0, "", []) + encode_op(put("x", "1", 500, 1)) + encode_op(put("y", "2", 0, 2)) + encode_op(OpDel("y", 3)) + encode_op(put("z", "3", 2000, 4))
+    let r = replay(text.bytes(), 1000)
+    assert(r.store.get("x", 1000).is_none() && r.store.get("y", 1000).is_none())
+    assert(r.store.get("z", 1000).unwrap().value == "3".bytes())
+    assert(r.store.next_seq == 5)
+    let bad = replay("garbage".bytes(), 0)
+    assert(!bad.complete && !bad.torn)
+    let torn = replay("KVD".bytes(), 0)
+    assert(torn.torn)
+}
+
+test "open, append, compact and recover" (io: Io) {
+    let fs = io.fs()
+    let d = temp_dir(io)
+    let (w0, s0, r0) = open(fs, d, false, 0).unwrap()
+    assert(r0.compacted && s0.len() == 0 && w0.gen == 1)
+    var w = w0
+    var s = s0
+    for i in 0..500 {
+        let seq = s.take_seq()
+        let v = if i % 2 == 0 { "value {i}".bytes() } else { [255, (i % 200).to_uint8(), 128] }
+        let op = OpPut("k{i % 10}", v, 0, seq)
+        append(fs, &w, encode_op(op)).unwrap()
+        apply(&s, op, 0)
+    }
+    assert(should_compact(w, s, 100))
+    // reopening replays the same state
+    let (w1, s1, r1) = open(fs, d, false, 0).unwrap()
+    assert(s1.map == s.map && r1.records == 501 && w1.gen == 1 && !r1.compacted)
+    // compaction writes generation 2 and removes 1
+    compact(fs, &w, s, 0).unwrap()
+    assert(w.gen == 2 && !fs.exists(d + "/" + file_name(1)) && fs.exists(d + "/" + file_name(2)))
+    let (w2, s2, _) = open(fs, d, false, 0).unwrap()
+    assert(s2.map == s.map && w2.gen == 2 && s2.next_seq == s.next_seq)
+    rm_dir(io, d)
+}
+
+test "a torn tail is dropped and a damaged middle is refused" (io: Io) {
+    let fs = io.fs()
+    let d = temp_dir(io)
+    let (w0, s0, _) = open(fs, d, false, 0).unwrap()
+    var w = w0
+    var s = s0
+    for i in 0..5 {
+        let op = put("k{i}", "v{i}\u{e9}", 0, s.take_seq())
+        append(fs, &w, encode_op(op)).unwrap()
+        apply(&s, op, 0)
+    }
+    let path = w.path
+    let full = fs.read_bytes(path).unwrap()
+    // cut the last record inside the two-byte character
+    fs.write_bytes(path, full.slice(0, full.len() - 2)).unwrap()
+    let (w1, s1, r1) = open(fs, d, false, 0).unwrap()
+    assert(s1.len() == 4 && r1.compacted && r1.dropped_bytes > 0 && w1.gen == 2)
+    assert(r1.removed == [])
+    assert(!fs.exists(path))
+    // damage in the middle of the new generation
+    let text = fs.read_file(w1.path).unwrap()
+    let i = text.find("v1").unwrap()
+    fs.write_file(w1.path, text.slice(0, i) + "X1" + text.slice(i + 2, text.len())).unwrap()
+    assert(open(fs, d, false, 0).is_err())
+    // the damage is inside the snapshot, and there is no older generation: --repair keeps
+    // the records before it
+    let (w3, s3, r3) = open(fs, d, true, 0).unwrap()
+    assert(r3.compacted && r3.problem != "" && w3.gen == 3)
+    assert(s3.len() == 1 && s3.get("k0", 0).is_some())
+    let (_, s4, r4) = open(fs, d, false, 0).unwrap()
+    assert(s4.map == s3.map && r4.problem == "")
+    rm_dir(io, d)
+}
+
+test "an unfinished compaction falls back to the older generation" (io: Io) {
+    let fs = io.fs()
+    let d = temp_dir(io)
+    let (w0, s0, _) = open(fs, d, false, 0).unwrap()
+    var w = w0
+    var s = s0
+    let op = put("a", "1", 0, s.take_seq())
+    append(fs, &w, encode_op(op)).unwrap()
+    apply(&s, op, 0)
+    // generation 2 holds a snapshot without its S marker, as if kvd died while compacting
+    fs.write_file(d + "/" + file_name(2), MAGIC + encode_op(op)).unwrap()
+    let (w1, s1, r1) = open(fs, d, false, 0).unwrap()
+    assert(w1.gen == 1 && s1.get("a", 0).unwrap().value == "1".bytes())
+    assert(r1.removed == [file_name(2)])
+    assert(open(fs, "/nonexistent-kvd-dir", false, 0).is_err())
+    // the only generation, damaged in its first record: refused, not silently dropped
+    let d2 = temp_dir(io)
+    let rec = encode_op(op)
+    fs.write_file(d2 + "/" + file_name(1), MAGIC + rec.replace("1\n", "2\n") + rec).unwrap()
+    assert(open(fs, d2, false, 0).is_err())
+    let (_, s2, r2) = open(fs, d2, true, 0).unwrap()
+    assert(s2.len() == 0 && r2.problem != "" && r2.compacted)
+    rm_dir(io, d2)
+    rm_dir(io, d)
+}

@@ -1,0 +1,481 @@
+// kvload: a load generator and checker for kvd.
+//
+//     kvload --port P [-c 8] [-n 10000 | --duration-ms 5000] [--mix 80:15:5]
+//            [--keys 1000] [--size 100 | --size-min A --size-max B] [--binary]
+//            [--check] [--seed 1] [--timeout-ms 5000] [--retries 5] [--json]
+//
+// Each of the `-c` connections is a task (PG's `concurrently`) with its own keep-alive
+// connection, doing a seeded random mix of GET, PUT and DELETE. `--check` gives every
+// connection its own keys and a model of what they hold, and checks every response
+// against it. Exit status: 0 if all went well, 1 if a check failed or requests failed,
+// 2 if the server could not be reached at all.
+
+import std.cli
+import std.random
+import client
+import proto
+import server
+import wal
+
+struct Opts {
+    host: Str,
+    port: Int,
+    conns: Int,
+    requests: Int,
+    duration_ms: Int,
+    w_get: Int,
+    w_put: Int,
+    w_del: Int,
+    keys: Int,
+    size_min: Int,
+    size_max: Int,
+    binary: Bool,
+    check: Bool,
+    seed: Int,
+    timeout_ms: Int,
+    retries: Int,
+    json: Bool,
+    prefix: Str,
+}
+
+struct WorkerResult {
+    id: Int,
+    ops: Int,
+    gets: Int,
+    hits: Int,
+    puts: Int,
+    deletes: Int,
+    errors: Int,
+    reconnects: Int,
+    mismatches: [Str],
+    latencies: [Int], // microseconds
+    bytes_sent: Int,
+    bytes_received: Int,
+    fatal: Str,
+    elapsed_ms: Int,
+}
+
+fn parse_mix(s: Str) -> Result[(Int, Int, Int), Str] {
+    let parts = s.split(":")
+    if parts.len() != 3 {
+        return Err("--mix must be GET:PUT:DELETE weights, like 80:15:5")
+    }
+    let g = proto.parse_decimal(parts[0])
+    let p = proto.parse_decimal(parts[1])
+    let d = proto.parse_decimal(parts[2])
+    match (g, p, d) {
+        (Some(a), Some(b), Some(c)) if a >= 0 && b >= 0 && c >= 0 && a + b + c > 0 && a + b + c < 1000000 => Ok((a, b, c)),
+        _ => Err("--mix weights must be whole numbers with a positive sum"),
+    }
+}
+
+/// The `p`-th percentile (0 to 100) of sorted values, nearest-rank.
+pub fn percentile(sorted: [Int], p: Int) -> Int {
+    if sorted.len() == 0 {
+        return 0
+    }
+    let rank = (p * sorted.len() + 99) / 100
+    sorted[(rank - 1).clamp(0, sorted.len() - 1)]
+}
+
+// A pool of value bodies to cut values from, so that making a value costs one copy.
+fn make_pool(rng: Random, size: Int, binary: Bool) -> ([UInt8], Random) {
+    var r = rng
+    var bs: [UInt8] = []
+    for _ in 0..size {
+        let b = if binary { r.below(256) } else { 32 + r.below(95) }
+        bs.push(b.to_uint8())
+    }
+    (bs, r)
+}
+
+type Random = random.Rng
+
+fn key_name(o: Opts, id: Int, k: Int) -> Str {
+    if o.check { "{o.prefix}w{id}-{k}" } else { "{o.prefix}{k}" }
+}
+
+// A value of `size` bytes that starts with a tag unique to this write.
+fn value_of(pool: [UInt8], tag: Str, size: Int, start: Int) -> [UInt8] {
+    let tb = tag.bytes()
+    if size <= tb.len() {
+        return tb
+    }
+    let n = size - tb.len()
+    let s = start % (pool.len() - n + 1)
+    tb.concat(pool.slice(s, s + n))
+}
+
+fn worker(io: Io, o: Opts, id: Int, my_requests: Int) -> WorkerResult {
+    let clock = io.clock()
+    var res = WorkerResult { id: id, ops: 0, gets: 0, hits: 0, puts: 0, deletes: 0, errors: 0, reconnects: 0, mismatches: [], latencies: [], bytes_sent: 0, bytes_received: 0, fatal: "", elapsed_ms: 0 }
+    var rng = random.seeded(o.seed * 7919 + id)
+    let (pool, r2) = make_pool(rng, o.size_max * 2 + 64, o.binary)
+    rng = r2
+    var model: HashMap[Str, [UInt8]] = HashMap.new()
+    // keys whose state the model knows: none at first (the store may hold anything), and
+    // a key leaves the set when a write to it may or may not have taken effect
+    var known: Set[Str] = Set.new()
+    var conn: Option[client.Client] = None
+    let total_w = o.w_get + o.w_put + o.w_del
+    let t0 = clock.now_ms()
+    var n = 0
+    while true {
+        if o.duration_ms > 0 {
+            if clock.now_ms() - t0 >= o.duration_ms {
+                break
+            }
+        } else if n >= my_requests {
+            break
+        }
+        n += 1
+        if conn.is_none() {
+            match client.connect_retry(io, o.host, o.port, o.retries) {
+                Ok(c) => conn = Some(c),
+                Err(e) => {
+                    res.fatal = "cannot connect to {o.host}:{o.port}: {e}"
+                    break
+                }
+            }
+            if res.ops > 0 || res.errors > 0 {
+                res.reconnects += 1
+            }
+        }
+        let c = conn.unwrap()
+        let pick = rng.below(total_w)
+        let k = key_name(o, id, rng.below(o.keys))
+        let target = "/kv/" + k
+        let (method, body) = if pick < o.w_get {
+            ("GET", [])
+        } else if pick < o.w_get + o.w_put {
+            let size = if o.size_max > o.size_min { rng.int_in(o.size_min, o.size_max) } else { o.size_min }
+            ("PUT", value_of(pool, "{id}:{n}|", size, rng.below(1000000)))
+        } else {
+            ("DELETE", [])
+        }
+        let started = clock.now_ns()
+        match client.exchange_within(io, c, o.timeout_ms, method, target, [], body) {
+            Err(e) => {
+                res.errors += 1
+                c.sock.close()
+                conn = None
+                // the request may or may not have taken effect
+                if method != "GET" {
+                    known.remove(k)
+                }
+                if res.errors <= 3 && !o.json {
+                    io.eprintln("kvload: worker {id}: {method} {k}: {e}")
+                }
+            }
+            Ok((r, c2)) => {
+                res.latencies.push((clock.now_ns() - started) / 1000)
+                res.ops += 1
+                res.bytes_sent += body.len()
+                res.bytes_received += r.body.len()
+                conn = if r.keep_alive { Some(c2) } else {
+                    c2.sock.close()
+                    None
+                }
+                if method == "GET" {
+                    res.gets += 1
+                    if r.status == 200 {
+                        res.hits += 1
+                    }
+                } else if method == "PUT" {
+                    res.puts += 1
+                } else {
+                    res.deletes += 1
+                }
+                let ok_status = if method == "GET" { r.status == 200 || r.status == 404 } else if method == "PUT" { r.status == 200 || r.status == 201 } else { r.status == 204 || r.status == 404 }
+                if !ok_status {
+                    res.mismatches.push("{method} {k}: unexpected status {r.status}")
+                }
+                if o.check && ok_status {
+                    let is_known = known.contains(k)
+                    if method == "GET" {
+                        if is_known {
+                            match model.get(k) {
+                                Some(v) => {
+                                    if r.status != 200 {
+                                        res.mismatches.push("GET {k}: status {r.status}, expected 200")
+                                    } else if r.body != v {
+                                        res.mismatches.push("GET {k}: body of {r.body.len()} bytes differs from the {v.len()} bytes written")
+                                    }
+                                }
+                                None => {
+                                    if r.status != 404 {
+                                        res.mismatches.push("GET {k}: status {r.status}, expected 404")
+                                    }
+                                }
+                            }
+                        } else {
+                            // learn the state after an uncertain write
+                            if r.status == 200 {
+                                model.set(k, r.body)
+                            } else {
+                                let _ = model.remove(k)
+                            }
+                            known.insert(k)
+                        }
+                    } else if method == "PUT" {
+                        if is_known && (r.status == 201) != model.get(k).is_none() {
+                            res.mismatches.push("PUT {k}: status {r.status} disagrees with the model")
+                        }
+                        model.set(k, body)
+                        known.insert(k)
+                    } else {
+                        if is_known && (r.status == 204) != model.get(k).is_some() {
+                            res.mismatches.push("DELETE {k}: status {r.status} disagrees with the model")
+                        }
+                        let _ = model.remove(k)
+                        known.insert(k)
+                    }
+                }
+            }
+        }
+    }
+    if let Some(c) = conn {
+        c.sock.close()
+    }
+    res.elapsed_ms = clock.now_ms() - t0
+    res
+}
+
+fn spec() -> cli.Spec {
+    cli.app("kvload", "load generator and correctness checker for kvd")
+        .option("host", "", "server host", Some("127.0.0.1"))
+        .option("port", "p", "server port", None)
+        .option("conns", "c", "concurrent connections", Some("8"))
+        .option("requests", "n", "total requests (split over the connections)", Some("10000"))
+        .option("duration-ms", "", "run for this long instead of a request count", Some("0"))
+        .option("mix", "", "GET:PUT:DELETE weights", Some("80:15:5"))
+        .option("keys", "", "number of distinct keys (per connection with --check)", Some("1000"))
+        .option("size", "", "value size in bytes (sets --size-min and --size-max)", None)
+        .option("size-min", "", "smallest value size", Some("16"))
+        .option("size-max", "", "largest value size", Some("256"))
+        .option("seed", "", "random seed", Some("1"))
+        .option("timeout-ms", "", "deadline for each request", Some("5000"))
+        .option("retries", "", "connection attempts before giving up", Some("5"))
+        .option("prefix", "", "prefix for every key", Some("load/"))
+        .flag("binary", "", "values with arbitrary bytes instead of printable ASCII")
+        .flag("check", "", "check every response against a model of the store")
+        .flag("json", "", "print the report as one JSON line")
+}
+
+fn int_opt(a: cli.Args, name: Str, lo: Int) -> Result[Int, Str] {
+    match a.int(name)? {
+        Some(n) if n >= lo => Ok(n),
+        Some(n) => Err("--{name} must be at least {lo}, got {n}"),
+        None => Err("--{name} is required"),
+    }
+}
+
+fn opts_of(a: cli.Args) -> Result[Opts, Str] {
+    let (g, p, d) = parse_mix(a.value("mix").unwrap_or("80:15:5"))?
+    var smin = int_opt(a, "size-min", 0)?
+    var smax = int_opt(a, "size-max", 0)?
+    if let Some(_) = a.value("size") {
+        smin = int_opt(a, "size", 0)?
+        smax = smin
+    }
+    if smax < smin {
+        return Err("--size-max must be at least --size-min")
+    }
+    let port = int_opt(a, "port", 1)?
+    if port > 65535 {
+        return Err("--port must be at most 65535")
+    }
+    Ok(Opts {
+        host: a.value("host").unwrap_or("127.0.0.1"),
+        port: port,
+        conns: int_opt(a, "conns", 1)?,
+        requests: int_opt(a, "requests", 0)?,
+        duration_ms: int_opt(a, "duration-ms", 0)?,
+        w_get: g,
+        w_put: p,
+        w_del: d,
+        keys: int_opt(a, "keys", 1)?,
+        size_min: smin,
+        size_max: smax,
+        binary: a.flag("binary"),
+        check: a.flag("check"),
+        seed: int_opt(a, "seed", 0)?,
+        timeout_ms: int_opt(a, "timeout-ms", 1)?,
+        retries: int_opt(a, "retries", 0)?,
+        json: a.flag("json"),
+        prefix: a.value("prefix").unwrap_or(""),
+    })
+}
+
+fn run(io: Io, o: Opts) -> Int {
+    var tasks: [fn(Io) -> WorkerResult] = []
+    for id in 0..o.conns {
+        let share = o.requests / o.conns + if id < o.requests % o.conns { 1 } else { 0 }
+        tasks.push(fn(io: Io) -> WorkerResult { worker(io, o, id, share) })
+    }
+    let t0 = io.clock().now_ms()
+    let results = concurrently(io, tasks)
+    let wall = (io.clock().now_ms() - t0).max(1)
+    var lat: [Int] = []
+    var ops = 0
+    var errors = 0
+    var gets = 0
+    var hits = 0
+    var puts = 0
+    var dels = 0
+    var reconnects = 0
+    var sent = 0
+    var received = 0
+    var mismatches: [Str] = []
+    var fatals: [Str] = []
+    for r in results {
+        lat = lat.concat(r.latencies)
+        ops += r.ops
+        errors += r.errors
+        gets += r.gets
+        hits += r.hits
+        puts += r.puts
+        dels += r.deletes
+        reconnects += r.reconnects
+        sent += r.bytes_sent
+        received += r.bytes_received
+        mismatches = mismatches.concat(r.mismatches)
+        if r.fatal != "" {
+            fatals.push("worker {r.id}: {r.fatal}")
+        }
+    }
+    lat.sort()
+    let rps = ops * 1000 / wall
+    let mean_us = if ops > 0 { wall * 1000 * o.conns / ops } else { 0 }
+    if o.json {
+        io.println("\{\"ops\":{ops},\"errors\":{errors},\"wall_ms\":{wall},\"rps\":{rps},\"p50_us\":{percentile(lat, 50)},\"p90_us\":{percentile(lat, 90)},\"p99_us\":{percentile(lat, 99)},\"max_us\":{percentile(lat, 100)},\"mean_us\":{mean_us},\"gets\":{gets},\"hits\":{hits},\"puts\":{puts},\"deletes\":{dels},\"reconnects\":{reconnects},\"mismatches\":{mismatches.len()},\"fatal\":{fatals.len()},\"bytes_sent\":{sent},\"bytes_received\":{received}\}")
+    } else {
+        io.println("kvload: {ops} requests in {wall} ms over {o.conns} connections: {rps} req/s")
+        io.println("  latency us: p50 {percentile(lat, 50)}  p90 {percentile(lat, 90)}  p99 {percentile(lat, 99)}  max {percentile(lat, 100)}  (wall time per request per connection {mean_us} us)")
+        io.println("  GET {gets} ({hits} hits)  PUT {puts}  DELETE {dels}  errors {errors}  reconnects {reconnects}")
+        io.println("  sent {sent} value bytes, received {received}")
+        if o.check {
+            io.println("  check: {mismatches.len()} mismatches")
+        }
+    }
+    for m in mismatches.take(20) {
+        io.eprintln("kvload: mismatch: {m}")
+    }
+    for f in fatals.take(5) {
+        io.eprintln("kvload: {f}")
+    }
+    if ops == 0 && fatals.len() > 0 {
+        return 2
+    }
+    if mismatches.len() > 0 || errors > 0 || fatals.len() > 0 {
+        return 1
+    }
+    0
+}
+
+fn main(io: Io) {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            io.exit(2)
+        }
+    }
+    if a.flag("help") {
+        io.println(s.usage())
+        return
+    }
+    let o = match opts_of(a) {
+        Ok(o) => o,
+        Err(msg) => {
+            io.eprintln("kvload: {msg}")
+            io.exit(2)
+        }
+    }
+    io.exit(run(io, o))
+}
+
+test "percentiles" {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert(percentile(xs, 50) == 5)
+    assert(percentile(xs, 90) == 9)
+    assert(percentile(xs, 99) == 10)
+    assert(percentile(xs, 100) == 10)
+    assert(percentile([], 50) == 0)
+    assert(percentile([7], 1) == 7)
+}
+
+test "mix" {
+    assert(parse_mix("80:15:5") == Ok((80, 15, 5)))
+    assert(parse_mix("1:0:0") == Ok((1, 0, 0)))
+    assert(parse_mix("0:0:0").is_err())
+    assert(parse_mix("80:15").is_err())
+    assert(parse_mix("a:b:c").is_err())
+    assert(parse_mix("-1:2:3").is_err())
+}
+
+test "values carry their tag and size" {
+    let (pool, _) = make_pool(random.seeded(3), 1000, true)
+    assert(pool.len() == 1000)
+    for size in [0, 3, 10, 500, 1000] {
+        let v = value_of(pool, "1:2|", size, 12345)
+        assert(v.slice(0, 4) == "1:2|".bytes())
+        assert(v.len() == size.max(4))
+    }
+}
+
+// A kvd in this process, on a fresh directory: (server, directory).
+fn local_kvd(io: Io) -> (server.Server, Str) {
+    let d = "/tmp/kvload-test-{io.clock().unix_ms()}-{io.random_int(0, 1000000000)}"
+    io.fs().create_dir_all(d).unwrap()
+    let (w, st, rec) = wal.open(io.fs(), d, false, io.clock().unix_ms()).unwrap()
+    let l = io.net().tcp_listen(0).unwrap()
+    var cfg = server.default_config()
+    cfg.dir = d
+    (server.new_server(cfg, st, w, rec, l, io.clock().now_ms()), d)
+}
+
+fn test_opts(port: Int) -> Opts {
+    let a = spec().parse(["--port", "{port}", "-c", "3", "-n", "600", "--check", "--binary", "--json", "--size-min", "0", "--size-max", "3000"]).unwrap()
+    opts_of(a).unwrap()
+}
+
+test "a checked run against kvd, and a run against nothing" (io: Io) {
+    let (srv0, d) = local_kvd(io)
+    let port = srv0.listener.port()
+    let out = concurrently(io, [fn(io: Io) -> Int {
+        var s = srv0
+        server.run(io, &s)
+        s.stats.requests
+    }, fn(io: Io) -> Int {
+            let code = run(io, test_opts(port))
+            // a duration-bound run with the default mix, without --check
+            var o = test_opts(port)
+            o.check = false
+            o.json = false
+            o.requests = 0
+            o.duration_ms = 200
+            let code2 = run(io, o)
+            let c = client.connect(io.net(), "127.0.0.1", port).unwrap()
+            let _ = client.exchange(c, "POST", "/admin/shutdown", [], [])
+            code * 10 + code2
+    }])
+    assert(out[1] == 0)
+    assert(out[0] > 600)
+    // the server is gone now: exit status 2
+    var o = test_opts(port)
+    o.retries = 1
+    assert(run(io, o) == 2)
+    wal.rm_dir(io, d)
+}
+
+test "option errors" {
+    assert(opts_of(spec().parse(["--port", "0"]).unwrap()).is_err())
+    assert(opts_of(spec().parse(["--port", "70000"]).unwrap()).is_err())
+    assert(opts_of(spec().parse(["--port", "1", "--size-min", "10", "--size-max", "5"]).unwrap()).is_err())
+    assert(opts_of(spec().parse(["--port", "1", "--mix", "1:2"]).unwrap()).is_err())
+    assert(opts_of(spec().parse(["--port", "1", "-c", "0"]).unwrap()).is_err())
+    assert(opts_of(spec().parse(["--port", "1", "--size", "7"]).unwrap()).unwrap().size_max == 7)
+    assert(opts_of(spec().parse(["-c", "2"]).unwrap()).is_err())
+}
