@@ -113,6 +113,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- A constant array literal is built by one function per distinct literal (numbers from
+  static C data), not expanded at each use: a 2048-entry table used 8 times made 2.9 MB
+  of C and minutes of `gcc -O3`; now 180 KB and 0.25 s.
 - `xs.concat(ys)` compiles as `xs + ys`, so `buf = buf.concat(part)` appends in place
   (400 appends of 64 KiB: 1750 ms -> 12 ms).
 - `Map.remove` rebalances only where a level dropped (Andersson's AA deletion) and takes

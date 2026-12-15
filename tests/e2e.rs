@@ -3189,5 +3189,47 @@ fn write_errors_reported() {
     let out = pg().arg("run").arg(&f).output().unwrap();
     let _ = std::fs::remove_dir_all(&d);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert_eq!(text.matches("Err(\"cannot write '/dev/full'").count(), 3, "{}", text);
+    assert_eq!(
+        text.matches("Err(\"cannot write '/dev/full'").count(),
+        3,
+        "{}",
+        text
+    );
+}
+
+/// A constant table used at many places is built by one function, from static data: the
+/// generated C stays small (it was 2.9 MB, and gcc -O3 ran for minutes; found by apps/kvd).
+#[test]
+fn const_table_emitted_once() {
+    let d = std::env::temp_dir().join(format!("pg-ktab-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let elems: Vec<String> = (0..2048)
+        .map(|i| (i * 2654435761u64 % 4294967291).to_string())
+        .collect();
+    let uses: Vec<String> = (0..8)
+        .map(|k| format!("T[{} + i % 256]", k * 256))
+        .collect();
+    let src = format!(
+        "const T: [Int] = [{}]\n\nfn main(io: Io) {{\n    var c = 0\n    for i in 0..1000 {{\n        c = c ^ {}\n    }}\n    io.println(\"{{c}}\")\n}}\n",
+        elems.join(", "),
+        uses.join(" ^ ")
+    );
+    std::fs::write(d.join("t.pg"), src).unwrap();
+    let c = pg().arg("emit-c").arg(d.join("t.pg")).output().unwrap();
+    let run = pg().arg("run").arg(d.join("t.pg")).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let n = c.stdout.len();
+    let base = pg()
+        .arg("emit-c")
+        .arg("examples/hello.pg")
+        .output()
+        .unwrap()
+        .stdout
+        .len();
+    assert!(n < base + 60_000, "generated C grew by {} bytes", n - base);
 }

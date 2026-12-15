@@ -107,6 +107,8 @@ pub struct Gen<'a> {
     vtables: HashSet<String>,
     /// array literals of constants built once (`pg_karr_N`)
     const_arrays: usize,
+    /// the table built for each distinct constant array literal
+    karr_keys: HashMap<String, String>,
     scopes: Vec<Vec<(String, Ty)>>,
     /// owned temporaries held while sibling expressions are evaluated
     live: Vec<(String, Ty)>,
@@ -294,6 +296,7 @@ impl<'a> Gen<'a> {
             vt_types: HashSet::new(),
             vtables: HashSet::new(),
             const_arrays: 0,
+            karr_keys: HashMap::new(),
             scopes: vec![],
             live: vec![],
             loop_marks: vec![],
@@ -3277,26 +3280,65 @@ impl<'a> Gen<'a> {
     /// a copy of their own. Each use costs a retain instead of an allocation and a push
     /// per element.
     fn const_array(&mut self, res: &str, d: &str, et: &Ty, elems: &[TExpr]) -> Val {
-        let k = format!("pg_karr_{}", self.const_arrays);
-        self.const_arrays += 1;
-        let _ = writeln!(self.helper_protos, "static PgArr *{};", k);
+        // the elements' code, generated apart (literals: no effects, nothing to release)
+        let saved = std::mem::take(&mut self.lines);
+        let mut codes = Vec::new();
+        for x in elems {
+            let v = self.gen_expr(x);
+            codes.push(self.own(v, et));
+        }
+        let body = std::mem::replace(&mut self.lines, saved);
         let ec = self.cty(et);
+        // one table per distinct literal, built by a function of its own: a constant used
+        // at many places costs one load and one retain at each, not its elements again
+        let key = format!(
+            "{}\u{1}{}\u{1}{}\u{1}{}",
+            d,
+            ec,
+            codes.join(","),
+            body.join("\n")
+        );
+        let k = match self.karr_keys.get(&key) {
+            Some(k) => k.clone(),
+            None => {
+                let k = format!("pg_karr_{}", self.const_arrays);
+                self.const_arrays += 1;
+                let _ = writeln!(self.helper_protos, "static PgArr *{};", k);
+                let scalar = matches!(et, Ty::Int | Ty::Float | Ty::Bool | Ty::IntN(_));
+                let mut f = format!(
+                    "static PgArr *{k}_make(void) {{\n    PgArr *b = pg_arr_new(&{d}, {});\n",
+                    elems.len()
+                );
+                if scalar {
+                    // the elements as static data, copied in one go
+                    let _ = writeln!(
+                        f,
+                        "    static const {ec} data[{}] = {{{}}};\n    memcpy(b->data, data, sizeof data);\n    b->len = {};",
+                        elems.len(),
+                        codes.join(", "),
+                        elems.len()
+                    );
+                } else {
+                    for l in &body {
+                        let _ = writeln!(f, "    {}", l.trim_start());
+                    }
+                    for c in &codes {
+                        let _ = writeln!(f, "    {{ {ec} t = {c}; pg_arr_push(&b, &t); }}");
+                    }
+                }
+                let _ = writeln!(
+                    f,
+                    "    b->rc = PG_RC_PINNED;\n    PgArr *z = NULL;\n    if (__atomic_compare_exchange_n(&{k}, &z, b, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return b;\n    b->rc = 1;\n    pg_arr_release(b);\n    return z;\n}}"
+                );
+                self.helpers.push_str(&f);
+                self.karr_keys.insert(key, k.clone());
+                k
+            }
+        };
         self.emit(format!(
             "PgArr *{res} = __atomic_load_n(&{k}, __ATOMIC_ACQUIRE);"
         ));
-        self.emit(format!("if (!{res}) {{"));
-        self.emit(format!("PgArr *b = pg_arr_new(&{}, {});", d, elems.len()));
-        for x in elems {
-            let v = self.gen_expr(x);
-            let o = self.own(v, et);
-            let tmp = self.fresh();
-            self.emit(format!("{} {} = {};", ec, tmp, o));
-            self.emit(format!("pg_arr_push(&b, &{});", tmp));
-        }
-        self.emit(format!(
-            "b->rc = PG_RC_PINNED; PgArr *z = NULL; if (__atomic_compare_exchange_n(&{k}, &z, b, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {res} = b; else {{ b->rc = 1; pg_arr_release(b); {res} = z; }}"
-        ));
-        self.emit("}".to_string());
+        self.emit(format!("if (!{res}) {res} = {k}_make();"));
         self.emit(format!("pg_arr_retain({res});"));
         Val {
             code: res.to_string(),

@@ -34,3 +34,4 @@ diagnostic with a workaround; **low** = friction.
 | 22 | snap #2 | high | runtime | `read_file`/`read_bytes` of a directory returned `Ok` empty; an I/O error mid-file gave a truncated `Ok` | fixed: `ferror` checked; `tests/run/fs_read_errors.pg` |
 | 23 | snap #8 | low | performance | `read_bytes` copied the file twice | fixed: reads into the array |
 | 24 | tracker #1 | high | package | `sqlite` truncated text at U+0000 on bind and read | fixed: length-carrying bind (`sqlite3_bind_text64`) and column copy; package test "text keeps every character" |
+| 25 | kvd #7 | high | codegen (compile time) | a constant array used at several places was expanded inline at each (one push per element): 2.9 MB of C, `gcc -O3` ran for minutes | fixed: one builder function per distinct literal, scalars from static data (`const_array` in `src/codegen.rs`); release build 0.25 s; e2e `const_table_emitted_once` |
