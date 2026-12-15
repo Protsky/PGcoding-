@@ -35,6 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `Map` ordered queries: `first`, `last`, `floor(k)`, `ceil(k)`, `range(lo, hi)` and the
+  lazy `iter_from(lo)`, so a prefix listing or "the next 10 keys after k" costs
+  O(log n + m) instead of walking the whole map (`Map.iter_from(k).take(10)` on a million
+  keys: ~1.2 us).
 - `pg test` runs each test in a child process (POSIX): a crash such as a stack overflow
   or a segfault in linked C code fails that test, and the run goes on to the summary.
   `PG_TEST_NOFORK=1` runs them in one process as before.
@@ -127,6 +131,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `Map.iter()` walks the tree lazily instead of collecting every entry first: a loop
+  that stops early costs only what it visits, and a full walk is ~1.7x faster.
 - Tasks: finished tasks' stacks are reused (64 per thread) and x86-64 Linux switches with
   the runtime's own routine instead of `swapcontext` (`pg build` adds
   `-fcf-protection=none` there): a `race` over 64 connections per event went from 417 to

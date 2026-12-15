@@ -1,0 +1,7 @@
+500 checks, 0 bad
+[("user/1", 6), ("user/10", 7), ("user/2", 6)]
+[("item/9", 6), ("user/1", 6)]
+Some(("item/9", 6)) Some(("user/1", 6)) None None
+Some(("item/1", 6)) Some(("zeta", 4))
+6 7
+["a", "b", "c"] ["a", "aa", "b", "bb", "cc"]

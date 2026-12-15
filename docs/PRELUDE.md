@@ -1173,10 +1173,62 @@ fn values(self) -> [V]
 fn entries(self) -> [(K, V)]
 ```
 
+### `Map.first`
+
+The entry with the smallest key, or `None` if the map is empty (O(log n)).
+
+```pg
+fn first(self) -> Option[(K, V)]
+```
+
+### `Map.last`
+
+The entry with the largest key, or `None` if the map is empty (O(log n)).
+
+```pg
+fn last(self) -> Option[(K, V)]
+```
+
+### `Map.floor`
+
+The entry with the largest key `<= k`, or `None` (O(log n)).
+
+```pg
+fn floor(self, k: K) -> Option[(K, V)]
+```
+
+### `Map.ceil`
+
+The entry with the smallest key `>= k`, or `None` (O(log n)).
+
+```pg
+fn ceil(self, k: K) -> Option[(K, V)]
+```
+
+### `Map.range`
+
+The entries with `lo <= key < hi`, in key order (O(log n + m) for m entries).
+
+```pg
+fn range(self, lo: K, hi: K) -> [(K, V)]
+```
+
+### `Map.iter_from`
+
+The entries with keys `>= lo`, in key order, produced lazily: reaching the first one
+costs O(log n) and each next one O(log n) at most, so
+`m.iter_from(k).take(10)` does not walk the whole map. Later changes to the map do
+not affect the iterator.
+
+```pg
+fn iter_from(self, lo: K) -> Iter[(K, V)]
+```
+
 ### `Map.iter`
 
-The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The entries are
-collected when the iterator is made, so later changes to the map do not affect it.
+The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The walk is lazy
+(stopping early costs nothing more) and sees the map as it was when the iterator was
+made: later changes to the map do not affect it.
 
 ```pg
 fn iter(self) -> Iter[(K, V)]

@@ -155,6 +155,9 @@ collects every entry. A prefix listing with a limit would cost O(map size). Work
 src/store.pg walks the `MapTree` nodes (`MapLeaf`/`MapBranch`) directly, which works
 only because those internals are public.
 
+Fixed upstream: `Map.first last floor ceil range iter_from`, and `iter()` is lazy;
+`Store.list` now loops over `iter_from(from)` and stops at the first key past the prefix.
+
 ## 14. `pg fmt` / `pg check` take one file (tooling bug, low)
 
 `pg fmt --check a.pg b.pg` fails with "unknown option `b.pg`" and prints the whole usage

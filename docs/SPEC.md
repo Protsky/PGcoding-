@@ -964,7 +964,11 @@ the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove le
 keys values entries iter`; `HashMap` also has `update(k, default, f)`, which sets `k` to
 `f(old)` without moving the key, taking the old value out of the map while `f` runs; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
 removed one's place; `Map` is a balanced tree, so `get`, `set` and `remove` take O(log n)
-steps, it iterates in key order, and `keys`, `values`, `entries` and `iter` walk the whole tree), `Set[T: Hash]` (`new from
+steps, it iterates in key order, `keys`, `values` and `entries` walk the whole tree, and
+`iter` walks it lazily on a snapshot; `Map` also has the ordered queries `first last`,
+`floor(k)` / `ceil(k)` (the entry with the largest key `<= k` / smallest `>= k`),
+`range(lo, hi)` (the entries with `lo <= key < hi`, O(log n + m)) and `iter_from(lo)` (a
+lazy walk from the first key `>= lo`)), `Set[T: Hash]` (`new from
 insert remove contains len is_empty to_array iter union intersection difference is_subset`),
 `StrBuilder` (`new push push_line len to_str`: appends in amortized constant time), lazy
 iterators (below), and the parallel functions.

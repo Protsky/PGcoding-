@@ -1343,6 +1343,78 @@ impl MapTree[K: Ord, V] {
         }
     }
 
+    /// The entry with the largest key <= `x`.
+    fn floor_entry(self, x: K) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, l, k, v, r) => {
+                let c = x.cmp(k)
+                if c == 0 {
+                    Some((k, v))
+                } else if c < 0 {
+                    l.floor_entry(x)
+                } else {
+                    match r.floor_entry(x) {
+                        Some(p) => Some(p),
+                        None => Some((k, v)),
+                    }
+                }
+            },
+        }
+    }
+
+    /// The entry with the smallest key >= `x`.
+    fn ceil_entry(self, x: K) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, l, k, v, r) => {
+                let c = x.cmp(k)
+                if c == 0 {
+                    Some((k, v))
+                } else if c > 0 {
+                    r.ceil_entry(x)
+                } else {
+                    match l.ceil_entry(x) {
+                        Some(p) => Some(p),
+                        None => Some((k, v)),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Append the entries with `lo <= key < hi` in key order, visiting only the subtrees
+    /// that can hold one.
+    fn collect_range(self, lo: K, hi: K, inout out: [(K, V)]) {
+        match self {
+            MapLeaf => {},
+            MapBranch(_, l, k, v, r) => {
+                let cl = k.cmp(lo)
+                let ch = k.cmp(hi)
+                if cl > 0 {
+                    l.collect_range(lo, hi, &out)
+                }
+                if cl >= 0 && ch < 0 {
+                    out.push((k, v))
+                }
+                if ch < 0 {
+                    r.collect_range(lo, hi, &out)
+                }
+            },
+        }
+    }
+
+    /// The pending stack of an in-order walk that starts at the first key >= `lo`: the
+    /// nodes on the path to it whose own key is >= `lo`, pushed on `rest`.
+    fn seek(self, lo: K, rest: MapPath[K, V]) -> MapPath[K, V] {
+        match self {
+            MapLeaf => rest,
+            MapBranch(_, l, k, _, r) => {
+                if k.cmp(lo) >= 0 { l.seek(lo, MapStep(self, rest)) } else { r.seek(lo, rest) }
+            },
+        }
+    }
+
     /// Rotate right: `self` is the left child of a node `(lv, _, yk, yv, c)`.
     fn rot_right(self, lv: Int, yk: K, yv: V, c: MapTree[K, V]) -> MapTree[K, V] {
         match self {
@@ -1510,6 +1582,31 @@ impl MapTree[K: Ord, V] {
 }
 
 impl MapTree[K, V] {
+    /// The node and its chain of left children pushed on `rest` (the pending stack of an
+    /// in-order walk).
+    fn push_left(self, rest: MapPath[K, V]) -> MapPath[K, V] {
+        match self {
+            MapLeaf => rest,
+            MapBranch(_, l, _, _, _) => l.push_left(MapStep(self, rest)),
+        }
+    }
+
+    fn first_entry(self) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, MapLeaf, k, v, _) => Some((k, v)),
+            MapBranch(_, l, _, _, _) => l.first_entry(),
+        }
+    }
+
+    fn last_entry(self) -> Option[(K, V)] {
+        match self {
+            MapLeaf => None,
+            MapBranch(_, _, k, v, MapLeaf) => Some((k, v)),
+            MapBranch(_, _, _, _, r) => r.last_entry(),
+        }
+    }
+
     /// Append the entries in key order.
     fn collect_all(self, inout ks: [K], inout vs: [V]) {
         match self {
@@ -1521,6 +1618,27 @@ impl MapTree[K, V] {
                 r.collect_all(&ks, &vs)
             },
         }
+    }
+}
+
+/// The pending nodes of a lazy in-order walk of a `Map`'s tree, top first: a linked list,
+/// so a step shares the rest instead of copying it.
+enum MapPath[K, V] {
+    MapDone,
+    MapStep(MapTree[K, V], MapPath[K, V]),
+}
+
+/// A lazy in-order walk from a stack of pending nodes (see `seek`): each step pops a node,
+/// yields its entry and pushes its right child's left chain, so reaching the next entry
+/// costs O(log n) at most (O(1) on average) and stopping early costs nothing more.
+fn map_walk[K, V](path: MapPath[K, V]) -> Iter[(K, V)] {
+    Iter {
+        step: fn() {
+            match path {
+                MapStep(MapBranch(_, _, k, v, r), rest) => Some(((k, v), map_walk(r.push_left(rest)))),
+                _ => None,
+            }
+        },
     }
 }
 
@@ -1606,13 +1724,46 @@ impl Map[K: Ord, V] {
         zip(ks, vs)
     }
 
-    /// The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The entries are
-    /// collected when the iterator is made, so later changes to the map do not affect it.
+    /// The entry with the smallest key, or `None` if the map is empty (O(log n)).
+    pub fn first(self) -> Option[(K, V)] {
+        self.root.first_entry()
+    }
+
+    /// The entry with the largest key, or `None` if the map is empty (O(log n)).
+    pub fn last(self) -> Option[(K, V)] {
+        self.root.last_entry()
+    }
+
+    /// The entry with the largest key `<= k`, or `None` (O(log n)).
+    pub fn floor(self, k: K) -> Option[(K, V)] {
+        self.root.floor_entry(k)
+    }
+
+    /// The entry with the smallest key `>= k`, or `None` (O(log n)).
+    pub fn ceil(self, k: K) -> Option[(K, V)] {
+        self.root.ceil_entry(k)
+    }
+
+    /// The entries with `lo <= key < hi`, in key order (O(log n + m) for m entries).
+    pub fn range(self, lo: K, hi: K) -> [(K, V)] {
+        var out: [(K, V)] = []
+        self.root.collect_range(lo, hi, &out)
+        out
+    }
+
+    /// The entries with keys `>= lo`, in key order, produced lazily: reaching the first one
+    /// costs O(log n) and each next one O(log n) at most, so
+    /// `m.iter_from(k).take(10)` does not walk the whole map. Later changes to the map do
+    /// not affect the iterator.
+    pub fn iter_from(self, lo: K) -> Iter[(K, V)] {
+        map_walk(self.root.seek(lo, MapDone))
+    }
+
+    /// The `(key, value)` pairs in key order: `for (k, v) in m { ... }`. The walk is lazy
+    /// (stopping early costs nothing more) and sees the map as it was when the iterator was
+    /// made: later changes to the map do not affect it.
     pub fn iter(self) -> Iter[(K, V)] {
-        var ks: [K] = []
-        var vs: [V] = []
-        self.root.collect_all(&ks, &vs)
-        range_iter(0, ks.len()).map(fn(i) { (ks[i], vs[i]) })
+        map_walk(self.root.push_left(MapDone))
     }
 }
 

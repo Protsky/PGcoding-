@@ -120,47 +120,27 @@ impl Store {
     pub fn list(self, prefix: Str, after: Str, limit: Int, now: Int) -> ([Listed], Bool) {
         var out: [Listed] = []
         let from = if after > prefix { after } else { prefix }
-        let more = walk(self.map.root, prefix, from, after, limit, now, &out)
-        (out, more == WalkFull)
+        // a lazy walk from the first key >= from: O(log n) to start, then one step per key
+        for (k, e) in self.map.iter_from(from) {
+            if k == after {
+                continue
+            }
+            if !k.starts_with(prefix) {
+                break
+            }
+            if is_live(e, now) {
+                if out.len() >= limit {
+                    return (out, true)
+                }
+                out.push(Listed { key: k, size: e.value.len(), version: e.version, expires: e.expires })
+            }
+        }
+        (out, false)
     }
 
     /// All live entries in key order (for compaction).
     pub fn entries(self, now: Int) -> [(Str, Entry)] {
         self.map.entries().filter(fn(p) { is_live(p.1, now) })
-    }
-}
-
-enum Walk {
-    WalkGo,
-    WalkStop,
-    WalkFull,
-}
-
-// In-order walk of the AA tree that skips subtrees below `from` and stops at the first
-// key past the prefix range. WalkFull: the limit was reached and another key matched.
-fn walk(t: MapTree[Str, Entry], prefix: Str, from: Str, after: Str, limit: Int, now: Int, inout out: [Listed]) -> Walk {
-    match t {
-        MapLeaf => WalkGo,
-        MapBranch(_, left, k, e, right) => {
-            if k >= from {
-                let w = walk(left, prefix, from, after, limit, now, &out)
-                if w != WalkGo {
-                    return w
-                }
-            }
-            if k >= from && k != after {
-                if !k.starts_with(prefix) {
-                    return WalkStop
-                }
-                if is_live(e, now) {
-                    if out.len() >= limit {
-                        return WalkFull
-                    }
-                    out.push(Listed { key: k, size: e.value.len(), version: e.version, expires: e.expires })
-                }
-            }
-            walk(right, prefix, from, after, limit, now, &out)
-        }
     }
 }
 
