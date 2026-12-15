@@ -96,5 +96,5 @@ runtime code runs under ASan and TSan (file handles, poll, listen_on, signals) a
 compiles with mingw-w64; IPv6 and Windows behaviour are not run here.
 
 **Still open:** shared mutable state between tasks and dynamic spawn (kvd #4); non-UTF-8 file
-names (snap #9); a TOML writer (snap #14); `pg build --coverage` (tracker #11); bindgen of
+names (snap #9); `pg build --coverage` (tracker #11); bindgen of
 `uint8_t *` + length (colq #4); a B-tree `Map`.

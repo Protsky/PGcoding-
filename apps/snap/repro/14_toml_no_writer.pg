@@ -1,12 +1,12 @@
-// std.toml can read TOML but not write it: snap writes config.toml by hand with its
-// own string quoting (src/config.pg, `quote` and `render`), and has to test that
-// what it writes parses back.
-// Expected: toml.Toml.stringify() (or a `to_toml`), as std.json has `stringify`.
-// Actual:   error[E0333]: no method `stringify` on type `std_toml.Toml`.
-// Command:  pg check repro/14_toml_no_writer.pg
+// FIXED (BUGS.md 59): std.toml could read TOML but not write it; snap wrote config.toml
+// by hand with its own string quoting. `Toml.stringify()` now writes a document (as
+// std.json has `stringify`), and `toml.quote` / `value_text` write single values.
+// Before:   error[E0333]: no method `stringify` on type `std_toml.Toml`.
+// Now:      prints "level = 6".
+// Command:  pg run repro/14_toml_no_writer.pg
 import std.toml
 
 fn main(io: Io) {
     let doc = toml.Table([("level", toml.Integer(6))])
-    io.println(doc.stringify())
+    io.print(doc.stringify().unwrap())
 }

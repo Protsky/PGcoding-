@@ -26,7 +26,7 @@ The others still reproduce with the rebuilt compiler.
 | 11 | missing API | high | `Fs` has no `mkdir`, `rename`, `stat`/`lstat`, `readlink`/`symlink`, `chmod`, `fsync`, nor partial reads/writes (`open`, `seek`, `read(n)`, `append_bytes`); `unsafe extern` calls cannot read `errno` | [repro/11_fs_missing_api.pg](repro/11_fs_missing_api.pg) |
 | 12 | diagnostics | low | `xs.sorted_by_key(f)` gets no "did you mean `sort_by_key`" (the prelude pairs `sorted` with `sort_by_key`, both returning copies) | [repro/12_no_did_you_mean_sorted_by_key.pg](repro/12_no_did_you_mean_sorted_by_key.pg) |
 | 13 | missing API | low | `std.cli` has no subcommands; diagnostics name its types `std_cli.Spec` (internal name) | [repro/13_cli_no_subcommands.pg](repro/13_cli_no_subcommands.pg) |
-| 14 | missing API | low | `std.toml` reads TOML but cannot write it | [repro/14_toml_no_writer.pg](repro/14_toml_no_writer.pg) |
+| 14 | missing API | low | FIXED: `std.toml` reads TOML but cannot write it | [repro/14_toml_no_writer.pg](repro/14_toml_no_writer.pg) |
 
 What worked well, for balance: the program type-checked, built and passed its first
 end-to-end run with few changes; `@derive(Json)` gave manifest encoding and decoding
@@ -224,6 +224,12 @@ Types of std modules are shown as `std.cli.Spec`
 
 snap writes `config.toml` with its own TOML string quoting (`config.quote`/`render`)
 and tests that the output parses back with `std.toml`.
+
+Fixed upstream (BUGS.md 59): `Toml.stringify()` writes a document that `parse` reads
+back unchanged (tested on 300 random documents), and `toml.quote` / `value_text` write
+single values. snap keeps its commented template for `config.toml` but uses
+`toml.quote` and `value_text` for the values; its own `quote` is gone. The round-trip
+test found a crash in `toml.parse` on valid documents with 4-byte characters (BUGS.md 60).
 
 ## Smaller observations (no separate finding)
 

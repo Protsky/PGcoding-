@@ -1,4 +1,5 @@
-// std.toml: reading TOML configuration files (the common subset of TOML 1.0). Supported:
+// std.toml: reading and writing TOML configuration files (the common subset of TOML 1.0;
+// `doc.stringify()` writes a document that `parse` reads back unchanged). Supported:
 // key/value pairs with bare, quoted and dotted keys; `[table]` and `[a.b]` headers;
 // `[[array of tables]]`; basic and literal strings, single- and multi-line, with escapes;
 // integers (decimal, `0x`, `0o`, `0b`, `_` separators); floats (`inf`, `nan`); booleans;
@@ -84,6 +85,16 @@ pub fn parse(text: Str) -> Result[Toml, Str] {
 }
 
 impl Toml {
+    /// The TOML text of a document (a `Table`) that `parse` reads back as the same value,
+    /// keys in the same order: plain values first, then `[table]` and `[[array of tables]]`
+    /// sections; a table or an array of tables that comes before a plain value of its table
+    /// is written inline (`a = { b = 1 }`) so the order is kept.
+    /// `Table([("name", Text("x")), ("port", Integer(80))]).stringify()` is
+    /// `Ok("name = \"x\"\nport = 80\n")`. `Err` if the root is not a table.
+    pub fn stringify(self) -> Result[Str, Str] {
+        to_text(self)
+    }
+
     /// The value at a dotted path of keys, if every step exists: `doc.get("server.port")`.
     /// Keys that contain a dot need `get_path`. An array of tables on the way is entered at
     /// its last element only; use `at` for the others.
@@ -279,6 +290,141 @@ fn set_new(old: Option[Toml], key: [Str], v: Toml) -> Result[Toml, Str] {
     }
 }
 
+// ---------------------------------------------------------------------------------
+// Writing
+
+fn to_text(doc: Toml) -> Result[Str, Str] {
+    match doc {
+        Table(ps) => {
+            var b = StrBuilder.new()
+            write_table(&b, [], ps)
+            Ok(b.to_str())
+        }
+        _ => Err("the root of a TOML document must be a table, not {doc.kind()}"),
+    }
+}
+
+/// A value as TOML writes it after `key = `: `"text"`, `42`, `1.5`, `[1, 2]`,
+/// `{ a = 1 }`.
+pub fn value_text(v: Toml) -> Str {
+    match v {
+        Text(s) => quote(s),
+        Integer(n) => "{n}",
+        Number(x) => float_text(x),
+        Boolean(t) => if t { "true" } else { "false" },
+        Datetime(d) => d,
+        Array(xs) => "[" + xs.map(value_text).join(", ") + "]",
+        Table(ps) => {
+            if ps.is_empty() {
+                "\{\}"
+            } else {
+                "\{ " + ps.map(fn(p) { key_text(p.0) + " = " + value_text(p.1) }).join(", ") + " }"
+            }
+        }
+    }
+}
+
+/// A key as TOML writes it: bare (`port`, `a-b_1`) when it can be, else quoted.
+pub fn key_text(k: Str) -> Str {
+    var bare = k.len() > 0
+    for i in 0..k.len() {
+        let c = k.byte_at(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !ok {
+            bare = false
+        }
+    }
+    if bare { k } else { quote(k) }
+}
+
+/// A basic string with the escapes TOML requires: `quote("a\"b")` is `"a\"b"`.
+pub fn quote(s: Str) -> Str {
+    var b = StrBuilder.new()
+    b.push("\"")
+    var start = 0
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        let esc = if c == 34 {
+            "\\\""
+        } else if c == 92 {
+            "\\\\"
+        } else if c == 10 {
+            "\\n"
+        } else if c == 13 {
+            "\\r"
+        } else if c == 9 {
+            "\\t"
+        } else if c < 32 || c == 127 {
+            "\\u00" + hex2(c)
+        } else {
+            ""
+        }
+        if esc != "" {
+            b.push(s.slice(start, i))
+            b.push(esc)
+            start = i + 1
+        }
+    }
+    b.push(s.slice(start, s.len()))
+    b.push("\"")
+    b.to_str()
+}
+
+fn hex2(c: Int) -> Str {
+    let d = "0123456789abcdef"
+    d.slice(c / 16, c / 16 + 1) + d.slice(c % 16, c % 16 + 1)
+}
+
+fn float_text(x: Float) -> Str {
+    if x.is_nan() {
+        "nan"
+    } else {
+        x.to_str()
+    }
+}
+
+// a section: a table, or an array whose elements are all tables (`[[...]]`)
+fn is_section(v: Toml) -> Bool {
+    match v {
+        Table(_) => true,
+        Array(xs) => xs.len() > 0 && xs.all(is_table),
+        _ => false,
+    }
+}
+
+fn write_table(inout b: StrBuilder, path: [Str], ps: [(Str, Toml)]) {
+    // entries up to the last plain value are written as `key = value` lines
+    var last_plain = -1
+    for i in 0..ps.len() {
+        if !is_section(ps[i].1) {
+            last_plain = i
+        }
+    }
+    for i in 0..last_plain + 1 {
+        b.push(key_text(ps[i].0) + " = " + value_text(ps[i].1) + "\n")
+    }
+    for i in last_plain + 1..ps.len() {
+        let (k, v) = ps[i]
+        let sub = path.concat([k])
+        let name = sub.map(key_text).join(".")
+        match v {
+            Table(qs) => {
+                b.push("\n[" + name + "]\n")
+                write_table(&b, sub, qs)
+            }
+            Array(xs) => {
+                for x in xs {
+                    if let Table(qs) = x {
+                        b.push("\n[[" + name + "]]\n")
+                        write_table(&b, sub, qs)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Parser {
     s: Str,
     i: Int,
@@ -298,8 +444,17 @@ impl Parser {
         if self.i + k < self.s.len() { self.s.byte_at(self.i + k) } else { -1 }
     }
 
+    // byte by byte: a slice could end inside a UTF-8 character that follows
     fn starts(self, word: Str) -> Bool {
-        self.i + word.len() <= self.s.len() && self.s.slice(self.i, self.i + word.len()) == word
+        if self.i + word.len() > self.s.len() {
+            return false
+        }
+        for k in 0..word.len() {
+            if self.s.byte_at(self.i + k) != word.byte_at(k) {
+                return false
+            }
+        }
+        true
     }
 
     /// Spaces and tabs.
@@ -885,6 +1040,9 @@ test "layout" {
     assert(doc.get("a.x") == Some(Integer(3)))
     assert(parse("s = \"\\U0001F600\"\n").unwrap().get("s") == Some(Text("😀")))
     assert(parse("x = 9223372036854775807\n").unwrap().get("x") == Some(Integer(Int.MAX)))
+    // a keyword check used to slice through a UTF-8 character that follows (a panic)
+    assert(parse("x = 0\n\"😀\" = 1\n") == Ok(Table([("x", Integer(0)), ("😀", Integer(1))])))
+    assert(parse("x = \"😀\"\n") == Ok(Table([("x", Text("😀"))])))
 }
 
 test "errors" {
@@ -906,4 +1064,103 @@ test "errors" {
     assert(parse("a.b = 1\na.b.c = 2\n").is_err())
     assert(parse("") == Ok(Table([])))
     assert(parse("# only a comment") == Ok(Table([])))
+}
+
+test "writing" {
+    let doc = Table([("name", Text("snap")), ("port", Integer(80)), ("ratio", Number(0.5)), ("on", Boolean(true))])
+    assert(doc.stringify() == Ok("name = \"snap\"\nport = 80\nratio = 0.5\non = true\n"))
+    let nested = Table([
+        ("title", Text("a \"quoted\" \\ tab\there\nline \u{1}")),
+        ("server", Table([("host", Text("::1")), ("ports", Array([Integer(1), Integer(2)]))])),
+        ("job", Array([Table([("n", Integer(1))]), Table([("n", Integer(2))])])),
+    ])
+    assert(nested.stringify() == Ok("title = \"a \\\"quoted\\\" \\\\ tab\\there\\nline \\u0001\"\n\n[server]\nhost = \"::1\"\nports = [1, 2]\n\n[[job]]\nn = 1\n\n[[job]]\nn = 2\n"))
+    // a table before a plain value is written inline, so the order is kept
+    let early = Table([("t", Table([("a b", Integer(1)), ("e", Table([]))])), ("x", Integer(2))])
+    assert(early.stringify() == Ok("t = \{ \"a b\" = 1, e = \{\} \}\nx = 2\n"))
+    assert(Integer(1).stringify().is_err())
+    assert(value_text(Number(1.0 / 0.0)) == "inf" && value_text(Number(0.0 / 0.0)) == "nan")
+    assert(value_text(Number(-1e300)) == "-1e+300" && value_text(Number(2.0)) == "2.0")
+    assert(key_text("") == "\"\"" && key_text("a.b") == "\"a.b\"" && key_text("A_z-9") == "A_z-9")
+    // documents read back as the same value
+    for text in [
+        "a = 1\nb = \"x\"\n",
+        "[server]\nport = 8080\n[server.tls]\ncert = 'c.pem'\n",
+        "[[a]]\nx = 1\n[a.sub]\ny = 2\n[[a]]\nx = 3\n",
+        "a.b = 1\nc = 2\n",
+        "x = [[1, 2], [\"a\"], []]\nd = 1979-05-27T07:32:00Z\ninline = \{ p = \{ q = [1.5] \} \}\n",
+        "s = \"\"\"\nmulti\nline\"\"\"\nu = \"😀 é\"\n[\"weird key\".\"x.y\"]\nz = -0.0\n",
+    ] {
+        let d = parse(text).unwrap()
+        assert(parse(d.stringify().unwrap()) == Ok(d))
+    }
+}
+
+test "writing random documents" {
+    // random trees of every kind of value; each must read back unchanged
+    var r = 7
+    for round in 0..300 {
+        var rng = r + round
+        let (doc, _) = random_table(rng, 0)
+        let text = doc.stringify().unwrap()
+        assert(parse(text) == Ok(doc))
+        r = (r * 1103515245 + 12345) % 2147483648
+    }
+}
+
+fn next(r: Int) -> Int {
+    (r * 1103515245 + 12345) % 2147483648
+}
+
+fn random_value(r0: Int, depth: Int) -> (Toml, Int) {
+    let r = next(r0)
+    let k = (r >> 8) % (if depth > 2 { 6 } else { 9 })
+    if k == 0 {
+        (Text(["", "plain", "q\"b\\s", "tab\tnl\n", "é😀", "\u{7f}\u{1f}"][(r >> 12) % 6]), r)
+    } else if k == 1 {
+        (Integer([0, -1, 42, Int.MAX, Int.MIN][(r >> 12) % 5]), r)
+    } else if k == 2 {
+        (Number([0.5, -2.0, 1e300, 1.0 / 0.0, -1.0 / 0.0, 3.25e-7][(r >> 12) % 6]), r)
+    } else if k == 3 {
+        (Boolean((r >> 12) % 2 == 0), r)
+    } else if k == 4 {
+        (Datetime(["1979-05-27T07:32:00Z", "1979-05-27", "07:32:00"][(r >> 12) % 3]), r)
+    } else if k == 5 {
+        (Array([]), r)
+    } else if k == 6 {
+        var xs: [Toml] = []
+        var s = r
+        for _ in 0..(r >> 12) % 4 {
+            let (v, s2) = random_value(s, depth + 1)
+            xs.push(v)
+            s = s2
+        }
+        (Array(xs), s)
+    } else if k == 7 {
+        random_table(r, depth + 1)
+    } else {
+        // an array of tables
+        var xs: [Toml] = []
+        var s = r
+        for _ in 0..1 + (r >> 12) % 3 {
+            let (v, s2) = random_table(s, depth + 1)
+            xs.push(v)
+            s = s2
+        }
+        (Array(xs), s)
+    }
+}
+
+fn random_table(r0: Int, depth: Int) -> (Toml, Int) {
+    let names = ["a", "b-c", "d_e", "with space", "dot.ted", "", "1", "ü"]
+    var ps: [(Str, Toml)] = []
+    var r = next(r0)
+    let n = (r >> 10) % (if depth > 2 { 2 } else { 5 })
+    for i in 0..n {
+        let (v, r2) = random_value(r, depth)
+        r = r2
+        // distinct keys: a name and the entry's position
+        ps.push((names[(r >> 14) % 8] + "{i}", v))
+    }
+    (Table(ps), r)
 }

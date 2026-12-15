@@ -35,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `std.toml` writes TOML: `doc.stringify()` (read back by `parse` as the same value, keys
+  in order), `value_text`, `key_text`, `quote`.
 - `io.watch_stop()` and `io.stop_requested()`: SIGINT and SIGTERM request a stop, which
   makes `net.poll` return at once, so a server can shut down cleanly; a second signal ends
   the program. kvd stops gracefully on `kill` and Ctrl-C.
@@ -265,6 +267,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `std.toml.parse` panicked on valid documents with a 4-byte character in a string
+  (`x = "😀"`) or after a value (`x = 0` followed by `"😀" = 1`): a keyword check sliced
+  through the character.
 - `io.exit` releases what the calling function owns first, so `--sanitize` builds no
   longer report a value held by the exiting function as a direct leak.
 - `std.hash.crc32` and `crc32_bytes` are about 3x faster (eight bytes per step; `crc32`
