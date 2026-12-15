@@ -1419,7 +1419,7 @@ impl Checker {
                 vec![Ty::Array(Box::new(Ty::IntN(IntW::U8))), Ty::Int],
                 res_ty(Ty::Unit, Ty::Str),
             ),
-            FileCtl => s(false, vec![Ty::Int, Ty::Int], res_ty(Ty::Int, Ty::Str)),
+            FileCtl | TcpCtl => s(false, vec![Ty::Int, Ty::Int], res_ty(Ty::Int, Ty::Str)),
             FsReadRange => s(
                 false,
                 vec![Ty::Str, Ty::Int, Ty::Int],
@@ -1588,6 +1588,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("Net", "tcp_listen") => TcpListen,
             ("Net", "tcp_listen_on") => TcpListenOn,
             ("TcpConn", "peer") => TcpPeer,
+            ("TcpConn", "__ctl") => TcpCtl,
             ("Net", "__poll") => NetPoll,
             ("Fs", "__open") => FsOpen,
             ("File", "__read") => FileRead,

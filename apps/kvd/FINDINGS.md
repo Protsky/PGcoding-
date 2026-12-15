@@ -17,7 +17,7 @@ and kvd was changed to use the new APIs.
 | 8 | performance | low | FIXED: `std.hash.crc32` is ~3x slower than slice-by-8 written in PG and ~6x slower than zlib | repro/06_crc32_slow.pg |
 | 9 | missing API | medium | `Fs` can append only `Str` (no `append_bytes`, no file handles); binary log records must be Base64 (rename/fsync/mkdir were added during this work) | repro/10_no_append_bytes.pg |
 | 10 | missing API | medium | FIXED: no signal handling: no graceful shutdown on SIGTERM/SIGINT | repro/11_no_signals.pg |
-| 11 | missing API | low | `tcp_listen` binds 0.0.0.0 with backlog 64; no bind address, socket options or peer address | repro/12_tcp_listen_options.pg |
+| 11 | missing API (**FIXED**) | low | `tcp_listen` binds 0.0.0.0 with backlog 64; no bind address, socket options or peer address | repro/12_tcp_listen_options.pg |
 | 12 | missing API | medium | FIXED: `Clock` had millisecond resolution only; `now_ns` was added during this work | (fixed; no repro kept) |
 | 13 | missing API | low | `Map` has no range / lower-bound lookup and `iter()` collects all entries: prefix listing is O(n) without walking internal `MapTree` nodes | repro/13_map_no_range.pg |
 | 14 | tooling bug | low | `pg fmt --check` and `pg check` accept exactly one file (extra files are "unknown option") | repro/14_fmt_one_file.pg |
@@ -164,8 +164,12 @@ network), no TCP_NODELAY or buffer sizes, and no peer address for logs or per-cl
 limits. kvd listens on all interfaces; the README says so.
 
 Fixed upstream (in part): `net.tcp_listen_on(host, port)` (IPv4 or IPv6, backlog 128)
-and `TcpConn.peer()`; kvd now listens on 127.0.0.1 unless `--host` says otherwise. Still
-missing: TCP_NODELAY and buffer sizes. The IPv6 path could not be run here (the
+and `TcpConn.peer()`; kvd now listens on 127.0.0.1 unless `--host` says otherwise. Then
+`TcpConn.set_nodelay` and buffer sizes (`set_recv_buffer`, `set_send_buffer` and their
+getters; `tests/run/tcp_options.pg`). kvd turns Nagle off on each connection. A/B on the
+same machine, same session (bench.py, median of 3 runs; the machine was noisy, Rust's own
+small GET varied 50-63k): 1 MiB mix 359 -> 425 req/s, p99 64 -> 41 ms; small GET
+26.2k -> 30.3k and small PUT 25.3k -> 27.7k, within the run-to-run noise. The IPv6 path could not be run here (the
 container's kernel has no IPv6: `Address family not supported`).
 
 ## 12. Millisecond clock only (missing API, medium; fixed in the compiler)

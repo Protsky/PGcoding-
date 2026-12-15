@@ -933,7 +933,10 @@ fn main(io: Io) {
 `TcpConn` (`read(max) -> Result[Str, Str]`, text, empty at end of stream; `write(s)`;
 `read_bytes(max) -> Result[[UInt8], Str]` and `write_bytes(bs)` for binary data;
 `write_some(bs) -> Result[Int, Str]`, what the socket takes now without waiting;
-`peer() -> Str`, the other end's address such as `127.0.0.1:52344`; `close()`)
+`peer() -> Str`, the other end's address such as `127.0.0.1:52344`; `set_nodelay(on)`
+and `nodelay()` for TCP_NODELAY; `set_recv_buffer(n)`, `set_send_buffer(n)`,
+`recv_buffer()`, `send_buffer()` for the kernel buffer sizes, which the kernel may round
+or double; `close()`)
 and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `port()`; `close()`) are
 *resources*: holding one is the authority to use that one socket. They can be stored and
 passed around, but not created or inspected outside the standard library (E0602). So is

@@ -1,0 +1,20 @@
+// TcpConn socket options: TCP_NODELAY and kernel buffer sizes, set and read back.
+fn main(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    let c = net.tcp_connect("127.0.0.1", l.port()).unwrap()
+    let s = l.accept().unwrap()
+    io.println("{c.nodelay()}")
+    c.set_nodelay(true).unwrap()
+    io.println("{c.nodelay()} {s.nodelay()}")
+    c.set_recv_buffer(65536).unwrap()
+    c.set_send_buffer(32768).unwrap()
+    let r = c.recv_buffer().unwrap()
+    let w = c.send_buffer().unwrap()
+    io.println("{r >= 65536} {w >= 32768}")
+    io.println("{c.set_recv_buffer(0)} {c.set_send_buffer(-5)}")
+    c.write("hi").unwrap()
+    io.println(s.read(10).unwrap())
+    c.close()
+    io.println("{c.nodelay().is_err()}")
+}

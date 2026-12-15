@@ -1,3 +1,5 @@
+// FIXED: `tcp_listen_on`, `TcpConn.peer()`, `set_nodelay` and the buffer-size setters
+// (tests/run/tcp_options.pg) cover every point below.
 // Finding 11: `Net.tcp_listen(port)` always binds 0.0.0.0 (all interfaces) with a backlog
 // of 64, and neither listener nor connection has options: no bind address (a local
 // service cannot keep itself off the network), no TCP_NODELAY, no SO_RCVBUF/SO_SNDBUF, no

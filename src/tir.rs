@@ -368,6 +368,7 @@ pub enum Builtin {
     /// `net.tcp_listen_on(host, port)`, `conn.peer()`
     TcpListenOn,
     TcpPeer,
+    TcpCtl,
     /// `io.watch_stop()`, `io.stop_requested()`: SIGINT / SIGTERM as a flag
     IoWatchStop,
     IoStopRequested,

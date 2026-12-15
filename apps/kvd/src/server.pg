@@ -867,6 +867,10 @@ pub fn run(io: Io, inout srv: Server) {
         srv.stats.loop_rounds += 1
         match wait_event(io, srv) {
             EvAccept(sock) => {
+                // a reply is one write: send it at once rather than wait for more
+                if let Err(e) = sock.set_nodelay(true) {
+                    io.eprintln("kvd: cannot set TCP_NODELAY: {e}")
+                }
                 let now = io.clock().now_ms()
                 let id = srv.next_id
                 srv.next_id += 1

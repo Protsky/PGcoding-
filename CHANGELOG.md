@@ -35,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `TcpConn.set_nodelay(on)`, `nodelay()`, `set_recv_buffer(n)`, `set_send_buffer(n)`,
+  `recv_buffer()`, `send_buffer()`: TCP_NODELAY and kernel buffer sizes.
 - `pg build --coverage` and `pg coverage DIR`: the lines every run of a built program
   executes, summed over runs (coverage of integration scripts).
 - `std.toml` writes TOML: `doc.stringify()` (read back by `parse` as the same value, keys

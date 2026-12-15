@@ -5860,7 +5860,7 @@ impl<'a> Gen<'a> {
             },
             FsListDir | FsSys | FsReadLink | FsReadRange | NetPoll | TcpWriteSome | TcpRead
             | TcpReadBytes | TcpConnect | TcpListen | TcpAccept | FsOpen | FileRead | FileCtl
-            | TcpListenOn => {
+            | TcpListenOn | TcpCtl => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5908,6 +5908,15 @@ impl<'a> Gen<'a> {
                     FileCtl => {
                         format!(
                             "pg_file_ctl(({}).f_fd, {}, {}, &{})",
+                            v(0),
+                            v(1),
+                            v(2),
+                            errv
+                        )
+                    }
+                    TcpCtl => {
+                        format!(
+                            "pg_tcp_ctl(({}).f_fd, {}, {}, &{})",
                             v(0),
                             v(1),
                             v(2),

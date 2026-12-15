@@ -56,6 +56,9 @@ typedef unsigned long nfds_t;
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#ifndef PG_WASI
+#include <netinet/tcp.h>
+#endif
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
@@ -3752,6 +3755,7 @@ static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) { (void)
 static PgStr *pg_tcp_peer(int64_t fd) { (void)fd; return pg_str_new("", 0); }
 static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
 static int64_t pg_tcp_port(int64_t fd) { (void)fd; return -1; }
+static int64_t pg_tcp_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) { (void)fd; (void)op; (void)n; *err = pg_no_net(); return -1; }
 static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
 static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
 static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
@@ -3958,6 +3962,36 @@ static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
     while ((fd = (int)accept((int)lfd, NULL, NULL)) < 0 && (errno = pg_sock_errno()) == EINTR) {}
     if (fd < 0) *err = pg_errno_err("accept", NULL);
     return fd;
+}
+/* `TcpConn.set_nodelay`, `set_recv_buffer`, ... (std/prelude.pg): op 0-2 set TCP_NODELAY,
+ * SO_RCVBUF, SO_SNDBUF to `n`; op 3-5 read them back (the kernel may round or, on Linux,
+ * double a buffer size) */
+static int64_t pg_tcp_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
+    static const int level[3] = {IPPROTO_TCP, SOL_SOCKET, SOL_SOCKET};
+    static const int name[3] = {TCP_NODELAY, SO_RCVBUF, SO_SNDBUF};
+    static const char *what[3] = {"cannot set TCP_NODELAY", "cannot set the receive buffer size", "cannot set the send buffer size"};
+    if (op < 0 || op > 5 || (op < 3 && op > 0 && (n <= 0 || n > INT32_MAX))) {
+        errno = EINVAL;
+        *err = pg_errno_err(op >= 0 && op < 3 ? what[op] : "socket option", NULL);
+        return -1;
+    }
+    int k = (int)(op % 3), v = (int)n;
+    if (op < 3) {
+        if (setsockopt((int)fd, level[k], name[k], (const char *)&v, sizeof v) != 0) {
+            errno = pg_sock_errno();
+            *err = pg_errno_err(what[k], NULL);
+            return -1;
+        }
+        return n;
+    }
+    socklen_t len = sizeof v;
+    v = 0;
+    if (getsockopt((int)fd, level[k], name[k], (char *)&v, &len) != 0) {
+        errno = pg_sock_errno();
+        *err = pg_errno_err("cannot read a socket option", NULL);
+        return -1;
+    }
+    return v;
 }
 static int64_t pg_tcp_port(int64_t fd) {
     struct sockaddr_in addr;

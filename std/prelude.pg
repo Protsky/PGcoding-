@@ -1063,10 +1063,49 @@ pub struct Console {}
 
 /// An open TCP connection: `read(max)` (an empty string at end of stream),
 /// `write(data)`, `read_bytes(max)`, `write_bytes(bs)`, `write_some(bs)` (what the socket
-/// takes now, without waiting: the count written, 0 when it is full), `close()`.
+/// takes now, without waiting: the count written, 0 when it is full), `peer()`,
+/// `set_nodelay(on)`, `set_recv_buffer(n)`, `set_send_buffer(n)`, `close()`.
 /// Holding one is the authority to use it.
 pub struct TcpConn {
     fd: Int,
+}
+
+impl TcpConn {
+    /// Turn Nagle's algorithm off (`true`): each write is sent at once instead of waiting
+    /// to be joined with the next, which lowers the latency of small request/response
+    /// exchanges.
+    pub fn set_nodelay(self, on: Bool) -> Result[(), Str] {
+        let _ = self.__ctl(0, if on { 1 } else { 0 })?
+        Ok(())
+    }
+
+    /// Whether Nagle's algorithm is off (`set_nodelay(true)`).
+    pub fn nodelay(self) -> Result[Bool, Str] {
+        Ok(self.__ctl(3, 0)? != 0)
+    }
+
+    /// Ask for a kernel receive buffer of `bytes` (more than 0). The kernel may round
+    /// the size, or double it as Linux does; `recv_buffer()` says what it chose.
+    pub fn set_recv_buffer(self, bytes: Int) -> Result[(), Str] {
+        let _ = self.__ctl(1, bytes)?
+        Ok(())
+    }
+
+    /// Ask for a kernel send buffer of `bytes` (more than 0), as `set_recv_buffer`.
+    pub fn set_send_buffer(self, bytes: Int) -> Result[(), Str] {
+        let _ = self.__ctl(2, bytes)?
+        Ok(())
+    }
+
+    /// The size of the kernel receive buffer, in bytes.
+    pub fn recv_buffer(self) -> Result[Int, Str] {
+        self.__ctl(4, 0)
+    }
+
+    /// The size of the kernel send buffer, in bytes.
+    pub fn send_buffer(self) -> Result[Int, Str] {
+        self.__ctl(5, 0)
+    }
 }
 
 /// A listening TCP socket: `accept()`, `port()`, `close()`.
