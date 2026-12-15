@@ -1,0 +1,753 @@
+// tls: a blocking HTTPS (HTTP/1.1 over TLS) client with the system OpenSSL 3. Server
+// certificates are verified against the system trust store and the host name (SNI and
+// `SSL_set1_host`); TLS 1.2 is the oldest version accepted. A dependency on this package
+// must be granted `unsafe`, since it calls C, and `net`, since requests take the `Net`
+// capability:
+//
+//     [dependencies]
+//     tls = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/tls", allow = ["unsafe", "net"] }
+//
+// Each request opens a connection, sends `Connection: close` and reads the whole
+// response (framed by `Content-Length`, chunked encoding or the end of the stream; a
+// framed body cut short is an error, while an unframed one ends at the end of the stream
+// even without a TLS close_notify, as browsers accept). Redirects are returned, not
+// followed. POSIX systems only (Linux, macOS, BSD).
+
+unsafe extern fn pgtls_connect(host: Str, port: Int, ca_file: Str, timeout_ms: Int, inout conn: CPtr, inout err: [UInt8]) -> Int = "pgtls_connect"
+unsafe extern fn pgtls_write(conn: CPtr, data: [UInt8], inout err: [UInt8]) -> Int = "pgtls_write"
+unsafe extern fn pgtls_read(conn: CPtr, inout buf: [UInt8], inout err: [UInt8]) -> Int = "pgtls_read"
+unsafe extern fn pgtls_close(conn: CPtr) = "pgtls_close"
+unsafe extern fn pgtls_version() -> Str = "pgtls_version"
+
+/// The parts of an `https://host[:port]/path?query` URL. `path` keeps the query and is
+/// at least `"/"`; an IPv6 `host` is written without its brackets:
+/// `parse_url("https://example.com/a?b=1")? == Url { host: "example.com", port: 443, path: "/a?b=1" }`.
+pub struct Url {
+    host: Str,
+    port: Int,
+    path: Str,
+}
+
+/// A response: the status code and reason phrase, the headers in the order received, and
+/// the body (already de-chunked): `resp.status == 200 && resp.header("content-type").is_some()`.
+pub struct Response {
+    status: Int,
+    reason: Str,
+    headers: [(Str, Str)],
+    body: [UInt8],
+}
+
+/// Settings for `request_with`: a PEM file of CA certificates to trust instead of the
+/// system store (`""` for the system store), the time limit for connecting and for each
+/// read or write, and the largest response accepted:
+/// `Options { timeout_ms: 5000, ..options() }`.
+pub struct Options {
+    ca_file: Str,
+    timeout_ms: Int,
+    max_bytes: Int,
+}
+
+/// The default `Options`: the system trust store, 30 seconds, 64 MiB:
+/// `options().timeout_ms == 30000`.
+pub fn options() -> Options {
+    Options { ca_file: "", timeout_ms: 30000, max_bytes: 64 << 20 }
+}
+
+/// The OpenSSL version linked in, such as `"OpenSSL 3.0.13 30 Jan 2024"`.
+pub fn version() -> Str {
+    pgtls_version()
+}
+
+// ---- URLs -------------------------------------------------------------------------
+
+fn is_alnum_byte(c: Int) -> Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn all_bytes(s: Str, ok: fn(Int) -> Bool) -> Bool {
+    for i in 0..s.len() {
+        if !ok(s.byte_at(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn host_name_byte(c: Int) -> Bool {
+    is_alnum_byte(c) || c == 45 || c == 46
+}
+
+fn ipv6_byte(c: Int) -> Bool {
+    (c >= 48 && c <= 58) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 46
+}
+
+// Printable ASCII other than space: what may appear unescaped in a request target.
+fn target_byte(c: Int) -> Bool {
+    c > 32 && c < 127
+}
+
+fn parse_port(s: Str, url: Str) -> Result[Int, Str] {
+    if s.len() == 0 || s.len() > 5 || !s.is_digit() {
+        return Err("tls: bad port in {url}")
+    }
+    let p = s.parse_int().unwrap_or(0)
+    if p < 1 || p > 65535 {
+        return Err("tls: port {s} out of range in {url}")
+    }
+    Ok(p)
+}
+
+/// Splits an `https://` URL into host, port (443 by default) and path with query; the
+/// fragment is dropped and the host lowercased. User names, other schemes and unescaped
+/// spaces are errors: `parse_url("https://[::1]:8443")?.port == 8443`.
+pub fn parse_url(url: Str) -> Result[Url, Str] {
+    let sep = url.find("://").ok_or("tls: not an absolute URL: {url}")?
+    let scheme = url.slice(0, sep).to_lower()
+    if scheme == "http" {
+        return Err("tls: plain http:// is not supported here (use std.http): {url}")
+    }
+    if scheme != "https" {
+        return Err("tls: unsupported scheme \"{scheme}\" in {url}")
+    }
+    var rest = url.slice(sep + 3, url.len())
+    if let Some(h) = rest.find("#") {
+        rest = rest.slice(0, h)
+    }
+    var cut = rest.len()
+    if let Some(i) = rest.find("/") {
+        cut = i
+    }
+    if let Some(q) = rest.find("?") {
+        if q < cut {
+            cut = q
+        }
+    }
+    let authority = rest.slice(0, cut)
+    var path = rest.slice(cut, rest.len())
+    if path.len() == 0 || path.starts_with("?") {
+        path = "/" + path
+    }
+    if !all_bytes(path, target_byte) {
+        return Err("tls: the URL has a space or control character (percent-encode it): {url}")
+    }
+    if authority.contains("@") {
+        return Err("tls: user names in URLs are not supported: {url}")
+    }
+    var host = authority
+    var port = 443
+    if authority.starts_with("[") {
+        let close = authority.find("]").ok_or("tls: unclosed [ in {url}")?
+        host = authority.slice(1, close)
+        let after = authority.slice(close + 1, authority.len())
+        if after.len() > 0 {
+            if !after.starts_with(":") {
+                return Err("tls: bad text after ] in {url}")
+            }
+            port = parse_port(after.slice(1, after.len()), url)?
+        }
+        if host.len() == 0 || !host.contains(":") || !all_bytes(host, ipv6_byte) {
+            return Err("tls: bad IPv6 address in {url}")
+        }
+    } else {
+        if let Some(c) = authority.find(":") {
+            host = authority.slice(0, c)
+            port = parse_port(authority.slice(c + 1, authority.len()), url)?
+        }
+        if host.len() == 0 {
+            return Err("tls: missing host in {url}")
+        }
+        if host.len() > 253 || !all_bytes(host, host_name_byte) {
+            return Err("tls: bad host name \"{host}\" in {url}")
+        }
+    }
+    Ok(Url { host: host.to_lower(), port: port, path: path })
+}
+
+// ---- requests ---------------------------------------------------------------------
+
+fn token_byte(c: Int) -> Bool {
+    is_alnum_byte(c) || "!#$%&'*+-.^_`|~".contains(chr(c))
+}
+
+fn is_token(s: Str) -> Bool {
+    s.len() > 0 && all_bytes(s, token_byte)
+}
+
+fn host_header(u: Url) -> Str {
+    let h = if u.host.contains(":") { "[" + u.host + "]" } else { u.host }
+    if u.port == 443 { h } else { "{h}:{u.port}" }
+}
+
+/// The bytes of an HTTP/1.1 request for `url`: the request line, `Host`, a default
+/// `User-Agent` and `Accept` unless `headers` has them, `headers`, `Content-Length` when
+/// there is a body (or the method is POST, PUT or PATCH), `Connection: close`, then
+/// `body`. Header names must be tokens and values must not contain line breaks; `Host`,
+/// `Content-Length`, `Transfer-Encoding` and `Connection` are set here and refused in
+/// `headers`: `build_request("GET", parse_url("https://a.example/x")?, [], [])?`.
+pub fn build_request(method: Str, url: Url, headers: [(Str, Str)], body: [UInt8]) -> Result[[UInt8], Str] {
+    if !is_token(method) {
+        return Err("tls: bad method \"{method}\"")
+    }
+    var has_agent = false
+    var has_accept = false
+    for (name, value) in headers {
+        if !is_token(name) {
+            return Err("tls: bad header name \"{name}\"")
+        }
+        if value.contains("\r") || value.contains("\n") || value.contains(chr(0)) {
+            return Err("tls: the value of header {name} has a line break or NUL")
+        }
+        let low = name.to_lower()
+        if low == "host" || low == "content-length" || low == "transfer-encoding" || low == "connection" {
+            return Err("tls: header {name} is set by the client and cannot be given")
+        }
+        if low == "user-agent" {
+            has_agent = true
+        }
+        if low == "accept" {
+            has_accept = true
+        }
+    }
+    var sb = StrBuilder.new()
+    sb.push("{method} {url.path} HTTP/1.1\r\nHost: {host_header(url)}\r\n")
+    if !has_agent {
+        sb.push("User-Agent: pg-tls/0.1\r\n")
+    }
+    if !has_accept {
+        sb.push("Accept: */*\r\n")
+    }
+    for (name, value) in headers {
+        sb.push("{name}: {value.trim()}\r\n")
+    }
+    let m = method.to_upper()
+    if body.len() > 0 || m == "POST" || m == "PUT" || m == "PATCH" {
+        sb.push("Content-Length: {body.len()}\r\n")
+    }
+    sb.push("Connection: close\r\n\r\n")
+    var out = sb.to_str().bytes()
+    for b in body {
+        out.push(b)
+    }
+    Ok(out)
+}
+
+// ---- responses --------------------------------------------------------------------
+
+impl Response {
+    /// The value of the first header called `name` (any letter case), if any:
+    /// `resp.header("Content-Type") == Some("text/html")`.
+    pub fn header(self, name: Str) -> Option[Str] {
+        let low = name.to_lower()
+        for (k, v) in self.headers {
+            if k.to_lower() == low {
+                return Some(v)
+            }
+        }
+        None
+    }
+
+    /// The values of every header called `name` (any letter case), in order:
+    /// `resp.header_all("set-cookie").len()`.
+    pub fn header_all(self, name: Str) -> [Str] {
+        let low = name.to_lower()
+        var out: [Str] = []
+        for (k, v) in self.headers {
+            if k.to_lower() == low {
+                out.push(v)
+            }
+        }
+        out
+    }
+
+    /// The body as text; bytes that are not valid UTF-8 become U+FFFD:
+    /// `resp.text().contains("<html")`.
+    pub fn text(self) -> Str {
+        self.body.utf8_lossy()
+    }
+
+    /// Whether the status is 2xx: `https_get(net, url)?.is_success()`.
+    pub fn is_success(self) -> Bool {
+        self.status >= 200 && self.status < 300
+    }
+}
+
+// How the reader should wait for the rest of a response.
+enum Wait {
+    ForHeaders,
+    ForLength(Int),
+    ForChunks(Response, Int),
+    ForEof,
+}
+
+enum Progress {
+    Done(Response),
+    Waiting(Wait),
+}
+
+const MAX_HEADER_BYTES: Int = 1 << 20
+
+fn crlf() -> [UInt8] {
+    [13.to_uint8(), 10.to_uint8()]
+}
+
+fn crlf2() -> [UInt8] {
+    [13.to_uint8(), 10.to_uint8(), 13.to_uint8(), 10.to_uint8()]
+}
+
+// The first index at or after `from` where `needle` starts in `hay`, or -1.
+fn find_bytes(hay: [UInt8], needle: [UInt8], from: Int) -> Int {
+    let m = needle.len()
+    var i = if from < 0 { 0 } else { from }
+    while i + m <= hay.len() {
+        var j = 0
+        while j < m && hay[i + j] == needle[j] {
+            j += 1
+        }
+        if j == m {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn ends_with_bytes(hay: [UInt8], tail: [UInt8]) -> Bool {
+    hay.len() >= tail.len() && hay.slice(hay.len() - tail.len(), hay.len()) == tail
+}
+
+fn strip_cr(line: Str) -> Str {
+    if line.ends_with("\r") { line.slice(0, line.len() - 1) } else { line }
+}
+
+fn parse_head(text: Str) -> Result[(Int, Str, [(Str, Str)]), Str] {
+    let lines = text.split("\n").map(strip_cr)
+    let first = lines[0]
+    if !first.starts_with("HTTP/1.") || first.len() < 12 || first.byte_at(8) != 32 {
+        return Err("tls: not an HTTP/1.x status line: \"{first.slice(0, min(first.len(), 80))}\"")
+    }
+    let code_text = first.slice(9, 12)
+    if !code_text.is_digit() || (first.len() > 12 && first.byte_at(12) != 32) {
+        return Err("tls: bad status code in \"{first}\"")
+    }
+    let status = code_text.parse_int().unwrap_or(0)
+    if status < 100 {
+        return Err("tls: bad status code in \"{first}\"")
+    }
+    let reason = if first.len() > 13 { first.slice(13, first.len()) } else { "" }
+    var headers: [(Str, Str)] = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            // An obsolete folded continuation line (RFC 9112 §5.2): join it with a space.
+            if headers.is_empty() {
+                return Err("tls: a header block starts with a continuation line")
+            }
+            let (k, v) = headers[headers.len() - 1]
+            headers[headers.len() - 1] = (k, v + " " + line.trim())
+            continue
+        }
+        let colon = line.find(":").ok_or("tls: header line without a colon: \"{line}\"")?
+        let name = line.slice(0, colon)
+        if !is_token(name) {
+            return Err("tls: bad header name \"{name}\"")
+        }
+        headers.push((name, line.slice(colon + 1, line.len()).trim()))
+    }
+    Ok((status, reason, headers))
+}
+
+fn lookup(headers: [(Str, Str)], low: Str) -> [Str] {
+    var out: [Str] = []
+    for (k, v) in headers {
+        if k.to_lower() == low {
+            out.push(v)
+        }
+    }
+    out
+}
+
+fn content_length(headers: [(Str, Str)]) -> Result[Option[Int], Str] {
+    var found = -1
+    for v in lookup(headers, "content-length") {
+        if v.len() == 0 || v.len() > 18 || !v.is_digit() {
+            return Err("tls: bad Content-Length \"{v}\"")
+        }
+        let n = v.parse_int().unwrap_or(0)
+        if found >= 0 && found != n {
+            return Err("tls: conflicting Content-Length headers")
+        }
+        found = n
+    }
+    Ok(if found >= 0 { Some(found) } else { None })
+}
+
+fn hex_digit(c: Int) -> Int {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+fn parse_chunk_size(line: Str) -> Result[Int, Str] {
+    let size_text = match line.find(";") {
+        Some(i) => line.slice(0, i).trim(),
+        None => line.trim(),
+    }
+    if size_text.len() == 0 || size_text.len() > 15 {
+        return Err("tls: bad chunk size \"{size_text}\"")
+    }
+    var n = 0
+    for i in 0..size_text.len() {
+        let d = hex_digit(size_text.byte_at(i))
+        if d < 0 {
+            return Err("tls: bad chunk size \"{size_text}\"")
+        }
+        n = n * 16 + d
+    }
+    Ok(n)
+}
+
+// Where de-chunking has got to: the next chunk-size (or trailer) line starts at `pos`.
+struct Chunks {
+    pos: Int,
+    body: [UInt8],
+    in_trailers: Bool,
+}
+
+fn chunks_at(pos: Int) -> Chunks {
+    Chunks { pos: pos, body: [], in_trailers: false }
+}
+
+// Consume the complete chunks of `buf` from `st.pos` on, appending their data to
+// `st.body`; true once the last chunk and the trailer fields (ignored) have been read.
+// Called again with more data, it carries on where it stopped, so reading a large
+// chunked body takes linear time.
+fn dechunk_step(buf: [UInt8], inout st: Chunks) -> Result[Bool, Str] {
+    while true {
+        let eol = find_bytes(buf, crlf(), st.pos)
+        if eol < 0 {
+            let limit = if st.in_trailers { MAX_HEADER_BYTES } else { 4096 }
+            if buf.len() - st.pos > limit {
+                return Err("tls: a chunk-size or trailer line is too long")
+            }
+            return Ok(false)
+        }
+        if st.in_trailers {
+            let blank = eol == st.pos
+            st.pos = eol + 2
+            if blank {
+                return Ok(true)
+            }
+            continue
+        }
+        let size = parse_chunk_size(buf.slice(st.pos, eol).utf8_lossy())?
+        let data = eol + 2
+        if size == 0 {
+            st.in_trailers = true
+            st.pos = data
+            continue
+        }
+        if buf.len() - data < size + 2 {
+            return Ok(false)
+        }
+        if buf[data + size].to_int() != 13 || buf[data + size + 1].to_int() != 10 {
+            return Err("tls: a chunk is not followed by CRLF")
+        }
+        for k in data..data + size {
+            st.body.push(buf[k])
+        }
+        st.pos = data + size + 2
+    }
+}
+
+// Parse as much of a response as `buf` holds. `at_eof` says the stream has ended, so a
+// response that is still incomplete is an error.
+fn parse_progress(buf: [UInt8], head: Bool, at_eof: Bool) -> Result[Progress, Str] {
+    var start = 0
+    while true {
+        let end = find_bytes(buf, crlf2(), start)
+        if end < 0 {
+            if buf.len() - start > MAX_HEADER_BYTES {
+                return Err("tls: response headers longer than {MAX_HEADER_BYTES} bytes")
+            }
+            if at_eof {
+                return Err(if buf.len() == start { "tls: the server closed the connection without a response" } else { "tls: response truncated in its headers" })
+            }
+            return Ok(Waiting(ForHeaders))
+        }
+        let (status, reason, headers) = parse_head(buf.slice(start, end).utf8_lossy())?
+        let body_start = end + 4
+        if status < 200 && status != 101 {
+            // An interim response (100 Continue, 103 Early Hints): the real one follows.
+            start = body_start
+            continue
+        }
+        let empty: [UInt8] = []
+        if head || status < 200 || status == 204 || status == 304 {
+            return Ok(Done(Response { status: status, reason: reason, headers: headers, body: empty }))
+        }
+        let te = lookup(headers, "transfer-encoding")
+        if te.len() > 0 {
+            if te[te.len() - 1].to_lower().trim().ends_with("chunked") {
+                var st = chunks_at(body_start)
+                let resp = Response { status: status, reason: reason, headers: headers, body: empty }
+                if dechunk_step(buf, &st)? {
+                    return Ok(Done(Response { body: st.body, ..resp }))
+                }
+                if at_eof {
+                    return Err("tls: response truncated: the chunked body ended early")
+                }
+                return Ok(Waiting(ForChunks(resp, body_start)))
+            }
+        } else if let Some(n) = content_length(headers)? {
+            let have = buf.len() - body_start
+            if have >= n {
+                return Ok(Done(Response { status: status, reason: reason, headers: headers, body: buf.slice(body_start, body_start + n) }))
+            }
+            if at_eof {
+                return Err("tls: response truncated: {have} of {n} body bytes")
+            }
+            return Ok(Waiting(ForLength(body_start + n)))
+        }
+        // No framing: the body runs to the end of the stream.
+        if !at_eof {
+            return Ok(Waiting(ForEof))
+        }
+        return Ok(Done(Response { status: status, reason: reason, headers: headers, body: buf.slice(body_start, buf.len()) }))
+    }
+}
+
+/// Parses a complete response as received from a server (`head` says whether it answers a
+/// HEAD request, which has no body): status line, headers (folded lines joined), and the
+/// body framed by `Transfer-Encoding: chunked`, `Content-Length` or the end of the data.
+/// Interim 1xx responses are skipped; a truncated body is an error:
+/// `parse_response("HTTP/1.1 204 No Content\r\n\r\n".bytes(), false)?.status == 204`.
+pub fn parse_response(data: [UInt8], head: Bool) -> Result[Response, Str] {
+    match parse_progress(data, head, true)? {
+        Done(r) => Ok(r),
+        Waiting(_) => Err("tls: incomplete response"),
+    }
+}
+
+// ---- the connection ---------------------------------------------------------------
+
+fn err_buf() -> [UInt8] {
+    [0.to_uint8()].repeat(512)
+}
+
+fn err_text(buf: [UInt8]) -> Str {
+    let end = buf.index_of(0.to_uint8()).unwrap_or(buf.len())
+    let msg = buf.slice(0, end).utf8_lossy()
+    "tls: " + if msg.len() == 0 { "unknown error" } else { msg }
+}
+
+// Send `req` on the open connection and read the response.
+fn exchange(conn: CPtr, req: [UInt8], head: Bool, opts: Options) -> Result[Response, Str] {
+    var err = err_buf()
+    if pgtls_write(conn, req, &err) != 0 {
+        return Err(err_text(err))
+    }
+    var acc: [UInt8] = []
+    var buf = [0.to_uint8()].repeat(16384)
+    var wait = ForHeaders
+    var chunks = chunks_at(0)
+    while true {
+        let n = pgtls_read(conn, &buf, &err)
+        if n < 0 {
+            return Err(err_text(err))
+        }
+        if n == 0 || n > buf.len() {
+            break
+        }
+        let old = acc.len()
+        for k in 0..n {
+            acc.push(buf[k])
+        }
+        if acc.len() > opts.max_bytes {
+            return Err("tls: response larger than {opts.max_bytes} bytes")
+        }
+        // Parse only when the new data can have completed something, and de-chunk
+        // incrementally, so that a large body is not parsed again after every read.
+        let try_now = match wait {
+            ForHeaders => find_bytes(acc, crlf2(), old - 3) >= 0,
+            ForLength(total) => acc.len() >= total,
+            ForChunks(_, _) => false,
+            ForEof => false,
+        }
+        if try_now {
+            match parse_progress(acc, head, false)? {
+                Done(r) => return Ok(r),
+                Waiting(w) => {
+                    if let ForChunks(_, start) = w {
+                        chunks = chunks_at(start)
+                    }
+                    wait = w
+                }
+            }
+        }
+        if let ForChunks(r, _) = wait {
+            if dechunk_step(acc, &chunks)? {
+                return Ok(Response { body: chunks.body, ..r })
+            }
+        }
+    }
+    parse_response(acc, head)
+}
+
+/// Sends `method url` with `headers` and `body` using the settings in `opts`, and reads
+/// the whole response. Connection, certificate, timeout and protocol problems are errors;
+/// an HTTP error status is not:
+/// `request_with(net, "GET", url, [], [], Options { timeout_ms: 5000, ..options() })?`.
+pub fn request_with(net: Net, method: Str, url: Str, headers: [(Str, Str)], body: [UInt8], opts: Options) -> Result[Response, Str] {
+    let u = parse_url(url)?
+    let req = build_request(method, u, headers, body)?
+    if opts.timeout_ms < 1 {
+        return Err("tls: timeout_ms must be positive, not {opts.timeout_ms}")
+    }
+    if opts.max_bytes < 1 {
+        return Err("tls: max_bytes must be positive, not {opts.max_bytes}")
+    }
+    if opts.ca_file.contains(chr(0)) {
+        return Err("tls: the CA file name contains a NUL byte")
+    }
+    var conn = CPtr {}
+    var err = err_buf()
+    if pgtls_connect(u.host, u.port, opts.ca_file, opts.timeout_ms, &conn, &err) != 0 || conn.is_null() {
+        return Err(err_text(err))
+    }
+    let result = exchange(conn, req, method.to_upper() == "HEAD", opts)
+    pgtls_close(conn)
+    result
+}
+
+/// Sends `method url` with `headers` and `body` with the default `options()`:
+/// `request(net, "POST", url, [("Content-Type", "application/json")], "\{\}".bytes())?`.
+pub fn request(net: Net, method: Str, url: Str, headers: [(Str, Str)], body: [UInt8]) -> Result[Response, Str] {
+    request_with(net, method, url, headers, body, options())
+}
+
+/// `GET url`: `https_get(io.net(), "https://example.com/")?.text()`.
+pub fn https_get(net: Net, url: Str) -> Result[Response, Str] {
+    request(net, "GET", url, [], [])
+}
+
+fn error_of(r: Result[Url, Str]) -> Str {
+    match r {
+        Ok(_) => "",
+        Err(e) => e,
+    }
+}
+
+fn response_error(r: Result[Response, Str]) -> Str {
+    match r {
+        Ok(_) => "",
+        Err(e) => e,
+    }
+}
+
+test "URLs" {
+    assert(parse_url("https://example.com") == Ok(Url { host: "example.com", port: 443, path: "/" }))
+    assert(parse_url("HTTPS://Example.COM:8443/a/b?x=1&y=2#frag") == Ok(Url { host: "example.com", port: 8443, path: "/a/b?x=1&y=2" }))
+    assert(parse_url("https://example.com?q=1") == Ok(Url { host: "example.com", port: 443, path: "/?q=1" }))
+    assert(parse_url("https://[2001:db8::1]:9000/x") == Ok(Url { host: "2001:db8::1", port: 9000, path: "/x" }))
+    assert(parse_url("https://127.0.0.1/") == Ok(Url { host: "127.0.0.1", port: 443, path: "/" }))
+    assert(error_of(parse_url("http://example.com/")).contains("std.http"))
+    assert(error_of(parse_url("ftp://example.com/")).contains("scheme"))
+    assert(error_of(parse_url("example.com")).contains("absolute"))
+    assert(error_of(parse_url("https://user:pw@example.com/")).contains("user"))
+    assert(error_of(parse_url("https://example.com:0/")).contains("range"))
+    assert(error_of(parse_url("https://example.com:99999/")).contains("port"))
+    assert(error_of(parse_url("https://example.com:/")).contains("port"))
+    assert(error_of(parse_url("https://example.com:-1/")).contains("port"))
+    assert(error_of(parse_url("https:///path")).contains("missing host"))
+    assert(error_of(parse_url("https://exa mple.com/")).contains("host"))
+    assert(error_of(parse_url("https://example.com/a b")).contains("space"))
+    assert(error_of(parse_url("https://[::1/")).contains("unclosed"))
+    assert(error_of(parse_url("https://[zz]/")).contains("IPv6"))
+}
+
+test "requests" {
+    let u = parse_url("https://api.example.com:8443/v1/items?id=7").unwrap()
+    let get = build_request("GET", u, [("X-Trace", "abc")], []).unwrap().utf8().unwrap()
+    assert(get == "GET /v1/items?id=7 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: pg-tls/0.1\r\nAccept: */*\r\nX-Trace: abc\r\nConnection: close\r\n\r\n")
+    let post = build_request("POST", parse_url("https://a.example/").unwrap(), [("Accept", "application/json"), ("User-Agent", "me")], "hi".bytes()).unwrap().utf8().unwrap()
+    assert(post == "POST / HTTP/1.1\r\nHost: a.example\r\nAccept: application/json\r\nUser-Agent: me\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+    let v6 = build_request("GET", parse_url("https://[::1]:8443/").unwrap(), [], []).unwrap().utf8().unwrap()
+    assert(v6.contains("\r\nHost: [::1]:8443\r\n"))
+    assert(build_request("GET", u, [("X-Evil", "a\r\nInjected: 1")], []).is_err())
+    assert(build_request("GET", u, [("Bad Name", "x")], []).is_err())
+    assert(build_request("GET", u, [("Host", "other")], []).is_err())
+    assert(build_request("GET", u, [("content-length", "5")], []).is_err())
+    assert(build_request("GE T", u, [], []).is_err())
+    assert(build_request("", u, [], []).is_err())
+}
+
+test "responses with Content-Length" {
+    let r = parse_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\n\r\nhello".bytes(), false).unwrap()
+    assert(r.status == 200 && r.reason == "OK" && r.is_success())
+    assert(r.text() == "hello")
+    assert(r.header("content-type") == Some("text/plain"))
+    assert(r.header("CONTENT-LENGTH") == Some("5"))
+    assert(r.header("x-missing").is_none())
+    assert(r.header_all("Set-Cookie") == ["a=1", "b=2"])
+    // Extra bytes after the declared length are ignored; fewer are an error.
+    assert(parse_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhello".bytes(), false).unwrap().text() == "he")
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".bytes(), false)).contains("5 of 10"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n".bytes(), false)).contains("Content-Length"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab".bytes(), false)).contains("conflicting"))
+}
+
+test "chunked responses" {
+    let text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7;ext=1\r\n, world\r\n0\r\nX-Trailer: t\r\n\r\n"
+    let r = parse_response(text.bytes(), false).unwrap()
+    assert(r.text() == "hello, world")
+    // Transfer-Encoding wins over Content-Length (RFC 9112 §6.3).
+    let both = parse_response("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n".bytes(), false).unwrap()
+    assert(both.text() == "0123456789")
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".bytes(), false)).contains("truncated"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".bytes(), false)).contains("chunk size"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabcd\r\n0\r\n\r\n".bytes(), false)).contains("CRLF"))
+    // While reading, an incomplete chunked body waits for more instead of failing.
+    let partial = parse_progress("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".bytes(), false, false).unwrap()
+    match partial {
+        Waiting(ForChunks(r, start)) => assert(r.status == 200 && start == 47),
+        _ => assert(false),
+    }
+    var st = chunks_at(0)
+    assert(dechunk_step("5\r\nhel".bytes(), &st) == Ok(false))
+    assert(dechunk_step("5\r\nhello\r\n3\r\nabc\r".bytes(), &st) == Ok(false))
+    assert(st.body == "hello".bytes())
+    assert(dechunk_step("5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n".bytes(), &st) == Ok(true))
+    assert(st.body == "helloabc".bytes())
+    var long = chunks_at(0)
+    assert(dechunk_step("f".repeat(5000).bytes(), &long).is_err())
+}
+
+test "other framings and status lines" {
+    let eof = parse_response("HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\nto the end".bytes(), false).unwrap()
+    assert(eof.text() == "to the end")
+    let interim = parse_response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n".bytes(), false).unwrap()
+    assert(interim.status == 201 && interim.header("location") == Some("/x"))
+    let head = parse_response("HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n".bytes(), true).unwrap()
+    assert(head.body.len() == 0 && head.header("content-length") == Some("1234"))
+    assert(parse_response("HTTP/1.1 304 Not Modified\r\nETag: x\r\n\r\n".bytes(), false).unwrap().body.len() == 0)
+    let folded = parse_response("HTTP/1.1 404\r\nX-Long: a\r\n  b\r\nContent-Length: 0\r\n\r\n".bytes(), false).unwrap()
+    assert(folded.status == 404 && folded.reason == "" && !folded.is_success())
+    assert(folded.header("x-long") == Some("a b"))
+    let lf_only = parse_progress("HTTP/1.1 200 OK\nContent-Length: 0\n\n".bytes(), false, false).unwrap()
+    assert(lf_only == Waiting(ForHeaders))
+    assert(response_error(parse_response([], false)).contains("without a response"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nContent-Le".bytes(), false)).contains("truncated"))
+    assert(response_error(parse_response("SSH-2.0-OpenSSH\r\n\r\n".bytes(), false)).contains("status line"))
+    assert(response_error(parse_response("HTTP/1.1 2x0 OK\r\n\r\n".bytes(), false)).contains("status code"))
+    assert(response_error(parse_response("HTTP/1.1 200 OK\r\nno colon here\r\n\r\n".bytes(), false)).contains("colon"))
+    assert(version().contains("OpenSSL"))
+}

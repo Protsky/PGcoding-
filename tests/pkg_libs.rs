@@ -298,3 +298,259 @@ fn packages_from_the_index() {
     assert!(manifest.contains("dir = \"packages/shout\""), "{}", manifest);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Runs a package's own tests and a small program that uses it, when its system
+/// libraries can be linked.
+fn check_package(name: &str, libs: &[&str], allow: &str, main: &str, expect: &str) {
+    if !cfg!(unix) || !libs.iter().all(|l| can_link(l)) {
+        return;
+    }
+    let (ok, out) = package_tests(name);
+    assert!(ok, "{}", out);
+    let (ok, out) = use_package(name, allow, main);
+    assert!(ok && out.contains(expect), "{}", out);
+}
+
+#[test]
+fn crypto_package() {
+    check_package(
+        "crypto",
+        &["ssl", "crypto"],
+        "\"unsafe\", \"rand\"",
+        r#"import crypto
+
+fn main(io: Io) {
+    let key = crypto.random_bytes(io.rand(), 32).unwrap()
+    let nonce = crypto.random_bytes(io.rand(), 12).unwrap()
+    let sealed = crypto.aes_gcm_encrypt(key, nonce, "secret".bytes()).unwrap()
+    let opened = crypto.aes_gcm_decrypt(key, nonce, sealed).unwrap()
+    io.println("{crypto.sha256_hex("abc".bytes()).slice(0, 8)} {opened.utf8()}")
+}
+"#,
+        "ba7816bf Some(\"secret\")",
+    );
+}
+
+#[test]
+fn tls_package() {
+    check_package(
+        "tls",
+        &["ssl", "crypto"],
+        "\"unsafe\", \"net\"",
+        r#"import tls
+
+fn main(io: Io) {
+    let u = tls.parse_url("https://example.org:8443/a?b=1").unwrap()
+    io.println("{u.host} {u.port}")
+}
+"#,
+        "example.org 8443",
+    );
+}
+
+#[test]
+fn png_package() {
+    check_package(
+        "png",
+        &["png"],
+        "\"unsafe\"",
+        r#"import png
+
+fn main(io: Io) {
+    var img = png.new_image(3, 2, png.rgba(255, 0, 0, 255)).unwrap()
+    img.set(1, 1, png.rgba(0, 0, 255, 128))
+    let back = png.decode(png.encode(img).unwrap()).unwrap()
+    io.println("{back.get(1, 1) == img.get(1, 1)} {back.get(0, 0) == Some(png.rgba(255, 0, 0, 255))}")
+}
+"#,
+        "true true",
+    );
+}
+
+#[test]
+fn uuid_package() {
+    check_package(
+        "uuid",
+        &[],
+        "\"rand\", \"clock\"",
+        r#"import uuid
+
+fn main(io: Io) {
+    let a = uuid.v4(io.rand())
+    let b = uuid.v7(io.clock(), io.rand())
+    let p = uuid.parse("6F1C2B9E-0D3A-4C55-9E2B-1A0F3C4D5E6F").unwrap()
+    io.println("{a.version()} {b.version()} {p.to_str()}")
+}
+"#,
+        "4 7 6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6f",
+    );
+}
+
+#[test]
+fn compress_package() {
+    check_package(
+        "compress",
+        &["lzma", "bz2"],
+        "\"unsafe\"",
+        r#"import compress
+
+fn main(io: Io) {
+    let text = "pg ".repeat(5000)
+    let x = compress.xz_compress(text.bytes()).unwrap()
+    let b = compress.bz2_compress(text.bytes()).unwrap()
+    let x2 = compress.xz_decompress(x).unwrap().utf8() == Some(text)
+    let b2 = compress.bz2_decompress(b).unwrap().utf8() == Some(text)
+    io.println("{x.len() < 500} {b.len() < 500} {x2} {b2}")
+}
+"#,
+        "true true true true",
+    );
+}
+
+#[test]
+fn xml_package() {
+    check_package(
+        "xml",
+        &["expat"],
+        "\"unsafe\"",
+        r#"import xml
+
+fn main(io: Io) {
+    let doc = xml.parse("<feed><entry id=\"1\">a &amp; b</entry></feed>").unwrap()
+    let e = doc.find("entry").unwrap()
+    io.println("{e.attr("id")} {e.text()}")
+}
+"#,
+        "Some(\"1\") a & b",
+    );
+}
+
+#[test]
+fn yaml_package() {
+    check_package(
+        "yaml",
+        &["yaml"],
+        "\"unsafe\"",
+        r#"import yaml
+
+fn main(io: Io) {
+    let cfg = yaml.parse("server:\n  host: example.org\n  port: 8080\n").unwrap()
+    io.println("{cfg.get_path(["server", "port"]).unwrap().as_int()}")
+}
+"#,
+        "Some(8080)",
+    );
+}
+
+/// The example program in a package's header comment, from `import` to the closing `}`
+/// of `main`.
+fn header_example(name: &str) -> String {
+    let src = std::fs::read_to_string(repo().join("packages").join(name).join("src/lib.pg")).unwrap();
+    let mut out = String::new();
+    let mut on = false;
+    for line in src.lines() {
+        let Some(code) = line.strip_prefix("//     ").or(if line == "//" { Some("") } else { None }) else {
+            if on {
+                break;
+            }
+            continue;
+        };
+        if code.starts_with("import ") {
+            on = true;
+        }
+        if on {
+            out.push_str(code);
+            out.push('\n');
+            if code == "}" {
+                break;
+            }
+        }
+    }
+    assert!(out.contains("fn main"), "no example in the header of {}", name);
+    out
+}
+
+/// A pure-PG package: its own tests pass and its header example prints what it says.
+fn check_pure_package(name: &str, allow: &str, expect: &[&str]) {
+    let (ok, out) = package_tests(name);
+    assert!(ok, "{}", out);
+    let (ok, out) = use_package(name, allow, &header_example(name));
+    assert!(ok, "{}", out);
+    for e in expect {
+        assert!(out.contains(e), "`{}` not in the output of the {} example:\n{}", e, name, out);
+    }
+}
+
+#[test]
+fn stats_package() {
+    check_pure_package("stats", "", &["5.0 2.0 4.5", "[4.0, 5.5]"]);
+}
+
+#[test]
+fn matrix_package() {
+    check_pure_package("matrix", "", &["x = [0.8", "det = 5.0", "true"]);
+}
+
+#[test]
+fn graph_package() {
+    check_pure_package("graph", "", &["Some([\"a\", \"b\", \"c\"])", "Some(3.0)", "Ok([0, 1, 2])"]);
+}
+
+#[test]
+fn diff_package() {
+    check_pure_package("diff", "", &["@@ -1,3 +1,4 @@", "+four", "true", "[Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)]"]);
+}
+
+#[test]
+fn datetime_package() {
+    check_pure_package(
+        "datetime",
+        "",
+        &["2026-12-15T08:30:00Z", "2026-12-16T21:30:00+01:00", "2024-02-29 Wednesday 2024-W05-3", "90"],
+    );
+}
+
+#[test]
+fn web_package() {
+    let (ok, out) = package_tests("web");
+    assert!(ok, "{}", out);
+    let (ok, out) = use_package(
+        "web",
+        "\"net\"",
+        r#"import web
+
+fn app() -> web.App {
+    web.app()
+        .get("/users/:id", fn(c) { web.text(200, "user {c.param("id").unwrap_or("")}") })
+        .get("/files/*path", fn(c) { web.text(200, "file {c.param("path").unwrap_or("")}") })
+}
+
+fn main(io: Io) {
+    let a = app()
+    let r1 = web.handle(a, web.request("GET", "/users/7"))
+    let r2 = web.handle(a, web.request("GET", "/files/x/y.txt"))
+    let r3 = web.handle(a, web.request("DELETE", "/users/7"))
+    let r4 = web.handle(a, web.request("GET", "/nope"))
+    io.println("{r1.body} | {r2.body} | {r3.status} {r4.status}")
+}
+"#,
+    );
+    assert!(ok && out.contains("user 7 | file x/y.txt | 405 404"), "{}", out);
+}
+
+#[test]
+fn every_package_is_in_the_index() {
+    let idx = std::fs::read_to_string(repo().join("packages/index.toml")).unwrap();
+    let readme = std::fs::read_to_string(repo().join("packages/README.md")).unwrap();
+    for e in std::fs::read_dir(repo().join("packages")).unwrap() {
+        let e = e.unwrap();
+        if !e.path().join("pg.toml").exists() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        assert!(idx.contains(&format!("\n[{}]\n", name)), "packages/{} is not in packages/index.toml", name);
+        assert!(readme.contains(&format!("[`{}`]", name)), "packages/{} is not in packages/README.md", name);
+        let tests = std::fs::read_to_string(repo().join("tests/pkg_libs.rs")).unwrap();
+        assert!(tests.contains(&format!("fn {}_package()", name)), "packages/{} has no test here", name);
+    }
+}

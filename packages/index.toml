@@ -13,3 +13,61 @@ system = "SQLite 3 (libsqlite3-dev)"
 description = "zlib compression and decompression, CRC-32 and Adler-32 on byte arrays"
 allow = ["unsafe"]
 system = "zlib (zlib1g-dev)"
+
+[crypto]
+description = "SHA-2, SHA-1, MD5, HMAC, AES-256-GCM, PBKDF2, random bytes and constant-time compare with OpenSSL"
+allow = ["unsafe", "rand"]
+system = "OpenSSL 3 (libssl-dev)"
+
+[tls]
+description = "HTTPS client: GET and other requests over TLS 1.2+, certificates checked against the system store"
+allow = ["unsafe", "net"]
+system = "OpenSSL 3 (libssl-dev)"
+
+[png]
+description = "decode and encode PNG images as 8-bit RGBA pixels with libpng"
+allow = ["unsafe"]
+system = "libpng (libpng-dev)"
+
+[uuid]
+description = "UUIDs (RFC 9562): parse, format, random v4 and time-ordered v7; pure PG"
+allow = ["rand", "clock"]
+
+[compress]
+description = "xz (LZMA2) and bzip2 compression and decompression with size limits"
+allow = ["unsafe"]
+system = "liblzma and libbz2 (liblzma-dev, libbz2-dev)"
+
+[xml]
+description = "parse XML into a tree with expat (entity attacks refused), query it and write it back"
+allow = ["unsafe"]
+system = "expat (libexpat1-dev)"
+
+[yaml]
+description = "read YAML 1.2 (anchors, merge keys, several documents) with libyaml and write it back"
+allow = ["unsafe"]
+system = "libyaml (libyaml-dev)"
+
+[web]
+description = "web framework on std.http: router with :params and *wildcards, middleware, JSON, forms, cookies, CORS"
+allow = ["net"]
+
+[stats]
+description = "descriptive statistics: mean, median, quantiles, variance, correlation, regression, running accumulator"
+allow = []
+
+[matrix]
+description = "dense Float matrices: products, LU solve, determinant, inverse, QR least squares, Cholesky"
+allow = []
+
+[graph]
+description = "graphs: BFS, DFS, topological sort, Dijkstra, components, Tarjan SCC, Kruskal, union-find"
+allow = []
+
+[diff]
+description = "Myers diff on any hashable arrays, unified diffs, and applying or reversing patches"
+allow = []
+
+[datetime]
+description = "dates, ISO weeks, durations (P1DT2H), fixed UTC offsets and RFC 3339 times that keep their offset"
+allow = []

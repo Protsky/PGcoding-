@@ -1,0 +1,1350 @@
+// web: a small web framework on top of std.http's server: a router with path
+// parameters and wildcards, method matching with automatic 404, 405, HEAD and OPTIONS
+// answers, middleware (CORS, default headers, body limits), query-string, form, cookie
+// and JSON helpers, and static responses with ETags.
+//
+// Routing and request handling are pure: `handle(app, request)` turns an
+// `http.Request` into an `http.Response` without sockets, so an application is tested
+// like any other function. Serving takes a `TcpListener`, which needs the `net` grant:
+//
+//     [dependencies]
+//     web = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/web", allow = ["net"] }
+//
+// An example application:
+//
+//     import web
+//     import std.json
+//
+//     fn show_user(c: web.Ctx) -> web.Response {
+//         match c.param_int("id") {
+//             Some(id) => web.send_json(200, json.object([("id", json.int(id))])),
+//             None => web.text(400, "id must be a number"),
+//         }
+//     }
+//
+//     fn app() -> web.App {
+//         web.app()
+//             .use(web.cors(web.cors_default()))
+//             .use(web.security_headers())
+//             .get("/", fn(c) { web.html(200, "<h1>hello</h1>") })
+//             .get("/users/:id", show_user)
+//             .post("/echo", fn(c) { web.text(200, c.body) })
+//             .get("/files/*path", fn(c) { web.text(200, "file {c.param("path").unwrap_or("")}") })
+//     }
+//
+//     fn main(io: Io) {
+//         let l = io.net().tcp_listen(8080).expect("cannot listen on port 8080")
+//         let a = app()
+//         while true {
+//             match web.accept(l) {
+//                 Ok(incoming) => {
+//                     let t0 = io.clock().now_ms()
+//                     let ex = web.respond(incoming, a)
+//                     io.println(web.log_line(ex.request, ex.response, io.clock().now_ms() - t0))
+//                 }
+//                 Err(e) => {
+//                     io.eprintln(e)
+//                     break
+//                 }
+//             }
+//         }
+//     }
+//
+//     test "users" {
+//         let res = web.handle(app(), web.request("GET", "/users/7"))
+//         assert(res.status == 200 && res.body == "\{\"id\":7\}")
+//         assert(web.handle(app(), web.request("DELETE", "/users/7")).status == 405)
+//     }
+//
+// Logging is done by the caller, as above, because a closure cannot hold a capability:
+// a middleware has no way to print.
+
+import std.http
+import std.json
+import std.hash
+import std.time
+import std.encoding
+
+/// The response type handlers return: `std.http`'s `Response` (status, headers, body).
+/// Build one with `text`, `html`, `send_json`, `redirect` or `empty`, as in
+/// `web.text(200, "ok")`.
+pub type Response = http.Response
+
+/// A request handler: `fn(c: web.Ctx) -> web.Response { web.text(200, "hi") }`.
+pub type Handler = fn(Ctx) -> http.Response
+
+/// A middleware wraps the rest of the chain, `next`, and may change the request before
+/// it, the response after it, or answer without calling it:
+/// `fn(c: web.Ctx, next: web.Handler) -> web.Response { web.add_header(next(c), "X-Seen", "1") }`.
+pub type Middleware = fn(Ctx, Handler) -> http.Response
+
+/// A request as handlers see it: `path` is the path without its query string (as sent,
+/// still percent-encoded), `query` the decoded query parameters in order, `params` the
+/// decoded path parameters of the matched route, and `route` its pattern (`""` when no
+/// route matched). For example, in a handler for `/users/:id`,
+/// `c.param("id") == Some("7")` for `GET /users/7?full=1`, and `c.query("full") == Some("1")`.
+pub struct Ctx {
+    method: Str,
+    path: Str,
+    query: [(Str, Str)],
+    params: [(Str, Str)],
+    headers: [(Str, Str)],
+    body: Str,
+    route: Str,
+}
+
+enum Seg {
+    Lit(Str),
+    Param(Str),
+    Wild(Str),
+}
+
+struct Route {
+    method: Str,
+    pattern: Str,
+    segs: [Seg],
+    handler: Handler,
+}
+
+/// An application: routes, middleware and a handler for requests no route matches.
+/// Build one with `app()` and the builder methods, which return a changed copy:
+/// `web.app().get("/", fn(c) { web.text(200, "home") })`.
+pub struct App {
+    routes: [Route],
+    middleware: [Middleware],
+    fallback: Handler,
+}
+
+/// An empty application, which answers every request with 404:
+/// `web.handle(web.app(), web.request("GET", "/")).status == 404`.
+pub fn app() -> App {
+    App { routes: [], middleware: [], fallback: fn(c: Ctx) -> http.Response { not_found_response(c) } }
+}
+
+fn not_found_response(c: Ctx) -> http.Response {
+    text(404, "404 Not Found: {c.path}")
+}
+
+/// Whether `pattern` is a valid route pattern: it starts with `/`, and its segments are
+/// literals, `:name` parameters or, as the last segment only, a `*name` (or `*`) wildcard
+/// that matches the rest of the path (possibly empty):
+/// `valid_pattern("/users/:id/files/*path")`, but not `valid_pattern("/a/*/b")`.
+pub fn valid_pattern(pattern: Str) -> Bool {
+    if !pattern.starts_with("/") {
+        return false
+    }
+    let segs = path_parts(pattern)
+    for (i, s) in segs.enumerate() {
+        if s == ":" {
+            return false
+        }
+        if s.starts_with("*") && i != segs.len() - 1 {
+            return false
+        }
+    }
+    true
+}
+
+fn path_parts(path: Str) -> [Str] {
+    path.split("/").filter(fn(s) { s.len() > 0 })
+}
+
+fn compile_pattern(pattern: Str) -> [Seg] {
+    path_parts(pattern).map(fn(s) {
+        if s.starts_with(":") {
+            Param(s.slice(1, s.len()))
+        } else if s.starts_with("*") {
+            Wild(if s.len() == 1 { "*" } else { s.slice(1, s.len()) })
+        } else {
+            Lit(s)
+        }
+    })
+}
+
+impl App {
+    /// The app with a route for `method` (such as `"GET"`, or `"*"` for any method) and
+    /// `pattern` (see `valid_pattern`) answered by `h`:
+    /// `web.app().route("PUT", "/items/:id", fn(c) { web.empty(204) })`.
+    ///
+    /// When several routes match a path, the most specific wins: at the first segment
+    /// where they differ a literal beats a parameter, which beats a wildcard; a route for
+    /// the exact method beats `"*"` and the HEAD-to-GET fallback; ties go to the route
+    /// added first.
+    pub fn route(self, method: Str, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+        requires method.len() > 0
+    {
+        let r = Route { method: method.to_upper(), pattern: pattern, segs: compile_pattern(pattern), handler: h }
+        var rs = self.routes
+        rs.push(r)
+        App { routes: rs, ..self }
+    }
+
+    /// A `GET` route (which also answers `HEAD`, without the body):
+    /// `web.app().get("/hello/:name", fn(c) { web.text(200, "hi {c.param("name").unwrap_or("")}") })`.
+    pub fn get(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("GET", pattern, h)
+    }
+
+    /// A `POST` route: `web.app().post("/echo", fn(c) { web.text(200, c.body) })`.
+    pub fn post(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("POST", pattern, h)
+    }
+
+    /// A `PUT` route: `web.app().put("/items/:id", fn(c) { web.empty(204) })`.
+    pub fn put(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("PUT", pattern, h)
+    }
+
+    /// A `PATCH` route: `web.app().patch("/items/:id", fn(c) { web.empty(204) })`.
+    pub fn patch(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("PATCH", pattern, h)
+    }
+
+    /// A `DELETE` route: `web.app().delete("/items/:id", fn(c) { web.empty(204) })`.
+    pub fn delete(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("DELETE", pattern, h)
+    }
+
+    /// A route for every method: `web.app().any("/ping", fn(c) { web.text(200, c.method) })`.
+    pub fn any(self, pattern: Str, h: Handler) -> App
+        requires valid_pattern(pattern)
+    {
+        self.route("*", pattern, h)
+    }
+
+    /// The app with `m` added to its middleware. Middleware runs for every request,
+    /// including those answered with 404 or 405, in the order added (the first added is
+    /// the outermost): `web.app().use(web.cors(web.cors_default()))`.
+    pub fn use(self, m: Middleware) -> App {
+        var ms = self.middleware
+        ms.push(m)
+        App { middleware: ms, ..self }
+    }
+
+    /// The app answering requests that match no route with `h` instead of the default
+    /// plain-text 404: `web.app().not_found(fn(c) { web.html(404, "<h1>gone</h1>") })`.
+    pub fn not_found(self, h: Handler) -> App {
+        App { fallback: h, ..self }
+    }
+
+    /// The app with every route of `sub` added under `prefix`, each wrapped in `sub`'s
+    /// middleware: `web.app().mount("/api", web.app().get("/users", list_users))` serves
+    /// `GET /api/users`. `sub`'s `not_found` handler is not used.
+    pub fn mount(self, prefix: Str, sub: App) -> App
+        requires valid_pattern(prefix) && !prefix.contains("*")
+    {
+        var out = self
+        let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
+        for r in sub.routes {
+            let pattern = if r.pattern == "/" { if base.len() == 0 { "/" } else { base } } else { base + r.pattern }
+            out = out.route(r.method, pattern, wrap(r.handler, sub.middleware))
+        }
+        out
+    }
+
+    /// The app with a `GET` route at `path` that always answers `body` with the given
+    /// content type and an `ETag`, and with 304 Not Modified when the request's
+    /// `If-None-Match` names that tag:
+    /// `web.app().static_file("/robots.txt", "text/plain", "User-agent: *\nDisallow:\n")`.
+    pub fn static_file(self, path: Str, content_type: Str, body: Str) -> App
+        requires valid_pattern(path)
+    {
+        let tag = etag(body)
+        self.get(path, fn(c: Ctx) -> http.Response {
+            let fresh = match c.header("If-None-Match") {
+                Some(v) => v.trim() == "*" || v.split(",").any(fn(t) { t.trim() == tag }),
+                None => false,
+            }
+            if fresh {
+                add_header(empty(304), "ETag", tag)
+            } else {
+                with_type(http.Response { status: 200, headers: [("ETag", tag)], body: body }, content_type)
+            }
+        })
+    }
+
+    /// The patterns of the app's routes with their methods, in the order they were added:
+    /// `web.app().get("/a", h).routes_list() == [("GET", "/a")]`.
+    pub fn routes_list(self) -> [(Str, Str)] {
+        self.routes.map(fn(r) { (r.method, r.pattern) })
+    }
+}
+
+/// A strong entity tag for `body`, in quotes: `etag("hello").starts_with("\"")`.
+pub fn etag(body: Str) -> Str {
+    "\"" + hash.hex64(hash.fnv1a64(body)) + "\""
+}
+
+/// `h` wrapped in `mws`, the first of them outermost:
+/// `wrap(h, [web.security_headers()])(c)` runs the middleware, then `h`.
+pub fn wrap(h: Handler, mws: [Middleware]) -> Handler {
+    var cur = h
+    var i = mws.len() - 1
+    while i >= 0 {
+        let m = mws[i]
+        let next = cur
+        cur = fn(c: Ctx) -> http.Response { m(c, next) }
+        i -= 1
+    }
+    cur
+}
+
+/// A handler written with `?`: `f` returns `Err` with the response to send when it
+/// gives up early, for example
+/// `web.fallible(fn(c) { let id = c.param_int("id").ok_or(web.text(400, "bad id"))?; Ok(web.text(200, "{id}")) })`.
+pub fn fallible(f: fn(Ctx) -> Result[http.Response, http.Response]) -> Handler {
+    fn(c: Ctx) -> http.Response {
+        match f(c) {
+            Ok(r) => r,
+            Err(r) => r,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Handling a request
+
+/// The response `app` gives to `req`, computed without any I/O: middleware, then the
+/// route that matches best (see `App.route`), or a 404, a 405 with an `Allow` header,
+/// an automatic `OPTIONS` answer (204 with `Allow`), or a `HEAD` answered by the `GET`
+/// route with the body removed:
+/// `web.handle(web.app().get("/", fn(c) { web.text(200, "home") }), web.request("GET", "/")).body == "home"`.
+pub fn handle(app: App, req: http.Request) -> http.Response {
+    let c = context(req)
+    let inner: Handler = fn(c2: Ctx) -> http.Response { dispatch(app, c2) }
+    let chain = wrap(inner, app.middleware)
+    chain(c)
+}
+
+/// The `Ctx` for `req` before routing (no `params`, an empty `route`):
+/// `web.context(web.request("GET", "/a?x=1")).query == [("x", "1")]`.
+pub fn context(req: http.Request) -> Ctx {
+    let q = req.path.find("?")
+    let path = match q {
+        Some(i) => req.path.slice(0, i),
+        None => req.path,
+    }
+    let query = match q {
+        Some(i) => parse_query(req.path.slice(i + 1, req.path.len())),
+        None => [],
+    }
+    Ctx { method: req.method.to_upper(), path: path, query: query, params: [], headers: req.headers, body: req.body, route: "" }
+}
+
+fn decode_segment(s: Str) -> Str {
+    match encoding.percent_decode(s) {
+        Ok(d) => d,
+        Err(_) => s,
+    }
+}
+
+// The parameters bound by a route and its rank, or `None` if it does not match.
+fn match_route(segs: [Seg], parts: [Str]) -> Option[([(Str, Str)], [Int])] {
+    var params: [(Str, Str)] = []
+    var rank: [Int] = []
+    var k = 0
+    while k < segs.len() {
+        match segs[k] {
+            Wild(name) => {
+                let rest = if k < parts.len() { parts.slice(k, parts.len()) } else { [] }
+                params.push((name, rest.join("/")))
+                for _ in rest {
+                    rank.push(1)
+                }
+                rank.push(0)
+                return Some((params, rank))
+            }
+            Param(name) => {
+                if k >= parts.len() {
+                    return None
+                }
+                params.push((name, parts[k]))
+                rank.push(2)
+            }
+            Lit(s) => {
+                if k >= parts.len() || parts[k] != s {
+                    return None
+                }
+                rank.push(3)
+            }
+        }
+        k += 1
+    }
+    if k != parts.len() {
+        return None
+    }
+    rank.push(1)
+    Some((params, rank))
+}
+
+// 2 for the exact method, 1 for `*` or HEAD answered by GET, 0 for no match.
+fn method_score(route_method: Str, method: Str) -> Int {
+    if route_method == method {
+        2
+    } else if route_method == "*" || (method == "HEAD" && route_method == "GET") {
+        1
+    } else {
+        0
+    }
+}
+
+fn allow_header(methods: [Str]) -> Str {
+    var ms = methods
+    if ms.contains("GET") {
+        ms.push("HEAD")
+    }
+    ms.push("OPTIONS")
+    var out: [Str] = []
+    for m in ms.sorted() {
+        if !out.contains(m) {
+            out.push(m)
+        }
+    }
+    out.join(", ")
+}
+
+fn dispatch(app: App, c: Ctx) -> http.Response {
+    let parts = path_parts(c.path).map(decode_segment)
+    var best = -1
+    var best_rank: [Int] = []
+    var best_params: [(Str, Str)] = []
+    var methods: [Str] = []
+    for (i, r) in app.routes.enumerate() {
+        match match_route(r.segs, parts) {
+            Some((params, rank)) => {
+                methods.push(r.method)
+                let score = method_score(r.method, c.method)
+                if score > 0 {
+                    var full = rank
+                    full.push(score)
+                    if best < 0 || full > best_rank {
+                        best = i
+                        best_rank = full
+                        best_params = params
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if best < 0 {
+        if methods.len() == 0 {
+            return app.fallback(c)
+        }
+        if c.method == "OPTIONS" {
+            return add_header(empty(204), "Allow", allow_header(methods))
+        }
+        let res = text(405, "405 Method Not Allowed: {c.method} {c.path}")
+        return add_header(res, "Allow", allow_header(methods))
+    }
+    let r = app.routes[best]
+    let h = r.handler
+    let res = h(Ctx { params: best_params, route: r.pattern, ..c })
+    if c.method == "HEAD" && r.method != "HEAD" {
+        http.Response { body: "", ..res }
+    } else {
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Reading requests
+
+impl Ctx {
+    /// The decoded value of path parameter `name`: in a route `/users/:id`,
+    /// `c.param("id") == Some("7")` for `/users/7`. A wildcard `*path` binds `path` to
+    /// the rest of the path, segments joined with `/`.
+    pub fn param(self, name: Str) -> Option[Str] {
+        lookup(self.params, name)
+    }
+
+    /// Path parameter `name` as an integer, `None` if it is missing or not one:
+    /// `c.param_int("id") == Some(7)` for `/users/7`.
+    pub fn param_int(self, name: Str) -> Option[Int] {
+        self.param(name).and_then(fn(s) { s.parse_int() })
+    }
+
+    /// The first value of query parameter `name`: `c.query("q") == Some("a b")` for
+    /// `/search?q=a+b`. A parameter without `=` has the value `""`.
+    pub fn query(self, name: Str) -> Option[Str] {
+        lookup(self.query, name)
+    }
+
+    /// Every value of query parameter `name`, in order: `c.query_all("t") == ["a", "b"]`
+    /// for `?t=a&t=b`.
+    pub fn query_all(self, name: Str) -> [Str] {
+        self.query.filter(fn(p) { p.0 == name }).map(fn(p) { p.1 })
+    }
+
+    /// A request header; names compare without regard to case:
+    /// `c.header("content-type") == Some("text/plain")`.
+    pub fn header(self, name: Str) -> Option[Str] {
+        let want = name.to_lower()
+        for (k, v) in self.headers {
+            if k.to_lower() == want {
+                return Some(v)
+            }
+        }
+        None
+    }
+
+    /// The media type of the body, lowercase and without parameters, `""` if the request
+    /// has no `Content-Type`: `"application/json"` for `Application/JSON; charset=utf-8`.
+    pub fn content_type(self) -> Str {
+        match self.header("Content-Type") {
+            Some(t) => t.split(";")[0].trim().to_lower(),
+            None => "",
+        }
+    }
+
+    /// The fields of an `application/x-www-form-urlencoded` body, decoded, in order; empty
+    /// for any other content type: `[("name", "Ada L"), ("age", "36")]` for the body
+    /// `name=Ada+L&age=36`. (`multipart/form-data` is not supported.)
+    pub fn form(self) -> [(Str, Str)] {
+        if self.content_type() == "application/x-www-form-urlencoded" {
+            parse_query(self.body)
+        } else {
+            []
+        }
+    }
+
+    /// The first value of form field `name`: `c.form_value("age") == Some("36")`.
+    pub fn form_value(self, name: Str) -> Option[Str] {
+        lookup(self.form(), name)
+    }
+
+    /// The body parsed as JSON, whatever the content type:
+    /// `c.json()?.get("name")` for a body `{"name": "pg"}`.
+    pub fn json(self) -> Result[json.Json, Str] {
+        json.parse(self.body)
+    }
+
+    /// The cookies the request sent, in order: `[("sid", "abc"), ("theme", "dark")]` for
+    /// `Cookie: sid=abc; theme=dark`.
+    pub fn cookies(self) -> [(Str, Str)] {
+        var out: [(Str, Str)] = []
+        for (k, v) in self.headers {
+            if k.to_lower() == "cookie" {
+                out = out + parse_cookies(v)
+            }
+        }
+        out
+    }
+
+    /// The value of cookie `name`: `c.cookie("sid") == Some("abc")`.
+    pub fn cookie(self, name: Str) -> Option[Str] {
+        lookup(self.cookies(), name)
+    }
+}
+
+fn lookup(pairs: [(Str, Str)], name: Str) -> Option[Str] {
+    for (k, v) in pairs {
+        if k == name {
+            return Some(v)
+        }
+    }
+    None
+}
+
+/// The body of `c` decoded as a `T` through its `json.Codec` impl (derive it with
+/// `@derive(Json)`): `let u: Result[User, Str] = web.decode_json(c)`.
+pub fn decode_json[T: json.Codec](c: Ctx) -> Result[T, Str] {
+    let j = json.parse(c.body)?
+    T.from_json(j)
+}
+
+/// The pairs of a query string or form body, decoded (`%XX` escapes, `+` as a space), in
+/// order; empty pairs are skipped and a key without `=` has the value `""`:
+/// `parse_query("a=1&b=x+y&c&&d=%26") == [("a", "1"), ("b", "x y"), ("c", ""), ("d", "&")]`.
+pub fn parse_query(s: Str) -> [(Str, Str)] {
+    var out: [(Str, Str)] = []
+    for pair in s.split("&") {
+        if pair.len() == 0 {
+            continue
+        }
+        match pair.find("=") {
+            Some(i) => out.push((http.url_decode(pair.slice(0, i)), http.url_decode(pair.slice(i + 1, pair.len())))),
+            None => out.push((http.url_decode(pair), "")),
+        }
+    }
+    out
+}
+
+/// `pairs` as a query string, each key and value percent-encoded:
+/// `encode_query([("q", "a b"), ("n", "1")]) == "q=a%20b&n=1"`.
+pub fn encode_query(pairs: [(Str, Str)]) -> Str {
+    pairs.map(fn(p) { http.url_encode(p.0) + "=" + http.url_encode(p.1) }).join("&")
+}
+
+/// The name/value pairs of a `Cookie` header, in order; a value in double quotes loses
+/// them, values are not decoded, and pieces without `=` or with an empty name are
+/// skipped: `parse_cookies("a=1; b=\"x y\"; junk") == [("a", "1"), ("b", "x y")]`.
+pub fn parse_cookies(header: Str) -> [(Str, Str)] {
+    var out: [(Str, Str)] = []
+    for piece in header.split(";") {
+        let p = piece.trim()
+        match p.find("=") {
+            Some(i) if i > 0 => {
+                let v = p.slice(i + 1, p.len()).trim()
+                let unq = if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v.slice(1, v.len() - 1) } else { v }
+                out.push((p.slice(0, i).trim(), unq))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------
+// Building responses
+
+/// A `text/plain` response: `web.text(200, "ok").body == "ok"`.
+pub fn text(status: Int, body: Str) -> http.Response
+    requires status >= 100 && status <= 999
+{
+    http.Response { status: status, headers: [("Content-Type", "text/plain; charset=utf-8")], body: body }
+}
+
+/// A `text/html` response: `web.html(200, "<p>hi</p>")`.
+pub fn html(status: Int, body: Str) -> http.Response
+    requires status >= 100 && status <= 999
+{
+    http.Response { status: status, headers: [("Content-Type", "text/html; charset=utf-8")], body: body }
+}
+
+/// An `application/json` response with `j` written compactly:
+/// `web.send_json(201, json.object([("ok", json.Boolean(true))])).body == "{\"ok\":true}"`.
+pub fn send_json(status: Int, j: json.Json) -> http.Response
+    requires status >= 100 && status <= 999
+{
+    http.Response { status: status, headers: [("Content-Type", "application/json")], body: j.stringify() }
+}
+
+/// An `application/json` response with `v` encoded through its `json.Codec` impl:
+/// `web.send_value(200, [1, 2])` sends `[1,2]` for any type deriving `Json`.
+pub fn send_value[T: json.Codec](status: Int, v: T) -> http.Response
+    requires status >= 100 && status <= 999
+{
+    send_json(status, v.to_json())
+}
+
+/// A response with no body and no content type, such as `web.empty(204)`.
+pub fn empty(status: Int) -> http.Response
+    requires status >= 100 && status <= 999
+{
+    http.Response { status: status, headers: [], body: "" }
+}
+
+/// A 302 Found redirect to `location`: `web.redirect("/login").header("Location") == Some("/login")`.
+pub fn redirect(location: Str) -> http.Response {
+    redirect_with(302, location)
+}
+
+/// A redirect with a chosen 3xx status, such as 301, 303, 307 or 308:
+/// `web.redirect_with(301, "https://example.com/")`.
+pub fn redirect_with(status: Int, location: Str) -> http.Response
+    requires status >= 300 && status <= 399
+{
+    http.Response { status: status, headers: [("Location", location)], body: "" }
+}
+
+/// `res` with one more header, keeping any earlier header of the same name (as
+/// `Set-Cookie` needs); `http.Response.with_header` replaces instead:
+/// `web.add_header(web.text(200, ""), "X-A", "1").header("X-A") == Some("1")`.
+pub fn add_header(res: http.Response, name: Str, value: Str) -> http.Response {
+    var hs = res.headers
+    hs.push((name, value))
+    http.Response { headers: hs, ..res }
+}
+
+/// `res` with its `Content-Type` replaced: `web.with_type(web.text(200, "a,b"), "text/csv")`.
+pub fn with_type(res: http.Response, content_type: Str) -> http.Response {
+    res.with_header("Content-Type", content_type)
+}
+
+/// The usual content type for a file name's extension, `application/octet-stream` when
+/// it is not known: `content_type_for("app.js") == "text/javascript; charset=utf-8"`.
+pub fn content_type_for(name: Str) -> Str {
+    let base = name.split("/").last().unwrap_or("")
+    let ext = if base.contains(".") { base.split(".").last().unwrap_or("").to_lower() } else { "" }
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Cookies
+
+/// A cookie to set with `with_cookie`. Build it with `cookie(name, value)` and the
+/// `with_` methods: `web.cookie("sid", "abc").with_path("/").with_http_only()`.
+pub struct Cookie {
+    name: Str,
+    value: Str,
+    path: Option[Str],
+    domain: Option[Str],
+    max_age: Option[Int],
+    expires: Option[Str],
+    secure: Bool,
+    http_only: Bool,
+    same_site: Option[Str],
+}
+
+/// Whether `s` is a non-empty HTTP token (RFC 9110), as a cookie or header name must be:
+/// `is_token("session_id")`, but not `is_token("a b")`.
+pub fn is_token(s: Str) -> Bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !alnum && !"!#$%&'*+-.^_`|~".bytes().contains(c.to_uint8()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `s` may be a cookie value as written (RFC 6265: printable ASCII without
+/// spaces, `"`, `,`, `;` or `\`): `is_cookie_value("abc123")`, but not
+/// `is_cookie_value("a;b")`. Encode other values first, for example with
+/// `encoding.base64url_encode`.
+pub fn is_cookie_value(s: Str) -> Bool {
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 44 || c == 59 || c == 92 {
+            return false
+        }
+    }
+    true
+}
+
+/// A cookie with no attributes (a session cookie for the current path):
+/// `web.cookie("theme", "dark").to_header() == "theme=dark"`.
+pub fn cookie(name: Str, value: Str) -> Cookie
+    requires is_token(name) && is_cookie_value(value)
+{
+    Cookie { name: name, value: value, path: None, domain: None, max_age: None, expires: None, secure: false, http_only: false, same_site: None }
+}
+
+impl Cookie {
+    /// The cookie with a `Path`: `web.cookie("a", "1").with_path("/")`.
+    pub fn with_path(self, path: Str) -> Cookie
+        requires is_cookie_value(path)
+    {
+        Cookie { path: Some(path), ..self }
+    }
+
+    /// The cookie with a `Domain`: `web.cookie("a", "1").with_domain("example.com")`.
+    pub fn with_domain(self, domain: Str) -> Cookie
+        requires is_cookie_value(domain)
+    {
+        Cookie { domain: Some(domain), ..self }
+    }
+
+    /// The cookie with a `Max-Age` in seconds (0 or less deletes it):
+    /// `web.cookie("a", "1").with_max_age(3600)`.
+    pub fn with_max_age(self, seconds: Int) -> Cookie {
+        Cookie { max_age: Some(seconds), ..self }
+    }
+
+    /// The cookie with an `Expires` date:
+    /// `web.cookie("a", "1").with_expires(time.date(2030, 1, 1))` writes
+    /// `Expires=Tue, 01 Jan 2030 00:00:00 GMT`.
+    pub fn with_expires(self, at: time.DateTime) -> Cookie {
+        Cookie { expires: Some(http_date(at)), ..self }
+    }
+
+    /// The cookie marked `Secure` (sent over HTTPS only): `web.cookie("a", "1").with_secure()`.
+    pub fn with_secure(self) -> Cookie {
+        Cookie { secure: true, ..self }
+    }
+
+    /// The cookie marked `HttpOnly` (hidden from scripts): `web.cookie("a", "1").with_http_only()`.
+    pub fn with_http_only(self) -> Cookie {
+        Cookie { http_only: true, ..self }
+    }
+
+    /// The cookie with `SameSite` set to `"Strict"`, `"Lax"` or `"None"`:
+    /// `web.cookie("a", "1").with_same_site("Lax")`.
+    pub fn with_same_site(self, mode: Str) -> Cookie
+        requires mode == "Strict" || mode == "Lax" || mode == "None"
+    {
+        Cookie { same_site: Some(mode), ..self }
+    }
+
+    /// The `Set-Cookie` header value:
+    /// `web.cookie("a", "1").with_path("/").with_http_only().to_header() == "a=1; Path=/; HttpOnly"`.
+    pub fn to_header(self) -> Str {
+        var out = "{self.name}={self.value}"
+        if let Some(p) = self.path {
+            out = out + "; Path={p}"
+        }
+        if let Some(d) = self.domain {
+            out = out + "; Domain={d}"
+        }
+        if let Some(n) = self.max_age {
+            out = out + "; Max-Age={n.max(0)}"
+        }
+        if let Some(e) = self.expires {
+            out = out + "; Expires={e}"
+        }
+        if self.secure {
+            out = out + "; Secure"
+        }
+        if self.http_only {
+            out = out + "; HttpOnly"
+        }
+        if let Some(s) = self.same_site {
+            out = out + "; SameSite={s}"
+        }
+        out
+    }
+}
+
+/// `res` with a `Set-Cookie` header for `c` (earlier cookies are kept):
+/// `web.with_cookie(web.text(200, "hi"), web.cookie("sid", "abc"))`.
+pub fn with_cookie(res: http.Response, c: Cookie) -> http.Response {
+    add_header(res, "Set-Cookie", c.to_header())
+}
+
+/// `res` telling the client to delete cookie `name` set with `path`:
+/// `web.clear_cookie(web.redirect("/"), "sid", "/")`.
+pub fn clear_cookie(res: http.Response, name: Str, path: Str) -> http.Response
+    requires is_token(name) && is_cookie_value(path)
+{
+    with_cookie(res, cookie(name, "").with_path(path).with_max_age(0))
+}
+
+/// `at` as an HTTP date (RFC 9110 IMF-fixdate):
+/// `http_date(time.date(1994, 11, 6)) == "Sun, 06 Nov 1994 00:00:00 GMT"`.
+pub fn http_date(at: time.DateTime) -> Str {
+    let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "{days[at.weekday()]}, {at.format("DD")} {months[at.month - 1]} {at.format("YYYY hh:mm:ss")} GMT"
+}
+
+// ---------------------------------------------------------------------------------
+// Middleware
+
+/// The options of the `cors` middleware. `cors_default()` gives the usual ones; change
+/// fields with struct update syntax:
+/// `web.Cors { origins: ["https://app.example"], credentials: true, ..web.cors_default() }`.
+pub struct Cors {
+    /// Allowed origins, or `["*"]` for any.
+    origins: [Str],
+    methods: [Str],
+    /// Request headers a preflight may ask for.
+    headers: [Str],
+    /// Response headers scripts may read.
+    expose: [Str],
+    credentials: Bool,
+    /// How long a preflight answer may be cached, in seconds.
+    max_age: Int,
+}
+
+/// Any origin; methods GET, HEAD, POST, PUT, PATCH, DELETE; request headers
+/// `Content-Type` and `Authorization`; no credentials; preflights cached 10 minutes:
+/// `web.cors_default().origins == ["*"]`.
+pub fn cors_default() -> Cors {
+    Cors {
+        origins: ["*"],
+        methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        headers: ["Content-Type", "Authorization"],
+        expose: [],
+        credentials: false,
+        max_age: 600,
+    }
+}
+
+/// Cross-origin resource sharing. A request with an allowed `Origin` gets
+/// `Access-Control-Allow-Origin` (the origin itself, with `Vary: Origin`, unless any
+/// origin is allowed without credentials, which gives `*`); a preflight (`OPTIONS` with
+/// `Access-Control-Request-Method`) is answered here with 204 and the allowed methods
+/// and headers. Requests from other origins pass through without CORS headers, so the
+/// browser blocks them: `web.app().use(web.cors(web.cors_default()))`.
+pub fn cors(opts: Cors) -> Middleware {
+    fn(c: Ctx, next: Handler) -> http.Response {
+        let origin = match c.header("Origin") {
+            Some(o) => o,
+            None => return next(c),
+        }
+        let any = opts.origins.contains("*")
+        if !any && !opts.origins.contains(origin) {
+            return next(c)
+        }
+        let preflight = c.method == "OPTIONS" && c.header("Access-Control-Request-Method").is_some()
+        var res = if preflight {
+            var r = empty(204)
+            r = add_header(r, "Access-Control-Allow-Methods", opts.methods.join(", "))
+            if opts.headers.len() > 0 {
+                r = add_header(r, "Access-Control-Allow-Headers", opts.headers.join(", "))
+            }
+            add_header(r, "Access-Control-Max-Age", opts.max_age.to_str())
+        } else {
+            next(c)
+        }
+        if any && !opts.credentials {
+            res = res.with_header("Access-Control-Allow-Origin", "*")
+        } else {
+            res = res.with_header("Access-Control-Allow-Origin", origin)
+            res = add_header(res, "Vary", "Origin")
+        }
+        if opts.credentials {
+            res = res.with_header("Access-Control-Allow-Credentials", "true")
+        }
+        if !preflight && opts.expose.len() > 0 {
+            res = res.with_header("Access-Control-Expose-Headers", opts.expose.join(", "))
+        }
+        res
+    }
+}
+
+/// Adds each header of `pairs` to every response that does not already have it:
+/// `web.app().use(web.default_headers([("Cache-Control", "no-store")]))`.
+pub fn default_headers(pairs: [(Str, Str)]) -> Middleware {
+    fn(c: Ctx, next: Handler) -> http.Response {
+        var res = next(c)
+        for (k, v) in pairs {
+            if res.header(k).is_none() {
+                res = add_header(res, k, v)
+            }
+        }
+        res
+    }
+}
+
+/// `default_headers` with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+/// `Referrer-Policy: no-referrer`: `web.app().use(web.security_headers())`.
+pub fn security_headers() -> Middleware {
+    default_headers([("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")])
+}
+
+/// Answers 413 Payload Too Large, without calling the handler, when the body is longer
+/// than `max` bytes: `web.app().use(web.body_limit(1 << 20))`.
+pub fn body_limit(max: Int) -> Middleware
+    requires max >= 0
+{
+    fn(c: Ctx, next: Handler) -> http.Response {
+        if c.body.len() > max {
+            text(413, "413 Payload Too Large: at most {max} bytes")
+        } else {
+            next(c)
+        }
+    }
+}
+
+/// Lets an HTML form send PUT, PATCH or DELETE: a `POST` whose form field or
+/// `X-HTTP-Method-Override` header names one of them is routed as that method:
+/// `web.app().use(web.method_override())`.
+pub fn method_override() -> Middleware {
+    fn(c: Ctx, next: Handler) -> http.Response {
+        if c.method != "POST" {
+            return next(c)
+        }
+        let wanted = match c.header("X-HTTP-Method-Override") {
+            Some(m) => m.trim().to_upper(),
+            None => c.form_value("_method").unwrap_or("").to_upper(),
+        }
+        if wanted == "PUT" || wanted == "PATCH" || wanted == "DELETE" {
+            next(Ctx { method: wanted, ..c })
+        } else {
+            next(c)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Serving
+
+/// A request (plain-text `GET /x HTTP/1.1` style target with query) for tests and for
+/// `handle`: `web.request("GET", "/users/7?full=1")`.
+pub fn request(method: Str, target: Str) -> http.Request {
+    http.Request { method: method, path: target, headers: [], body: "" }
+}
+
+/// A request with headers and a body: `web.request_with("POST", "/echo", [("Content-Type", "text/plain")], "hi")`.
+pub fn request_with(method: Str, target: Str, headers: [(Str, Str)], body: Str) -> http.Request {
+    http.Request { method: method, path: target, headers: headers, body: body }
+}
+
+/// One request read from a connection, waiting for `respond`. `request` is `Err` when
+/// the bytes received were not a valid HTTP request.
+pub struct Incoming {
+    conn: TcpConn,
+    request: Result[http.Request, Str],
+}
+
+/// What `respond` did: the request (an empty `GET` when it could not be parsed), the
+/// response sent, and the error if reading or writing failed. Log it with `log_line`.
+pub struct Exchange {
+    request: http.Request,
+    response: http.Response,
+    error: Option[Str],
+}
+
+/// The largest request `accept` reads, in bytes (16 MiB).
+pub const MAX_REQUEST: Int = 16777216
+
+/// Waits for the next connection on `l` and reads one request from it:
+/// `let incoming = web.accept(l)?`. Fails only when the listener does.
+pub fn accept(l: TcpListener) -> Result[Incoming, Str] {
+    let conn = l.accept()?
+    let req = read_request(conn)
+    Ok(Incoming { conn: conn, request: req })
+}
+
+/// Reads one HTTP request from `conn` (the head, then `Content-Length` bytes of body):
+/// `web.read_request(conn)?.path`.
+pub fn read_request(conn: TcpConn) -> Result[http.Request, Str] {
+    var text = ""
+    var need = -1
+    while need < 0 || text.len() < need {
+        let chunk = conn.read(65536)?
+        if chunk.len() == 0 {
+            break
+        }
+        text = text + chunk
+        if text.len() > MAX_REQUEST {
+            return Err("request larger than {MAX_REQUEST} bytes")
+        }
+        if need < 0 {
+            if let Some(end) = text.find("\r\n\r\n") {
+                need = end + 4 + content_length(text.slice(0, end))
+            }
+        }
+    }
+    http.parse_request(text)
+}
+
+fn content_length(head: Str) -> Int {
+    for line in head.split("\r\n") {
+        if let Some(i) = line.find(":") {
+            if line.slice(0, i).trim().to_lower() == "content-length" {
+                return line.slice(i + 1, line.len()).trim().parse_int().unwrap_or(0).max(0)
+            }
+        }
+    }
+    0
+}
+
+/// Answers `incoming` with `app` (400 if the request was malformed), writes the
+/// response and closes the connection: `let ex = web.respond(incoming, app)`.
+pub fn respond(incoming: Incoming, app: App) -> Exchange {
+    let (req, res, err) = match incoming.request {
+        Ok(r) => (r, handle(app, r), None),
+        Err(e) => (request("", ""), text(400, "400 Bad Request: {e}"), Some(e)),
+    }
+    let sent = incoming.conn.write(res.to_text())
+    incoming.conn.close()
+    let error = match sent {
+        Ok(_) => err,
+        Err(e) => Some("write failed: {e}"),
+    }
+    Exchange { request: req, response: res, error: error }
+}
+
+/// `respond(accept(l)?, app)`: serves one request.
+pub fn serve_one(l: TcpListener, app: App) -> Result[Exchange, Str] {
+    let incoming = accept(l)?
+    Ok(respond(incoming, app))
+}
+
+/// Serves `max` requests one after another (forever if `max` is negative) and returns
+/// how many were answered; stops early if the listener fails:
+/// `web.serve(io.net().tcp_listen(8080)?, app, -1)`.
+pub fn serve(l: TcpListener, app: App, max: Int) -> Int {
+    var n = 0
+    while max < 0 || n < max {
+        match serve_one(l, app) {
+            Ok(_) => n += 1,
+            Err(_) => break,
+        }
+    }
+    n
+}
+
+/// A one-line access log entry: method, target, status, body size and time taken:
+/// `web.log_line(req, res, 3) == "GET /users/7 200 7B 3ms"`.
+pub fn log_line(req: http.Request, res: http.Response, ms: Int) -> Str {
+    "{req.method} {req.path} {res.status} {res.body.len()}B {ms}ms"
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+fn hello(c: Ctx) -> http.Response {
+    text(200, "hello {c.param("name").unwrap_or("?")}")
+}
+
+fn sample() -> App {
+    app()
+        .get("/", fn(c) { text(200, "home") })
+        .get("/hello/:name", hello)
+        .get("/users/new", fn(c) { text(200, "new user form") })
+        .get("/users/:id", fn(c) { text(200, "user {c.param_int("id").unwrap_or(-1)}") })
+        .delete("/users/:id", fn(c) { empty(204) })
+        .get("/files/*path", fn(c) { text(200, "file [{c.param("path").unwrap_or("")}]") })
+        .post("/echo", fn(c) { text(200, c.body) })
+        .any("/any", fn(c) { text(200, c.method) })
+}
+
+fn get(a: App, target: Str) -> http.Response {
+    handle(a, request("GET", target))
+}
+
+test "routing with parameters and wildcards" {
+    let a = sample()
+    assert(get(a, "/").body == "home")
+    assert(get(a, "/hello/ada").body == "hello ada")
+    assert(get(a, "/hello/ada%20l").body == "hello ada l")
+    assert(get(a, "/hello/a+b").body == "hello a+b")
+    assert(get(a, "/hello/ada/").body == "hello ada")
+    assert(get(a, "//hello//ada").body == "hello ada")
+    assert(get(a, "/users/new").body == "new user form")
+    assert(get(a, "/users/42").body == "user 42")
+    assert(get(a, "/users/x").body == "user -1")
+    assert(get(a, "/files/a/b/c.txt").body == "file [a/b/c.txt]")
+    assert(get(a, "/files").body == "file []")
+    assert(get(a, "/files/").body == "file []")
+    assert(handle(a, request("PATCH", "/any")).body == "PATCH")
+    assert(get(a, "/hello?name=x").status == 404)
+}
+
+test "literal beats parameter beats wildcard, whatever the order" {
+    let a = app()
+        .get("/*rest", fn(c) { text(200, "wild") })
+        .get("/a/:x", fn(c) { text(200, "param") })
+        .get("/a/b", fn(c) { text(200, "lit") })
+        .get("/:x/c", fn(c) { text(200, "param-first") })
+    assert(get(a, "/a/b").body == "lit")
+    assert(get(a, "/a/z").body == "param")
+    assert(get(a, "/a/c").body == "param")
+    assert(get(a, "/b/c").body == "param-first")
+    assert(get(a, "/z").body == "wild")
+    assert(get(a, "/").body == "wild")
+    let b = app().get("/x", fn(c) { text(200, "first") }).get("/x", fn(c) { text(200, "second") })
+    assert(get(b, "/x").body == "first")
+}
+
+test "404, 405, HEAD and OPTIONS" {
+    let a = sample()
+    let nf = get(a, "/nope")
+    assert(nf.status == 404 && nf.body.contains("/nope"))
+    let na = handle(a, request("PUT", "/users/3"))
+    assert(na.status == 405)
+    assert(na.header("Allow") == Some("DELETE, GET, HEAD, OPTIONS"))
+    let head = handle(a, request("HEAD", "/hello/x"))
+    assert(head.status == 200 && head.body == "")
+    assert(head.header("Content-Type") == Some("text/plain; charset=utf-8"))
+    let opt = handle(a, request("OPTIONS", "/echo"))
+    assert(opt.status == 204 && opt.header("Allow") == Some("OPTIONS, POST"))
+    assert(handle(a, request("get", "/")).body == "home")
+    let custom = a.not_found(fn(c) { html(404, "<h1>gone</h1>") })
+    assert(get(custom, "/zzz").body == "<h1>gone</h1>")
+    assert(get(app(), "/").status == 404)
+    let h = app().route("HEAD", "/x", fn(c) { text(200, "explicit") }).get("/x", fn(c) { text(200, "get") })
+    assert(handle(h, request("HEAD", "/x")).body == "explicit")
+}
+
+test "middleware order and short-circuit" {
+    let tag = fn(name: Str) -> Middleware {
+        fn(c: Ctx, next: Handler) -> http.Response {
+            let res = next(Ctx { body: c.body + name, ..c })
+            add_header(res, "X-Order", name)
+        }
+    }
+    let a = app().use(tag("a")).use(tag("b")).post("/echo", fn(c) { text(200, c.body) })
+    let res = handle(a, request_with("POST", "/echo", [], ">"))
+    assert(res.body == ">ab")
+    assert(res.headers.filter(fn(h) { h.0 == "X-Order" }).map(fn(h) { h.1 }) == ["b", "a"])
+    let nf = handle(a, request("GET", "/missing"))
+    assert(nf.status == 404 && nf.header("X-Order").is_some())
+    let limited = app().use(body_limit(3)).post("/echo", fn(c) { text(200, c.body) })
+    assert(handle(limited, request_with("POST", "/echo", [], "abcd")).status == 413)
+    assert(handle(limited, request_with("POST", "/echo", [], "abc")).body == "abc")
+    let sec = handle(app().use(security_headers()).get("/", fn(c) { add_header(text(200, ""), "X-Frame-Options", "SAMEORIGIN") }), request("GET", "/"))
+    assert(sec.header("X-Frame-Options") == Some("SAMEORIGIN"))
+    assert(sec.header("X-Content-Type-Options") == Some("nosniff"))
+}
+
+test "method override" {
+    let a = app().use(method_override()).delete("/items/:id", fn(c) { text(200, "deleted {c.param("id").unwrap_or("")}") })
+    let form = [("Content-Type", "application/x-www-form-urlencoded")]
+    assert(handle(a, request_with("POST", "/items/4", form, "_method=delete")).body == "deleted 4")
+    assert(handle(a, request_with("POST", "/items/5", [("X-HTTP-Method-Override", "DELETE")], "")).body == "deleted 5")
+    assert(handle(a, request_with("POST", "/items/4", form, "_method=GET")).status == 405)
+}
+
+test "cors" {
+    let a = app().use(cors(cors_default())).get("/data", fn(c) { text(200, "d") })
+    let plain = get(a, "/data")
+    assert(plain.header("Access-Control-Allow-Origin").is_none())
+    let simple = handle(a, request_with("GET", "/data", [("Origin", "https://x.test")], ""))
+    assert(simple.body == "d" && simple.header("Access-Control-Allow-Origin") == Some("*"))
+    let pre = handle(a, request_with("OPTIONS", "/data", [("Origin", "https://x.test"), ("Access-Control-Request-Method", "GET")], ""))
+    assert(pre.status == 204)
+    assert(pre.header("Access-Control-Allow-Methods") == Some("GET, HEAD, POST, PUT, PATCH, DELETE"))
+    assert(pre.header("Access-Control-Max-Age") == Some("600"))
+    let strict = Cors { origins: ["https://app.test"], credentials: true, expose: ["X-Total"], ..cors_default() }
+    let b = app().use(cors(strict)).get("/data", fn(c) { text(200, "d") })
+    let ok = handle(b, request_with("GET", "/data", [("Origin", "https://app.test")], ""))
+    assert(ok.header("Access-Control-Allow-Origin") == Some("https://app.test"))
+    assert(ok.header("Vary") == Some("Origin"))
+    assert(ok.header("Access-Control-Allow-Credentials") == Some("true"))
+    assert(ok.header("Access-Control-Expose-Headers") == Some("X-Total"))
+    let other = handle(b, request_with("GET", "/data", [("Origin", "https://evil.test")], ""))
+    assert(other.status == 200 && other.header("Access-Control-Allow-Origin").is_none())
+    let pre404 = handle(a, request_with("OPTIONS", "/nothing", [("Origin", "https://x.test"), ("Access-Control-Request-Method", "PUT")], ""))
+    assert(pre404.status == 204)
+}
+
+test "query strings and forms" {
+    assert(parse_query("") == [])
+    assert(parse_query("a=1&b=x+y&c&&d=%26") == [("a", "1"), ("b", "x y"), ("c", ""), ("d", "&")])
+    assert(parse_query("k=a=b") == [("k", "a=b")])
+    assert(parse_query("caf%C3%A9=%E2%9C%93") == [("café", "✓")])
+    assert(parse_query("bad=%zz%4") == [("bad", "%zz%4")])
+    assert(encode_query([("q", "a b"), ("n", "1&2")]) == "q=a%20b&n=1%262")
+    assert(parse_query(encode_query([("x y", "é=&")])) == [("x y", "é=&")])
+    let c = context(request("GET", "/s?t=a&t=b&q=hi+there"))
+    assert(c.path == "/s" && c.query("q") == Some("hi there"))
+    assert(c.query_all("t") == ["a", "b"] && c.query("zz").is_none() && c.query_all("zz") == [])
+    let f = context(request_with("POST", "/f", [("content-type", "Application/X-WWW-Form-Urlencoded; charset=utf-8")], "name=Ada+L&age=36"))
+    assert(f.content_type() == "application/x-www-form-urlencoded")
+    assert(f.form() == [("name", "Ada L"), ("age", "36")] && f.form_value("age") == Some("36"))
+    let notform = context(request_with("POST", "/f", [("Content-Type", "text/plain")], "a=1"))
+    assert(notform.form() == [] && notform.content_type() == "text/plain")
+    assert(context(request("GET", "/")).content_type() == "")
+}
+
+@derive(Json)
+struct User {
+    name: Str,
+    age: Int,
+}
+
+test "json requests and responses" {
+    let a = app().post("/users", fallible(fn(c) {
+        let u: User = decode_json(c).map_err(fn(e) { text(400, e) })?
+        Ok(send_value(201, User { age: u.age + 1, ..u }))
+    }))
+    let ok = handle(a, request_with("POST", "/users", [("Content-Type", "application/json")], "\{\"name\": \"Ada\", \"age\": 36\}"))
+    assert(ok.status == 201 && ok.body == "\{\"name\":\"Ada\",\"age\":37\}")
+    assert(ok.header("content-type") == Some("application/json"))
+    let bad = handle(a, request_with("POST", "/users", [], "\{\"name\": 1\}"))
+    assert(bad.status == 400)
+    assert(handle(a, request_with("POST", "/users", [], "not json")).status == 400)
+    let c = context(request_with("POST", "/", [], "[1, 2]"))
+    assert(c.json().unwrap().at(1) == Some(json.int(2)))
+    assert(send_json(200, json.object([("ok", json.Boolean(true))])).body == "\{\"ok\":true\}")
+}
+
+test "fallible handlers" {
+    let a = app().get("/sq/:n", fallible(fn(c) {
+        let n = c.param_int("n").ok_or(text(400, "not a number"))?
+        Ok(text(200, "{n * n}"))
+    }))
+    assert(get(a, "/sq/7").body == "49")
+    let bad = get(a, "/sq/x")
+    assert(bad.status == 400 && bad.body == "not a number")
+}
+
+test "cookies" {
+    assert(parse_cookies("a=1; b=\"x y\"; junk; =v; c=") == [("a", "1"), ("b", "x y"), ("c", "")])
+    assert(parse_cookies("") == [])
+    let c = context(request_with("GET", "/", [("Cookie", "sid=abc; theme=dark"), ("cookie", "x=1")], ""))
+    assert(c.cookies() == [("sid", "abc"), ("theme", "dark"), ("x", "1")])
+    assert(c.cookie("theme") == Some("dark") && c.cookie("nope").is_none())
+    assert(cookie("theme", "dark").to_header() == "theme=dark")
+    let full = cookie("sid", "abc").with_path("/").with_domain("example.com").with_max_age(60)
+        .with_expires(time.date(2030, 1, 1)).with_secure().with_http_only().with_same_site("Lax")
+    assert(full.to_header() == "sid=abc; Path=/; Domain=example.com; Max-Age=60; Expires=Tue, 01 Jan 2030 00:00:00 GMT; Secure; HttpOnly; SameSite=Lax")
+    let res = clear_cookie(with_cookie(text(200, "hi"), cookie("a", "1")), "b", "/")
+    let set = res.headers.filter(fn(h) { h.0 == "Set-Cookie" }).map(fn(h) { h.1 })
+    assert(set == ["a=1", "b=; Path=/; Max-Age=0"])
+    assert(is_token("session_id") && !is_token("") && !is_token("a b") && !is_token("a=b"))
+    assert(is_cookie_value("") && is_cookie_value("abc123-_.") && !is_cookie_value("a;b") && !is_cookie_value("é"))
+    assert(expect_panic(fn() { let _ = cookie("a b", "1") }).contains("precondition"))
+    assert(http_date(time.date(1994, 11, 6)) == "Sun, 06 Nov 1994 00:00:00 GMT")
+}
+
+test "static files and etags" {
+    let a = app().static_file("/robots.txt", content_type_for("robots.txt"), "User-agent: *\n")
+    let res = get(a, "/robots.txt")
+    assert(res.status == 200 && res.body == "User-agent: *\n")
+    assert(res.header("Content-Type") == Some("text/plain; charset=utf-8"))
+    let tag = res.header("ETag").unwrap()
+    assert(tag == etag("User-agent: *\n") && tag.starts_with("\"") && tag.ends_with("\""))
+    let cached = handle(a, request_with("GET", "/robots.txt", [("If-None-Match", "\"zz\", {tag}")], ""))
+    assert(cached.status == 304 && cached.body == "")
+    assert(handle(a, request_with("GET", "/robots.txt", [("If-None-Match", "\"zz\"")], "")).status == 200)
+    assert(content_type_for("a/b/INDEX.HTML") == "text/html; charset=utf-8")
+    assert(content_type_for("x.tar.gz") == "application/octet-stream")
+    assert(content_type_for("Makefile") == "application/octet-stream")
+    assert(content_type_for("dir.d/file") == "application/octet-stream")
+}
+
+test "responses" {
+    let r = redirect("/login")
+    assert(r.status == 302 && r.header("Location") == Some("/login"))
+    assert(redirect_with(308, "/x").status == 308)
+    let redirect_status = fn(s: Int) -> Int { redirect_with(s, "/x").status }
+    assert(expect_panic(fn() { let _ = redirect_status(200) }).contains("precondition"))
+    assert(with_type(text(200, "a,b"), "text/csv").header("content-type") == Some("text/csv"))
+    let two = add_header(add_header(empty(200), "X", "1"), "X", "2")
+    assert(two.headers == [("X", "1"), ("X", "2")])
+    assert(log_line(request("GET", "/users/7"), text(200, "user 7"), 3) == "GET /users/7 200 6B 3ms")
+}
+
+test "mount" {
+    let api = app().use(default_headers([("X-Api", "1")])).get("/users", fn(c) { text(200, "users") }).get("/", fn(c) { text(200, "api root") })
+    let a = app().get("/", fn(c) { text(200, "home") }).mount("/api/", api)
+    assert(get(a, "/api/users").body == "users")
+    assert(get(a, "/api/users").header("X-Api") == Some("1"))
+    assert(get(a, "/api").body == "api root")
+    assert(get(a, "/").header("X-Api").is_none())
+    assert(a.routes_list() == [("GET", "/"), ("GET", "/api/users"), ("GET", "/api")])
+}
+
+test "patterns" {
+    assert(valid_pattern("/") && valid_pattern("/a/:b/*c") && valid_pattern("/*"))
+    assert(!valid_pattern("") && !valid_pattern("a/b") && !valid_pattern("/a/*/b") && !valid_pattern("/a/:/b"))
+    assert(expect_panic(fn() { let _ = app().get("x", hello) }).contains("valid_pattern"))
+}
+
+test "raw requests through the http parser" {
+    let raw = "POST /echo?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+    let res = handle(sample(), http.parse_request(raw).unwrap())
+    assert(res.status == 200 && res.body == "hello")
+    assert(content_length("GET / HTTP/1.1\r\ncontent-length: 12") == 12)
+    assert(content_length("GET / HTTP/1.1\r\nContent-Length: -3") == 0)
+    assert(content_length("GET / HTTP/1.1") == 0)
+}

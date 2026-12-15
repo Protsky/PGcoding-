@@ -1,0 +1,303 @@
+// uuid: universally unique identifiers (RFC 9562), written in PG with no C code.
+// Random (version 4) and time-ordered (version 7) UUIDs come from the `Rand` and
+// `Clock` capabilities, so a dependency that makes them must be granted `rand` (and
+// `clock` for `v7`); parsing and formatting need no grant:
+//
+//     [dependencies]
+//     uuid = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/uuid", allow = ["rand", "clock"] }
+//
+//     import uuid
+//     let id = uuid.v4(io.rand())
+//     io.println(id)                                   // 6f1c2b9e-...-4...
+//     uuid.parse("6F1C2B9E-0D3A-4C55-9E2B-1A0F3C4D5E6F")?.version() == 4
+
+/// A UUID: 16 bytes, printed in the canonical form
+/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (lowercase hexadecimal). UUIDs compare and
+/// sort by their bytes, so version 7 UUIDs sort by creation time:
+/// `nil() < max_uuid()`.
+@derive(Ord)
+pub struct Uuid {
+    bytes: [UInt8],
+}
+
+const HEX: Str = "0123456789abcdef"
+
+/// The nil UUID, all 128 bits zero:
+/// `nil().to_str() == "00000000-0000-0000-0000-000000000000"`.
+pub fn nil() -> Uuid {
+    Uuid { bytes: [0.to_uint8()].repeat(16) }
+}
+
+/// The max UUID, all 128 bits one:
+/// `max_uuid().to_str() == "ffffffff-ffff-ffff-ffff-ffffffffffff"`.
+pub fn max_uuid() -> Uuid {
+    Uuid { bytes: [255.to_uint8()].repeat(16) }
+}
+
+/// The UUID made of exactly these 16 bytes (in network order), or an error for any
+/// other length: `from_bytes([0.to_uint8()].repeat(16)) == Ok(nil())`. The bytes are
+/// taken as they are: the version and variant fields are not changed.
+pub fn from_bytes(bytes: [UInt8]) -> Result[Uuid, Str] {
+    if bytes.len() != 16 {
+        return Err("uuid: expected 16 bytes, got {bytes.len()}")
+    }
+    Ok(Uuid { bytes: bytes })
+}
+
+fn random_bytes(rand: Rand, n: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    for _ in 0..n {
+        out.push(rand.int(0, 255).to_uint8())
+    }
+    out
+}
+
+/// A random (version 4) UUID, from 122 bits of the `Rand` capability:
+/// `v4(io.rand()).version() == 4`.
+pub fn v4(rand: Rand) -> Uuid {
+    v4_from(random_bytes(rand, 16))
+}
+
+/// The version 4 UUID built from 16 random bytes (the version and variant bits are set,
+/// the other 122 bits kept), for callers with their own source of randomness:
+/// `v4_from([255.to_uint8()].repeat(16)).to_str() == "ffffffff-ffff-4fff-bfff-ffffffffffff"`.
+pub fn v4_from(random: [UInt8]) -> Uuid
+    requires random.len() == 16
+{
+    var b = random
+    b[6] = (b[6].to_int() & 15 | 64).to_uint8()
+    b[8] = (b[8].to_int() & 63 | 128).to_uint8()
+    Uuid { bytes: b }
+}
+
+/// A time-ordered (version 7) UUID: the current Unix time in milliseconds from the
+/// `Clock` capability in the first 48 bits, then 74 random bits from `Rand`.
+/// UUIDs made in later milliseconds sort after earlier ones:
+/// `v7(io.clock(), io.rand()).version() == 7`.
+pub fn v7(clock: Clock, rand: Rand) -> Uuid {
+    v7_from(clock.unix_ms(), random_bytes(rand, 10))
+}
+
+/// The version 7 UUID for the Unix time `unix_ms` (milliseconds since 1970, below
+/// 2^48) and 10 random bytes:
+/// `v7_from(0, [0.to_uint8()].repeat(10)).to_str() == "00000000-0000-7000-8000-000000000000"`.
+pub fn v7_from(unix_ms: Int, random: [UInt8]) -> Uuid
+    requires unix_ms >= 0 && unix_ms < 1 << 48
+    requires random.len() == 10
+{
+    var b: [UInt8] = []
+    var shift = 40
+    while shift >= 0 {
+        b.push((unix_ms >> shift & 255).to_uint8())
+        shift -= 8
+    }
+    b = b + random
+    b[6] = (b[6].to_int() & 15 | 112).to_uint8()
+    b[8] = (b[8].to_int() & 63 | 128).to_uint8()
+    Uuid { bytes: b }
+}
+
+fn hex_value(c: Int) -> Int {
+    return if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+/// The UUID written in `text`. Accepted forms are the canonical one
+/// (`6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6f`, in either letter case), the same inside braces
+/// (`{...}`) or after `urn:uuid:`, and the 32 digits without hyphens. Anything else is an
+/// error that says what is wrong:
+/// `parse("00000000-0000-0000-0000-000000000000") == Ok(nil())`.
+pub fn parse(text: Str) -> Result[Uuid, Str] {
+    var s = text
+    if s.len() == 38 && s.starts_with("\{") && s.ends_with("}") {
+        s = s.slice(1, 37)
+    } else if s.len() == 45 && s.slice(0, 9).to_lower() == "urn:uuid:" {
+        s = s.slice(9, 45)
+    }
+    let n = s.len()
+    if n != 36 && n != 32 {
+        return Err("uuid: expected 36 characters (8-4-4-4-12 hex digits), got {text.len()}")
+    }
+    var bytes: [UInt8] = []
+    var i = 0
+    while i < n {
+        if n == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if s.byte_at(i) != 45 {
+                return Err("uuid: expected '-' at index {i}")
+            }
+            i += 1
+        } else {
+            let hi = hex_value(s.byte_at(i))
+            let lo = hex_value(s.byte_at(i + 1))
+            if hi < 0 {
+                return Err("uuid: invalid hex digit at index {i}")
+            }
+            if lo < 0 {
+                return Err("uuid: invalid hex digit at index {i + 1}")
+            }
+            bytes.push((hi * 16 + lo).to_uint8())
+            i += 2
+        }
+    }
+    Ok(Uuid { bytes: bytes })
+}
+
+/// Whether `text` is a UUID in one of the forms `parse` accepts:
+/// `is_valid("not-a-uuid") == false`.
+pub fn is_valid(text: Str) -> Bool {
+    parse(text).is_ok()
+}
+
+impl Uuid {
+    /// The 16 bytes, in network (big-endian) order: `nil().bytes().len() == 16`.
+    pub fn bytes(self) -> [UInt8] {
+        self.bytes
+    }
+
+    /// The canonical form, 36 characters in lowercase:
+    /// `max_uuid().to_str() == "ffffffff-ffff-ffff-ffff-ffffffffffff"`.
+    pub fn to_str(self) -> Str {
+        var out = StrBuilder.new()
+        for (i, b) in self.bytes.enumerate() {
+            if i == 4 || i == 6 || i == 8 || i == 10 {
+                out.push("-")
+            }
+            let v = b.to_int()
+            out.push(chr(HEX.byte_at(v >> 4)))
+            out.push(chr(HEX.byte_at(v & 15)))
+        }
+        out.to_str()
+    }
+
+    /// The 32 hex digits without hyphens:
+    /// `nil().to_simple() == "00000000000000000000000000000000"`.
+    pub fn to_simple(self) -> Str {
+        self.to_str().replace("-", "")
+    }
+
+    /// The URN form, `urn:uuid:` and the canonical form:
+    /// `nil().to_urn() == "urn:uuid:00000000-0000-0000-0000-000000000000"`.
+    pub fn to_urn(self) -> Str {
+        "urn:uuid:{self.to_str()}"
+    }
+
+    /// The version number in bits 48 to 51 (4 for random, 7 for time-ordered, 0 for the
+    /// nil UUID): `v7_from(0, [0.to_uint8()].repeat(10)).version() == 7`.
+    pub fn version(self) -> Int {
+        self.bytes[6].to_int() >> 4
+    }
+
+    /// Whether the variant bits are those of RFC 9562 (`10` in the top bits of byte 8),
+    /// as for every UUID that `v4` and `v7` make: `nil().is_rfc_variant() == false`.
+    pub fn is_rfc_variant(self) -> Bool {
+        self.bytes[8].to_int() >> 6 == 2
+    }
+
+    /// Whether this is the nil UUID: `nil().is_nil()`.
+    pub fn is_nil(self) -> Bool {
+        self.bytes.all(fn(b) { b.to_int() == 0 })
+    }
+
+    /// For a version 7 UUID, the Unix time in milliseconds when it was made:
+    /// `v7_from(1700000000000, [0.to_uint8()].repeat(10)).timestamp_ms() == Some(1700000000000)`.
+    pub fn timestamp_ms(self) -> Option[Int] {
+        if self.version() != 7 {
+            return None
+        }
+        var ms = 0
+        for i in 0..6 {
+            ms = ms << 8 | self.bytes[i].to_int()
+        }
+        Some(ms)
+    }
+}
+
+impl Show for Uuid {
+    fn show(self) -> Str {
+        self.to_str()
+    }
+}
+
+fn err_text(r: Result[Uuid, Str]) -> Str {
+    match r {
+        Ok(u) => "ok: {u}",
+        Err(e) => e,
+    }
+}
+
+fn zeros(n: Int) -> [UInt8] {
+    [0.to_uint8()].repeat(n)
+}
+
+test "nil, max and formatting" {
+    assert(nil().to_str() == "00000000-0000-0000-0000-000000000000")
+    assert(max_uuid().to_str() == "ffffffff-ffff-ffff-ffff-ffffffffffff")
+    assert("{nil()}" == nil().to_str())
+    assert(nil().is_nil())
+    assert(!max_uuid().is_nil())
+    assert(nil() < max_uuid())
+    assert(nil().to_simple() == "0".repeat(32))
+    assert(nil().to_urn() == "urn:uuid:00000000-0000-0000-0000-000000000000")
+    assert(nil().version() == 0)
+    assert(!nil().is_rfc_variant())
+}
+
+test "parsing" {
+    let text = "6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6f"
+    let u = parse(text).unwrap()
+    assert(u.to_str() == text)
+    assert(u.version() == 4)
+    assert(u.is_rfc_variant())
+    assert(u.bytes()[0].to_int() == 0x6f)
+    assert(u.bytes()[15].to_int() == 0x6f)
+    assert(parse(text.to_upper()) == Ok(u))
+    assert(parse("\{" + text + "}") == Ok(u))
+    assert(parse("urn:uuid:" + text) == Ok(u))
+    assert(parse("URN:UUID:" + text) == Ok(u))
+    assert(parse(text.replace("-", "")) == Ok(u))
+    assert(parse(max_uuid().to_str()) == Ok(max_uuid()))
+    assert(is_valid(text))
+}
+
+test "invalid input" {
+    assert(!is_valid(""))
+    assert(!is_valid("not-a-uuid"))
+    assert(parse("6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6").err_text().contains("36 characters"))
+    assert(parse("6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6fa").is_err())
+    assert(parse("6f1c2b9e+0d3a-4c55-9e2b-1a0f3c4d5e6f").err_text().contains("'-' at index 8"))
+    assert(parse("6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6g").err_text().contains("index 35"))
+    assert(parse("x6f1c2b9e0d3a4c559e2b1a0f3c4d5e6f").is_err())
+    assert(parse("\{6f1c2b9e-0d3a-4c55-9e2b-1a0f3c4d5e6f").is_err())
+    assert(parse("6f1c2b9é-0d3a-4c55-9e2b-1a0f3c4d5e6f").is_err())
+    assert(from_bytes([0.to_uint8()]).is_err())
+    assert(from_bytes(zeros(16)) == Ok(nil()))
+}
+
+test "version 4" {
+    let u = v4_from([255.to_uint8()].repeat(16))
+    assert(u.to_str() == "ffffffff-ffff-4fff-bfff-ffffffffffff")
+    let z = v4_from(zeros(16))
+    assert(z.to_str() == "00000000-0000-4000-8000-000000000000")
+    assert(z.version() == 4 && z.is_rfc_variant())
+    assert(z.timestamp_ms().is_none())
+    assert(parse(z.to_str()) == Ok(z))
+}
+
+test "version 7" {
+    let t = 1700000000000
+    let a = v7_from(t, [255.to_uint8()].repeat(10))
+    assert(a.to_str() == "018bcfe5-6800-7fff-bfff-ffffffffffff")
+    assert(a.version() == 7 && a.is_rfc_variant())
+    assert(a.timestamp_ms() == Some(t))
+    let b = v7_from(t + 1, zeros(10))
+    assert(a < b)
+    assert(v7_from(0, zeros(10)).to_str() == "00000000-0000-7000-8000-000000000000")
+    assert(v7_from((1 << 48) - 1, zeros(10)).timestamp_ms() == Some((1 << 48) - 1))
+}

@@ -28,6 +28,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- Thirteen more first-party packages in `packages/`, all in the index (`pg add NAME`):
+  bindings `compress` (xz, bzip2), `crypto` (OpenSSL: SHA-2, HMAC, AES-256-GCM, PBKDF2),
+  `tls` (HTTPS client), `png`, `xml` (expat) and `yaml` (libyaml); and in PG `web`
+  (router and middleware on `std.http`), `uuid`, `datetime`, `stats`, `matrix`, `graph`
+  and `diff`.
+- Tuple patterns nest in `let`, `var` and `for`: `for (i, (k, v)) in pairs.enumerate()`.
+- `Str.is_empty`, `Result.unwrap_err` and `Result.err`.
+- An array literal receiver takes the expected element type: `let k: [UInt8] = [11].repeat(3)`.
+
 - Standard library modules `std.toml` (configuration files), `std.encoding` (hex, Base64,
   Base64url, percent encoding), `std.hash` (SHA-256, HMAC-SHA-256, CRC-32, FNV-1a),
   `std.random` (a seeded, platform-independent xoshiro256** generator), `std.collections`
@@ -76,6 +85,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- The verifier checks the independent parts of a context apart (facts sharing no atom),
+  so unrelated case splits no longer multiply: a 60-function program went from over a
+  minute to 2.7 s.
 - Only the standard-library functions a program can reach are verified: `pg check` of a
   program importing `std.toml`, `std.hash` and `std.bigint` went from 0.86 s to 0.04 s,
   and of a program with no imports from 0.29 s to 0.02 s (the prelude is no longer
@@ -163,6 +175,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg test` runs only the program's tests, not those of the std modules it imports.
+- `pg fmt` no longer indents the closing `}` of a block argument in the middle of a call
+  deeper than the line that opened it.
 - `sort` followed by `push` could overflow the heap (scratch buffer capacity).
 - Every runtime allocation is checked.
 - `==` follows IEEE for NaN inside `Option`, `Result` and boxed enums.

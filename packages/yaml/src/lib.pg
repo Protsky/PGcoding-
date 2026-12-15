@@ -1,0 +1,1061 @@
+// yaml: reading YAML with the system libyaml, and writing YAML. A dependency on this
+// package must be granted `unsafe`, since it calls C:
+//
+//     [dependencies]
+//     yaml = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/yaml", allow = ["unsafe"] }
+//
+//     import yaml
+//     let cfg = yaml.parse("server:\n  host: example.org\n  port: 8080\n")?
+//     cfg.get_path(["server", "port"])?.as_int()       // Some(8080)
+//     yaml.emit(cfg)                                    // back to YAML text
+//
+// Plain scalars are typed by the YAML 1.2 core schema: `null`, `~` and nothing are `Null`;
+// `true`/`false` (also `True`, `FALSE`) are `Bool`; `12`, `-3`, `0x1F`, `0o17` are `Int`;
+// `1.5`, `1e3`, `.inf`, `.nan` are `Float`; everything else, and every quoted or block
+// scalar, is `Str`. So `yes`, `on` and `2001-12-14` stay strings. The standard tags `!!str`,
+// `!!int`, `!!float`, `!!bool` and `!!null` force a type, `!` forces a string, and any other
+// tag (`!Ref`, `!!binary`, `!!timestamp`) is dropped, leaving the scalar as a `Str`.
+// Anchors and aliases are resolved (an alias stands for a copy of the anchored value), and
+// YAML 1.1 merge keys (`<<: *defaults`) are applied, as most YAML tools do.
+
+unsafe extern fn pgyaml_parse(text: [UInt8], inout doc: CPtr) -> Int = "pgyaml_parse"
+unsafe extern fn pgyaml_len(doc: CPtr) -> Int = "pgyaml_len"
+unsafe extern fn pgyaml_copy(doc: CPtr, inout out: [UInt8]) -> Int = "pgyaml_copy"
+unsafe extern fn pgyaml_error(doc: CPtr) -> Str = "pgyaml_error"
+unsafe extern fn pgyaml_free(doc: CPtr) = "pgyaml_free"
+unsafe extern fn pgyaml_version() -> Str = "pgyaml_version"
+
+/// A YAML value. Mappings keep their entries in document order, and their keys may be any
+/// value (most often a `Str`):
+/// `parse("a: [1, 2.5, x, null]") == Ok(Map([(Str("a"), List([Int(1), Float(2.5), Str("x"), Null]))]))`.
+pub enum Value {
+    Null,
+    Bool(Bool),
+    Int(Int),
+    Float(Float),
+    Str(Str),
+    List([Value]),
+    Map([(Value, Value)]),
+}
+
+// The most values that aliases may stand for in one stream, counting every node of an
+// aliased value each time it is used, so that a few lines of nested aliases ("billion
+// laughs") cannot make a value too large to walk.
+const ALIAS_LIMIT: Int = 1000000
+
+const TAG_PREFIX: Str = "tag:yaml.org,2002:"
+
+/// The version of libyaml linked in, such as `"0.2.5"`: `version().len() > 0`.
+pub fn version() -> Str {
+    pgyaml_version()
+}
+
+/// The first document of the YAML stream `text` (`Null` if the stream has none), or an
+/// error naming the line and column of the problem. Later documents must be valid too:
+/// `parse("name: pg\nversion: 0.5\n")?.get("version") == Some(Float(0.5))`.
+pub fn parse(text: Str) -> Result[Value, Str] {
+    let docs = parse_all(text)?
+    Ok(docs.first().unwrap_or(Null))
+}
+
+/// Every document of the YAML stream `text`, in order (documents are separated by `---`):
+/// `parse_all("a: 1\n---\nb: 2\n")?.len() == 2`.
+pub fn parse_all(text: Str) -> Result[[Value], Str] {
+    var doc = CPtr {}
+    let rc = pgyaml_parse(text.bytes(), &doc)
+    if doc.is_null() {
+        return Err("yaml: out of memory")
+    }
+    if rc != 0 {
+        let msg = "yaml: {pgyaml_error(doc)}"
+        pgyaml_free(doc)
+        return Err(msg)
+    }
+    var events = [0.to_uint8()].repeat(pgyaml_len(doc))
+    let n = pgyaml_copy(doc, &events)
+    pgyaml_free(doc)
+    if n != events.len() {
+        return Err("yaml: internal error: short event stream")
+    }
+    compose(events)
+}
+
+// ---- composing values from the event stream of native/shim.c ----
+
+// A collection whose end has not been seen yet.
+struct Frame {
+    is_map: Bool,
+    anchor: Str,
+    line: Int,
+    items: [Value],
+    // mappings: the entries so far, the keys seen, a key waiting for its value, and the
+    // merge (`<<`) values with the number of entries before each
+    entries: [(Value, Value)],
+    seen: Set[Value],
+    key: Option[(Value, Bool, Int)],
+    merges: [(Int, Value, Int)],
+    // the number of nodes inside, counting aliased values in full
+    size: Int,
+}
+
+struct Reader {
+    b: [UInt8],
+    i: Int,
+}
+
+impl Reader {
+    fn u32(inout self) -> Result[Int, Str] {
+        if self.i + 4 > self.b.len() {
+            return Err("yaml: internal error: truncated event stream")
+        }
+        let b = self.b
+        let i = self.i
+        self.i += 4
+        Ok(b[i].to_int() | b[i + 1].to_int() << 8 | b[i + 2].to_int() << 16 | b[i + 3].to_int() << 24)
+    }
+
+    fn str(inout self) -> Result[Str, Str] {
+        let n = self.u32()?
+        if n > self.b.len() - self.i {
+            return Err("yaml: internal error: truncated event stream")
+        }
+        let s = self.b.slice(self.i, self.i + n).utf8()
+        self.i += n
+        s.ok_or("yaml: internal error: text that is not UTF-8")
+    }
+}
+
+struct Composer {
+    stack: [Frame],
+    root: Option[Value],
+    anchors: HashMap[Str, (Value, Int)],
+    aliased: Int,
+}
+
+impl Composer {
+    // Adds a finished node (with `size` nodes) to the collection being built, or makes
+    // it the document's root. `merge` says whether it is a plain `<<` (a merge key).
+    fn add(inout self, v: Value, size: Int, merge: Bool, line: Int) -> Result[(), Str] {
+        if self.stack.is_empty() {
+            self.root = Some(v)
+            return Ok(())
+        }
+        let top = self.stack.len() - 1
+        self.stack[top].size += size
+        if !self.stack[top].is_map {
+            self.stack[top].items.push(v)
+            return Ok(())
+        }
+        match self.stack[top].key {
+            None => {
+                if !merge && self.stack[top].seen.contains(v) {
+                    return Err("yaml: line {line}: duplicate key {short(v)}")
+                }
+                self.stack[top].key = Some((v, merge, line))
+            }
+            Some((k, is_merge, key_line)) => {
+                self.stack[top].key = None
+                if is_merge {
+                    let at = self.stack[top].entries.len()
+                    self.stack[top].merges.push((at, v, key_line))
+                } else {
+                    let _ = self.stack[top].seen.insert(k)
+                    self.stack[top].entries.push((k, v))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn anchor(inout self, name: Str, v: Value, size: Int) {
+        if name != "" {
+            self.anchors.set(name, (v, size))
+        }
+    }
+}
+
+// A key or value shortened for an error message.
+fn short(v: Value) -> Str {
+    let s = match v {
+        Str(t) => t,
+        _ => emit_flow(v),
+    }
+    if s.char_count() > 40 {
+        "'{s.chars().take(37).join("")}...'"
+    } else {
+        "'{s}'"
+    }
+}
+
+// The mapping of a frame, with its merge keys applied: merged entries go where the `<<`
+// was, unless the mapping itself or an earlier merge has the key.
+fn finish_map(f: Frame) -> Result[Value, Str] {
+    if f.merges.is_empty() {
+        return Ok(Map(f.entries))
+    }
+    var seen = f.seen
+    var out: [(Value, Value)] = []
+    var m = 0
+    for i in 0..=f.entries.len() {
+        while m < f.merges.len() && f.merges[m].0 == i {
+            let (_, v, line) = f.merges[m]
+            let sources = match v {
+                Map(_) => [v],
+                List(xs) => xs,
+                _ => [],
+            }
+            if sources.is_empty() {
+                return Err("yaml: line {line}: a merge key (<<) needs a mapping or a list of mappings")
+            }
+            for src in sources {
+                match src {
+                    Map(ps) => {
+                        for (k, x) in ps {
+                            if seen.insert(k) {
+                                out.push((k, x))
+                            }
+                        }
+                    }
+                    _ => return Err("yaml: line {line}: a merge key (<<) needs a mapping or a list of mappings"),
+                }
+            }
+            m += 1
+        }
+        if i < f.entries.len() {
+            out.push(f.entries[i])
+        }
+    }
+    Ok(Map(out))
+}
+
+fn compose(events: [UInt8]) -> Result[[Value], Str] {
+    var r = Reader { b: events, i: 0 }
+    var c = Composer { stack: [], root: None, anchors: HashMap.new(), aliased: 0 }
+    var docs: [Value] = []
+    while r.i < events.len() {
+        let tag = events[r.i].to_int()
+        r.i += 1
+        let line = r.u32()?
+        if tag == 68 {
+            // D: a document starts; anchors do not carry over from earlier documents
+            c.root = None
+            c.anchors = HashMap.new()
+        } else if tag == 100 {
+            // d
+            docs.push(c.root.unwrap_or(Null))
+            c.root = None
+        } else if tag == 65 {
+            // A: an alias
+            let name = r.str()?
+            let (v, size) = c.anchors.get(name).ok_or("yaml: line {line}: unknown anchor '{name}'")?
+            c.aliased += size
+            if c.aliased > ALIAS_LIMIT {
+                return Err("yaml: line {line}: aliases expand to more than {ALIAS_LIMIT} values")
+            }
+            c.add(v, size, false, line)?
+        } else if tag == 83 {
+            // S: a scalar
+            let anchor = r.str()?
+            let t = r.str()?
+            let text = r.str()?
+            let style = r.u32()?
+            let v = resolve(text, t, style == 1, line)?
+            c.anchor(anchor, v, 1)
+            c.add(v, 1, style == 1 && t == "" && text == "<<", line)?
+        } else if tag == 81 || tag == 77 {
+            // Q or M: a collection starts
+            let anchor = r.str()?
+            let _ = r.str()?
+            c.stack.push(Frame { is_map: tag == 77, anchor: anchor, line: line, items: [], entries: [], seen: Set.new(), key: None, merges: [], size: 1 })
+        } else if tag == 113 || tag == 109 {
+            // q or m: it ends
+            let f = c.stack.pop().ok_or("yaml: internal error: unbalanced collection end")?
+            let v = if f.is_map { finish_map(f)? } else { List(f.items) }
+            c.anchor(f.anchor, v, f.size)
+            c.add(v, f.size, false, f.line)?
+        } else {
+            return Err("yaml: internal error: unknown event {tag}")
+        }
+    }
+    Ok(docs)
+}
+
+// ---- the core schema ----
+
+fn all_digits(s: Str, from: Int, base: Int) -> Bool {
+    if from >= s.len() {
+        return false
+    }
+    for i in from..s.len() {
+        if digit_value(s.byte_at(i)) >= base {
+            return false
+        }
+    }
+    true
+}
+
+fn digit_value(c: Int) -> Int {
+    return if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        99
+    }
+}
+
+// The value of the digits of `s` from `from` on in `base`, if it fits in an `Int`.
+fn parse_base(s: Str, from: Int, base: Int) -> Option[Int] {
+    var n = 0
+    for i in from..s.len() {
+        if n > (Int.MAX - digit_value(s.byte_at(i))) / base {
+            return None
+        }
+        n = n * base + digit_value(s.byte_at(i))
+    }
+    Some(n)
+}
+
+fn count_digits(s: Str, from: Int) -> Int {
+    var i = from
+    while i < s.len() && s.byte_at(i) >= 48 && s.byte_at(i) <= 57 {
+        i += 1
+    }
+    i - from
+}
+
+// Whether `s` is a number of the core schema's float form:
+// [-+]? ( \. [0-9]+ | [0-9]+ ( \. [0-9]* )? ) ( [eE] [-+]? [0-9]+ )?
+fn is_float_text(s: Str) -> Bool {
+    let n = s.len()
+    var i = 0
+    if i < n && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+        i += 1
+    }
+    let before = count_digits(s, i)
+    i += before
+    var after = 0
+    if i < n && s.byte_at(i) == 46 {
+        i += 1
+        after = count_digits(s, i)
+        i += after
+    }
+    if before == 0 && after == 0 {
+        return false
+    }
+    if i < n && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i += 1
+        if i < n && (s.byte_at(i) == 43 || s.byte_at(i) == 45) {
+            i += 1
+        }
+        let e = count_digits(s, i)
+        if e == 0 {
+            return false
+        }
+        i += e
+    }
+    i == n
+}
+
+fn is_null_text(s: Str) -> Bool {
+    s == "" || s == "~" || s == "null" || s == "Null" || s == "NULL"
+}
+
+fn bool_of(s: Str) -> Option[Bool] {
+    if s == "true" || s == "True" || s == "TRUE" {
+        Some(true)
+    } else if s == "false" || s == "False" || s == "FALSE" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn int_of(s: Str) -> Option[Value] {
+    let n = s.len()
+    let signed = n > 0 && (s.byte_at(0) == 43 || s.byte_at(0) == 45)
+    if all_digits(s, if signed { 1 } else { 0 }, 10) {
+        // too large for an Int: the nearest Float
+        return match s.parse_int() {
+            Some(v) => Some(Int(v)),
+            None => Some(Float(s.parse_float()?)),
+        }
+    }
+    if n > 2 && s.byte_at(0) == 48 && (s.byte_at(1) == 120 || s.byte_at(1) == 111) {
+        let base = if s.byte_at(1) == 120 { 16 } else { 8 }
+        if all_digits(s, 2, base) {
+            return Some(Int(parse_base(s, 2, base)?))
+        }
+    }
+    None
+}
+
+fn float_of(s: Str) -> Option[Float] {
+    let n = s.len()
+    let body = if n > 0 && (s.byte_at(0) == 43 || s.byte_at(0) == 45) { s.slice(1, n) } else { s }
+    if body == ".inf" || body == ".Inf" || body == ".INF" {
+        let inf = "inf".parse_float()?
+        return Some(if s.byte_at(0) == 45 { -inf } else { inf })
+    }
+    if s == ".nan" || s == ".NaN" || s == ".NAN" {
+        return "nan".parse_float()
+    }
+    if is_float_text(s) {
+        return s.parse_float()
+    }
+    None
+}
+
+// The value of a plain, untagged scalar under the core schema.
+fn resolve_plain(s: Str) -> Value {
+    if is_null_text(s) {
+        return Null
+    }
+    if let Some(b) = bool_of(s) {
+        return Bool(b)
+    }
+    if let Some(v) = int_of(s) {
+        return v
+    }
+    if let Some(x) = float_of(s) {
+        return Float(x)
+    }
+    Str(s)
+}
+
+fn resolve(s: Str, tag: Str, plain: Bool, line: Int) -> Result[Value, Str] {
+    if tag == "" {
+        return Ok(if plain { resolve_plain(s) } else { Str(s) })
+    }
+    if !tag.starts_with(TAG_PREFIX) {
+        // `!` and local tags such as `!Ref`
+        return Ok(Str(s))
+    }
+    let name = tag.slice(TAG_PREFIX.len(), tag.len())
+    let bad = "yaml: line {line}: '{s}' is not a valid !!{name}"
+    if name == "str" {
+        Ok(Str(s))
+    } else if name == "null" {
+        if is_null_text(s) { Ok(Null) } else { Err(bad) }
+    } else if name == "bool" {
+        Ok(Bool(bool_of(s).ok_or(bad)?))
+    } else if name == "int" {
+        match int_of(s) {
+            Some(Int(v)) => Ok(Int(v)),
+            _ => Err(bad),
+        }
+    } else if name == "float" {
+        match int_of(s) {
+            Some(Int(v)) => Ok(Float(v.to_float())),
+            Some(v) => Ok(v),
+            None => Ok(Float(float_of(s).ok_or(bad)?)),
+        }
+    } else if name == "seq" || name == "map" {
+        Err("yaml: line {line}: a scalar cannot be a !!{name}")
+    } else {
+        Ok(Str(s))
+    }
+}
+
+// ---- writing YAML ----
+
+/// `v` written as a YAML document in block style, indented by two spaces, ending with a
+/// newline. Strings are written plain when that reads back as the same string, as a
+/// literal block (`|`) when they span lines, and double-quoted otherwise, so `parse`
+/// gives back `v` (NaN aside, which is not equal to itself):
+/// `emit(Map([(Str("a"), List([Int(1), Str("yes")]))])) == "a:\n  - 1\n  - \"yes\"\n"`.
+pub fn emit(v: Value) -> Str {
+    var out = StrBuilder.new()
+    match v {
+        List(xs) if !xs.is_empty() => write_block(v, 0, false, &out),
+        Map(ps) if !ps.is_empty() => write_block(v, 0, false, &out),
+        _ => {
+            out.push(flow_text(v))
+            out.push("\n")
+        }
+    }
+    out.to_str()
+}
+
+/// Several documents as one YAML stream, each starting with `---`:
+/// `emit_all([Int(1), Str("x")]) == "---\n1\n---\nx\n"`.
+pub fn emit_all(docs: [Value]) -> Str {
+    var out = StrBuilder.new()
+    for d in docs {
+        out.push("---\n")
+        out.push(emit(d))
+    }
+    out.to_str()
+}
+
+/// `v` written on one line in flow style, as in `{a: [1, 2], b: "x, y"}`:
+/// `emit_flow(Map([(Str("a"), List([Int(1), Int(2)]))])) == "\{a: [1, 2]}"`.
+pub fn emit_flow(v: Value) -> Str {
+    flow_text(v)
+}
+
+fn flow_text(v: Value) -> Str {
+    match v {
+        List(xs) => "[" + xs.map(flow_text).join(", ") + "]",
+        Map(ps) => "\{" + ps.map(fn(p) { flow_text(p.0) + ": " + flow_text(p.1) }).join(", ") + "}",
+        Str(s) => if plain_ok(s, true) { s } else { quote(s) },
+        _ => scalar_text(v),
+    }
+}
+
+fn scalar_text(v: Value) -> Str {
+    match v {
+        Null => "null",
+        Bool(b) => if b { "true" } else { "false" },
+        Int(n) => n.to_str(),
+        Float(x) => float_text(x),
+        Str(s) => if plain_ok(s, false) { s } else { quote(s) },
+        _ => flow_text(v),
+    }
+}
+
+fn float_text(x: Float) -> Str {
+    if x.is_nan() {
+        return ".nan"
+    }
+    if x.is_inf() {
+        return if x > 0.0 { ".inf" } else { "-.inf" }
+    }
+    let s = x.to_str()
+    if s.contains(".") {
+        return s
+    }
+    // always with a point, which YAML 1.1 readers need to see a float
+    match s.find("e") {
+        Some(i) => s.slice(0, i) + ".0" + s.slice(i, s.len()),
+        None => s + ".0",
+    }
+}
+
+// Whether `s` (from byte `i`) starts with a character that YAML treats as a line break or
+// that is not printable: C1 controls, U+2028, U+2029 and the byte order mark.
+fn special_at(s: Str, i: Int) -> Int {
+    let c = s.byte_at(i)
+    if c == 194 && i + 1 < s.len() && s.byte_at(i + 1) < 160 {
+        return 2
+    }
+    if c == 226 && i + 2 < s.len() && s.byte_at(i + 1) == 128 && (s.byte_at(i + 2) == 168 || s.byte_at(i + 2) == 169) {
+        return 3
+    }
+    if c == 239 && i + 2 < s.len() && s.byte_at(i + 1) == 187 && s.byte_at(i + 2) == 191 {
+        return 3
+    }
+    0
+}
+
+// Whether `s` can be written as a plain scalar (in flow context if `flow`) and read back
+// as the same string.
+fn plain_ok(s: Str, flow: Bool) -> Bool {
+    let n = s.len()
+    if n == 0 || n > 1000 {
+        return false
+    }
+    match resolve_plain(s) {
+        Str(_) => {}
+        _ => return false,
+    }
+    // YAML 1.1 readers would take these for booleans
+    let lower = s.to_lower()
+    if lower == "yes" || lower == "no" || lower == "on" || lower == "off" {
+        return false
+    }
+    let first = s.byte_at(0)
+    if first < 128 && "-?:,[]\{}#&*!|>'\"%@`".contains(chr(first)) || s.starts_with("...") {
+        return false
+    }
+    if s.byte_at(0) == 32 || s.byte_at(n - 1) == 32 || s.byte_at(n - 1) == 58 {
+        return false
+    }
+    if s.contains(": ") || s.contains(" #") {
+        return false
+    }
+    for i in 0..n {
+        let c = s.byte_at(i)
+        if c < 32 || c == 127 || special_at(s, i) > 0 {
+            return false
+        }
+        if flow && (c == 44 || c == 91 || c == 93 || c == 123 || c == 125) {
+            return false
+        }
+    }
+    true
+}
+
+const HEX: Str = "0123456789ABCDEF"
+
+/// `s` as a double-quoted YAML scalar, with `\` escapes for quotes, backslashes, control
+/// characters and line separators: `quote("say \"hi\"\n") == "\"say \\\"hi\\\"\\n\""`.
+pub fn quote(s: Str) -> Str {
+    var out = StrBuilder.new()
+    out.push("\"")
+    var start = 0
+    var i = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte_at(i)
+        let sp = special_at(s, i)
+        let (rep, len) = if c == 34 {
+            ("\\\"", 1)
+        } else if c == 92 {
+            ("\\\\", 1)
+        } else if c == 10 {
+            ("\\n", 1)
+        } else if c == 9 {
+            ("\\t", 1)
+        } else if c == 13 {
+            ("\\r", 1)
+        } else if c == 0 {
+            ("\\0", 1)
+        } else if c < 32 || c == 127 {
+            ("\\x" + chr(HEX.byte_at(c >> 4)) + chr(HEX.byte_at(c & 15)), 1)
+        } else if sp == 2 {
+            let d = s.byte_at(i + 1)
+            ("\\x" + chr(HEX.byte_at(d >> 4)) + chr(HEX.byte_at(d & 15)), 2)
+        } else if sp == 3 && c == 226 {
+            (if s.byte_at(i + 2) == 168 { "\\L" } else { "\\P" }, 3)
+        } else if sp == 3 {
+            ("\\uFEFF", 3)
+        } else {
+            ("", 0)
+        }
+        if len > 0 {
+            out.push(s.slice(start, i))
+            out.push(rep)
+            i += len
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s.slice(start, n))
+    out.push("\"")
+    out.to_str()
+}
+
+// Whether `s` is best written as a literal block: it spans lines, every line can be
+// written as it is, and its first line fixes the indentation.
+fn literal_ok(s: Str) -> Bool {
+    if !s.contains("\n") || s.starts_with(" ") || s.starts_with("\n") {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if (c < 32 && c != 10) || c == 127 || special_at(s, i) > 0 {
+            return false
+        }
+        if c == 10 && i > 0 && s.byte_at(i - 1) == 32 {
+            return false
+        }
+    }
+    !s.ends_with(" ")
+}
+
+fn write_literal(s: Str, indent: Int, inout out: StrBuilder) {
+    var body = s
+    var trailing = 0
+    while body.ends_with("\n") {
+        body = body.slice(0, body.len() - 1)
+        trailing += 1
+    }
+    out.push(if trailing == 0 { " |-\n" } else if trailing == 1 { " |\n" } else { " |+\n" })
+    let pad = " ".repeat(indent)
+    for line in body.split("\n") {
+        if line != "" {
+            out.push(pad)
+            out.push(line)
+        }
+        out.push("\n")
+    }
+    for _ in 1..trailing {
+        out.push("\n")
+    }
+}
+
+// Writes `v` after an indicator (`key:`, `-`, `?` or `:`) already on the line. Nested
+// collections are indented to `indent`; after `-` and `?` (`compact`) a collection starts
+// on the same line.
+fn write_after(v: Value, indent: Int, compact: Bool, inout out: StrBuilder) {
+    match v {
+        List(xs) if xs.is_empty() => out.push(" []\n"),
+        Map(ps) if ps.is_empty() => out.push(" \{}\n"),
+        List(_) | Map(_) => {
+            out.push(if compact { " " } else { "\n" })
+            write_block(v, indent, compact, &out)
+        }
+        Str(s) if literal_ok(s) => write_literal(s, indent, &out),
+        _ => {
+            out.push(" ")
+            out.push(scalar_text(v))
+            out.push("\n")
+        }
+    }
+}
+
+// Whether a mapping key can be written before `:` on one line.
+fn simple_key(k: Value) -> Bool {
+    match k {
+        List(xs) => xs.is_empty(),
+        Map(ps) => ps.is_empty(),
+        _ => scalar_text(k).len() <= 1000,
+    }
+}
+
+// Writes a non-empty collection in block style at `indent`; its first line goes where
+// the cursor is if `inline_first`.
+fn write_block(v: Value, indent: Int, inline_first: Bool, inout out: StrBuilder) {
+    let pad = " ".repeat(indent)
+    match v {
+        List(xs) => {
+            for (i, x) in xs.enumerate() {
+                if i > 0 || !inline_first {
+                    out.push(pad)
+                }
+                out.push("-")
+                write_after(x, indent + 2, true, &out)
+            }
+        }
+        Map(ps) => {
+            for (i, entry) in ps.enumerate() {
+                let (k, x) = entry
+                if i > 0 || !inline_first {
+                    out.push(pad)
+                }
+                if simple_key(k) {
+                    out.push(flow_text(k))
+                    out.push(":")
+                    write_after(x, indent + 2, false, &out)
+                } else {
+                    out.push("?")
+                    write_after(k, indent + 2, true, &out)
+                    out.push(pad)
+                    out.push(":")
+                    write_after(x, indent + 2, true, &out)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---- accessors ----
+
+impl Value {
+    /// The value of the mapping entry whose key is the string `key`:
+    /// `parse("port: 80")?.get("port") == Some(Int(80))`.
+    pub fn get(self, key: Str) -> Option[Value] {
+        self.get_key(Str(key))
+    }
+
+    /// The value of the mapping entry whose key is `key`, of any type:
+    /// `parse("1: one")?.get_key(Int(1)) == Some(Str("one"))`.
+    pub fn get_key(self, key: Value) -> Option[Value] {
+        match self {
+            Map(ps) => {
+                for (k, v) in ps {
+                    if k == key {
+                        return Some(v)
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The element at `i` of a list: `parse("[a, b]")?.at(1) == Some(Str("b"))`.
+    pub fn at(self, i: Int) -> Option[Value] {
+        match self {
+            List(xs) => if i >= 0 && i < xs.len() { Some(xs[i]) } else { None },
+            _ => None,
+        }
+    }
+
+    /// The value at the end of a path of string keys, a step that is a number indexing a
+    /// list: `parse("a:\n  - b: 1\n")?.get_path(["a", "0", "b"]) == Some(Int(1))`.
+    pub fn get_path(self, path: [Str]) -> Option[Value] {
+        var cur = self
+        for step in path {
+            cur = match cur {
+                List(_) => cur.at(step.parse_int()?)?,
+                _ => cur.get(step)?,
+            }
+        }
+        Some(cur)
+    }
+
+    /// The string, if this is one: `Str("a").as_str() == Some("a")`.
+    pub fn as_str(self) -> Option[Str] {
+        match self {
+            Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The integer, if this is one: `Int(3).as_int() == Some(3)`.
+    pub fn as_int(self) -> Option[Int] {
+        match self {
+            Int(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The number, if this is a float or an integer: `Int(3).as_float() == Some(3.0)`.
+    pub fn as_float(self) -> Option[Float] {
+        match self {
+            Float(x) => Some(x),
+            Int(n) => Some(n.to_float()),
+            _ => None,
+        }
+    }
+
+    /// The boolean, if this is one: `Bool(true).as_bool() == Some(true)`.
+    pub fn as_bool(self) -> Option[Bool] {
+        match self {
+            Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The elements, if this is a list: `List([Null]).as_list() == Some([Null])`.
+    pub fn as_list(self) -> Option[[Value]] {
+        match self {
+            List(xs) => Some(xs),
+            _ => None,
+        }
+    }
+
+    /// The entries in order, if this is a mapping:
+    /// `Map([(Str("k"), Null)]).as_map() == Some([(Str("k"), Null)])`.
+    pub fn as_map(self) -> Option[[(Value, Value)]] {
+        match self {
+            Map(ps) => Some(ps),
+            _ => None,
+        }
+    }
+
+    /// The keys of a mapping that are strings, in order:
+    /// `parse("b: 1\na: 2")?.keys() == ["b", "a"]`.
+    pub fn keys(self) -> [Str] {
+        var out: [Str] = []
+        match self {
+            Map(ps) => {
+                for (k, _) in ps {
+                    match k {
+                        Str(s) => out.push(s),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Whether this is `Null`: `parse("~")?.is_null()`.
+    pub fn is_null(self) -> Bool {
+        match self {
+            Null => true,
+            _ => false,
+        }
+    }
+
+    /// The kind of value: `"null"`, `"bool"`, `"int"`, `"float"`, `"str"`, `"list"` or
+    /// `"map"`: `Float(1.0).kind() == "float"`.
+    pub fn kind(self) -> Str {
+        match self {
+            Null => "null",
+            Bool(_) => "bool",
+            Int(_) => "int",
+            Float(_) => "float",
+            Str(_) => "str",
+            List(_) => "list",
+            Map(_) => "map",
+        }
+    }
+}
+
+fn s(t: Str) -> Value {
+    Str(t)
+}
+
+fn err_of(r: Result[Value, Str]) -> Str {
+    match r {
+        Ok(v) => "parsed: {v}",
+        Err(e) => e,
+    }
+}
+
+fn round_trips(v: Value) -> Bool {
+    parse(emit(v)) == Ok(v) && parse(emit_flow(v)) == Ok(v)
+}
+
+test "core schema scalars" {
+    let doc = parse("a: ~\nb: null\nc:\nd: true\ne: False\nf: 42\ng: -17\nh: 0x1F\ni: 0o17\nj: 1.5\nk: -.5e3\nl: .inf\nm: -.INF\nn: yes\no: off\np: 2001-12-14\nq: 0b101\nr: 1_000\ns: \"42\"\nt: '1.5'\nu: 007\nv: 1e3\nw: 99999999999999999999\nx: +12\n").unwrap()
+    assert(doc.get("a") == Some(Null))
+    assert(doc.get("b") == Some(Null))
+    assert(doc.get("c") == Some(Null))
+    assert(doc.get("d") == Some(Bool(true)))
+    assert(doc.get("e") == Some(Bool(false)))
+    assert(doc.get("f") == Some(Int(42)))
+    assert(doc.get("g") == Some(Int(-17)))
+    assert(doc.get("h") == Some(Int(31)))
+    assert(doc.get("i") == Some(Int(15)))
+    assert(doc.get("j") == Some(Float(1.5)))
+    assert(doc.get("k") == Some(Float(-500.0)))
+    assert(doc.get("l").unwrap().as_float().unwrap().is_inf())
+    assert(doc.get("m").unwrap().as_float().unwrap() < 0.0)
+    assert(doc.get("n") == Some(s("yes")))
+    assert(doc.get("o") == Some(s("off")))
+    assert(doc.get("p") == Some(s("2001-12-14")))
+    assert(doc.get("q") == Some(s("0b101")))
+    assert(doc.get("r") == Some(s("1_000")))
+    assert(doc.get("s") == Some(s("42")))
+    assert(doc.get("t") == Some(s("1.5")))
+    assert(doc.get("u") == Some(Int(7)))
+    assert(doc.get("v") == Some(Float(1000.0)))
+    assert(doc.get("w") == Some(Float(1e20)))
+    assert(doc.get("x") == Some(Int(12)))
+    assert(parse(".nan").unwrap().as_float().unwrap().is_nan())
+    assert(parse("").unwrap() == Null)
+    assert(parse("hello world").unwrap() == s("hello world"))
+}
+
+test "tags" {
+    let doc = parse("a: !!str 42\nb: !!int \"42\"\nc: !!float 1\nd: !!bool 'true'\ne: !!null ''\nf: ! 12\ng: !Ref MyBucket\nh: !!binary aGk=\ni: !!str\n").unwrap()
+    assert(doc.get("a") == Some(s("42")))
+    assert(doc.get("b") == Some(Int(42)))
+    assert(doc.get("c") == Some(Float(1.0)))
+    assert(doc.get("d") == Some(Bool(true)))
+    assert(doc.get("e") == Some(Null))
+    assert(doc.get("f") == Some(s("12")))
+    assert(doc.get("g") == Some(s("MyBucket")))
+    assert(doc.get("h") == Some(s("aGk=")))
+    assert(doc.get("i") == Some(s("")))
+    assert(err_of(parse("a: !!int x")) == "yaml: line 1: 'x' is not a valid !!int")
+    assert(parse("a: !!bool yes").is_err())
+    assert(parse("a: !!float abc").is_err())
+}
+
+test "a typical configuration file" {
+    let text = "# service settings\nname: billing-api\nversion: 2.3\nenabled: true\nreplicas: 3\nserver:\n  host: 0.0.0.0\n  port: 8080\n  tls:\n    cert: /etc/ssl/cert.pem\n    ciphers: [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]\ndatabase: \{url: \"postgres://db:5432/app\", pool: 10, timeout: 2.5s}\nfeatures:\n  - name: search\n    enabled: true\n  - name: export\n    enabled: false\n    formats:\n      - csv\n      - json\ndescription: >\n  Handles invoices\n  and payments.\nscript: |\n  set -e\n  make test\nempty_list: []\nempty_map: \{}\n"
+    let cfg = parse(text).unwrap()
+    assert(cfg.keys() == ["name", "version", "enabled", "replicas", "server", "database", "features", "description", "script", "empty_list", "empty_map"])
+    assert(cfg.get("name") == Some(s("billing-api")))
+    assert(cfg.get("version") == Some(Float(2.3)))
+    assert(cfg.get_path(["server", "port"]) == Some(Int(8080)))
+    assert(cfg.get_path(["server", "host"]) == Some(s("0.0.0.0")))
+    assert(cfg.get_path(["server", "tls", "ciphers", "1"]) == Some(s("TLS_AES_256_GCM_SHA384")))
+    assert(cfg.get_path(["database", "url"]) == Some(s("postgres://db:5432/app")))
+    assert(cfg.get_path(["database", "timeout"]) == Some(s("2.5s")))
+    assert(cfg.get_path(["features", "1", "formats", "0"]) == Some(s("csv")))
+    assert(cfg.get_path(["features", "0", "enabled"]).unwrap().as_bool() == Some(true))
+    assert(cfg.get_path(["features", "7"]).is_none())
+    assert(cfg.get("description") == Some(s("Handles invoices and payments.\n")))
+    assert(cfg.get("script") == Some(s("set -e\nmake test\n")))
+    assert(cfg.get("empty_list") == Some(List([])))
+    assert(cfg.get("empty_map") == Some(Map([])))
+    assert(round_trips(cfg))
+}
+
+test "anchors, aliases and merge keys" {
+    let text = "defaults: &defaults\n  adapter: postgres\n  host: localhost\n  pool: 5\ndevelopment:\n  <<: *defaults\n  database: dev\n  pool: 10\nlist: &l [1, 2]\nagain: *l\nname: &n bob\nwho: *n\nmulti:\n  <<: [*defaults, \{extra: 1, host: other}]\n"
+    let doc = parse(text).unwrap()
+    let dev = doc.get("development").unwrap()
+    assert(dev.keys() == ["adapter", "host", "database", "pool"])
+    assert(dev.get("pool") == Some(Int(10)))
+    assert(dev.get("adapter") == Some(s("postgres")))
+    assert(doc.get("again") == Some(List([Int(1), Int(2)])))
+    assert(doc.get("who") == Some(s("bob")))
+    let multi = doc.get("multi").unwrap()
+    assert(multi.get("host") == Some(s("localhost")))
+    assert(multi.get("extra") == Some(Int(1)))
+    assert(err_of(parse("a: *nope")) == "yaml: line 1: unknown anchor 'nope'")
+    assert(parse("a: &x [1, *x]").is_err())
+    assert(parse("a: 1\n<<: 5\n").is_err())
+    // a quoted "<<" is an ordinary key
+    assert(parse("\"<<\": 1").unwrap().get("<<") == Some(Int(1)))
+}
+
+test "alias expansion is limited" {
+    var text = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..8 {
+        text = text + "a{i}: &a{i} [" + "*a{i - 1}, ".repeat(9) + "*a{i - 1}]\n"
+    }
+    assert(err_of(parse(text)).contains("aliases expand to more than"))
+}
+
+test "multiple documents" {
+    let docs = parse_all("---\nname: first\n...\n---\nname: second\n---\n- 1\n").unwrap()
+    assert(docs.len() == 3)
+    assert(docs[1].get("name") == Some(s("second")))
+    assert(docs[2] == List([Int(1)]))
+    assert(parse("a: 1\n---\nb: 2\n").unwrap() == Map([(s("a"), Int(1))]))
+    assert(parse_all("").unwrap() == [])
+    assert(parse_all("# only a comment\n").unwrap() == [])
+    assert(parse_all("a: 1\n---\nb: [\n").is_err())
+    // anchors do not cross documents
+    assert(parse_all("a: &x 1\n---\nb: *x\n").is_err())
+    assert(parse_all(emit_all(docs)) == Ok(docs))
+}
+
+test "errors name the line" {
+    assert(err_of(parse("a: 1\nb: [1, 2\nc: 3\n")).contains("line 3"))
+    assert(err_of(parse("a: 1\n b: 2\n")) == "yaml: line 2, column 3: mapping values are not allowed in this context")
+    assert(err_of(parse("key: \"unterminated\n")).starts_with("yaml: line 2"))
+    assert(err_of(parse("a: 1\na: 2\n")) == "yaml: line 2: duplicate key 'a'")
+    assert(err_of(parse("- a\nb: 1\n")).contains("line 2"))
+    assert(parse("\t- tab").is_err())
+    assert(parse("[".repeat(10001) + "]".repeat(10001)).is_err())
+    assert(parse("[".repeat(5000) + "]".repeat(5000)).is_ok())
+}
+
+test "keys of any type" {
+    let doc = parse("1: one\ntrue: yes\n~: nothing\n[a, b]: list\n? \{x: 1}\n: map\n").unwrap()
+    assert(doc.get_key(Int(1)) == Some(s("one")))
+    assert(doc.get_key(Bool(true)) == Some(s("yes")))
+    assert(doc.get_key(Null) == Some(s("nothing")))
+    assert(doc.get_key(List([s("a"), s("b")])) == Some(s("list")))
+    assert(doc.get_key(Map([(s("x"), Int(1))])) == Some(s("map")))
+    assert(doc.keys() == [])
+    assert(round_trips(doc))
+}
+
+test "emitting" {
+    assert(emit(Null) == "null\n")
+    assert(emit(Map([])) == "\{}\n")
+    assert(emit(List([])) == "[]\n")
+    let v = Map([(s("name"), s("pg")), (s("tags"), List([s("a"), s("yes"), s("1.0"), s("")])), (s("nested"), Map([(s("x"), Int(1)), (s("y"), Float(2.0))])), (s("items"), List([Map([(s("a"), Int(1)), (s("b"), Bool(false))]), List([Int(1), Int(2)])]))])
+    let text = emit(v)
+    assert(text == "name: pg\ntags:\n  - a\n  - \"yes\"\n  - \"1.0\"\n  - \"\"\nnested:\n  x: 1\n  y: 2.0\nitems:\n  - a: 1\n    b: false\n  - - 1\n    - 2\n")
+    assert(parse(text) == Ok(v))
+    assert(emit_flow(v) == "\{name: pg, tags: [a, \"yes\", \"1.0\", \"\"], nested: \{x: 1, y: 2.0}, items: [\{a: 1, b: false}, [1, 2]]}")
+    assert(round_trips(v))
+    assert(emit(Map([(s("s"), s("line one\nline two\n"))])) == "s: |\n  line one\n  line two\n")
+    assert(emit(Map([(s("s"), s("a\n\nb"))])) == "s: |-\n  a\n\n  b\n")
+    assert(emit(Float(1e300)) == "1.0e+300\n")
+    assert(emit(Float(-0.0)) == "-0.0\n")
+}
+
+test "strings survive a round trip" {
+    let tricky = ["", " ", "a ", " a", "null", "~", "True", "no", "On", "123", "-1", "0x10", "1e5", ".inf", ".nan", "- x", "-x", "? x", "a: b", "a #b", "a#b", "#c", "x:", ":x", "@x", "`x", "'q'", "\"q\"", "[x]", "\{x}", "a, b", "&a", "*a", "!t", "|", ">", "%x", "...", "---", "line\nbreak", "two\n\nlines\n", "trail\n\n\n", "\nlead", "tab\there", "cr\rx", "nul\u{0}x", "bell\u{7}", "del\u{7F}", "nel\u{85}x", "ls\u{2028}x", "bom\u{FEFF}x", "é ü 日本 😀", "back\\slash", "  indented\nlines", "end space \nx", "x\n  y\n", "a\n b"]
+    for t in tricky {
+        let v = Map([(s(t), List([s(t), Map([(s("k"), s(t))])]))])
+        if !round_trips(v) {
+            assert(emit(v) == "round trip of {quote(t)}")
+        }
+    }
+    let floats = [0.0, -0.0, 1.0, 0.1, -2.5, 1e300, 1e-300, 123456789.0, 1.0 / 3.0]
+    for x in floats {
+        assert(parse(emit(Float(x))) == Ok(Float(x)))
+    }
+    for n in [0, 1, -1, Int.MAX, Int.MIN] {
+        assert(parse(emit(Int(n))) == Ok(Int(n)))
+    }
+}

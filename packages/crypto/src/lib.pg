@@ -1,0 +1,343 @@
+// crypto: hashes, MACs, random bytes, authenticated encryption and key derivation with the
+// system OpenSSL 3 (its EVP interfaces). A dependency on this package must be granted
+// `unsafe`, since it calls C, and `rand`, since `random_bytes` takes the `Rand` capability:
+//
+//     [dependencies]
+//     crypto = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/crypto", allow = ["unsafe", "rand"] }
+//
+// Everything works on bytes (`[UInt8]`); `"text".bytes()` gives the bytes of a string and
+// the `_hex` functions return lowercase hexadecimal. MD5 and SHA-1 are here for
+// interoperability with old formats: do not use them for new security designs.
+
+import std.encoding
+
+unsafe extern fn pgc_digest_size(name: Str) -> Int = "pgc_digest_size"
+unsafe extern fn pgc_digest(name: Str, data: [UInt8], inout out: [UInt8]) -> Int = "pgc_digest"
+unsafe extern fn pgc_hmac(name: Str, key: [UInt8], data: [UInt8], inout out: [UInt8]) -> Int = "pgc_hmac"
+unsafe extern fn pgc_random(inout out: [UInt8]) -> Int = "pgc_random"
+unsafe extern fn pgc_gcm_encrypt(key: [UInt8], nonce: [UInt8], aad: [UInt8], data: [UInt8], inout out: [UInt8]) -> Int = "pgc_gcm_encrypt"
+unsafe extern fn pgc_gcm_decrypt(key: [UInt8], nonce: [UInt8], aad: [UInt8], data: [UInt8], inout out: [UInt8]) -> Int = "pgc_gcm_decrypt"
+unsafe extern fn pgc_pbkdf2_sha256(password: [UInt8], salt: [UInt8], iterations: Int, inout out: [UInt8]) -> Int = "pgc_pbkdf2_sha256"
+unsafe extern fn pgc_equal(a: [UInt8], b: [UInt8]) -> Int = "pgc_equal"
+unsafe extern fn pgc_version() -> Str = "pgc_version"
+
+/// The length in bytes of an AES-256-GCM key: `aes_gcm_encrypt` needs a key this long.
+pub const KEY_LEN: Int = 32
+
+/// The length in bytes of an AES-256-GCM nonce: `NONCE_LEN == 12`.
+pub const NONCE_LEN: Int = 12
+
+/// The length in bytes of the tag that `aes_gcm_encrypt` appends: `TAG_LEN == 16`.
+pub const TAG_LEN: Int = 16
+
+/// The OpenSSL version linked in, such as `"OpenSSL 3.0.13 30 Jan 2024"`.
+pub fn version() -> Str {
+    pgc_version()
+}
+
+fn zeros(n: Int) -> [UInt8] {
+    [0.to_uint8()].repeat(n)
+}
+
+/// The digest of `data` with the OpenSSL algorithm `algorithm` (such as `"SHA256"`,
+/// `"SHA3-256"` or `"BLAKE2b512"`), or an error if OpenSSL does not provide it:
+/// `digest("SHA256", "abc".bytes()).unwrap().len() == 32`.
+pub fn digest(algorithm: Str, data: [UInt8]) -> Result[[UInt8], Str] {
+    let size = pgc_digest_size(algorithm)
+    if size <= 0 {
+        return Err("crypto: unknown digest algorithm \"{algorithm}\"")
+    }
+    var out = zeros(size)
+    let n = pgc_digest(algorithm, data, &out)
+    if n < 0 || n > size {
+        return Err("crypto: OpenSSL could not compute {algorithm} (code {n})")
+    }
+    Ok(out.slice(0, n))
+}
+
+// The named digests below are always present in OpenSSL's default provider, so a failure
+// means a broken installation (or MD5 and SHA-1 refused by a FIPS-only configuration).
+fn fixed_digest(algorithm: Str, data: [UInt8]) -> [UInt8] {
+    match digest(algorithm, data) {
+        Ok(d) => d,
+        Err(e) => panic(e),
+    }
+}
+
+/// The SHA-256 digest of `data` (32 bytes):
+/// `encoding.hex_encode_bytes(sha256("abc".bytes())) == sha256_hex("abc".bytes())`.
+pub fn sha256(data: [UInt8]) -> [UInt8] {
+    fixed_digest("SHA256", data)
+}
+
+/// The SHA-256 digest of `data` in hexadecimal:
+/// `sha256_hex("abc".bytes()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`.
+pub fn sha256_hex(data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(sha256(data))
+}
+
+/// The SHA-512 digest of `data` (64 bytes): `sha512([]).len() == 64`.
+pub fn sha512(data: [UInt8]) -> [UInt8] {
+    fixed_digest("SHA512", data)
+}
+
+/// The SHA-512 digest of `data` in hexadecimal:
+/// `sha512_hex("abc".bytes()).starts_with("ddaf35a193617aba")`.
+pub fn sha512_hex(data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(sha512(data))
+}
+
+/// The SHA-1 digest of `data` (20 bytes), for legacy formats only: `sha1([]).len() == 20`.
+pub fn sha1(data: [UInt8]) -> [UInt8] {
+    fixed_digest("SHA1", data)
+}
+
+/// The SHA-1 digest of `data` in hexadecimal:
+/// `sha1_hex("abc".bytes()) == "a9993e364706816aba3e25717850c26c9cd0d89d"`.
+pub fn sha1_hex(data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(sha1(data))
+}
+
+/// The MD5 digest of `data` (16 bytes), for legacy formats and checksums only:
+/// `md5([]).len() == 16`.
+pub fn md5(data: [UInt8]) -> [UInt8] {
+    fixed_digest("MD5", data)
+}
+
+/// The MD5 digest of `data` in hexadecimal:
+/// `md5_hex("".bytes()) == "d41d8cd98f00b204e9800998ecf8427e"`.
+pub fn md5_hex(data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(md5(data))
+}
+
+/// The HMAC (RFC 2104) of `data` under `key` with the digest `algorithm` (such as
+/// `"SHA256"`), or an error if OpenSSL does not provide it:
+/// `hmac("SHA384", "k".bytes(), "m".bytes()).unwrap().len() == 48`.
+pub fn hmac(algorithm: Str, key: [UInt8], data: [UInt8]) -> Result[[UInt8], Str] {
+    let size = pgc_digest_size(algorithm)
+    if size <= 0 {
+        return Err("crypto: unknown digest algorithm \"{algorithm}\"")
+    }
+    var out = zeros(size)
+    let n = pgc_hmac(algorithm, key, data, &out)
+    if n < 0 || n > size {
+        return Err("crypto: OpenSSL could not compute HMAC-{algorithm} (code {n})")
+    }
+    Ok(out.slice(0, n))
+}
+
+fn fixed_hmac(algorithm: Str, key: [UInt8], data: [UInt8]) -> [UInt8] {
+    match hmac(algorithm, key, data) {
+        Ok(d) => d,
+        Err(e) => panic(e),
+    }
+}
+
+/// HMAC-SHA256 of `data` under `key` (32 bytes):
+/// `hmac_sha256("key".bytes(), "message".bytes()).len() == 32`.
+pub fn hmac_sha256(key: [UInt8], data: [UInt8]) -> [UInt8] {
+    fixed_hmac("SHA256", key, data)
+}
+
+/// HMAC-SHA256 in hexadecimal: `hmac_sha256_hex("Jefe".bytes(), "what do ya want for
+/// nothing?".bytes()) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"`.
+pub fn hmac_sha256_hex(key: [UInt8], data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(hmac_sha256(key, data))
+}
+
+/// HMAC-SHA512 of `data` under `key` (64 bytes):
+/// `hmac_sha512("key".bytes(), "message".bytes()).len() == 64`.
+pub fn hmac_sha512(key: [UInt8], data: [UInt8]) -> [UInt8] {
+    fixed_hmac("SHA512", key, data)
+}
+
+/// HMAC-SHA512 in hexadecimal:
+/// `hmac_sha512_hex("Jefe".bytes(), "what do ya want for nothing?".bytes()).starts_with("164b7a7b")`.
+pub fn hmac_sha512_hex(key: [UInt8], data: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(hmac_sha512(key, data))
+}
+
+/// `n` bytes from OpenSSL's cryptographically secure generator, for keys, nonces and
+/// tokens. Taking `Rand` shows in the signature that the caller draws randomness:
+/// `let key = random_bytes(io.rand(), KEY_LEN)?`.
+pub fn random_bytes(rand: Rand, n: Int) -> Result[[UInt8], Str] {
+    if n < 0 {
+        return Err("crypto: cannot make {n} random bytes")
+    }
+    var out = zeros(n)
+    if pgc_random(&out) != 0 {
+        return Err("crypto: the random generator failed (not seeded?)")
+    }
+    Ok(out)
+}
+
+fn check_key_nonce(key: [UInt8], nonce: [UInt8]) -> Result[(), Str] {
+    if key.len() != KEY_LEN {
+        return Err("crypto: an AES-256-GCM key must be {KEY_LEN} bytes, not {key.len()}")
+    }
+    if nonce.len() != NONCE_LEN {
+        return Err("crypto: an AES-256-GCM nonce must be {NONCE_LEN} bytes, not {nonce.len()}")
+    }
+    Ok(())
+}
+
+/// `plaintext` encrypted with AES-256-GCM under `key` (32 bytes) and `nonce` (12 bytes),
+/// with `aad` authenticated but not encrypted: the ciphertext followed by the 16-byte tag.
+/// Never encrypt two messages with the same key and nonce.
+/// `aes_gcm_encrypt_aad(key, nonce, "header".bytes(), msg)?.len() == msg.len() + TAG_LEN`.
+pub fn aes_gcm_encrypt_aad(key: [UInt8], nonce: [UInt8], aad: [UInt8], plaintext: [UInt8]) -> Result[[UInt8], Str] {
+    check_key_nonce(key, nonce)?
+    var out = zeros(plaintext.len() + TAG_LEN)
+    let rc = pgc_gcm_encrypt(key, nonce, aad, plaintext, &out)
+    if rc != 0 {
+        return Err("crypto: AES-256-GCM encryption failed (code {rc})")
+    }
+    Ok(out)
+}
+
+/// `aes_gcm_encrypt_aad` with no associated data:
+/// `let sealed = aes_gcm_encrypt(key, nonce, "secret".bytes())?`.
+pub fn aes_gcm_encrypt(key: [UInt8], nonce: [UInt8], plaintext: [UInt8]) -> Result[[UInt8], Str] {
+    aes_gcm_encrypt_aad(key, nonce, [], plaintext)
+}
+
+/// The plaintext of `sealed` (ciphertext followed by the tag, as `aes_gcm_encrypt_aad`
+/// returns it), or an error if the tag does not match: the data, `aad`, key or nonce
+/// was changed. No plaintext is returned unless it is authentic.
+/// `aes_gcm_decrypt_aad(key, nonce, "header".bytes(), sealed)? == msg`.
+pub fn aes_gcm_decrypt_aad(key: [UInt8], nonce: [UInt8], aad: [UInt8], sealed: [UInt8]) -> Result[[UInt8], Str] {
+    check_key_nonce(key, nonce)?
+    if sealed.len() < TAG_LEN {
+        return Err("crypto: AES-256-GCM data is {sealed.len()} bytes, shorter than the {TAG_LEN}-byte tag")
+    }
+    var out = zeros(sealed.len() - TAG_LEN)
+    let rc = pgc_gcm_decrypt(key, nonce, aad, sealed, &out)
+    if rc == -3 {
+        return Err("crypto: AES-256-GCM authentication failed (wrong key or nonce, or tampered data)")
+    }
+    if rc != 0 {
+        return Err("crypto: AES-256-GCM decryption failed (code {rc})")
+    }
+    Ok(out)
+}
+
+/// `aes_gcm_decrypt_aad` with no associated data:
+/// `aes_gcm_decrypt(key, nonce, aes_gcm_encrypt(key, nonce, msg)?)? == msg`.
+pub fn aes_gcm_decrypt(key: [UInt8], nonce: [UInt8], sealed: [UInt8]) -> Result[[UInt8], Str] {
+    aes_gcm_decrypt_aad(key, nonce, [], sealed)
+}
+
+/// `length` bytes derived from `password` and `salt` with PBKDF2-HMAC-SHA256 (RFC 8018)
+/// and `iterations` rounds; use a random salt of 16 bytes or more and as many iterations
+/// as you can afford (OWASP suggests 600000):
+/// `pbkdf2_sha256("passwd".bytes(), "salt".bytes(), 1, 64)?.len() == 64`.
+pub fn pbkdf2_sha256(password: [UInt8], salt: [UInt8], iterations: Int, length: Int) -> Result[[UInt8], Str] {
+    if iterations < 1 || iterations > Int32.MAX.to_int() {
+        return Err("crypto: PBKDF2 iterations must be between 1 and {Int32.MAX}, not {iterations}")
+    }
+    if length < 1 || length > 1 << 20 {
+        return Err("crypto: PBKDF2 output length must be between 1 and {1 << 20}, not {length}")
+    }
+    var out = zeros(length)
+    let rc = pgc_pbkdf2_sha256(password, salt, iterations, &out)
+    if rc != 0 {
+        return Err("crypto: PBKDF2 failed (code {rc})")
+    }
+    Ok(out)
+}
+
+/// Whether `a` and `b` are equal, taking a time that depends only on their lengths, not
+/// on where they differ; compare MACs and tokens with this, never with `==`:
+/// `constant_time_eq(hmac_sha256(k, m), expected_tag)`.
+pub fn constant_time_eq(a: [UInt8], b: [UInt8]) -> Bool {
+    pgc_equal(a, b) == 1
+}
+
+fn unhex(s: Str) -> [UInt8] {
+    encoding.hex_decode(s).unwrap()
+}
+
+fn error_of(r: Result[[UInt8], Str]) -> Str {
+    match r {
+        Ok(_) => "",
+        Err(e) => e,
+    }
+}
+
+test "digests (FIPS 180-4 and RFC 1321 vectors)" {
+    assert(sha256_hex("abc".bytes()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert(sha512_hex("abc".bytes()) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    assert(sha1_hex("abc".bytes()) == "a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert(md5_hex("abc".bytes()) == "900150983cd24fb0d6963f7d28e17f72")
+    assert(md5_hex([]) == "d41d8cd98f00b204e9800998ecf8427e")
+    assert(sha256("abc".bytes()) == unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    assert(sha1([]).len() == 20 && md5([]).len() == 16 && sha512([]).len() == 64)
+    assert(digest("SHA3-256", []).unwrap().len() == 32)
+    assert(digest("no-such-hash", []).is_err())
+}
+
+test "hmac (RFC 4231 vectors)" {
+    let key1 = [11.to_uint8()].repeat(20)
+    assert(hmac_sha256_hex(key1, "Hi There".bytes()) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+    assert(hmac_sha512_hex(key1, "Hi There".bytes()) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")
+    let jefe = "Jefe".bytes()
+    let msg = "what do ya want for nothing?".bytes()
+    assert(hmac_sha256_hex(jefe, msg) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert(hmac_sha512_hex(jefe, msg) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
+    // RFC 4231 test case 6: a key longer than the block size is hashed first.
+    let long_key = [170.to_uint8()].repeat(131)
+    assert(hmac_sha256_hex(long_key, "Test Using Larger Than Block-Size Key - Hash Key First".bytes()) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert(hmac_sha256([], []).len() == 32)
+    assert(hmac("SHA384", jefe, msg).unwrap().len() == 48)
+    assert(hmac("nope", jefe, msg).is_err())
+}
+
+test "AES-256-GCM (NIST GCM test cases 13, 14 and 16)" {
+    let zero_key = zeros(32)
+    let zero_nonce = zeros(12)
+    assert(aes_gcm_encrypt(zero_key, zero_nonce, []).unwrap() == unhex("530f8afbc74536b9a963b4f1c4cb738b"))
+    assert(aes_gcm_encrypt(zero_key, zero_nonce, zeros(16)).unwrap() == unhex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"))
+    let key = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce = unhex("cafebabefacedbaddecaf888")
+    let aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let pt = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let sealed = aes_gcm_encrypt_aad(key, nonce, aad, pt).unwrap()
+    assert(encoding.hex_encode_bytes(sealed) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")
+    assert(aes_gcm_decrypt_aad(key, nonce, aad, sealed).unwrap() == pt)
+    assert(aes_gcm_decrypt(zero_key, zero_nonce, unhex("530f8afbc74536b9a963b4f1c4cb738b")).unwrap() == [])
+}
+
+test "AES-256-GCM refuses tampering and bad sizes" {
+    let key = sha256("k".bytes())
+    let nonce = zeros(12)
+    let sealed = aes_gcm_encrypt(key, nonce, "attack at dawn".bytes()).unwrap()
+    assert(aes_gcm_decrypt(key, nonce, sealed).unwrap() == "attack at dawn".bytes())
+    var flipped = sealed
+    flipped[3] = (flipped[3].to_int() ^ 1).to_uint8()
+    assert(error_of(aes_gcm_decrypt(key, nonce, flipped)).contains("authentication failed"))
+    var bad_tag = sealed
+    bad_tag[sealed.len() - 1] = (bad_tag[sealed.len() - 1].to_int() ^ 128).to_uint8()
+    assert(aes_gcm_decrypt(key, nonce, bad_tag).is_err())
+    assert(aes_gcm_decrypt_aad(key, nonce, "other".bytes(), sealed).is_err())
+    assert(aes_gcm_decrypt(sha256("x".bytes()), nonce, sealed).is_err())
+    assert(error_of(aes_gcm_decrypt(key, nonce, sealed.slice(0, 10))).contains("shorter"))
+    assert(error_of(aes_gcm_encrypt(zeros(16), nonce, [])).contains("32 bytes"))
+    assert(error_of(aes_gcm_encrypt(key, zeros(8), [])).contains("12 bytes"))
+}
+
+test "PBKDF2-HMAC-SHA256 (RFC 7914 vectors)" {
+    assert(encoding.hex_encode_bytes(pbkdf2_sha256("passwd".bytes(), "salt".bytes(), 1, 64).unwrap()) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+    assert(encoding.hex_encode_bytes(pbkdf2_sha256("Password".bytes(), "NaCl".bytes(), 80000, 64).unwrap()) == "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d")
+    assert(pbkdf2_sha256([], [], 1, 16).unwrap().len() == 16)
+    assert(pbkdf2_sha256("p".bytes(), "s".bytes(), 0, 16).is_err())
+    assert(pbkdf2_sha256("p".bytes(), "s".bytes(), 1, 0).is_err())
+}
+
+test "constant-time comparison" {
+    assert(constant_time_eq("abc".bytes(), "abc".bytes()))
+    assert(!constant_time_eq("abc".bytes(), "abd".bytes()))
+    assert(!constant_time_eq("abc".bytes(), "ab".bytes()))
+    assert(constant_time_eq([], []))
+}

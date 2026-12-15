@@ -1,0 +1,1035 @@
+// matrix: dense matrices of `Float`, stored row by row: construction and indexing,
+// transpose, sums, scaling and products, and the standard factorizations: LU with
+// partial pivoting (solve, determinant, inverse), Householder QR (least squares) and
+// Cholesky (symmetric positive definite systems). Operations whose operands can have
+// the wrong shape, and factorizations that can fail, return a `Result` with a
+// `MatrixError`. Pure PG, no grants needed:
+//
+//     [dependencies]
+//     matrix = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/matrix" }
+//
+//     import matrix
+//
+//     fn main(io: Io) -> Result[(), Str] {
+//         let a = matrix.from_rows([[2.0, 1.0], [1.0, 3.0]])?
+//         let x = a.solve([3.0, 5.0])?                 // [0.8, 1.4]
+//         io.println("x = {x}, det = {a.det()?}")      // det = 5.0
+//         let b = a.mul(a.transpose())?
+//         io.println(b.pretty(2))
+//         io.println(a.inverse()?.mul(a)?.approx_eq(matrix.identity(2), 1e-12))   // true
+//         Ok(())
+//     }
+
+/// The relative spacing of `Float`s near 1 (2^-52).
+pub const EPSILON: Float = 2.220446049250313e-16
+
+/// The most elements a matrix may have (2^26, 512 MiB of `Float`s).
+pub const MAX_ELEMENTS: Int = 67108864
+
+/// A count of rows or columns.
+pub type Dim = Int where self >= 0
+
+/// A dense `rows` by `cols` matrix; `data` holds the elements row by row, so element
+/// `(i, j)` is `data[i * cols + j]`. Build one with `zeros`, `identity`, `from_rows`,
+/// `from_array` or `diag`: `matrix.from_rows([[1.0, 2.0], [3.0, 4.0]])?.get(1, 0) == 3.0`.
+pub struct Matrix {
+    rows: Dim,
+    cols: Dim,
+    data: [Float],
+}
+
+/// Why an operation could not be done. Shown as a sentence, so `?` turns it into a
+/// `Str` error: `"{matrix.Singular}" == "matrix is singular"`.
+pub enum MatrixError {
+    /// The operands' shapes do not fit the operation; the text names them.
+    ShapeMismatch(Str),
+    /// The operation needs a square matrix; the payload is the shape given.
+    NotSquare(Int, Int),
+    /// The matrix is singular (or rank deficient) to working precision.
+    Singular,
+    /// Cholesky needs a symmetric matrix.
+    NotSymmetric,
+    /// Cholesky found a pivot that is not positive.
+    NotPositiveDefinite,
+    /// `from_rows` got rows of different lengths; the payload is the first bad row.
+    Ragged(Int),
+}
+
+impl Show for MatrixError {
+    fn show(self) -> Str {
+        match self {
+            ShapeMismatch(s) => "shape mismatch: {s}",
+            NotSquare(r, c) => "matrix is not square: {r}x{c}",
+            Singular => "matrix is singular",
+            NotSymmetric => "matrix is not symmetric",
+            NotPositiveDefinite => "matrix is not positive definite",
+            Ragged(i) => "row {i} has a different length than row 0",
+        }
+    }
+}
+
+/// Whether a `rows` by `cols` matrix is allowed: both non-negative, at most
+/// `MAX_ELEMENTS` elements: `valid_shape(3, 4)`, but not `valid_shape(-1, 2)`.
+pub fn valid_shape(rows: Int, cols: Int) -> Bool {
+    rows >= 0 && cols >= 0 && (rows == 0 || cols <= MAX_ELEMENTS / rows)
+}
+
+/// A `rows` by `cols` matrix of zeros: `matrix.zeros(2, 3).data == [0.0].repeat(6)`.
+pub fn zeros(rows: Int, cols: Int) -> Matrix
+    requires valid_shape(rows, cols)
+{
+    filled(rows, cols, 0.0)
+}
+
+/// A `rows` by `cols` matrix with every element `v`: `matrix.filled(1, 2, 7.0).data == [7.0, 7.0]`.
+pub fn filled(rows: Int, cols: Int, v: Float) -> Matrix
+    requires valid_shape(rows, cols)
+{
+    Matrix { rows: rows, cols: cols, data: [v].repeat(rows * cols) }
+}
+
+/// The `n` by `n` identity matrix: `matrix.identity(2).data == [1.0, 0.0, 0.0, 1.0]`.
+pub fn identity(n: Int) -> Matrix
+    requires valid_shape(n, n)
+{
+    var m = zeros(n, n)
+    for i in 0..n {
+        m.data[i * n + i] = 1.0
+    }
+    m
+}
+
+/// The square matrix with `xs` on its diagonal: `matrix.diag([1.0, 2.0]).get(1, 1) == 2.0`.
+pub fn diag(xs: [Float]) -> Matrix
+    requires valid_shape(xs.len(), xs.len())
+{
+    let n = xs.len()
+    var m = zeros(n, n)
+    for i in 0..n {
+        m.data[i * n + i] = xs[i]
+    }
+    m
+}
+
+/// A `rows` by `cols` matrix from its elements row by row:
+/// `matrix.from_array(2, 2, [1.0, 2.0, 3.0, 4.0]).get(0, 1) == 2.0`.
+pub fn from_array(rows: Int, cols: Int, data: [Float]) -> Matrix
+    requires valid_shape(rows, cols) && data.len() == rows * cols
+{
+    Matrix { rows: rows, cols: cols, data: data }
+}
+
+/// A matrix from its rows, an error if they differ in length. No rows give a 0 by 0
+/// matrix: `matrix.from_rows([[1.0, 2.0], [3.0, 4.0]])?.cols == 2`.
+pub fn from_rows(rows: [[Float]]) -> Result[Matrix, MatrixError] {
+    if rows.len() == 0 {
+        return Ok(zeros(0, 0))
+    }
+    let c = rows[0].len()
+    var data: [Float] = []
+    for (i, r) in rows.enumerate() {
+        if r.len() != c {
+            return Err(Ragged(i))
+        }
+        data = data + r
+    }
+    if !valid_shape(rows.len(), c) {
+        return Err(ShapeMismatch("{rows.len()}x{c} is too large"))
+    }
+    Ok(Matrix { rows: rows.len(), cols: c, data: data })
+}
+
+/// The `n` by 1 matrix holding `xs`: `matrix.column([1.0, 2.0]).rows == 2`.
+pub fn column(xs: [Float]) -> Matrix
+    requires valid_shape(xs.len(), 1)
+{
+    Matrix { rows: xs.len(), cols: 1, data: xs }
+}
+
+/// The 1 by `n` matrix holding `xs`: `matrix.row_matrix([1.0, 2.0]).cols == 2`.
+pub fn row_matrix(xs: [Float]) -> Matrix
+    requires valid_shape(1, xs.len())
+{
+    Matrix { rows: 1, cols: xs.len(), data: xs }
+}
+
+/// The dot product of two vectors of the same length: `matrix.dot([1.0, 2.0], [3.0, 4.0]) == 11.0`.
+pub fn dot(a: [Float], b: [Float]) -> Float
+    requires a.len() == b.len()
+{
+    var s = 0.0
+    for i in 0..a.len() {
+        s += a[i] * b[i]
+    }
+    s
+}
+
+/// The Euclidean length of a vector, without overflow or underflow in the squares:
+/// `matrix.norm([3.0, 4.0]) == 5.0`, and `matrix.norm([3e200, 4e200])` is 5e200 up to rounding.
+pub fn norm(v: [Float]) -> Float {
+    var scale = 0.0
+    for x in v {
+        if x.abs() > scale {
+            scale = x.abs()
+        }
+    }
+    if scale == 0.0 || !scale.is_finite() {
+        return scale
+    }
+    var s = 0.0
+    for x in v {
+        let y = x / scale
+        s += y * y
+    }
+    scale * s.sqrt()
+}
+
+// y[yo + t] += a * x[xo + t] for t in 0..n: the inner loop of products and eliminations.
+fn axpy(inout y: [Float], yo: Int, a: Float, x: [Float], xo: Int, n: Int) {
+    for t in 0..n {
+        y[yo + t] += a * x[xo + t]
+    }
+}
+
+fn shape(m: Matrix) -> Str {
+    "{m.rows}x{m.cols}"
+}
+
+impl Matrix {
+    /// Element `(i, j)`, counting from 0: `identity(2).get(0, 0) == 1.0`.
+    pub fn get(self, i: Int, j: Int) -> Float
+        requires i >= 0 && i < self.rows && j >= 0 && j < self.cols
+    {
+        self.data[i * self.cols + j]
+    }
+
+    /// Sets element `(i, j)` to `v`: `m.set(0, 1, 5.0)`.
+    pub fn set(inout self, i: Int, j: Int, v: Float)
+        requires i >= 0 && i < self.rows && j >= 0 && j < self.cols
+    {
+        self.data[i * self.cols + j] = v
+    }
+
+    /// Row `i` as a vector: `from_rows([[1.0, 2.0], [3.0, 4.0]])?.row(1) == [3.0, 4.0]`.
+    pub fn row(self, i: Int) -> [Float]
+        requires i >= 0 && i < self.rows
+    {
+        self.data.slice(i * self.cols, (i + 1) * self.cols)
+    }
+
+    /// Column `j` as a vector: `from_rows([[1.0, 2.0], [3.0, 4.0]])?.col(1) == [2.0, 4.0]`.
+    pub fn col(self, j: Int) -> [Float]
+        requires j >= 0 && j < self.cols
+    {
+        var out: [Float] = []
+        for i in 0..self.rows {
+            out.push(self.data[i * self.cols + j])
+        }
+        out
+    }
+
+    /// The rows as nested arrays: `identity(2).to_rows() == [[1.0, 0.0], [0.0, 1.0]]`.
+    pub fn to_rows(self) -> [[Float]] {
+        var out: [[Float]] = []
+        for i in 0..self.rows {
+            out.push(self.row(i))
+        }
+        out
+    }
+
+    /// Whether the matrix is square: `identity(3).is_square()`.
+    pub fn is_square(self) -> Bool {
+        self.rows == self.cols
+    }
+
+    /// The transpose, `cols` by `rows`: `from_rows([[1.0, 2.0]])?.transpose().col(0) == [1.0, 2.0]`.
+    pub fn transpose(self) -> Matrix {
+        let r = self.rows
+        let c = self.cols
+        var out = [0.0].repeat(r * c)
+        for i in 0..r {
+            for j in 0..c {
+                out[j * r + i] = self.data[i * c + j]
+            }
+        }
+        Matrix { rows: c, cols: r, data: out }
+    }
+
+    /// The element-wise sum, an error unless the shapes are equal:
+    /// `identity(2).add(identity(2))?.get(0, 0) == 2.0`.
+    pub fn add(self, other: Matrix) -> Result[Matrix, MatrixError] {
+        self.zip_with(other, "+", fn(a, b) { a + b })
+    }
+
+    /// The element-wise difference, an error unless the shapes are equal:
+    /// `identity(2).sub(identity(2))? == zeros(2, 2)`.
+    pub fn sub(self, other: Matrix) -> Result[Matrix, MatrixError] {
+        self.zip_with(other, "-", fn(a, b) { a - b })
+    }
+
+    /// The element-wise (Hadamard) product, an error unless the shapes are equal:
+    /// `filled(1, 2, 3.0).hadamard(filled(1, 2, 2.0))?.data == [6.0, 6.0]`.
+    pub fn hadamard(self, other: Matrix) -> Result[Matrix, MatrixError] {
+        self.zip_with(other, ".*", fn(a, b) { a * b })
+    }
+
+    fn zip_with(self, other: Matrix, op: Str, f: fn(Float, Float) -> Float) -> Result[Matrix, MatrixError] {
+        if self.rows != other.rows || self.cols != other.cols {
+            return Err(ShapeMismatch("{shape(self)} {op} {shape(other)}"))
+        }
+        var out = self.data
+        for i in 0..out.len() {
+            out[i] = f(out[i], other.data[i])
+        }
+        Ok(Matrix { data: out, ..self })
+    }
+
+    /// Every element multiplied by `k`: `identity(2).scale(3.0).get(1, 1) == 3.0`.
+    pub fn scale(self, k: Float) -> Matrix {
+        Matrix { data: self.data.map(fn(x) { x * k }), ..self }
+    }
+
+    /// Every element replaced by `f` of it: `identity(2).map(fn(x) { x + 1.0 }).get(0, 1) == 1.0`.
+    pub fn map(self, f: fn(Float) -> Float) -> Matrix {
+        Matrix { data: self.data.map(f), ..self }
+    }
+
+    /// The matrix product `self * other`, an error unless `self.cols == other.rows`. The
+    /// loops run in i-k-j order, so both operands are read along rows (cache-friendly):
+    /// `from_rows([[1.0, 2.0]])?.mul(from_rows([[3.0], [4.0]])?)?.data == [11.0]`.
+    pub fn mul(self, other: Matrix) -> Result[Matrix, MatrixError] {
+        if self.cols != other.rows {
+            return Err(ShapeMismatch("{shape(self)} * {shape(other)}"))
+        }
+        let n = self.rows
+        let m = self.cols
+        let p = other.cols
+        if !valid_shape(n, p) {
+            return Err(ShapeMismatch("{shape(self)} * {shape(other)} is too large"))
+        }
+        var out = [0.0].repeat(n * p)
+        let a = self.data
+        let b = other.data
+        for i in 0..n {
+            for k in 0..m {
+                axpy(&out, i * p, a[i * m + k], b, k * p, p)
+            }
+        }
+        Ok(Matrix { rows: n, cols: p, data: out })
+    }
+
+    /// The product with a vector, an error unless `v.len() == self.cols`:
+    /// `identity(2).scale(2.0).mul_vec([1.0, 3.0])? == [2.0, 6.0]`.
+    pub fn mul_vec(self, v: [Float]) -> Result[[Float], MatrixError] {
+        if v.len() != self.cols {
+            return Err(ShapeMismatch("{shape(self)} * vector of {v.len()}"))
+        }
+        var out: [Float] = []
+        for i in 0..self.rows {
+            out.push(dot(self.row(i), v))
+        }
+        Ok(out)
+    }
+
+    /// The `k`-th power of a square matrix by repeated squaring (`k == 0` gives the
+    /// identity): `from_rows([[1.0, 1.0], [1.0, 0.0]])?.pow(10)?.get(0, 1) == 55.0`.
+    pub fn pow(self, k: Int) -> Result[Matrix, MatrixError]
+        requires k >= 0
+    {
+        if !self.is_square() {
+            return Err(NotSquare(self.rows, self.cols))
+        }
+        var result = identity(self.rows)
+        var base = self
+        var e = k
+        while e > 0 {
+            if e % 2 == 1 {
+                result = result.mul(base)?
+            }
+            e = e / 2
+            if e > 0 {
+                base = base.mul(base)?
+            }
+        }
+        Ok(result)
+    }
+
+    /// The sum of the diagonal, an error unless the matrix is square:
+    /// `identity(3).trace()? == 3.0`.
+    pub fn trace(self) -> Result[Float, MatrixError] {
+        if !self.is_square() {
+            return Err(NotSquare(self.rows, self.cols))
+        }
+        var s = 0.0
+        for i in 0..self.rows {
+            s += self.data[i * self.cols + i]
+        }
+        Ok(s)
+    }
+
+    /// The Frobenius norm (the square root of the sum of squares of all elements):
+    /// `from_rows([[3.0, 4.0]])?.frobenius() == 5.0`.
+    pub fn frobenius(self) -> Float {
+        norm(self.data)
+    }
+
+    /// The largest absolute value of an element (0 for an empty matrix):
+    /// `from_rows([[1.0, -5.0]])?.max_abs() == 5.0`.
+    pub fn max_abs(self) -> Float {
+        var m = 0.0
+        for x in self.data {
+            if x.abs() > m {
+                m = x.abs()
+            }
+        }
+        m
+    }
+
+    /// Whether the shapes are equal and every pair of elements differs by at most `tol`
+    /// (absolutely, or relative to the larger): `identity(2).approx_eq(identity(2).scale(1.0 + 1e-15), 1e-12)`.
+    pub fn approx_eq(self, other: Matrix, tol: Float) -> Bool {
+        if self.rows != other.rows || self.cols != other.cols {
+            return false
+        }
+        for i in 0..self.data.len() {
+            let a = self.data[i]
+            let b = other.data[i]
+            let big = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+            if !((a - b).abs() <= tol * (if big > 1.0 { big } else { 1.0 })) {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Whether the matrix is square and equal to its transpose within `tol` (relative to
+    /// its largest element): `identity(3).is_symmetric(0.0)`.
+    pub fn is_symmetric(self, tol: Float) -> Bool {
+        if !self.is_square() {
+            return false
+        }
+        let n = self.rows
+        let limit = tol * self.max_abs()
+        for i in 0..n {
+            for j in i + 1..n {
+                if !((self.data[i * n + j] - self.data[j * n + i]).abs() <= limit) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    /// The matrix as aligned rows of numbers with `digits` digits after the point:
+    /// `identity(2).pretty(1) == "[1.0, 0.0]\n[0.0, 1.0]"`.
+    pub fn pretty(self, digits: Int) -> Str
+        requires digits >= 0 && digits <= 30
+    {
+        let cells = self.data.map(fn(x) { x.to_fixed(digits) })
+        var width = 0
+        for c in cells {
+            width = width.max(c.len())
+        }
+        var lines: [Str] = []
+        for i in 0..self.rows {
+            let row = cells.slice(i * self.cols, (i + 1) * self.cols).map(fn(c) { c.pad_left(width) })
+            lines.push("[" + row.join(", ") + "]")
+        }
+        lines.join("\n")
+    }
+
+    // ------------------------------------------------------------------ LU
+
+    /// The LU factorization with partial pivoting, `P * self = L * U`, an error if the
+    /// matrix is not square or is singular (a pivot no larger than `n * EPSILON` times
+    /// the largest element): `a.lu()?.solve([1.0, 2.0])?`.
+    pub fn lu(self) -> Result[Lu, MatrixError] {
+        if !self.is_square() {
+            return Err(NotSquare(self.rows, self.cols))
+        }
+        let f = factor_lu(self)
+        let n = self.rows
+        let tol = n.to_float() * EPSILON * self.max_abs()
+        for i in 0..n {
+            let p = f.lu.data[i * n + i]
+            if !(p.abs() > tol) {
+                return Err(Singular)
+            }
+        }
+        Ok(f)
+    }
+
+    /// The determinant, an error unless the matrix is square; 0 for a matrix whose
+    /// elimination meets an exactly zero column:
+    /// `from_rows([[1.0, 2.0], [3.0, 4.0]])?.det()? == -2.0`.
+    pub fn det(self) -> Result[Float, MatrixError] {
+        if !self.is_square() {
+            return Err(NotSquare(self.rows, self.cols))
+        }
+        Ok(factor_lu(self).det())
+    }
+
+    /// The solution `x` of `self * x = b` for a square, non-singular matrix:
+    /// `from_rows([[2.0, 1.0], [1.0, 3.0]])?.solve([3.0, 5.0])?` is `[0.8, 1.4]`.
+    pub fn solve(self, b: [Float]) -> Result[[Float], MatrixError] {
+        self.lu()?.solve(b)
+    }
+
+    /// The inverse of a square, non-singular matrix:
+    /// `from_rows([[4.0, 7.0], [2.0, 6.0]])?.inverse()?` is `[[0.6, -0.7], [-0.2, 0.4]]` up to rounding.
+    pub fn inverse(self) -> Result[Matrix, MatrixError] {
+        Ok(self.lu()?.inverse())
+    }
+
+    // ------------------------------------------------------------------ QR
+
+    /// The thin QR factorization by Householder reflections of a matrix with at least as
+    /// many rows as columns: `self = Q * R` with `Q` (`rows` by `cols`) having
+    /// orthonormal columns and `R` (`cols` by `cols`) upper triangular:
+    /// `a.qr()?.r.get(1, 0) == 0.0`.
+    pub fn qr(self) -> Result[Qr, MatrixError] {
+        if self.rows < self.cols {
+            return Err(ShapeMismatch("QR needs rows >= cols, got {shape(self)}"))
+        }
+        Ok(factor_qr(self))
+    }
+
+    /// The least-squares solution `x` minimizing `|self * x - b|`, through QR; an error
+    /// if `b` has the wrong length, the matrix has fewer rows than columns, or its
+    /// columns are linearly dependent: fitting a line through `(0, 1), (1, 3), (2, 5)`,
+    /// `from_rows([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])?.least_squares([1.0, 3.0, 5.0])?`
+    /// is `[1.0, 2.0]` up to rounding.
+    pub fn least_squares(self, b: [Float]) -> Result[[Float], MatrixError] {
+        self.qr()?.solve(b)
+    }
+
+    // ------------------------------------------------------------------ Cholesky
+
+    /// The Cholesky factorization `self = L * L^T` of a symmetric positive definite
+    /// matrix, with `L` lower triangular; an error if the matrix is not square, not
+    /// symmetric (within `1e-12` relative to its largest element) or not positive
+    /// definite: `from_rows([[4.0, 2.0], [2.0, 3.0]])?.cholesky()?.l.get(1, 0) == 1.0`.
+    pub fn cholesky(self) -> Result[Cholesky, MatrixError] {
+        if !self.is_square() {
+            return Err(NotSquare(self.rows, self.cols))
+        }
+        if !self.is_symmetric(1e-12) {
+            return Err(NotSymmetric)
+        }
+        let n = self.rows
+        var l = [0.0].repeat(n * n)
+        for j in 0..n {
+            let d = self.data[j * n + j] - row_dot(l, j * n, j * n, j)
+            if !(d > 0.0) {
+                return Err(NotPositiveDefinite)
+            }
+            let ljj = d.sqrt()
+            l[j * n + j] = ljj
+            for i in j + 1..n {
+                l[i * n + j] = (self.data[i * n + j] - row_dot(l, i * n, j * n, j)) / ljj
+            }
+        }
+        Ok(Cholesky { l: Matrix { rows: n, cols: n, data: l } })
+    }
+}
+
+impl Show for Matrix {
+    /// `[[1.0, 2.0], [3.0, 4.0]]`.
+    fn show(self) -> Str {
+        "{self.to_rows()}"
+    }
+}
+
+// sum of x[a + t] * x[b + t] for t in 0..n.
+fn row_dot(x: [Float], a: Int, b: Int, n: Int) -> Float {
+    var s = 0.0
+    for t in 0..n {
+        s += x[a + t] * x[b + t]
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------
+// LU
+
+/// An LU factorization with partial pivoting: `P * A = L * U`, where `L` is unit lower
+/// triangular and `U` upper triangular, both stored in `lu`, and row `i` of `P * A` is
+/// row `perm[i]` of `A`. `sign` is the sign of the permutation. Get one from `Matrix.lu`.
+pub struct Lu {
+    lu: Matrix,
+    perm: [Int],
+    sign: Float,
+}
+
+fn factor_lu(a: Matrix) -> Lu {
+    let n = a.rows
+    var m = a.data
+    var perm: [Int] = []
+    for i in 0..n {
+        perm.push(i)
+    }
+    var sign = 1.0
+    for k in 0..n {
+        var p = k
+        var best = m[k * n + k].abs()
+        for i in k + 1..n {
+            let v = m[i * n + k].abs()
+            if v > best {
+                best = v
+                p = i
+            }
+        }
+        if p != k {
+            swap_rows(&m, n, p, k)
+            perm.swap(p, k)
+            sign = -sign
+        }
+        let pivot = m[k * n + k]
+        if pivot != 0.0 {
+            // a copy of the pivot row: passing `m` itself next to `&m` would copy all of it
+            let prow = m.slice(k * n + k + 1, (k + 1) * n)
+            for i in k + 1..n {
+                let f = m[i * n + k] / pivot
+                m[i * n + k] = f
+                if f != 0.0 {
+                    axpy(&m, i * n + k + 1, -f, prow, 0, n - k - 1)
+                }
+            }
+        }
+    }
+    Lu { lu: Matrix { rows: n, cols: n, data: m }, perm: perm, sign: sign }
+}
+
+fn swap_rows(inout m: [Float], n: Int, a: Int, b: Int) {
+    for j in 0..n {
+        m.swap(a * n + j, b * n + j)
+    }
+}
+
+impl Lu {
+    /// The solution `x` of `A * x = b`, an error if `b` has the wrong length:
+    /// `a.lu()?.solve([1.0, 0.0])?`.
+    pub fn solve(self, b: [Float]) -> Result[[Float], MatrixError] {
+        let n = self.lu.rows
+        if b.len() != n {
+            return Err(ShapeMismatch("{n}x{n} system with right-hand side of {b.len()}"))
+        }
+        let m = self.lu.data
+        var x: [Float] = []
+        for i in 0..n {
+            x.push(b[self.perm[i]])
+        }
+        // forward substitution with the unit lower triangle
+        for i in 0..n {
+            x[i] = x[i] - row_dot2(m, i * n, x, 0, i)
+        }
+        // back substitution with the upper triangle
+        var i = n - 1
+        while i >= 0 {
+            x[i] = (x[i] - row_dot2(m, i * n + i + 1, x, i + 1, n - i - 1)) / m[i * n + i]
+            i -= 1
+        }
+        Ok(x)
+    }
+
+    /// The solution `X` of `A * X = B`, column by column, an error if `B` has the wrong
+    /// number of rows: `a.lu()?.solve_matrix(matrix.identity(2))?` is the inverse.
+    pub fn solve_matrix(self, b: Matrix) -> Result[Matrix, MatrixError] {
+        if b.rows != self.lu.rows {
+            return Err(ShapeMismatch("{shape(self.lu)} system with right-hand side {shape(b)}"))
+        }
+        var out = zeros(b.rows, b.cols)
+        for j in 0..b.cols {
+            let x = self.solve(b.col(j))?
+            for i in 0..b.rows {
+                out.data[i * b.cols + j] = x[i]
+            }
+        }
+        Ok(out)
+    }
+
+    /// The inverse of `A`: `a.lu()?.inverse()`.
+    pub fn inverse(self) -> Matrix {
+        let n = self.lu.rows
+        match self.solve_matrix(identity(n)) {
+            Ok(m) => m,
+            Err(e) => panic("internal error: {e}"),
+        }
+    }
+
+    /// The determinant of `A`: `a.lu()?.det()`.
+    pub fn det(self) -> Float {
+        var d = self.sign
+        let n = self.lu.rows
+        for i in 0..n {
+            d *= self.lu.data[i * n + i]
+        }
+        d
+    }
+
+    /// `L`, unit lower triangular: `a.lu()?.lower()`.
+    pub fn lower(self) -> Matrix {
+        let n = self.lu.rows
+        var out = identity(n)
+        for i in 0..n {
+            for j in 0..i {
+                out.data[i * n + j] = self.lu.data[i * n + j]
+            }
+        }
+        out
+    }
+
+    /// `U`, upper triangular: `a.lu()?.upper()`.
+    pub fn upper(self) -> Matrix {
+        let n = self.lu.rows
+        var out = zeros(n, n)
+        for i in 0..n {
+            for j in i..n {
+                out.data[i * n + j] = self.lu.data[i * n + j]
+            }
+        }
+        out
+    }
+
+    /// The permutation matrix `P`, with `P * A = L * U`: `a.lu()?.permutation()`.
+    pub fn permutation(self) -> Matrix {
+        let n = self.lu.rows
+        var out = zeros(n, n)
+        for i in 0..n {
+            out.data[i * n + self.perm[i]] = 1.0
+        }
+        out
+    }
+}
+
+// sum of m[a + t] * x[b + t] for t in 0..n.
+fn row_dot2(m: [Float], a: Int, x: [Float], b: Int, n: Int) -> Float {
+    var s = 0.0
+    for t in 0..n {
+        s += m[a + t] * x[b + t]
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------
+// QR
+
+/// A thin QR factorization `A = Q * R` from `Matrix.qr`: `q` is `rows` by `cols` with
+/// orthonormal columns, `r` is `cols` by `cols` and upper triangular.
+pub struct Qr {
+    q: Matrix,
+    r: Matrix,
+}
+
+fn factor_qr(a: Matrix) -> Qr {
+    let m = a.rows
+    let n = a.cols
+    var r = a.data
+    var vs: [[Float]] = []
+    for k in 0..n {
+        var v: [Float] = []
+        for i in k..m {
+            v.push(r[i * n + k])
+        }
+        let alpha = norm(v)
+        if alpha == 0.0 {
+            vs.push([])
+            continue
+        }
+        let a0 = if v[0] >= 0.0 { -alpha } else { alpha }
+        v[0] = v[0] - a0
+        let vn = norm(v)
+        if vn == 0.0 {
+            vs.push([])
+            continue
+        }
+        for t in 0..v.len() {
+            v[t] = v[t] / vn
+        }
+        reflect(&r, n, k, v, k, n)
+        // exact zeros below the diagonal
+        r[k * n + k] = a0
+        for i in k + 1..m {
+            r[i * n + k] = 0.0
+        }
+        vs.push(v)
+    }
+    // Q = H_0 H_1 ... H_(n-1) applied to the first n columns of the identity
+    var q = [0.0].repeat(m * n)
+    for i in 0..n {
+        q[i * n + i] = 1.0
+    }
+    var k = n - 1
+    while k >= 0 {
+        if vs[k].len() > 0 {
+            reflect(&q, n, k, vs[k], 0, n)
+        }
+        k -= 1
+    }
+    var rr = [0.0].repeat(n * n)
+    for i in 0..n {
+        for j in i..n {
+            rr[i * n + j] = r[i * n + j]
+        }
+    }
+    Qr { q: Matrix { rows: m, cols: n, data: q }, r: Matrix { rows: n, cols: n, data: rr } }
+}
+
+// Applies H = I - 2 v v^T (v of unit length, acting on rows k..) to columns c0..c1 of
+// the row-major matrix `x` with `n` columns.
+fn reflect(inout x: [Float], n: Int, k: Int, v: [Float], c0: Int, c1: Int) {
+    for j in c0..c1 {
+        var s = 0.0
+        for t in 0..v.len() {
+            s += v[t] * x[(k + t) * n + j]
+        }
+        s = 2.0 * s
+        if s != 0.0 {
+            for t in 0..v.len() {
+                x[(k + t) * n + j] -= s * v[t]
+            }
+        }
+    }
+}
+
+impl Qr {
+    /// The least-squares solution `x` of `A * x = b`: `R x = Q^T b` solved by back
+    /// substitution; an error if `b` has the wrong length or `R` has a (relatively) zero
+    /// diagonal element, which means `A`'s columns are linearly dependent.
+    pub fn solve(self, b: [Float]) -> Result[[Float], MatrixError] {
+        let m = self.q.rows
+        let n = self.q.cols
+        if b.len() != m {
+            return Err(ShapeMismatch("{m}x{n} system with right-hand side of {b.len()}"))
+        }
+        let tol = m.max(n).to_float() * EPSILON * self.r.max_abs()
+        for i in 0..n {
+            if !(self.r.data[i * n + i].abs() > tol) {
+                return Err(Singular)
+            }
+        }
+        let qt = self.q.transpose()
+        var x = match qt.mul_vec(b) {
+            Ok(y) => y,
+            Err(e) => return Err(e),
+        }
+        var i = n - 1
+        while i >= 0 {
+            x[i] = (x[i] - row_dot2(self.r.data, i * n + i + 1, x, i + 1, n - i - 1)) / self.r.data[i * n + i]
+            i -= 1
+        }
+        Ok(x)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Cholesky
+
+/// A Cholesky factorization `A = L * L^T` from `Matrix.cholesky`, `l` lower triangular
+/// with a positive diagonal.
+pub struct Cholesky {
+    l: Matrix,
+}
+
+impl Cholesky {
+    /// The solution `x` of `A * x = b`, an error if `b` has the wrong length:
+    /// `a.cholesky()?.solve([1.0, 2.0])?`.
+    pub fn solve(self, b: [Float]) -> Result[[Float], MatrixError] {
+        let n = self.l.rows
+        if b.len() != n {
+            return Err(ShapeMismatch("{n}x{n} system with right-hand side of {b.len()}"))
+        }
+        let l = self.l.data
+        var y = b
+        for i in 0..n {
+            y[i] = (y[i] - row_dot2(l, i * n, y, 0, i)) / l[i * n + i]
+        }
+        // L^T x = y: column i of L is row i of L^T
+        var i = n - 1
+        while i >= 0 {
+            var s = y[i]
+            for k in i + 1..n {
+                s -= l[k * n + i] * y[k]
+            }
+            y[i] = s / l[i * n + i]
+            i -= 1
+        }
+        Ok(y)
+    }
+
+    /// The determinant of `A`, the squared product of `L`'s diagonal: `a.cholesky()?.det()`.
+    pub fn det(self) -> Float {
+        let n = self.l.rows
+        var d = 1.0
+        for i in 0..n {
+            let x = self.l.data[i * n + i]
+            d *= x * x
+        }
+        d
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+fn m(rows: [[Float]]) -> Matrix {
+    from_rows(rows).unwrap()
+}
+
+fn vclose(a: [Float], b: [Float], tol: Float) -> Bool {
+    a.len() == b.len() && row_matrix(a).approx_eq(row_matrix(b), tol)
+}
+
+test "construction and indexing" {
+    let a = m([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert(a.rows == 2 && a.cols == 3 && a.get(1, 0) == 4.0)
+    assert(a.row(1) == [4.0, 5.0, 6.0] && a.col(2) == [3.0, 6.0])
+    assert(a.to_rows() == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    var b = a
+    b.set(0, 0, 9.0)
+    assert(b.get(0, 0) == 9.0 && a.get(0, 0) == 1.0)
+    assert(from_rows([[1.0], [2.0, 3.0]]) == Err(Ragged(1)))
+    assert(from_rows([]) == Ok(zeros(0, 0)))
+    assert(from_rows([[], []]).unwrap().rows == 2)
+    assert(identity(2) == diag([1.0, 1.0]))
+    assert(identity(0).data == [])
+    assert(from_array(2, 2, [1.0, 2.0, 3.0, 4.0]) == m([[1.0, 2.0], [3.0, 4.0]]))
+    assert(column([1.0, 2.0]).transpose() == row_matrix([1.0, 2.0]))
+    assert("{m([[1.0, 2.0], [3.0, 4.0]])}" == "[[1.0, 2.0], [3.0, 4.0]]")
+    assert(m([[1.0, -10.5], [100.0, 0.0]]).pretty(1) == "[  1.0, -10.5]\n[100.0,   0.0]")
+    assert(!valid_shape(-1, 2) && !valid_shape(1 << 20, 1 << 20) && valid_shape(0, 1 << 40))
+    let get_at = fn(i: Int) -> Float { a.get(i, 0) }
+    assert(expect_panic(fn() { let _ = get_at(2) }).contains("precondition"))
+}
+
+test "arithmetic" {
+    let a = m([[1.0, 2.0], [3.0, 4.0]])
+    let b = m([[5.0, 6.0], [7.0, 8.0]])
+    assert(a.add(b).unwrap() == m([[6.0, 8.0], [10.0, 12.0]]))
+    assert(b.sub(a).unwrap() == filled(2, 2, 4.0))
+    assert(a.hadamard(b).unwrap() == m([[5.0, 12.0], [21.0, 32.0]]))
+    assert(a.scale(2.0) == m([[2.0, 4.0], [6.0, 8.0]]))
+    assert(a.map(fn(x) { -x }) == a.scale(-1.0))
+    assert(a.mul(b).unwrap() == m([[19.0, 22.0], [43.0, 50.0]]))
+    let r = m([[1.0, 2.0, 3.0]])
+    assert(r.mul(r.transpose()).unwrap() == m([[14.0]]))
+    assert(r.transpose().mul(r).unwrap().rows == 3)
+    assert(a.mul(m([[1.0, 2.0, 3.0]])) == Err(ShapeMismatch("2x2 * 1x3")))
+    assert(a.add(r) == Err(ShapeMismatch("2x2 + 1x3")))
+    assert(a.mul_vec([1.0, 1.0]) == Ok([3.0, 7.0]))
+    assert(a.mul_vec([1.0]).is_err())
+    assert(a.trace() == Ok(5.0) && r.trace() == Err(NotSquare(1, 3)))
+    assert(m([[1.0, 1.0], [1.0, 0.0]]).pow(10).unwrap().get(0, 1) == 55.0)
+    assert(a.pow(0) == Ok(identity(2)) && a.pow(1) == Ok(a))
+    assert(m([[3.0, 4.0]]).frobenius() == 5.0 && m([[1.0, -5.0]]).max_abs() == 5.0)
+    assert(dot([1.0, 2.0], [3.0, 4.0]) == 11.0 && dot([], []) == 0.0)
+    assert(close(norm([3e200, 4e200]) / 1e200, 5.0) && close(norm([3e-200, 4e-200]) * 1e200, 5.0) && norm([]) == 0.0)
+    assert(norm([3.0, 4.0]) == 5.0)
+    let empty = zeros(0, 3)
+    assert(empty.mul(zeros(3, 2)).unwrap() == zeros(0, 2))
+    assert(zeros(2, 0).mul(zeros(0, 2)).unwrap() == zeros(2, 2))
+    assert("{Singular}" == "matrix is singular")
+}
+
+test "lu, solve, det, inverse" {
+    let a = m([[2.0, 1.0, 1.0], [4.0, -6.0, 0.0], [-2.0, 7.0, 2.0]])
+    let f = a.lu().unwrap()
+    assert(f.permutation().mul(a).unwrap().approx_eq(f.lower().mul(f.upper()).unwrap(), 1e-14))
+    assert(f.perm == [1, 0, 2] && f.sign == -1.0)
+    let x = a.solve([5.0, -2.0, 9.0]).unwrap()
+    assert(vclose(x, [1.0, 1.0, 2.0], 1e-14))
+    assert(close(a.det().unwrap(), -16.0))
+    assert(m([[1.0, 2.0], [3.0, 4.0]]).det() == Ok(-2.0))
+    assert(identity(4).det() == Ok(1.0) && zeros(0, 0).det() == Ok(1.0))
+    let inv = a.inverse().unwrap()
+    assert(inv.mul(a).unwrap().approx_eq(identity(3), 1e-14))
+    assert(a.mul(inv).unwrap().approx_eq(identity(3), 1e-14))
+    assert(m([[4.0, 7.0], [2.0, 6.0]]).inverse().unwrap().approx_eq(m([[0.6, -0.7], [-0.2, 0.4]]), 1e-15))
+    // pivoting is needed: the leading element is zero
+    assert(m([[0.0, 1.0], [1.0, 0.0]]).solve([2.0, 3.0]) == Ok([3.0, 2.0]))
+    let xs = f.solve_matrix(m([[5.0, 1.0], [-2.0, 0.0], [9.0, 0.0]])).unwrap()
+    assert(vclose(xs.col(0), [1.0, 1.0, 2.0], 1e-14))
+    assert(f.solve([1.0]).is_err() && f.solve_matrix(zeros(2, 2)).is_err())
+}
+
+fn close(a: Float, b: Float) -> Bool {
+    (a - b).abs() <= 1e-12 * (1.0 + b.abs())
+}
+
+test "singular and badly shaped systems" {
+    assert(m([[1.0, 2.0], [2.0, 4.0]]).lu().is_err())
+    assert(m([[1.0, 2.0], [2.0, 4.0]]).solve([1.0, 2.0]) == Err(Singular))
+    assert(m([[1.0, 2.0], [2.0, 4.0]]).det() == Ok(0.0))
+    let near = m([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
+    assert(near.inverse() == Err(Singular))
+    assert(near.det().unwrap().abs() < 1e-12)
+    assert(zeros(3, 3).solve([1.0, 1.0, 1.0]) == Err(Singular))
+    assert(m([[1.0, 2.0]]).solve([1.0]) == Err(NotSquare(1, 2)))
+    assert(m([[1.0, 2.0]]).det() == Err(NotSquare(1, 2)))
+    // a tiny but well-conditioned matrix is not singular
+    let tiny = identity(2).scale(1e-200)
+    assert(tiny.solve([1e-200, 2e-200]) == Ok([1.0, 2.0]))
+}
+
+test "qr and least squares" {
+    let a = m([[12.0, -51.0, 4.0], [6.0, 167.0, -68.0], [-4.0, 24.0, -41.0]])
+    let f = a.qr().unwrap()
+    assert(f.q.mul(f.r).unwrap().approx_eq(a, 1e-13))
+    assert(f.q.transpose().mul(f.q).unwrap().approx_eq(identity(3), 1e-14))
+    for i in 0..3 {
+        for j in 0..i {
+            assert(f.r.get(i, j) == 0.0)
+        }
+    }
+    assert(close(f.r.get(0, 0).abs(), 14.0))
+    let tall = m([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])
+    let t = tall.qr().unwrap()
+    assert(t.q.rows == 3 && t.q.cols == 2 && t.r.rows == 2)
+    assert(t.q.mul(t.r).unwrap().approx_eq(tall, 1e-14))
+    assert(vclose(tall.least_squares([1.0, 3.0, 5.0]).unwrap(), [1.0, 2.0], 1e-14))
+    // the best line through (0, 1), (1, 2), (2, 4): slope 1.5, intercept 5/6
+    assert(vclose(tall.least_squares([1.0, 2.0, 4.0]).unwrap(), [5.0 / 6.0, 1.5], 1e-14))
+    assert(m([[1.0, 2.0, 3.0]]).qr().is_err())
+    assert(m([[1.0, 2.0], [2.0, 4.0], [3.0, 6.0]]).least_squares([1.0, 2.0, 3.0]) == Err(Singular))
+    assert(tall.least_squares([1.0]).is_err())
+    let z = zeros(2, 2).qr().unwrap()
+    assert(z.q.mul(z.r).unwrap() == zeros(2, 2))
+}
+
+test "cholesky" {
+    let a = m([[4.0, 12.0, -16.0], [12.0, 37.0, -43.0], [-16.0, -43.0, 98.0]])
+    let c = a.cholesky().unwrap()
+    assert(c.l == m([[2.0, 0.0, 0.0], [6.0, 1.0, 0.0], [-8.0, 5.0, 3.0]]))
+    assert(c.l.mul(c.l.transpose()).unwrap() == a)
+    let x = c.solve([1.0, 2.0, 3.0]).unwrap()
+    assert(vclose(a.mul_vec(x).unwrap(), [1.0, 2.0, 3.0], 1e-12))
+    assert(vclose(x, a.solve([1.0, 2.0, 3.0]).unwrap(), 1e-12))
+    assert(close(c.det(), a.det().unwrap()))
+    assert(m([[1.0, 2.0], [3.0, 4.0]]).cholesky().is_err())
+    assert(m([[1.0, 2.0], [2.0, 1.0]]).cholesky() == Err(NotPositiveDefinite))
+    assert(m([[1.0, 2.0], [3.0, 1.0]]).cholesky() == Err(NotSymmetric))
+    assert(m([[1.0, 2.0]]).cholesky() == Err(NotSquare(1, 2)))
+    assert(c.solve([1.0]).is_err())
+}
+
+test "a larger random system" {
+    var state = 12345
+    var data: [Float] = []
+    for _ in 0..(30 * 30) {
+        state = (state * 1103515245 + 12345) % 2147483648
+        data.push(state.to_float() / 2147483648.0 - 0.5)
+    }
+    let a = from_array(30, 30, data).add(identity(30).scale(5.0)).unwrap()
+    var b: [Float] = []
+    for i in 0..30 {
+        b.push(i.to_float())
+    }
+    let x = a.solve(b).unwrap()
+    assert(vclose(a.mul_vec(x).unwrap(), b, 1e-12))
+    let q = a.least_squares(b).unwrap()
+    assert(vclose(q, x, 1e-10))
+    let spd = a.transpose().mul(a).unwrap()
+    let cx = spd.cholesky().unwrap().solve(b).unwrap()
+    assert(vclose(spd.mul_vec(cx).unwrap(), b, 1e-10))
+    assert(a.inverse().unwrap().mul(a).unwrap().approx_eq(identity(30), 1e-12))
+}

@@ -1,0 +1,800 @@
+// datetime: what `std.time` leaves out: calendar dates without a time (`Date`, with ISO
+// week numbers and month arithmetic that clamps the day), signed durations (`Duration`,
+// with ISO 8601 `P1DT2H30M` text), fixed UTC offsets (`Offset`) and moments that keep
+// their offset (`Zoned`), parsed from and written as RFC 3339 / ISO 8601. Time zones
+// are fixed offsets only: there is no time-zone database, so daylight-saving rules are
+// up to the caller. Precision is the millisecond, as in `std.time`, whose `DateTime`
+// (UTC calendar fields) this package builds on. Pure PG, no grants needed (it takes no
+// capability; the current time is `datetime.from_unix_ms(io.clock().unix_ms(), o)`):
+//
+//     [dependencies]
+//     datetime = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/datetime" }
+//
+//     import datetime
+//
+//     fn main(io: Io) -> Result[(), Str] {
+//         let t = datetime.parse_rfc3339("2026-12-15T09:30:00+01:00")?
+//         io.println(t.utc().iso())                                   // 2026-12-15T08:30:00Z
+//         io.println(t.add(datetime.hours(36)))                       // 2026-12-16T21:30:00+01:00
+//         io.println(t.with_offset(datetime.offset(-5, 0)))           // 2026-12-15T03:30:00-05:00
+//         let d = datetime.parse_date("2024-01-31")?
+//         io.println("{d.add_months(1)} {d.weekday_name()} {d.iso_week_text()}")   // 2024-02-29 Wednesday 2024-W05-3
+//         io.println(datetime.parse_duration("PT1H30M")?.minutes_total())          // 90
+//         Ok(())
+//     }
+
+import std.time
+
+fn pad(n: Int, width: Int) -> Str {
+    let s = n.abs().to_str()
+    let z = if s.len() < width { "0".repeat(width - s.len()) } else { "" }
+    if n < 0 { "-" + z + s } else { z + s }
+}
+
+fn floor_div(a: Int, b: Int) -> Int {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+// The digits of s[a..b] as a number, `None` unless they are all ASCII digits.
+fn digits(s: Str, a: Int, b: Int) -> Option[Int] {
+    if a < 0 || b > s.len() || a >= b {
+        return None
+    }
+    for i in a..b {
+        let c = s.byte_at(i)
+        if c < 48 || c > 57 {
+            return None
+        }
+    }
+    s.slice(a, b).parse_int()
+}
+
+// ---------------------------------------------------------------------------------
+// Dates
+
+/// A day of the proleptic Gregorian calendar, without a time or zone. Dates compare in
+/// calendar order and print as ISO 8601 (`2026-12-15`). Build one with `date` (checked)
+/// or `parse_date`: `datetime.date(2026, 12, 15)?.weekday() == 2`.
+@derive(Ord)
+pub struct Date {
+    year: Int,
+    month: Int,
+    day: Int,
+}
+
+/// The date `year-month-day`, an error if there is no such day:
+/// `datetime.date(2024, 2, 29).is_ok()`, `datetime.date(2023, 2, 29).is_err()`.
+pub fn date(year: Int, month: Int, day: Int) -> Result[Date, Str] {
+    if month < 1 || month > 12 || day < 1 || day > time.days_in_month(year, month) {
+        return Err("no such date: {pad(year, 4)}-{pad(month, 2)}-{pad(day, 2)}")
+    }
+    Ok(Date { year: year, month: month, day: day })
+}
+
+/// The date `days` days after 1970-01-01 (negative before it):
+/// `datetime.from_days(0) == datetime.date(1970, 1, 1)?`.
+pub fn from_days(days: Int) -> Date {
+    of_datetime(time.from_unix_ms(days * time.MS_PER_DAY))
+}
+
+/// The calendar date of a `std.time` moment (in UTC): `datetime.of_datetime(time.date(2026, 1, 2))`.
+pub fn of_datetime(t: time.DateTime) -> Date {
+    Date { year: t.year, month: t.month, day: t.day }
+}
+
+/// Parses an ISO 8601 calendar date `YYYY-MM-DD`, ordinal date `YYYY-DDD` or week date
+/// `YYYY-Www-D`: `parse_date("2026-12-15")`, `parse_date("2026-349")` and
+/// `parse_date("2026-W51-2")` are the same day.
+pub fn parse_date(s: Str) -> Result[Date, Str] {
+    let bad = Err("invalid ISO 8601 date: `{s}`")
+    if s.len() < 8 || s.byte_at(4) != 45 {
+        return bad
+    }
+    let y = match digits(s, 0, 4) {
+        Some(y) => y,
+        None => return bad,
+    }
+    if s.len() == 10 && s.byte_at(7) == 45 {
+        return match (digits(s, 5, 7), digits(s, 8, 10)) {
+            (Some(m), Some(d)) => date(y, m, d),
+            _ => bad,
+        }
+    }
+    if s.len() == 8 {
+        return match digits(s, 5, 8) {
+            Some(n) if n >= 1 && n <= (if time.is_leap_year(y) { 366 } else { 365 }) => Ok(Date { year: y, month: 1, day: 1 }.add_days(n - 1)),
+            _ => bad,
+        }
+    }
+    if s.len() == 10 && s.byte_at(5) == 87 && s.byte_at(8) == 45 {
+        return match (digits(s, 6, 8), digits(s, 9, 10)) {
+            (Some(w), Some(d)) if w >= 1 && w <= weeks_in_year(y) && d >= 1 && d <= 7 => Ok(week_one_monday(y).add_days((w - 1) * 7 + d - 1)),
+            _ => bad,
+        }
+    }
+    bad
+}
+
+// The Monday of ISO week 1 of `y` (the week holding January 4th).
+fn week_one_monday(y: Int) -> Date {
+    let jan4 = Date { year: y, month: 1, day: 4 }
+    jan4.add_days(1 - jan4.weekday())
+}
+
+/// The number of ISO weeks (52 or 53) in ISO week-year `y`: `weeks_in_year(2026) == 53`.
+pub fn weeks_in_year(y: Int) -> Int {
+    (week_one_monday(y + 1).days() - week_one_monday(y).days()) / 7
+}
+
+impl Date {
+    /// Days since 1970-01-01 (negative before it): `date(1970, 1, 2)?.days() == 1`.
+    pub fn days(self) -> Int {
+        time.date(self.year, self.month, self.day).unix_ms() / time.MS_PER_DAY
+    }
+
+    /// The date `n` days later (earlier if `n` is negative): `d.add_days(-1)`.
+    pub fn add_days(self, n: Int) -> Date {
+        from_days(self.days() + n)
+    }
+
+    /// The same day `n` months later, clamped to the end of a shorter month:
+    /// `date(2024, 1, 31)?.add_months(1) == date(2024, 2, 29)?`.
+    pub fn add_months(self, n: Int) -> Date {
+        let total = self.year * 12 + (self.month - 1) + n
+        let y = floor_div(total, 12)
+        let m = total - y * 12 + 1
+        Date { year: y, month: m, day: self.day.min(time.days_in_month(y, m)) }
+    }
+
+    /// The same day `n` years later; February 29 becomes February 28 in a common year:
+    /// `date(2024, 2, 29)?.add_years(1) == date(2025, 2, 28)?`.
+    pub fn add_years(self, n: Int) -> Date {
+        self.add_months(12 * n)
+    }
+
+    /// The number of days from `self` to `other` (negative if `other` is earlier):
+    /// `date(2026, 1, 1)?.days_until(date(2026, 12, 25)?) == 358`.
+    pub fn days_until(self, other: Date) -> Int {
+        other.days() - self.days()
+    }
+
+    /// The ISO weekday: 1 for Monday through 7 for Sunday: `date(2026, 12, 15)?.weekday() == 2`.
+    pub fn weekday(self) -> Int {
+        // 1970-01-01 was a Thursday
+        let r = (self.days() + 3) % 7
+        (if r < 0 { r + 7 } else { r }) + 1
+    }
+
+    /// The English name of the weekday: `date(2026, 12, 15)?.weekday_name() == "Tuesday"`.
+    pub fn weekday_name(self) -> Str {
+        ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][self.weekday() - 1]
+    }
+
+    /// The day of the year, from 1: `date(2024, 12, 31)?.day_of_year() == 366`.
+    pub fn day_of_year(self) -> Int {
+        self.days() - Date { year: self.year, month: 1, day: 1 }.days() + 1
+    }
+
+    /// The ISO week-year and week number (1 to 53); the week-year differs from the
+    /// calendar year in the first and last days of some years:
+    /// `date(2027, 1, 1)?.iso_week() == (2026, 53)`.
+    pub fn iso_week(self) -> (Int, Int) {
+        let thursday = self.add_days(4 - self.weekday())
+        (thursday.year, (thursday.day_of_year() - 1) / 7 + 1)
+    }
+
+    /// The ISO week date: `date(2026, 12, 15)?.iso_week_text() == "2026-W51-2"`.
+    pub fn iso_week_text(self) -> Str {
+        let (y, w) = self.iso_week()
+        "{pad(y, 4)}-W{pad(w, 2)}-{self.weekday()}"
+    }
+
+    /// The number of days in the date's month: `date(2025, 2, 10)?.days_in_month() == 28`.
+    pub fn days_in_month(self) -> Int {
+        time.days_in_month(self.year, self.month)
+    }
+
+    /// The first day of the date's month: `date(2025, 2, 10)?.start_of_month().day == 1`.
+    pub fn start_of_month(self) -> Date {
+        Date { day: 1, ..self }
+    }
+
+    /// The last day of the date's month: `date(2024, 2, 10)?.end_of_month().day == 29`.
+    pub fn end_of_month(self) -> Date {
+        Date { day: self.days_in_month(), ..self }
+    }
+
+    /// Whether the date falls on a Saturday or Sunday.
+    pub fn is_weekend(self) -> Bool {
+        self.weekday() >= 6
+    }
+
+    /// The date as ISO 8601 text: `date(2026, 3, 7)?.iso() == "2026-03-07"`.
+    pub fn iso(self) -> Str {
+        "{pad(self.year, 4)}-{pad(self.month, 2)}-{pad(self.day, 2)}"
+    }
+
+    /// The start of the day in UTC as a `std.time.DateTime`.
+    pub fn to_datetime(self) -> time.DateTime {
+        time.date(self.year, self.month, self.day)
+    }
+
+    /// The moment the day starts at offset `o`: `date(2026, 1, 1)?.at(0, 0, 0, utc())`.
+    pub fn at(self, hour: Int, minute: Int, second: Int, o: Offset) -> Zoned
+        requires hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60
+    {
+        let local = self.days() * time.MS_PER_DAY + hour * time.MS_PER_HOUR + minute * time.MS_PER_MINUTE + second * time.MS_PER_SECOND
+        Zoned { instant: local - o.minutes * time.MS_PER_MINUTE, offset: o }
+    }
+}
+
+impl Show for Date {
+    fn show(self) -> Str {
+        self.iso()
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Durations
+
+/// A signed length of time in milliseconds. Durations compare by length and print as
+/// `1h 30m` (`std.time.duration_text`); `iso()` gives ISO 8601 text such as `PT1H30M`.
+@derive(Ord)
+pub struct Duration {
+    ms: Int,
+}
+
+/// `n` milliseconds: `millis(1500).iso() == "PT1.5S"`.
+pub fn millis(n: Int) -> Duration {
+    Duration { ms: n }
+}
+
+/// `n` seconds: `seconds(90) == minutes(1).add(seconds(30))`.
+pub fn seconds(n: Int) -> Duration {
+    Duration { ms: n * time.MS_PER_SECOND }
+}
+
+/// `n` minutes: `minutes(2).ms == 120000`.
+pub fn minutes(n: Int) -> Duration {
+    Duration { ms: n * time.MS_PER_MINUTE }
+}
+
+/// `n` hours: `hours(1).iso() == "PT1H"`.
+pub fn hours(n: Int) -> Duration {
+    Duration { ms: n * time.MS_PER_HOUR }
+}
+
+/// `n` days of exactly 24 hours: `days(2).iso() == "P2D"`.
+pub fn days(n: Int) -> Duration {
+    Duration { ms: n * time.MS_PER_DAY }
+}
+
+/// `n` weeks of exactly 7 days: `weeks(1) == days(7)`.
+pub fn weeks(n: Int) -> Duration {
+    Duration { ms: n * time.MS_PER_WEEK }
+}
+
+/// Parses an ISO 8601 duration with fixed-length units: weeks `PnW`, or days, hours,
+/// minutes and seconds `PnDTnHnMnS` (seconds may have a fraction, kept to the
+/// millisecond), with an optional leading `-`. Years and months are refused, since their
+/// length varies: `parse_duration("P1DT2H30M") == Ok(days(1).add(hours(2)).add(minutes(30)))`.
+pub fn parse_duration(s: Str) -> Result[Duration, Str] {
+    let bad = Err("invalid ISO 8601 duration: `{s}`")
+    let neg = s.starts_with("-")
+    let body = if neg || s.starts_with("+") { s.slice(1, s.len()) } else { s }
+    if !body.starts_with("P") || body.len() < 3 {
+        return bad
+    }
+    var total = 0
+    var in_time = false
+    var i = 1
+    var seen = ""
+    while i < body.len() {
+        let c = body.byte_at(i)
+        if c == 84 {
+            if in_time || i + 1 == body.len() {
+                return bad
+            }
+            in_time = true
+            i += 1
+            continue
+        }
+        var j = i
+        while j < body.len() && body.byte_at(j) >= 48 && body.byte_at(j) <= 57 {
+            j += 1
+        }
+        let whole = match digits(body, i, j) {
+            Some(n) => n,
+            None => return bad,
+        }
+        var frac_ms = 0
+        if j < body.len() && (body.byte_at(j) == 46 || body.byte_at(j) == 44) {
+            var k = j + 1
+            while k < body.len() && body.byte_at(k) >= 48 && body.byte_at(k) <= 57 {
+                k += 1
+            }
+            if k == j + 1 {
+                return bad
+            }
+            let f = body.slice(j + 1, (j + 4).min(k))
+            frac_ms = f.parse_int().unwrap_or(0) * [100, 10, 1][f.len() - 1]
+            j = k
+            if j >= body.len() || body.byte_at(j) != 83 || !in_time {
+                return bad
+            }
+        }
+        if j >= body.len() {
+            return bad
+        }
+        let unit = body.slice(j, j + 1)
+        let key = if in_time { "T" + unit } else { unit }
+        let per = match key {
+            "W" => time.MS_PER_WEEK,
+            "D" => time.MS_PER_DAY,
+            "TH" => time.MS_PER_HOUR,
+            "TM" => time.MS_PER_MINUTE,
+            "TS" => time.MS_PER_SECOND,
+            "Y" | "M" => return Err("years and months have no fixed length: `{s}`"),
+            _ => return bad,
+        }
+        // units must come in order, each at most once
+        let order = ["W", "D", "TH", "TM", "TS"]
+        let pos = order.index_of(key).unwrap_or(0)
+        if seen != "" && order.index_of(seen).unwrap_or(0) >= pos {
+            return bad
+        }
+        if key == "W" && body.len() != j + 1 {
+            return bad
+        }
+        seen = key
+        total += whole * per + frac_ms
+        i = j + 1
+    }
+    if seen == "" {
+        return bad
+    }
+    Ok(Duration { ms: if neg { -total } else { total } })
+}
+
+impl Duration {
+    /// The sum: `hours(1).add(minutes(30)).iso() == "PT1H30M"`.
+    pub fn add(self, other: Duration) -> Duration {
+        Duration { ms: self.ms + other.ms }
+    }
+
+    /// The difference: `hours(1).sub(minutes(90)) == minutes(-30)`.
+    pub fn sub(self, other: Duration) -> Duration {
+        Duration { ms: self.ms - other.ms }
+    }
+
+    /// The duration `k` times as long: `minutes(20).times(3) == hours(1)`.
+    pub fn times(self, k: Int) -> Duration {
+        Duration { ms: self.ms * k }
+    }
+
+    /// The duration with the opposite sign: `hours(1).neg().ms == -3600000`.
+    pub fn neg(self) -> Duration {
+        Duration { ms: -self.ms }
+    }
+
+    /// The duration without its sign: `hours(-1).abs() == hours(1)`.
+    pub fn abs(self) -> Duration {
+        Duration { ms: self.ms.abs() }
+    }
+
+    /// Whether the duration is shorter than zero.
+    pub fn is_negative(self) -> Bool {
+        self.ms < 0
+    }
+
+    /// Whole seconds, truncated toward zero: `millis(-1500).seconds_total() == -1`.
+    pub fn seconds_total(self) -> Int {
+        self.ms / time.MS_PER_SECOND
+    }
+
+    /// Whole minutes, truncated toward zero: `hours(2).minutes_total() == 120`.
+    pub fn minutes_total(self) -> Int {
+        self.ms / time.MS_PER_MINUTE
+    }
+
+    /// Whole hours, truncated toward zero: `days(1).hours_total() == 24`.
+    pub fn hours_total(self) -> Int {
+        self.ms / time.MS_PER_HOUR
+    }
+
+    /// The length in seconds as a `Float`: `millis(1500).as_seconds() == 1.5`.
+    pub fn as_seconds(self) -> Float {
+        self.ms.to_float() / 1000.0
+    }
+
+    /// ISO 8601 text with days, hours, minutes and seconds, `PT0S` for zero and a leading
+    /// `-` when negative: `days(1).add(millis(1500)).iso() == "P1DT1.5S"`.
+    pub fn iso(self) -> Str {
+        if self.ms == 0 {
+            return "PT0S"
+        }
+        if self.ms < 0 {
+            if self.ms == Int.MIN {
+                return "-" + Duration { ms: -(self.ms + 1) }.iso()
+            }
+            return "-" + self.neg().iso()
+        }
+        let d = self.ms / time.MS_PER_DAY
+        let h = self.ms % time.MS_PER_DAY / time.MS_PER_HOUR
+        let m = self.ms % time.MS_PER_HOUR / time.MS_PER_MINUTE
+        let s = self.ms % time.MS_PER_MINUTE / time.MS_PER_SECOND
+        let f = self.ms % time.MS_PER_SECOND
+        var out = "P"
+        if d > 0 {
+            out = out + "{d}D"
+        }
+        if h > 0 || m > 0 || s > 0 || f > 0 {
+            out = out + "T"
+            if h > 0 {
+                out = out + "{h}H"
+            }
+            if m > 0 {
+                out = out + "{m}M"
+            }
+            if s > 0 || f > 0 {
+                out = out + "{s}" + frac_text(f) + "S"
+            }
+        }
+        out
+    }
+}
+
+// ".5" for 500 ms, ".25" for 250 ms, "" for 0.
+fn frac_text(ms: Int) -> Str {
+    if ms == 0 {
+        return ""
+    }
+    var t = pad(ms, 3)
+    while t.ends_with("0") {
+        t = t.slice(0, t.len() - 1)
+    }
+    "." + t
+}
+
+impl Show for Duration {
+    fn show(self) -> Str {
+        time.duration_text(self.ms)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Offsets and zoned moments
+
+/// A fixed offset from UTC in minutes (east positive), from -18:00 to +18:00. Prints as
+/// `Z` for UTC and `+05:30` otherwise.
+@derive(Ord)
+pub struct Offset {
+    minutes: Int,
+}
+
+/// The UTC offset `Z`: `utc().minutes == 0`.
+pub fn utc() -> Offset {
+    Offset { minutes: 0 }
+}
+
+/// The offset `hours:minutes` from UTC; for negative offsets both are negative or zero:
+/// `offset(5, 30)` is `+05:30`, `offset(-3, -30)` is `-03:30`.
+pub fn offset(hours: Int, minutes: Int) -> Offset
+    requires hours >= -18 && hours <= 18 && minutes > -60 && minutes < 60
+    requires (hours >= 0 && minutes >= 0) || (hours <= 0 && minutes <= 0)
+    requires (hours * 60 + minutes).abs() <= 18 * 60
+{
+    Offset { minutes: hours * 60 + minutes }
+}
+
+impl Offset {
+    /// `Z`, or the offset as `±hh:mm`: `offset(-5, 0).iso() == "-05:00"`.
+    pub fn iso(self) -> Str {
+        if self.minutes == 0 {
+            return "Z"
+        }
+        let sign = if self.minutes < 0 { "-" } else { "+" }
+        let m = self.minutes.abs()
+        "{sign}{pad(m / 60, 2)}:{pad(m % 60, 2)}"
+    }
+}
+
+impl Show for Offset {
+    fn show(self) -> Str {
+        self.iso()
+    }
+}
+
+/// A moment together with the UTC offset it is seen at: `instant` is milliseconds since
+/// 1970-01-01T00:00:00Z, and the local calendar fields are `instant` shifted by `offset`.
+/// Zoned moments compare by instant first (then by offset, so that `==` means the same
+/// instant at the same offset) and print as RFC 3339: `2026-12-15T09:30:00+01:00`.
+pub struct Zoned {
+    instant: Int,
+    offset: Offset,
+}
+
+impl Ord for Zoned {
+    fn cmp(self, other: Self) -> Int {
+        if self.instant != other.instant {
+            if self.instant < other.instant { -1 } else { 1 }
+        } else {
+            self.offset.minutes - other.offset.minutes
+        }
+    }
+}
+
+/// The moment `ms` milliseconds after the epoch, seen at offset `o`:
+/// `from_unix_ms(0, utc()).iso() == "1970-01-01T00:00:00Z"`. The current moment is
+/// `datetime.from_unix_ms(io.clock().unix_ms(), o)` (the package itself takes no `Clock`,
+/// so it needs no grant).
+pub fn from_unix_ms(ms: Int, o: Offset) -> Zoned {
+    Zoned { instant: ms, offset: o }
+}
+
+/// A `std.time` moment (UTC) seen at offset `o`: `of_utc(time.date(2026, 1, 1), offset(1, 0))`.
+pub fn of_utc(t: time.DateTime, o: Offset) -> Zoned {
+    Zoned { instant: t.unix_ms(), offset: o }
+}
+
+/// Parses an RFC 3339 timestamp, `YYYY-MM-DDThh:mm:ss[.fff…](Z|±hh:mm)`, keeping its
+/// offset. `T` and `Z` may be lowercase and `T` may be a space; fractions beyond the
+/// millisecond are truncated, and a leap second (`:60`) is read as `:59`:
+/// `parse_rfc3339("2026-12-15T09:30:00.5+01:00")?.utc().iso() == "2026-12-15T08:30:00.500Z"`.
+pub fn parse_rfc3339(s: Str) -> Result[Zoned, Str] {
+    let bad = Err("invalid RFC 3339 timestamp: `{s}`")
+    if s.len() < 20 {
+        return bad
+    }
+    let d = match parse_date(s.slice(0, 10)) {
+        Ok(d) => d,
+        Err(_) => return bad,
+    }
+    let sep = s.byte_at(10)
+    if (sep != 84 && sep != 116 && sep != 32) || s.byte_at(13) != 58 || s.byte_at(16) != 58 {
+        return bad
+    }
+    let (h, mi, sec) = match (digits(s, 11, 13), digits(s, 14, 16), digits(s, 17, 19)) {
+        (Some(h), Some(mi), Some(sec)) if h < 24 && mi < 60 && sec <= 60 => (h, mi, sec.min(59)),
+        _ => return bad,
+    }
+    var i = 19
+    var ms = 0
+    if s.byte_at(i) == 46 {
+        var j = i + 1
+        while j < s.len() && s.byte_at(j) >= 48 && s.byte_at(j) <= 57 {
+            j += 1
+        }
+        if j == i + 1 {
+            return bad
+        }
+        let f = s.slice(i + 1, (i + 4).min(j))
+        ms = f.parse_int().unwrap_or(0) * [100, 10, 1][f.len() - 1]
+        i = j
+    }
+    let o = match parse_offset(s.slice(i, s.len())) {
+        Some(o) => o,
+        None => return bad,
+    }
+    let local = d.days() * time.MS_PER_DAY + h * time.MS_PER_HOUR + mi * time.MS_PER_MINUTE + sec * time.MS_PER_SECOND + ms
+    Ok(Zoned { instant: local - o.minutes * time.MS_PER_MINUTE, offset: o })
+}
+
+/// Parses an offset `Z`, `z` or `±hh:mm` (up to 18 hours):
+/// `parse_offset("+05:30") == Some(offset(5, 30))`, `parse_offset("+5") == None`.
+pub fn parse_offset(s: Str) -> Option[Offset] {
+    if s == "Z" || s == "z" {
+        return Some(utc())
+    }
+    if s.len() != 6 || s.byte_at(3) != 58 {
+        return None
+    }
+    let c = s.byte_at(0)
+    if c != 43 && c != 45 {
+        return None
+    }
+    let h = digits(s, 1, 3)?
+    let m = digits(s, 4, 6)?
+    let total = h * 60 + m
+    if m > 59 || total > 18 * 60 {
+        return None
+    }
+    Some(Offset { minutes: if c == 45 { -total } else { total } })
+}
+
+impl Zoned {
+    /// The local calendar fields at the moment's offset, as a `std.time.DateTime`:
+    /// `parse_rfc3339("2026-12-15T23:30:00-02:00")?.local().day == 15`.
+    pub fn local(self) -> time.DateTime {
+        time.from_unix_ms(self.instant + self.offset.minutes * time.MS_PER_MINUTE)
+    }
+
+    /// The moment in UTC: `parse_rfc3339("2026-12-15T23:30:00-02:00")?.utc().day == 16`.
+    pub fn utc(self) -> time.DateTime {
+        time.from_unix_ms(self.instant)
+    }
+
+    /// The local calendar date: `t.date()`.
+    pub fn date(self) -> Date {
+        of_datetime(self.local())
+    }
+
+    /// Milliseconds since 1970-01-01T00:00:00Z.
+    pub fn unix_ms(self) -> Int {
+        self.instant
+    }
+
+    /// The same instant seen at offset `o`:
+    /// `parse_rfc3339("2026-12-15T09:30:00Z")?.with_offset(offset(1, 0)).iso() == "2026-12-15T10:30:00+01:00"`.
+    pub fn with_offset(self, o: Offset) -> Zoned {
+        Zoned { offset: o, ..self }
+    }
+
+    /// The moment `d` later: `t.add(hours(2))`.
+    pub fn add(self, d: Duration) -> Zoned {
+        Zoned { instant: self.instant + d.ms, ..self }
+    }
+
+    /// The same local time `n` local days later (with a fixed offset, always `n * 24h`).
+    pub fn add_days(self, n: Int) -> Zoned {
+        self.add(days(n))
+    }
+
+    /// The same local day and time `n` months later, the day clamped to the end of a
+    /// shorter month: `parse_rfc3339("2025-01-31T12:00:00+02:00")?.add_months(1).iso() == "2025-02-28T12:00:00+02:00"`.
+    pub fn add_months(self, n: Int) -> Zoned {
+        let local = self.local().add_months(n)
+        Zoned { instant: local.unix_ms() - self.offset.minutes * time.MS_PER_MINUTE, ..self }
+    }
+
+    /// The time from `other` to `self`: `t.add(hours(1)).since(t) == hours(1)`.
+    pub fn since(self, other: Zoned) -> Duration {
+        Duration { ms: self.instant - other.instant }
+    }
+
+    /// Whether both are the same instant, whatever their offsets.
+    pub fn same_instant(self, other: Zoned) -> Bool {
+        self.instant == other.instant
+    }
+
+    /// RFC 3339 text at the moment's offset, with milliseconds only when not zero:
+    /// `2026-12-15T09:30:00+01:00`, `2026-12-15T08:30:00.250Z`.
+    pub fn iso(self) -> Str {
+        let t = self.local()
+        let frac = if t.ms != 0 { "." + pad(t.ms, 3) } else { "" }
+        "{t.format("YYYY-MM-DDThh:mm:ss")}{frac}{self.offset.iso()}"
+    }
+
+    /// Text from a pattern: `YYYY MM DD hh mm ss SSS` are the local fields (as in
+    /// `std.time`), `ZZZ` the offset: `t.format("DD/MM/YYYY hh:mm ZZZ") == "15/12/2026 09:30 +01:00"`.
+    pub fn format(self, pattern: Str) -> Str {
+        self.local().format(pattern).replace("ZZZ", self.offset.iso())
+    }
+}
+
+impl Show for Zoned {
+    fn show(self) -> Str {
+        self.iso()
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+fn d(y: Int, m: Int, day: Int) -> Date {
+    date(y, m, day).unwrap()
+}
+
+test "dates" {
+    assert(date(2024, 2, 29).is_ok() && date(2023, 2, 29).is_err() && date(2026, 13, 1).is_err())
+    assert(date(2026, 4, 31) == Err("no such date: 2026-04-31"))
+    assert(from_days(0) == d(1970, 1, 1) && d(1970, 1, 2).days() == 1 && d(1969, 12, 31).days() == -1)
+    assert(d(2026, 12, 15).weekday() == 2 && d(2026, 12, 15).weekday_name() == "Tuesday")
+    assert(d(1970, 1, 1).weekday() == 4 && d(1969, 12, 28).weekday() == 7 && d(1900, 1, 1).weekday() == 1)
+    assert(d(2024, 12, 31).day_of_year() == 366 && d(2025, 1, 1).day_of_year() == 1)
+    assert(d(2024, 1, 31).add_months(1) == d(2024, 2, 29))
+    assert(d(2025, 1, 31).add_months(1) == d(2025, 2, 28))
+    assert(d(2025, 3, 31).add_months(-1) == d(2025, 2, 28))
+    assert(d(2025, 1, 15).add_months(-13) == d(2023, 12, 15))
+    assert(d(2024, 2, 29).add_years(1) == d(2025, 2, 28) && d(2024, 2, 29).add_years(4) == d(2028, 2, 29))
+    assert(d(2026, 1, 1).days_until(d(2026, 12, 25)) == 358 && d(2026, 1, 2).days_until(d(2026, 1, 1)) == -1)
+    assert(d(2025, 3, 1).add_days(-1) == d(2025, 2, 28))
+    assert(d(2025, 2, 10).days_in_month() == 28 && d(2024, 2, 10).end_of_month() == d(2024, 2, 29))
+    assert(d(2025, 2, 10).start_of_month() == d(2025, 2, 1))
+    assert(d(2026, 12, 19).is_weekend() && !d(2026, 12, 18).is_weekend())
+    assert(d(2026, 3, 7) < d(2026, 12, 1) && d(2025, 12, 31) < d(2026, 1, 1))
+    assert("{d(2026, 3, 7)}" == "2026-03-07" && d(33, 1, 1).iso() == "0033-01-01")
+    assert(d(2026, 1, 2).to_datetime() == time.date(2026, 1, 2))
+    assert(of_datetime(time.from_unix_ms(1797099839249)) == d(2026, 12, 12))
+}
+
+test "iso weeks" {
+    assert(d(2026, 12, 15).iso_week() == (2026, 51) && d(2026, 12, 15).iso_week_text() == "2026-W51-2")
+    assert(d(2027, 1, 1).iso_week() == (2026, 53))
+    assert(d(2024, 12, 30).iso_week() == (2025, 1))
+    assert(d(2021, 1, 3).iso_week() == (2020, 53))
+    assert(d(2008, 12, 29).iso_week_text() == "2009-W01-1")
+    assert(weeks_in_year(2026) == 53 && weeks_in_year(2025) == 52 && weeks_in_year(2020) == 53)
+    // every day of a few years round-trips through its week date
+    var day = d(2019, 12, 20)
+    while day < d(2022, 1, 10) {
+        assert(parse_date(day.iso_week_text()) == Ok(day))
+        day = day.add_days(1)
+    }
+}
+
+test "parsing dates" {
+    assert(parse_date("2026-12-15") == Ok(d(2026, 12, 15)))
+    assert(parse_date("2026-349") == Ok(d(2026, 12, 15)))
+    assert(parse_date("2026-W51-2") == Ok(d(2026, 12, 15)))
+    assert(parse_date("2024-366") == Ok(d(2024, 12, 31)) && parse_date("2025-366").is_err())
+    assert(parse_date("2026-02-30").is_err() && parse_date("2026-2-3").is_err())
+    assert(parse_date("2026-W54-1").is_err() && parse_date("2026-W51-8").is_err())
+    assert(parse_date("").is_err() && parse_date("abcd-ef-gh").is_err() && parse_date("2026-000").is_err())
+}
+
+test "durations" {
+    assert(hours(1).add(minutes(30)).iso() == "PT1H30M")
+    assert(days(1).add(millis(1500)).iso() == "P1DT1.5S")
+    assert(millis(0).iso() == "PT0S" && days(2).iso() == "P2D" && millis(250).iso() == "PT0.25S")
+    assert(minutes(-90).iso() == "-PT1H30M")
+    assert(millis(Int.MIN).iso().starts_with("-P"))
+    assert(seconds(90) == minutes(1).add(seconds(30)) && weeks(1) == days(7))
+    assert(hours(1).sub(minutes(90)) == minutes(-30) && minutes(20).times(3) == hours(1))
+    assert(hours(-1).abs() == hours(1) && hours(1).neg().ms == -3600000 && hours(-1).is_negative())
+    assert(millis(-1500).seconds_total() == -1 && hours(2).minutes_total() == 120 && days(1).hours_total() == 24)
+    assert(millis(1500).as_seconds() == 1.5)
+    assert(minutes(1) < hours(1) && "{hours(1).add(minutes(2))}" == "1h 2m")
+}
+
+test "parsing durations" {
+    assert(parse_duration("P1DT2H30M") == Ok(days(1).add(hours(2)).add(minutes(30))))
+    assert(parse_duration("PT1.5S") == Ok(millis(1500)) && parse_duration("PT0,25S") == Ok(millis(250)))
+    assert(parse_duration("PT0.1234S") == Ok(millis(123)))
+    assert(parse_duration("P2W") == Ok(weeks(2)) && parse_duration("-PT1H") == Ok(hours(-1)))
+    assert(parse_duration("PT36H") == Ok(hours(36)) && parse_duration("P0D") == Ok(millis(0)))
+    assert(parse_duration("P1Y") == Err("years and months have no fixed length: `P1Y`"))
+    assert(parse_duration("P1M").is_err() && parse_duration("PT1M") == Ok(minutes(1)))
+    for bad in ["", "P", "PT", "1H", "P1H", "PT1D", "P1DT", "PT1H1H", "PT1M1H", "P1W1D", "P1.5D", "PTH", "P-1D", "PT1.S"] {
+        assert(parse_duration(bad).is_err())
+    }
+    for x in [millis(0), millis(1), days(3).add(millis(7)), hours(25), minutes(-61), seconds(59).add(millis(999))] {
+        assert(parse_duration(x.iso()) == Ok(x))
+    }
+}
+
+test "offsets and zoned moments" {
+    assert(offset(5, 30).iso() == "+05:30" && offset(-3, -30).iso() == "-03:30" && utc().iso() == "Z")
+    assert(parse_offset("+05:30") == Some(offset(5, 30)) && parse_offset("-00:00") == Some(utc()))
+    assert(parse_offset("+5") == None && parse_offset("+19:00") == None && parse_offset("+01:60") == None)
+    let t = parse_rfc3339("2026-12-15T09:30:00+01:00").unwrap()
+    assert(t.utc().iso() == "2026-12-15T08:30:00Z" && t.iso() == "2026-12-15T09:30:00+01:00")
+    assert("{t.add(hours(36))}" == "2026-12-16T21:30:00+01:00")
+    assert(t.with_offset(offset(-5, 0)).iso() == "2026-12-15T03:30:00-05:00")
+    assert(t.with_offset(utc()).same_instant(t) && t.with_offset(utc()) != t)
+    assert(t.with_offset(utc()) < t && t.add(millis(1)) > t.with_offset(utc()))
+    assert(t.format("DD/MM/YYYY hh:mm ZZZ") == "15/12/2026 09:30 +01:00")
+    assert(t.date() == d(2026, 12, 15) && t.unix_ms() == t.utc().unix_ms())
+    let late = parse_rfc3339("2026-12-15T23:30:00-02:00").unwrap()
+    assert(late.local().day == 15 && late.utc().day == 16 && late.date() == d(2026, 12, 15))
+    assert(parse_rfc3339("2026-12-15T09:30:00.5+01:00").unwrap().utc().iso() == "2026-12-15T08:30:00.500Z")
+    assert(parse_rfc3339("2026-12-15t08:30:00.123456z").unwrap().iso() == "2026-12-15T08:30:00.123Z")
+    assert(parse_rfc3339("2016-12-31T23:59:60Z").unwrap().iso() == "2016-12-31T23:59:59Z")
+    assert(parse_rfc3339("2026-12-15 08:30:00Z").is_ok())
+    for bad in ["2026-12-15", "2026-12-15T09:30Z", "2026-12-15T09:30:00", "2026-12-15T24:00:00Z", "2026-02-30T00:00:00Z", "2026-12-15T09:30:00+0100", "2026-12-15T09:30:00.Z", "2026-12-15X09:30:00Z"] {
+        assert(parse_rfc3339(bad).is_err())
+    }
+    let jan = parse_rfc3339("2025-01-31T12:00:00+02:00").unwrap()
+    assert(jan.add_months(1).iso() == "2025-02-28T12:00:00+02:00")
+    assert(jan.add_months(13).iso() == "2026-02-28T12:00:00+02:00")
+    assert(jan.add_days(1).since(jan) == days(1))
+    assert(from_unix_ms(0, utc()).iso() == "1970-01-01T00:00:00Z")
+    assert(of_utc(time.date(2026, 1, 1), offset(1, 0)).iso() == "2026-01-01T01:00:00+01:00")
+    assert(d(2026, 1, 1).at(0, 0, 0, offset(1, 0)).utc().iso() == "2025-12-31T23:00:00Z")
+    // round trip through text at many offsets
+    for o in [utc(), offset(14, 0), offset(-12, 0), offset(5, 45), offset(-9, -30)] {
+        let z = from_unix_ms(1797188639249, o)
+        assert(parse_rfc3339(z.iso()) == Ok(z))
+    }
+}

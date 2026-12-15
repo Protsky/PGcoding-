@@ -1,0 +1,896 @@
+// diff: Myers' O(ND) difference algorithm in linear space, on arrays of any hashable
+// type (lines of text, words, tokens), unified diffs with context lines, and parsing and
+// applying unified patches (with offset search, and reversal). For edit distance and
+// similarity of short strings, see `std.text`'s `levenshtein` and `similarity`. Pure
+// PG, no grants needed:
+//
+//     [dependencies]
+//     diff = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/diff" }
+//
+//     import diff
+//
+//     fn main(io: Io) {
+//         let old = "one\ntwo\nthree\n"
+//         let new = "one\n2\nthree\nfour\n"
+//         let patch = diff.unified("a.txt", "b.txt", old, new, 3)
+//         io.print(patch)
+//         // --- a.txt
+//         // +++ b.txt
+//         // @@ -1,3 +1,4 @@
+//         //  one
+//         // -two
+//         // +2
+//         //  three
+//         // +four
+//         io.println(diff.apply_text(old, patch) == Ok(new))           // true
+//         io.println(diff.diff(["a", "b", "c"], ["a", "c", "d"]))      // [Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)]
+//     }
+//
+// Lines keep their `\n`, so a missing newline at the end of a file is a change like
+// any other and is written as `\ No newline at end of file`, as GNU diff does.
+
+/// One step of a diff from `a` to `b`: keep `a[i]` (equal to `b[j]`), delete `a[i]`, or
+/// insert `b[j]`. A diff lists the steps in order, so the `Keep` and `Delete` indices
+/// walk `a` from start to end, and the `Keep` and `Insert` indices walk `b`.
+pub enum Edit {
+    Keep(Int, Int),
+    Delete(Int),
+    Insert(Int),
+}
+
+/// A shortest edit script from `a` to `b` (Myers' algorithm, linear-space variant, after
+/// removing the common prefix and suffix), in O((N + M) D) time for N and M elements and
+/// D differences, and O(N + M) space. Within each run of changes the deletions come
+/// before the insertions:
+/// `diff(["a", "b", "c"], ["a", "c", "d"]) == [Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)]`.
+/// Works on any hashable elements, such as words: `diff.diff(s.words(), t.words())`.
+pub fn diff[T: Hash](a: [T], b: [T]) -> [Edit] {
+    var ids: HashMap[T, Int] = HashMap.new()
+    let x = intern(a, &ids)
+    let y = intern(b, &ids)
+    var out: [Edit] = []
+    if share_nothing(x, y, ids.len()) {
+        // no common element: skip the O((N + M)^2) search for one
+        for i in 0..x.len() {
+            out.push(Delete(i))
+        }
+        for j in 0..y.len() {
+            out.push(Insert(j))
+        }
+        return out
+    }
+    diff_range(x, 0, x.len(), y, 0, y.len(), &out)
+    deletes_first(out)
+}
+
+// Whether no id occurs in both `x` and `y` (ids are below `n`).
+fn share_nothing(x: [Int], y: [Int], n: Int) -> Bool {
+    var in_x = [false].repeat(n)
+    for id in x {
+        in_x[id] = true
+    }
+    !y.any(fn(id) { in_x[id] })
+}
+
+fn intern[T: Hash](xs: [T], inout ids: HashMap[T, Int]) -> [Int] {
+    var out: [Int] = []
+    for x in xs {
+        match ids.get(x) {
+            Some(id) => out.push(id),
+            None => {
+                let id = ids.len()
+                ids.set(x, id)
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+/// The number of insertions and deletions in `edits` (the edit distance when insertions
+/// and deletions cost one and substitutions are not allowed):
+/// `distance(diff(["a", "b"], ["b", "c"])) == 2`.
+pub fn distance(edits: [Edit]) -> Int {
+    var n = 0
+    for e in edits {
+        match e {
+            Keep(_, _) => {}
+            _ => n += 1,
+        }
+    }
+    n
+}
+
+// The length of the common run a[i..] == b[j..], within the bounds.
+fn fwd_run(a: [Int], i: Int, ie: Int, b: [Int], j: Int, je: Int) -> Int {
+    var k = 0
+    while i + k < ie && j + k < je && a[i + k] == b[j + k] {
+        k += 1
+    }
+    k
+}
+
+// The length of the common run ending just before a[i] and b[j], not below a0 / b0.
+fn back_run(a: [Int], a0: Int, i: Int, b: [Int], b0: Int, j: Int) -> Int {
+    var k = 0
+    while i - k > a0 && j - k > b0 && a[i - k - 1] == b[j - k - 1] {
+        k += 1
+    }
+    k
+}
+
+// Appends the edits turning a[a0..a1] into b[b0..b1] to `out`.
+fn diff_range(a: [Int], a0: Int, a1: Int, b: [Int], b0: Int, b1: Int, inout out: [Edit]) {
+    let p = fwd_run(a, a0, a1, b, b0, b1)
+    for k in 0..p {
+        out.push(Keep(a0 + k, b0 + k))
+    }
+    let s0 = a0 + p
+    let t0 = b0 + p
+    let q = back_run(a, s0, a1, b, t0, b1)
+    let s1 = a1 - q
+    let t1 = b1 - q
+    if s0 == s1 {
+        for j in t0..t1 {
+            out.push(Insert(j))
+        }
+    } else if t0 == t1 {
+        for i in s0..s1 {
+            out.push(Delete(i))
+        }
+    } else {
+        match bisect(a, s0, s1, b, t0, t1) {
+            Some((x, y)) if (x > s0 || y > t0) && (x < s1 || y < t1) => {
+                diff_range(a, s0, x, b, t0, y, &out)
+                diff_range(a, x, s1, b, y, t1, &out)
+            }
+            _ => {
+                for i in s0..s1 {
+                    out.push(Delete(i))
+                }
+                for j in t0..t1 {
+                    out.push(Insert(j))
+                }
+            }
+        }
+    }
+    for k in 0..q {
+        out.push(Keep(s1 + k, t1 + k))
+    }
+}
+
+// Myers' middle snake (as in diff-match-patch's bisect): runs the forward and reverse
+// searches until their paths overlap, and returns the point (absolute indices) where an
+// optimal path can be split in two.
+fn bisect(a: [Int], s0: Int, s1: Int, b: [Int], t0: Int, t1: Int) -> Option[(Int, Int)] {
+    let n = s1 - s0
+    let m = t1 - t0
+    let max_d = (n + m + 1) / 2
+    let off = max_d
+    let len = 2 * max_d + 2
+    var v1 = [-1].repeat(len)
+    var v2 = [-1].repeat(len)
+    v1[off + 1] = 0
+    v2[off + 1] = 0
+    let delta = n - m
+    let front = delta % 2 != 0
+    // diagonals that ran off the grid are skipped from then on
+    var k1start = 0
+    var k1end = 0
+    var k2start = 0
+    var k2end = 0
+    for d in 0..max_d {
+        var k1 = -d + k1start
+        while k1 <= d - k1end {
+            let x1 = forward_x(v1, off, k1, d)
+            let y1 = x1 - k1
+            let r = if y1 >= 0 { fwd_run(a, s0 + x1, s1, b, t0 + y1, t1) } else { 0 }
+            let x = x1 + r
+            let y = y1 + r
+            v1[off + k1] = x
+            if x > n {
+                k1end += 2
+            } else if y > m {
+                k1start += 2
+            } else if front {
+                let k2 = off + delta - k1
+                if k2 >= 0 && k2 < len && v2[k2] != -1 && x >= n - v2[k2] {
+                    return Some((s0 + x, t0 + y))
+                }
+            }
+            k1 += 2
+        }
+        var k2 = -d + k2start
+        while k2 <= d - k2end {
+            let x2 = forward_x(v2, off, k2, d)
+            let y2 = x2 - k2
+            let r = if y2 >= 0 { back_run(a, s0, s1 - x2, b, t0, t1 - y2) } else { 0 }
+            let x = x2 + r
+            let y = y2 + r
+            v2[off + k2] = x
+            if x > n {
+                k2end += 2
+            } else if y > m {
+                k2start += 2
+            } else if !front {
+                let k1i = off + delta - k2
+                if k1i >= 0 && k1i < len && v1[k1i] != -1 {
+                    let fx = v1[k1i]
+                    let fy = off + fx - k1i
+                    if fx >= n - x {
+                        return Some((s0 + fx, t0 + fy))
+                    }
+                }
+            }
+            k2 += 2
+        }
+    }
+    None
+}
+
+// The x reached on diagonal k at step d before following the snake.
+fn forward_x(v: [Int], off: Int, k: Int, d: Int) -> Int {
+    if k == -d || (k != d && v[off + k - 1] < v[off + k + 1]) {
+        v[off + k + 1]
+    } else {
+        v[off + k - 1] + 1
+    }
+}
+
+// Each run of changes reordered to list its deletions before its insertions.
+fn deletes_first(edits: [Edit]) -> [Edit] {
+    var out: [Edit] = []
+    var ins: [Edit] = []
+    for e in edits {
+        match e {
+            Keep(_, _) => {
+                out = out + ins
+                ins = []
+                out.push(e)
+            }
+            Delete(_) => out.push(e),
+            Insert(_) => ins.push(e),
+        }
+    }
+    out + ins
+}
+
+// ---------------------------------------------------------------------------------
+// Text, hunks and patches
+
+/// The lines of `text`, each keeping its `\n` (the last one may lack it); an empty text
+/// has no lines: `split_lines("a\nb") == ["a\n", "b"]`, `split_lines("a\n") == ["a\n"]`.
+pub fn split_lines(text: Str) -> [Str] {
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    let n = text.len()
+    while i < n {
+        if text.byte_at(i) == 10 {
+            out.push(text.slice(start, i + 1))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(text.slice(start, n))
+    }
+    out
+}
+
+/// A line of a hunk, with its `\n` if it has one.
+pub enum Line {
+    /// A line both versions have.
+    Context(Str),
+    /// A line only the old version has.
+    Removed(Str),
+    /// A line only the new version has.
+    Added(Str),
+}
+
+/// A hunk of a unified diff: the lines from `old_start` (counting from 1) on, `old_count`
+/// of them, become `new_count` lines from `new_start`. As in the format, a start is the
+/// line before the hunk when its count is 0.
+pub struct Hunk {
+    old_start: Int,
+    old_count: Int,
+    new_start: Int,
+    new_count: Int,
+    lines: [Line],
+}
+
+/// The changes to one file: its old and new names and the hunks, in order.
+pub struct Patch {
+    old_name: Str,
+    new_name: Str,
+    hunks: [Hunk],
+}
+
+/// The patch from `old` to `new` with `context` unchanged lines around each change
+/// (hunks closer than `2 * context` lines are merged):
+/// `make_patch("a", "b", "x\n", "y\n", 3).hunks.len() == 1`. Equal texts give no hunks.
+pub fn make_patch(old_name: Str, new_name: Str, old: Str, new: Str, context: Int) -> Patch
+    requires context >= 0
+{
+    let a = split_lines(old)
+    let b = split_lines(new)
+    Patch { old_name: old_name, new_name: new_name, hunks: hunks_of(a, b, diff(a, b), context) }
+}
+
+/// The unified diff from `old` to `new` as text, with `context` lines of context; empty
+/// when the texts are equal: `unified("a", "b", "x\n", "y\n", 3) == "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n"`.
+pub fn unified(old_name: Str, new_name: Str, old: Str, new: Str, context: Int) -> Str
+    requires context >= 0
+{
+    make_patch(old_name, new_name, old, new, context).to_str()
+}
+
+/// The hunks of `edits` (a diff of `a` and `b`) with `context` lines of context:
+/// `hunks_of(a, b, diff(a, b), 3)`.
+pub fn hunks_of(a: [Str], b: [Str], edits: [Edit], context: Int) -> [Hunk]
+    requires context >= 0
+{
+    let n = edits.len()
+    // apos[e], bpos[e]: lines of a and b before edit e
+    var apos = [0]
+    var bpos = [0]
+    for e in edits {
+        let (da, db) = match e {
+            Keep(_, _) => (1, 1),
+            Delete(_) => (1, 0),
+            Insert(_) => (0, 1),
+        }
+        apos.push(apos[apos.len() - 1] + da)
+        bpos.push(bpos[bpos.len() - 1] + db)
+    }
+    var hunks: [Hunk] = []
+    var i = 0
+    var prev = 0
+    while i < n {
+        while i < n && is_keep(edits[i]) {
+            i += 1
+        }
+        if i == n {
+            break
+        }
+        let start = (i - context).max(prev)
+        var end = i
+        var j = i
+        while j < n {
+            if !is_keep(edits[j]) {
+                j += 1
+                end = j
+                continue
+            }
+            var r = j
+            while r < n && is_keep(edits[r]) {
+                r += 1
+            }
+            if r == n || r - j > 2 * context {
+                break
+            }
+            j = r
+        }
+        let stop = (end + context).min(n)
+        var lines: [Line] = []
+        for e in edits.slice(start, stop) {
+            lines.push(match e {
+                Keep(x, _) => Context(a[x]),
+                Delete(x) => Removed(a[x]),
+                Insert(y) => Added(b[y]),
+            })
+        }
+        let oc = apos[stop] - apos[start]
+        let nc = bpos[stop] - bpos[start]
+        hunks.push(Hunk {
+            old_start: if oc == 0 { apos[start] } else { apos[start] + 1 },
+            old_count: oc,
+            new_start: if nc == 0 { bpos[start] } else { bpos[start] + 1 },
+            new_count: nc,
+            lines: lines,
+        })
+        prev = stop
+        i = stop
+    }
+    hunks
+}
+
+fn is_keep(e: Edit) -> Bool {
+    match e {
+        Keep(_, _) => true,
+        _ => false,
+    }
+}
+
+fn range_text(start: Int, count: Int) -> Str {
+    if count == 1 { "{start}" } else { "{start},{count}" }
+}
+
+fn line_text(prefix: Str, text: Str) -> Str {
+    if text.ends_with("\n") {
+        prefix + text
+    } else {
+        prefix + text + "\n\\ No newline at end of file\n"
+    }
+}
+
+impl Hunk {
+    /// The hunk as text, header line first: `"@@ -1 +1 @@\n-x\n+y\n"`.
+    pub fn to_str(self) -> Str {
+        var out = StrBuilder.new()
+        out.push("@@ -{range_text(self.old_start, self.old_count)} +{range_text(self.new_start, self.new_count)} @@\n")
+        for l in self.lines {
+            out.push(match l {
+                Context(t) => line_text(" ", t),
+                Removed(t) => line_text("-", t),
+                Added(t) => line_text("+", t),
+            })
+        }
+        out.to_str()
+    }
+
+    /// The lines the hunk expects in the old text (context and removed lines).
+    pub fn old_lines(self) -> [Str] {
+        var out: [Str] = []
+        for l in self.lines {
+            match l {
+                Context(t) | Removed(t) => out.push(t),
+                Added(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The lines the hunk puts in the new text (context and added lines).
+    pub fn new_lines(self) -> [Str] {
+        var out: [Str] = []
+        for l in self.lines {
+            match l {
+                Context(t) | Added(t) => out.push(t),
+                Removed(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The hunk undoing this one: removed and added lines swap, and so do the ranges.
+    pub fn reversed(self) -> Hunk {
+        Hunk {
+            old_start: self.new_start,
+            old_count: self.new_count,
+            new_start: self.old_start,
+            new_count: self.old_count,
+            lines: self.lines.map(fn(l) {
+                match l {
+                    Context(t) => Context(t),
+                    Removed(t) => Added(t),
+                    Added(t) => Removed(t),
+                }
+            }),
+        }
+    }
+}
+
+impl Patch {
+    /// The patch as unified-diff text (`---` and `+++` lines, then the hunks); empty when
+    /// it has no hunks: `make_patch("a", "b", old, new, 3).to_str()`.
+    pub fn to_str(self) -> Str {
+        if self.hunks.len() == 0 {
+            return ""
+        }
+        var out = StrBuilder.new()
+        out.push("--- {self.old_name}\n+++ {self.new_name}\n")
+        for h in self.hunks {
+            out.push(h.to_str())
+        }
+        out.to_str()
+    }
+
+    /// The patch that undoes this one: `apply(new, p.reversed()) == Ok(old)`.
+    pub fn reversed(self) -> Patch {
+        Patch { old_name: self.new_name, new_name: self.old_name, hunks: self.hunks.map(fn(h) { h.reversed() }) }
+    }
+
+    /// How many lines the patch adds and removes: `(added, removed)`.
+    pub fn line_counts(self) -> (Int, Int) {
+        var added = 0
+        var removed = 0
+        for h in self.hunks {
+            for l in h.lines {
+                match l {
+                    Added(_) => added += 1,
+                    Removed(_) => removed += 1,
+                    Context(_) => {}
+                }
+            }
+        }
+        (added, removed)
+    }
+}
+
+fn parse_range(s: Str) -> Option[(Int, Int)] {
+    match s.find(",") {
+        Some(i) => {
+            let a = s.slice(0, i).parse_int()?
+            let b = s.slice(i + 1, s.len()).parse_int()?
+            if a < 0 || b < 0 { None } else { Some((a, b)) }
+        }
+        None => {
+            let a = s.parse_int()?
+            if a < 0 { None } else { Some((a, 1)) }
+        }
+    }
+}
+
+// "@@ -a,b +c,d @@ ..." to its four numbers.
+fn parse_header(line: Str) -> Option[(Int, Int, Int, Int)] {
+    let parts = line.trim().split(" ")
+    if parts.len() < 4 || parts[0] != "@@" || parts[3] != "@@" {
+        return None
+    }
+    if !parts[1].starts_with("-") || !parts[2].starts_with("+") {
+        return None
+    }
+    let (a, b) = parse_range(parts[1].slice(1, parts[1].len()))?
+    let (c, d) = parse_range(parts[2].slice(1, parts[2].len()))?
+    Some((a, b, c, d))
+}
+
+fn name_of(line: Str) -> Str {
+    let rest = line.slice(4, line.len()).trim()
+    match rest.find("\t") {
+        Some(i) => rest.slice(0, i),
+        None => rest,
+    }
+}
+
+fn strip_newline(t: Str) -> Str {
+    if t.ends_with("\n") { t.slice(0, t.len() - 1) } else { t }
+}
+
+// The last line of `lines` without its `\n` (for `\ No newline at end of file`).
+fn drop_last_newline(lines: [Line]) -> [Line] {
+    if lines.len() == 0 {
+        return lines
+    }
+    var out = lines
+    let k = out.len() - 1
+    out[k] = match out[k] {
+        Context(t) => Context(strip_newline(t)),
+        Removed(t) => Removed(strip_newline(t)),
+        Added(t) => Added(strip_newline(t)),
+    }
+    out
+}
+
+/// Parses a unified diff of one file, as `unified` or `diff -u` writes it. Lines before
+/// the `---` line (such as `diff --git` and `index`) are skipped; the error names the line
+/// of the patch that is wrong: `parse_patch(unified("a", "b", old, new, 3))?.hunks`.
+pub fn parse_patch(text: Str) -> Result[Patch, Str] {
+    let lines = split_lines(text)
+    var old_name = ""
+    var new_name = ""
+    var hunks: [Hunk] = []
+    var i = 0
+    while i < lines.len() {
+        let line = strip_newline(lines[i])
+        if line.starts_with("--- ") && hunks.len() == 0 {
+            old_name = name_of(line)
+            i += 1
+            continue
+        }
+        if line.starts_with("+++ ") && hunks.len() == 0 {
+            new_name = name_of(line)
+            i += 1
+            continue
+        }
+        if !line.starts_with("@@") {
+            if hunks.len() > 0 && line.trim().len() > 0 {
+                return Err("line {i + 1}: unexpected text after a hunk: {line}")
+            }
+            i += 1
+            continue
+        }
+        let (os, oc, ns, nc) = match parse_header(line) {
+            Some(h) => h,
+            None => return Err("line {i + 1}: malformed hunk header: {line}"),
+        }
+        i += 1
+        var body: [Line] = []
+        var olds = 0
+        var news = 0
+        while olds < oc || news < nc {
+            if i >= lines.len() {
+                return Err("line {i}: hunk ends early: expected {oc} old and {nc} new lines")
+            }
+            let raw = lines[i]
+            let tag = if raw.len() == 0 { "" } else { raw.slice(0, 1) }
+            let rest = if raw.len() == 0 { "" } else { raw.slice(1, raw.len()) }
+            if tag == " " || raw == "\n" {
+                body.push(Context(if raw == "\n" { "\n" } else { rest }))
+                olds += 1
+                news += 1
+            } else if tag == "-" {
+                body.push(Removed(rest))
+                olds += 1
+            } else if tag == "+" {
+                body.push(Added(rest))
+                news += 1
+            } else if tag == "\\" {
+                body = drop_last_newline(body)
+            } else {
+                return Err("line {i + 1}: expected a hunk line, found: {strip_newline(raw)}")
+            }
+            if olds > oc || news > nc {
+                return Err("line {i + 1}: hunk has more lines than its header says")
+            }
+            i += 1
+        }
+        if i < lines.len() && lines[i].starts_with("\\") {
+            body = drop_last_newline(body)
+            i += 1
+        }
+        hunks.push(Hunk { old_start: os, old_count: oc, new_start: ns, new_count: nc, lines: body })
+    }
+    if hunks.len() == 0 && text.trim().len() > 0 && old_name == "" {
+        return Err("no hunks found")
+    }
+    Ok(Patch { old_name: old_name, new_name: new_name, hunks: hunks })
+}
+
+// Whether `lines[at..]` starts with `want`.
+fn matches_at(lines: [Str], at: Int, want: [Str]) -> Bool {
+    if at < 0 || at + want.len() > lines.len() {
+        return false
+    }
+    for k in 0..want.len() {
+        if lines[at + k] != want[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// `text` with `patch` applied. Each hunk is placed where its old lines (context and
+/// removed) match exactly, at the position its header names or, if the text has moved,
+/// at the nearest position after the previous hunk where they match; an error names the
+/// first hunk that matches nowhere: `apply(old, make_patch("a", "b", old, new, 3)) == Ok(new)`.
+pub fn apply(text: Str, patch: Patch) -> Result[Str, Str] {
+    let lines = split_lines(text)
+    var out = StrBuilder.new()
+    var pos = 0
+    for (hi, h) in patch.hunks.enumerate() {
+        let want = h.old_lines()
+        let expected = if h.old_count == 0 { h.old_start } else { h.old_start - 1 }
+        let last = lines.len() - want.len()
+        var at = -1
+        var delta = 0
+        while at < 0 && (expected - delta >= pos || expected + delta <= last) {
+            if expected - delta >= pos && matches_at(lines, expected - delta, want) {
+                at = expected - delta
+            } else if expected + delta >= pos && matches_at(lines, expected + delta, want) {
+                at = expected + delta
+            }
+            delta += 1
+        }
+        if at < 0 {
+            return Err("hunk {hi + 1} (@@ -{range_text(h.old_start, h.old_count)} @@) does not apply")
+        }
+        for k in pos..at {
+            out.push(lines[k])
+        }
+        for l in h.new_lines() {
+            out.push(l)
+        }
+        pos = at + want.len()
+    }
+    for k in pos..lines.len() {
+        out.push(lines[k])
+    }
+    Ok(out.to_str())
+}
+
+/// `apply` with the patch given as unified-diff text:
+/// `apply_text(old, unified("a", "b", old, new, 3)) == Ok(new)`.
+pub fn apply_text(text: Str, patch: Str) -> Result[Str, Str] {
+    apply(text, parse_patch(patch)?)
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+// Checks that `edits` is a valid edit script from a to b.
+fn valid_script(a: [Str], b: [Str], edits: [Edit]) -> Bool {
+    var i = 0
+    var j = 0
+    for e in edits {
+        match e {
+            Keep(x, y) => {
+                if x != i || y != j || a[x] != b[y] {
+                    return false
+                }
+                i += 1
+                j += 1
+            }
+            Delete(x) => {
+                if x != i {
+                    return false
+                }
+                i += 1
+            }
+            Insert(y) => {
+                if y != j {
+                    return false
+                }
+                j += 1
+            }
+        }
+    }
+    i == a.len() && j == b.len()
+}
+
+// The length of a longest common subsequence, by dynamic programming.
+fn lcs_len(a: [Str], b: [Str]) -> Int {
+    let m = b.len()
+    var prev = [0].repeat(m + 1)
+    for i in 0..a.len() {
+        var cur = [0].repeat(m + 1)
+        for j in 0..m {
+            cur[j + 1] = if a[i] == b[j] { prev[j] + 1 } else { cur[j].max(prev[j + 1]) }
+        }
+        prev = cur
+    }
+    prev[m]
+}
+
+fn chars_of(s: Str) -> [Str] {
+    s.chars()
+}
+
+test "edit scripts" {
+    assert(diff(["a", "b", "c"], ["a", "c", "d"]) == [Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)])
+    let none: [Str] = []
+    assert(diff(none, none) == [])
+    assert(diff(none, ["x", "y"]) == [Insert(0), Insert(1)])
+    assert(diff(["x", "y"], none) == [Delete(0), Delete(1)])
+    assert(diff([1, 2, 3], [1, 2, 3]) == [Keep(0, 0), Keep(1, 1), Keep(2, 2)])
+    assert(diff(["a"], ["b"]) == [Delete(0), Insert(0)])
+    assert(distance(diff(["a", "b"], ["b", "c"])) == 2)
+    let a = chars_of("ABCABBA")
+    let b = chars_of("CBABAC")
+    let e = diff(a, b)
+    assert(valid_script(a, b, e) && distance(e) == 5)
+    let w = diff("the quick brown fox".words(), "the slow brown dog".words())
+    assert(w == [Keep(0, 0), Delete(1), Insert(1), Keep(2, 2), Delete(3), Insert(3)])
+}
+
+test "scripts are valid and shortest on pseudo-random inputs" {
+    var state = 42
+    for round in 0..300 {
+        var a: [Str] = []
+        var b: [Str] = []
+        let alphabet = 2 + round % 5
+        state = (state * 1103515245 + 12345) % 2147483648
+        let la = state % 25
+        state = (state * 1103515245 + 12345) % 2147483648
+        let lb = state % 25
+        for _ in 0..la {
+            state = (state * 1103515245 + 12345) % 2147483648
+            a.push("{state % alphabet}")
+        }
+        for _ in 0..lb {
+            state = (state * 1103515245 + 12345) % 2147483648
+            b.push("{state % alphabet}")
+        }
+        let e = diff(a, b)
+        assert(valid_script(a, b, e))
+        assert(distance(e) == a.len() + b.len() - 2 * lcs_len(a, b))
+    }
+}
+
+test "large inputs" {
+    var a: [Str] = []
+    var b: [Str] = []
+    for i in 0..20000 {
+        a.push("line {i}")
+        if i % 1000 != 7 {
+            b.push("line {i}")
+        }
+        if i % 3000 == 5 {
+            b.push("new {i}")
+        }
+    }
+    let e = diff(a, b)
+    assert(valid_script(a, b, e) && distance(e) == 20 + 7)
+    // completely different inputs fall back to the worst case quickly
+    var c: [Str] = []
+    for i in 0..3000 {
+        c.push("other {i}")
+    }
+    assert(distance(diff(a.slice(0, 3000), c)) == 6000)
+}
+
+test "split lines" {
+    assert(split_lines("") == [])
+    assert(split_lines("a\nb") == ["a\n", "b"])
+    assert(split_lines("a\n") == ["a\n"])
+    assert(split_lines("\n\n") == ["\n", "\n"])
+}
+
+test "unified output" {
+    let old = "one\ntwo\nthree\n"
+    let new = "one\n2\nthree\nfour\n"
+    assert(unified("a.txt", "b.txt", old, new, 3) == "--- a.txt\n+++ b.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+2\n three\n+four\n")
+    assert(unified("a", "b", "x\n", "y\n", 3) == "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n")
+    assert(unified("a", "b", old, old, 3) == "")
+    assert(unified("a", "b", "", "new\n", 3) == "--- a\n+++ b\n@@ -0,0 +1 @@\n+new\n")
+    assert(unified("a", "b", "gone\n", "", 3) == "--- a\n+++ b\n@@ -1 +0,0 @@\n-gone\n")
+    assert(unified("a", "b", "x", "x\n", 3) == "--- a\n+++ b\n@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+x\n")
+    assert(unified("a", "b", "a\nb\nc\n", "a\nB\nc\n", 0) == "--- a\n+++ b\n@@ -2 +2 @@\n-b\n+B\n")
+}
+
+fn numbered(n: Int, changed: [Int]) -> Str {
+    var out = StrBuilder.new()
+    for i in 1..=n {
+        out.push(if changed.contains(i) { "changed {i}\n" } else { "line {i}\n" })
+    }
+    out.to_str()
+}
+
+test "hunks and context" {
+    let old = numbered(30, [])
+    let near = numbered(30, [5, 10])
+    assert(make_patch("a", "b", old, near, 3).hunks.len() == 1)
+    let far = numbered(30, [5, 20])
+    let p = make_patch("a", "b", old, far, 3)
+    assert(p.hunks.len() == 2)
+    assert(p.hunks[0].old_start == 2 && p.hunks[0].old_count == 7)
+    assert(p.hunks[1].old_start == 17 && p.hunks[1].new_count == 7)
+    assert(p.line_counts() == (2, 2))
+    // gaps of exactly 2 * context lines merge
+    assert(make_patch("a", "b", old, numbered(30, [5, 12]), 3).hunks.len() == 1)
+    assert(make_patch("a", "b", old, numbered(30, [5, 13]), 3).hunks.len() == 2)
+    assert(make_patch("a", "b", old, numbered(30, [1, 30]), 0).hunks.len() == 2)
+}
+
+test "parse, apply and reverse" {
+    let old = numbered(40, [])
+    let new = numbered(40, [3, 20, 39]) + "extra\n"
+    let text = unified("old.txt", "new.txt", old, new, 3)
+    let p = parse_patch(text).unwrap()
+    assert(p.old_name == "old.txt" && p.new_name == "new.txt" && p.hunks.len() == 3)
+    assert(p.to_str() == text)
+    assert(apply(old, p) == Ok(new))
+    assert(apply_text(old, text) == Ok(new))
+    assert(apply(new, p.reversed()) == Ok(old))
+    // the text moved: hunks are found at an offset
+    let shifted = "header 1\nheader 2\n" + old
+    assert(apply(shifted, p) == Ok("header 1\nheader 2\n" + new))
+    // a conflicting change is reported
+    let conflict = old.replace("line 20\n", "line twenty\n")
+    assert(apply(conflict, p) == Err("hunk 2 (@@ -17,7 @@) does not apply"))
+    // empty patch
+    assert(apply_text(old, "") == Ok(old))
+}
+
+test "missing final newlines round trip" {
+    let cases = [("a\nb", "a\nb\n"), ("a\nb\n", "a\nc"), ("x", "y"), ("", "z"), ("z", ""), ("same", "same")]
+    for (old, new) in cases {
+        let text = unified("a", "b", old, new, 2)
+        assert(apply_text(old, text) == Ok(new))
+        assert(apply(new, parse_patch(text).unwrap().reversed()) == Ok(old))
+    }
+}
+
+test "patches from other tools" {
+    let git = "diff --git a/f b/f\nindex 83db48f..bf269f4 100644\n--- a/f\t2024-01-01 00:00:00\n+++ b/f\n@@ -1,2 +1,2 @@ fn main\n a\n-b\n+B\n"
+    let p = parse_patch(git).unwrap()
+    assert(p.old_name == "a/f" && p.new_name == "b/f")
+    assert(apply("a\nb\n", p) == Ok("a\nB\n"))
+    // an empty context line whose space was stripped
+    assert(apply_text("a\n\nb\n", "--- f\n+++ f\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n") == Ok("a\n\nc\n"))
+    assert(parse_patch("--- a\n+++ b\n@@ -1,2 +1 @@\n-x\n").is_err())
+    assert(parse_patch("--- a\n+++ b\n@@ bogus @@\n").is_err())
+    assert(parse_patch("--- a\n+++ b\n@@ -1 +1 @@\n?x\n").is_err())
+    assert(parse_patch("just some text\n").is_err())
+}

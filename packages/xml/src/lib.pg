@@ -1,0 +1,541 @@
+// xml: parsing XML 1.0 into a tree with the system expat library, and writing a tree
+// back as XML. A dependency on this package must be granted `unsafe`, since it calls C:
+//
+//     [dependencies]
+//     xml = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/xml", allow = ["unsafe"] }
+//
+//     import xml
+//     let doc = xml.parse("<feed><entry id=\"1\">hello</entry></feed>")?
+//     doc.find("entry")?.attr("id")        // Some("1")
+//     doc.find("entry")?.text()            // "hello"
+//     doc.to_str()                         // back to text, escaped
+//
+// The tree keeps elements and text only: comments, processing instructions and the
+// document type declaration are dropped, and CDATA sections become ordinary text.
+// Entity and character references are replaced by what they stand for. Names keep their
+// namespace prefixes (`atom:link`), and `xmlns` declarations stay among the attributes;
+// prefixes are not resolved to namespace URIs. External entities and DTDs are never
+// loaded, and expat refuses documents whose entities expand explosively.
+
+unsafe extern fn pgxml_parse(text: [UInt8], encoding: Str, inout doc: CPtr) -> Int = "pgxml_parse"
+unsafe extern fn pgxml_len(doc: CPtr) -> Int = "pgxml_len"
+unsafe extern fn pgxml_copy(doc: CPtr, inout out: [UInt8]) -> Int = "pgxml_copy"
+unsafe extern fn pgxml_error(doc: CPtr) -> Str = "pgxml_error"
+unsafe extern fn pgxml_error_line(doc: CPtr) -> Int = "pgxml_error_line"
+unsafe extern fn pgxml_error_column(doc: CPtr) -> Int = "pgxml_error_column"
+unsafe extern fn pgxml_free(doc: CPtr) = "pgxml_free"
+unsafe extern fn pgxml_version() -> Str = "pgxml_version"
+
+/// A node of an XML tree: an element, with its name, its attributes in document order and
+/// its children, or a run of text (with entities already replaced):
+/// `Element("p", [("class", "x")], [Text("hi")]).to_str() == "<p class=\"x\">hi</p>"`.
+pub enum Node {
+    Element(Str, [(Str, Str)], [Node]),
+    Text(Str),
+}
+
+/// The version of expat linked in, such as `"expat_2.6.1"`: `version().starts_with("expat")`.
+pub fn version() -> Str {
+    pgxml_version()
+}
+
+/// The root element of the XML document `text`, or an error that gives expat's message
+/// and the line and column (both from 1) where it found the problem:
+/// `parse("<a>1</b>") == Err("xml: mismatched tag at line 1, column 7")`.
+/// An encoding named in the XML declaration is ignored: a `Str` is always UTF-8.
+pub fn parse(text: Str) -> Result[Node, Str] {
+    parse_with(text.bytes(), "UTF-8")
+}
+
+/// The root element of the XML document in `data`, whose encoding is found as XML
+/// prescribes: a byte order mark (UTF-8 or UTF-16), else the XML declaration (expat knows
+/// UTF-8, UTF-16, ISO-8859-1 and US-ASCII), else UTF-8. Text in the tree is always UTF-8:
+/// `parse_bytes("<a>é</a>".bytes())?.text() == "é"`; the byte 233 alone is an error, but
+/// after `<?xml version="1.0" encoding="ISO-8859-1"?>` it is also the text `"é"`.
+pub fn parse_bytes(data: [UInt8]) -> Result[Node, Str] {
+    parse_with(data, "")
+}
+
+fn parse_with(data: [UInt8], encoding: Str) -> Result[Node, Str] {
+    var doc = CPtr {}
+    let rc = pgxml_parse(data, encoding, &doc)
+    if doc.is_null() {
+        return Err("xml: out of memory")
+    }
+    if rc != 0 {
+        let msg = "xml: {pgxml_error(doc)} at line {pgxml_error_line(doc)}, column {pgxml_error_column(doc)}"
+        pgxml_free(doc)
+        return Err(msg)
+    }
+    var events = [0.to_uint8()].repeat(pgxml_len(doc))
+    let n = pgxml_copy(doc, &events)
+    pgxml_free(doc)
+    if n != events.len() {
+        return Err("xml: internal error: short event stream")
+    }
+    build(events)
+}
+
+// One element whose end tag has not been seen yet.
+struct Open {
+    name: Str,
+    attrs: [(Str, Str)],
+    children: [Node],
+}
+
+// Reads the event stream written by native/shim.c.
+struct Reader {
+    b: [UInt8],
+    i: Int,
+}
+
+impl Reader {
+    fn u32(inout self) -> Result[Int, Str] {
+        if self.i + 4 > self.b.len() {
+            return Err("xml: internal error: truncated event stream")
+        }
+        let b = self.b
+        let i = self.i
+        self.i += 4
+        Ok(b[i].to_int() | b[i + 1].to_int() << 8 | b[i + 2].to_int() << 16 | b[i + 3].to_int() << 24)
+    }
+
+    fn str(inout self) -> Result[Str, Str] {
+        let n = self.u32()?
+        if n > self.b.len() - self.i {
+            return Err("xml: internal error: truncated event stream")
+        }
+        let s = self.b.slice(self.i, self.i + n).utf8()
+        self.i += n
+        s.ok_or("xml: internal error: text that is not UTF-8")
+    }
+}
+
+fn build(events: [UInt8]) -> Result[Node, Str] {
+    var r = Reader { b: events, i: 0 }
+    var stack: [Open] = []
+    var root: Option[Node] = None
+    while r.i < events.len() {
+        let tag = events[r.i].to_int()
+        r.i += 1
+        if tag == 83 {
+            let name = r.str()?
+            let count = r.u32()?
+            var attrs: [(Str, Str)] = []
+            for _ in 0..count {
+                let k = r.str()?
+                let v = r.str()?
+                attrs.push((k, v))
+            }
+            stack.push(Open { name: name, attrs: attrs, children: [] })
+        } else if tag == 69 {
+            let top = stack.pop().ok_or("xml: internal error: unbalanced end tag")?
+            let node = Element(top.name, top.attrs, top.children)
+            if stack.is_empty() {
+                root = Some(node)
+            } else {
+                stack[stack.len() - 1].children.push(node)
+            }
+        } else if tag == 84 {
+            let t = r.str()?
+            if !stack.is_empty() {
+                stack[stack.len() - 1].children.push(Text(t))
+            }
+        } else {
+            return Err("xml: internal error: unknown event {tag}")
+        }
+    }
+    root.ok_or("xml: no root element")
+}
+
+/// `s` escaped for use as text content: `&`, `<` and `>` become entity references, a
+/// carriage return becomes `&#13;` (a parser would turn it into a newline), and characters
+/// that XML 1.0 cannot contain (control characters other than tab, newline and carriage
+/// return) become U+FFFD: `escape_text("a < b & c") == "a &lt; b &amp; c"`.
+pub fn escape_text(s: Str) -> Str {
+    escape(s, false)
+}
+
+/// `s` escaped for use inside a double-quoted attribute value: as `escape_text`, and also
+/// `"`, tab and newline (which a parser would turn into spaces):
+/// `escape_attr("say \"hi\"\n") == "say &quot;hi&quot;&#10;"`.
+pub fn escape_attr(s: Str) -> Str {
+    escape(s, true)
+}
+
+fn escape(s: Str, attr: Bool) -> Str {
+    var out = StrBuilder.new()
+    var start = 0
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte_at(i)
+        let rep = if c == 38 {
+            "&amp;"
+        } else if c == 60 {
+            "&lt;"
+        } else if c == 62 {
+            "&gt;"
+        } else if c == 13 {
+            "&#13;"
+        } else if attr && c == 34 {
+            "&quot;"
+        } else if attr && c == 9 {
+            "&#9;"
+        } else if attr && c == 10 {
+            "&#10;"
+        } else if c < 32 && c != 9 && c != 10 {
+            "\u{FFFD}"
+        } else {
+            ""
+        }
+        if rep != "" {
+            out.push(s.slice(start, i))
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    if start == 0 {
+        return s
+    }
+    out.push(s.slice(start, n))
+    out.to_str()
+}
+
+/// `node` written as an XML document: an XML declaration, the node, and a newline:
+/// `document(Element("a", [], [])) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a/>\n"`.
+pub fn document(node: Node) -> Str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{node.to_str()}\n"
+}
+
+fn write(node: Node, inout out: StrBuilder) {
+    match node {
+        Text(t) => out.push(escape_text(t)),
+        Element(name, attrs, children) => {
+            out.push("<")
+            out.push(name)
+            for (k, v) in attrs {
+                out.push(" ")
+                out.push(k)
+                out.push("=\"")
+                out.push(escape_attr(v))
+                out.push("\"")
+            }
+            if children.is_empty() {
+                out.push("/>")
+            } else {
+                out.push(">")
+                for c in children {
+                    write(c, &out)
+                }
+                out.push("</")
+                out.push(name)
+                out.push(">")
+            }
+        }
+    }
+}
+
+fn collect_text(node: Node, inout out: StrBuilder) {
+    match node {
+        Text(t) => out.push(t),
+        Element(_, _, children) => {
+            for c in children {
+                collect_text(c, &out)
+            }
+        }
+    }
+}
+
+fn collect_named(node: Node, name: Str, inout out: [Node]) {
+    match node {
+        Text(_) => {}
+        Element(_, _, children) => {
+            for c in children {
+                if c.name() == name {
+                    out.push(c)
+                }
+                collect_named(c, name, &out)
+            }
+        }
+    }
+}
+
+fn is_blank(s: Str) -> Bool {
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return false
+        }
+    }
+    true
+}
+
+impl Node {
+    /// The element's name with its prefix, if any (`"atom:link"`), or `""` for text:
+    /// `parse("<a:b xmlns:a=\"u\"/>")?.name() == "a:b"`.
+    pub fn name(self) -> Str {
+        match self {
+            Element(name, _, _) => name,
+            Text(_) => "",
+        }
+    }
+
+    /// Whether this is an element: `Text("x").is_element() == false`.
+    pub fn is_element(self) -> Bool {
+        match self {
+            Element(_, _, _) => true,
+            Text(_) => false,
+        }
+    }
+
+    /// The element's attributes in document order (none for text):
+    /// `parse("<a x=\"1\" y=\"2\"/>")?.attributes() == [("x", "1"), ("y", "2")]`.
+    pub fn attributes(self) -> [(Str, Str)] {
+        match self {
+            Element(_, attrs, _) => attrs,
+            Text(_) => [],
+        }
+    }
+
+    /// The value of attribute `name`, if the element has it:
+    /// `parse("<a x=\"1 &amp; 2\"/>")?.attr("x") == Some("1 & 2")`.
+    pub fn attr(self, name: Str) -> Option[Str] {
+        for (k, v) in self.attributes() {
+            if k == name {
+                return Some(v)
+            }
+        }
+        None
+    }
+
+    /// The element's children, text included, in document order (none for text):
+    /// `parse("<a>x<b/>y</a>")?.children().len() == 3`.
+    pub fn children(self) -> [Node] {
+        match self {
+            Element(_, _, children) => children,
+            Text(_) => [],
+        }
+    }
+
+    /// The child elements, without the text between them:
+    /// `parse("<a>x<b/>y<c/></a>")?.elements().map(fn(e) { e.name() }) == ["b", "c"]`.
+    pub fn elements(self) -> [Node] {
+        self.children().filter(fn(c) { c.is_element() })
+    }
+
+    /// The first child element named `name`:
+    /// `parse("<a><b>1</b><b>2</b></a>")?.find("b")?.text() == "1"`.
+    pub fn find(self, name: Str) -> Option[Node] {
+        for c in self.children() {
+            if c.is_element() && c.name() == name {
+                return Some(c)
+            }
+        }
+        None
+    }
+
+    /// Every child element named `name`, in document order:
+    /// `parse("<a><b>1</b><c/><b>2</b></a>")?.find_all("b").len() == 2`.
+    pub fn find_all(self, name: Str) -> [Node] {
+        self.children().filter(fn(c) { c.is_element() && c.name() == name })
+    }
+
+    /// Every element named `name` below this one, at any depth, in document order:
+    /// `parse("<a><b><b/></b><c><b/></c></a>")?.descendants("b").len() == 3`.
+    pub fn descendants(self, name: Str) -> [Node] {
+        var out: [Node] = []
+        collect_named(self, name, &out)
+        out
+    }
+
+    /// The element at the end of a path of child element names, each step taking the
+    /// first match: `parse("<a><b><c>x</c></b></a>")?.at(["b", "c"])?.text() == "x"`.
+    pub fn at(self, path: [Str]) -> Option[Node] {
+        var cur = self
+        for step in path {
+            cur = cur.find(step)?
+        }
+        Some(cur)
+    }
+
+    /// All the text inside this node, at any depth, joined without separators:
+    /// `parse("<p>a <b>bold</b> move</p>")?.text() == "a bold move"`.
+    pub fn text(self) -> Str {
+        match self {
+            Text(t) => t,
+            Element(_, _, _) => {
+                var out = StrBuilder.new()
+                collect_text(self, &out)
+                out.to_str()
+            }
+        }
+    }
+
+    /// A copy without the text nodes that hold only whitespace (indentation between
+    /// elements), at any depth:
+    /// `parse("<a>\n  <b/>\n</a>")?.without_whitespace().to_str() == "<a><b/></a>"`.
+    pub fn without_whitespace(self) -> Node {
+        match self {
+            Text(t) => Text(t),
+            Element(name, attrs, children) => {
+                var kept: [Node] = []
+                for c in children {
+                    match c {
+                        Text(t) if is_blank(t) => {}
+                        _ => kept.push(c.without_whitespace()),
+                    }
+                }
+                Element(name, attrs, kept)
+            }
+        }
+    }
+
+    /// The node written as XML, without an XML declaration, escaping text and attribute
+    /// values; an element without children is written `<name/>`:
+    /// `Element("a", [("t", "<&>")], [Text("1 < 2")]).to_str() == "<a t=\"&lt;&amp;&gt;\">1 &lt; 2</a>"`.
+    pub fn to_str(self) -> Str {
+        var out = StrBuilder.new()
+        write(self, &out)
+        out.to_str()
+    }
+}
+
+impl Show for Node {
+    fn show(self) -> Str {
+        self.to_str()
+    }
+}
+
+fn err_of(r: Result[Node, Str]) -> Str {
+    match r {
+        Ok(n) => "parsed: {n}",
+        Err(e) => e,
+    }
+}
+
+test "well-formed documents" {
+    let doc = parse("<?xml version=\"1.0\"?>\n<!-- a comment -->\n<library name=\"city\">\n  <book id=\"1\" lang=\"en\"><title>Dune</title><year>1965</year></book>\n  <book id=\"2\"><title>Solaris</title></book>\n  <?pi data?>\n</library>\n").unwrap()
+    assert(doc.name() == "library")
+    assert(doc.attr("name") == Some("city"))
+    assert(doc.attr("missing").is_none())
+    assert(doc.elements().len() == 2)
+    assert(doc.find_all("book").len() == 2)
+    let first = doc.find("book").unwrap()
+    assert(first.attributes() == [("id", "1"), ("lang", "en")])
+    assert(first.find("title").unwrap().text() == "Dune")
+    assert(doc.at(["book", "year"]).unwrap().text() == "1965")
+    assert(doc.at(["book", "nothing"]).is_none())
+    assert(doc.descendants("title").map(fn(t) { t.text() }) == ["Dune", "Solaris"])
+    assert(doc.find_all("book")[1].attr("id") == Some("2"))
+    // comments and processing instructions are dropped; whitespace text is kept
+    assert(doc.children().len() == 5)
+    assert(doc.without_whitespace().children().len() == 2)
+    assert(doc.without_whitespace().to_str() == "<library name=\"city\"><book id=\"1\" lang=\"en\"><title>Dune</title><year>1965</year></book><book id=\"2\"><title>Solaris</title></book></library>")
+    assert(parse("<a/>") == Ok(Element("a", [], [])))
+    assert(parse("<a>x<b/>y</a>") == Ok(Element("a", [], [Text("x"), Element("b", [], []), Text("y")])))
+    assert(parse("<p>a <b>bold</b> move</p>").unwrap().text() == "a bold move")
+    assert(version().starts_with("expat"))
+}
+
+test "malformed documents" {
+    assert(err_of(parse("<a>1</b>")) == "xml: mismatched tag at line 1, column 7")
+    assert(err_of(parse("")) == "xml: no element found at line 1, column 1")
+    assert(err_of(parse("<a>\n<b>\n</a>")) == "xml: mismatched tag at line 3, column 3")
+    assert(err_of(parse("<a x=1/>")).contains("not well-formed"))
+    assert(err_of(parse("<a></a><b/>")).contains("junk after document element"))
+    assert(err_of(parse("<a>&nope;</a>")).contains("undefined entity"))
+    assert(err_of(parse("<a x=\"1\" x=\"2\"/>")).contains("duplicate attribute"))
+    assert(err_of(parse("<a>")).contains("line 1"))
+    assert(parse("text only").is_err())
+    assert(parse("<a>\u{0}</a>").is_err())
+}
+
+test "entities and character references" {
+    let a = parse("<a t=\"&lt;&amp;&gt;&quot;&apos;\">&lt;tag&gt; &amp; &#65;&#x42; &#233; &#x1F600;</a>").unwrap()
+    assert(a.attr("t") == Some("<&>\"'"))
+    assert(a.text() == "<tag> & AB é 😀")
+    let d = parse("<!DOCTYPE r [<!ENTITY co \"ACME &amp; Sons\">]><r>&co; Ltd</r>").unwrap()
+    assert(d.text() == "ACME & Sons Ltd")
+    // attribute values are normalized as XML prescribes
+    assert(parse("<a t=\"x\n\ty\"/>").unwrap().attr("t") == Some("x  y"))
+    assert(parse("<a t=\"x&#10;y\"/>").unwrap().attr("t") == Some("x\ny"))
+    // line endings become \n
+    assert(parse("<a>1\r\n2\r3</a>").unwrap().text() == "1\n2\n3")
+    assert(parse("<a>héllo wörld</a>").unwrap().text() == "héllo wörld")
+}
+
+test "entity expansion attacks are refused" {
+    var dtd = "<!DOCTYPE r [<!ENTITY e0 \"lollollollollollollollollollol\">"
+    for i in 1..10 {
+        dtd = dtd + "<!ENTITY e{i} \"" + "&e{i - 1};".repeat(10) + "\">"
+    }
+    assert(parse(dtd + "]><r>&e9;</r>").is_err())
+    // external entities are not loaded
+    let ext = parse("<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>[&x;]</r>")
+    match ext {
+        Ok(r) => assert(r.text() == "[]"),
+        Err(_) => {}
+    }
+}
+
+test "namespaces stay as prefixed names" {
+    let feed = parse("<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:media=\"http://search.yahoo.com/mrss/\"><entry><media:thumbnail url=\"a.png\"/><title type=\"text\">T</title></entry></feed>").unwrap()
+    assert(feed.name() == "feed")
+    assert(feed.attr("xmlns") == Some("http://www.w3.org/2005/Atom"))
+    assert(feed.attr("xmlns:media") == Some("http://search.yahoo.com/mrss/"))
+    let thumb = feed.at(["entry", "media:thumbnail"]).unwrap()
+    assert(thumb.attr("url") == Some("a.png"))
+    assert(feed.descendants("media:thumbnail").len() == 1)
+    // namespaces are not checked: an undeclared prefix is still well-formed XML 1.0
+    assert(parse("<x:a/>").unwrap().name() == "x:a")
+}
+
+test "CDATA sections become text" {
+    let a = parse("<code>before <![CDATA[if (a < b && c > d) \{ <b>not a tag</b> }]]> after</code>").unwrap()
+    assert(a.children().len() == 1)
+    assert(a.text() == "before if (a < b && c > d) \{ <b>not a tag</b> } after")
+    assert(a.to_str() == "<code>before if (a &lt; b &amp;&amp; c &gt; d) \{ &lt;b&gt;not a tag&lt;/b&gt; } after</code>")
+    assert(parse(a.to_str()) == Ok(a))
+    assert(parse("<a><![CDATA[]]></a>") == Ok(Element("a", [], [])))
+    assert(parse("<a><![CDATA[x]]><![CDATA[y]]></a>").unwrap().children() == [Text("xy")])
+}
+
+test "serializing and escaping" {
+    assert(escape_text("a < b & c > d") == "a &lt; b &amp; c &gt; d")
+    assert(escape_text("plain") == "plain")
+    assert(escape_text("\"quotes\" stay") == "\"quotes\" stay")
+    assert(escape_text("bell\u{7}") == "bell\u{FFFD}")
+    assert(escape_attr("say \"hi\"\n\tok") == "say &quot;hi&quot;&#10;&#9;ok")
+    let tree = Element("r", [("a", "1 \"2\" <3>\n"), ("b", "")], [Text("x & y\r\n"), Element("e", [], []), Text("é ]]> z")])
+    let text = tree.to_str()
+    assert(text == "<r a=\"1 &quot;2&quot; &lt;3&gt;&#10;\" b=\"\">x &amp; y&#13;\n<e/>é ]]&gt; z</r>")
+    assert(parse(text) == Ok(tree))
+    assert("{tree}" == text)
+    assert(document(Element("a", [], [])) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a/>\n")
+    assert(parse(document(tree)) == Ok(tree))
+}
+
+test "encodings" {
+    let latin1 = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>".bytes() + [233.to_uint8()] + "</a>".bytes()
+    assert(parse_bytes(latin1).unwrap().text() == "é")
+    assert(parse_bytes("<a>é</a>".bytes()).unwrap().text() == "é")
+    assert(parse_bytes("<a>".bytes() + [233.to_uint8()] + "</a>".bytes()).is_err())
+    // UTF-16 with a byte order mark
+    var utf16: [UInt8] = [255.to_uint8(), 254.to_uint8()]
+    for b in "<a>hi</a>".bytes() {
+        utf16.push(b)
+        utf16.push(0.to_uint8())
+    }
+    assert(parse_bytes(utf16).unwrap().text() == "hi")
+    // a Str is UTF-8 whatever the declaration says
+    assert(parse("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>é</a>").unwrap().text() == "é")
+}
+
+test "deep nesting" {
+    let n = 5000
+    let deep = parse("<a>".repeat(n) + "x" + "</a>".repeat(n)).unwrap()
+    assert(deep.text() == "x")
+    assert(deep.descendants("a").len() == n - 1)
+    let m = 10001
+    assert(err_of(parse("<a>".repeat(m) + "</a>".repeat(m))).contains("nested too deeply"))
+}

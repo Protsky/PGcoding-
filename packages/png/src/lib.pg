@@ -1,0 +1,268 @@
+// png: read and write PNG images with the system libpng (its simplified `png_image` API,
+// from and to memory). A dependency on this package must be granted `unsafe`, since it
+// calls C:
+//
+//     [dependencies]
+//     png = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/png", allow = ["unsafe"] }
+//
+// Images are 8-bit RGBA whatever the file holds (gray, palette and 16-bit PNGs are
+// converted when read). The package works on bytes; reading and writing the files is up
+// to the caller, with its own `Fs`:
+//
+//     let img = png.decode(fs.read_bytes("in.png")?)?
+//     fs.write_bytes("out.png", png.encode(img)?)?
+
+import std.encoding
+
+unsafe extern fn pgpng_info(data: [UInt8], inout w: Int, inout h: Int, inout err: [UInt8]) -> Int = "pgpng_info"
+unsafe extern fn pgpng_decode(data: [UInt8], inout out: [UInt8], w: Int, h: Int, inout err: [UInt8]) -> Int = "pgpng_decode"
+unsafe extern fn pgpng_encode(inout out: [UInt8], pixels: [UInt8], w: Int, h: Int, inout err: [UInt8]) -> Int = "pgpng_encode"
+unsafe extern fn pgpng_version() -> Str = "pgpng_version"
+
+/// The largest image, in pixels, that `decode` accepts (64 megapixels, 256 MiB of RGBA);
+/// `decode_limit` takes another limit: `MAX_PIXELS == 1 << 26`.
+pub const MAX_PIXELS: Int = 1 << 26
+
+/// A color with 8-bit channels (each 0 to 255) and straight, not premultiplied, alpha:
+/// `Rgba { r: 255, g: 0, b: 0, a: 255 }` is opaque red.
+pub struct Rgba {
+    r: Int,
+    g: Int,
+    b: Int,
+    a: Int,
+}
+
+/// An image: `width * height` pixels, row by row from the top left, each four bytes
+/// R, G, B, A. `pixels.len() == width * height * 4`:
+/// `new_image(2, 1, transparent())?.pixels.len() == 8`.
+pub struct Image {
+    width: Int,
+    height: Int,
+    pixels: [UInt8],
+}
+
+/// Fully transparent black, the color `new_image` usually starts from:
+/// `transparent().a == 0`.
+pub fn transparent() -> Rgba {
+    Rgba { r: 0, g: 0, b: 0, a: 0 }
+}
+
+/// The version of libpng linked in, such as `"1.6.43"`.
+pub fn version() -> Str {
+    pgpng_version()
+}
+
+// A buffer for the C side's error message, and the message it holds.
+fn err_buf() -> [UInt8] {
+    [0.to_uint8()].repeat(256)
+}
+
+fn err_text(buf: [UInt8]) -> Str {
+    let end = buf.index_of(0.to_uint8()).unwrap_or(buf.len())
+    let msg = buf.slice(0, end).utf8_lossy()
+    "png: " + if msg.len() == 0 { "unknown error" } else { msg }
+}
+
+fn channel_ok(v: Int) -> Bool {
+    v >= 0 && v <= 255
+}
+
+/// An opaque or translucent color, each channel 0 to 255: `rgba(0, 128, 255, 255).g == 128`.
+pub fn rgba(r: Int, g: Int, b: Int, a: Int) -> Rgba
+    requires channel_ok(r) && channel_ok(g) && channel_ok(b) && channel_ok(a)
+{
+    Rgba { r: r, g: g, b: b, a: a }
+}
+
+fn size_error(width: Int, height: Int, limit: Int) -> Option[Str] {
+    if width < 1 || height < 1 {
+        return Some("png: image size {width}x{height} is not positive")
+    }
+    if width > limit / height {
+        return Some("png: image size {width}x{height} is over the limit of {limit} pixels")
+    }
+    None
+}
+
+/// A `width` x `height` image filled with `fill`, or an error if a side is not positive or
+/// the image has more than `MAX_PIXELS` pixels:
+/// `new_image(4, 3, rgba(255, 255, 255, 255))?.get(3, 2) == Some(rgba(255, 255, 255, 255))`.
+pub fn new_image(width: Int, height: Int, fill: Rgba) -> Result[Image, Str] {
+    if let Some(e) = size_error(width, height, MAX_PIXELS) {
+        return Err(e)
+    }
+    if !(channel_ok(fill.r) && channel_ok(fill.g) && channel_ok(fill.b) && channel_ok(fill.a)) {
+        return Err("png: fill color {fill} has a channel outside 0 to 255")
+    }
+    let px = [fill.r.to_uint8(), fill.g.to_uint8(), fill.b.to_uint8(), fill.a.to_uint8()]
+    Ok(Image { width: width, height: height, pixels: px.repeat(width * height) })
+}
+
+/// The PNG file in `data` as RGBA, or an error if it is not a valid PNG or has more than
+/// `limit` pixels (checked before any pixel memory is allocated):
+/// `decode_limit(bytes, 1000 * 1000)?.width`.
+pub fn decode_limit(data: [UInt8], limit: Int) -> Result[Image, Str] {
+    var w = 0
+    var h = 0
+    var err = err_buf()
+    if pgpng_info(data, &w, &h, &err) != 0 {
+        return Err(err_text(err))
+    }
+    if let Some(e) = size_error(w, h, limit) {
+        return Err(e)
+    }
+    var out = [0.to_uint8()].repeat(w * h * 4)
+    if pgpng_decode(data, &out, w, h, &err) != 0 {
+        return Err(err_text(err))
+    }
+    Ok(Image { width: w, height: h, pixels: out })
+}
+
+/// `decode_limit` with a limit of `MAX_PIXELS`:
+/// `let img = decode(fs.read_bytes("photo.png")?)?`.
+pub fn decode(data: [UInt8]) -> Result[Image, Str] {
+    decode_limit(data, MAX_PIXELS)
+}
+
+/// `img` as a PNG file (8-bit RGBA), or an error if its pixel array does not have
+/// `width * height * 4` bytes: `fs.write_bytes("out.png", encode(img)?)`.
+pub fn encode(img: Image) -> Result[[UInt8], Str] {
+    if let Some(e) = size_error(img.width, img.height, Int32.MAX.to_int() / 4) {
+        return Err(e)
+    }
+    if img.pixels.len() != img.width * img.height * 4 {
+        return Err("png: a {img.width}x{img.height} image needs {img.width * img.height * 4} bytes of pixels, not {img.pixels.len()}")
+    }
+    // A first guess that fits most images; libpng says how much it needs if it does not.
+    var cap = img.pixels.len() / 2 + 1024
+    var tries = 0
+    var err = err_buf()
+    while tries < 3 {
+        var out = [0.to_uint8()].repeat(cap)
+        let n = pgpng_encode(&out, img.pixels, img.width, img.height, &err)
+        if n < 0 {
+            return Err(err_text(err))
+        }
+        if n <= cap {
+            return Ok(out.slice(0, n))
+        }
+        cap = n
+        tries += 1
+    }
+    Err("png: libpng kept asking for a larger buffer")
+}
+
+impl Image {
+    /// Whether (`x`, `y`) is inside the image: `new_image(2, 2, transparent())?.contains(1, 1)`.
+    pub fn contains(self, x: Int, y: Int) -> Bool {
+        x >= 0 && y >= 0 && x < self.width && y < self.height
+    }
+
+    /// The color at column `x`, row `y` (0, 0 is the top left), or `None` outside the
+    /// image: `img.get(0, 0) == Some(transparent())`.
+    pub fn get(self, x: Int, y: Int) -> Option[Rgba] {
+        if !self.contains(x, y) {
+            return None
+        }
+        let i = (y * self.width + x) * 4
+        if i + 3 >= self.pixels.len() {
+            return None
+        }
+        let p = self.pixels
+        Some(Rgba { r: p[i].to_int(), g: p[i + 1].to_int(), b: p[i + 2].to_int(), a: p[i + 3].to_int() })
+    }
+
+    /// Paint column `x`, row `y` with `c`; the point must be inside the image and each
+    /// channel 0 to 255: `img.set(1, 0, rgba(255, 0, 0, 255))`.
+    pub fn set(inout self, x: Int, y: Int, c: Rgba)
+        requires x >= 0 && y >= 0 && x < self.width && y < self.height
+        requires channel_ok(c.r) && channel_ok(c.g) && channel_ok(c.b) && channel_ok(c.a)
+    {
+        let i = (y * self.width + x) * 4
+        self.pixels[i] = c.r.to_uint8()
+        self.pixels[i + 1] = c.g.to_uint8()
+        self.pixels[i + 2] = c.b.to_uint8()
+        self.pixels[i + 3] = c.a.to_uint8()
+    }
+}
+
+fn from_hex(s: Str) -> [UInt8] {
+    encoding.hex_decode(s).unwrap()
+}
+
+test "new, get and set" {
+    var img = new_image(3, 2, transparent()).unwrap()
+    assert(img.pixels.len() == 24)
+    assert(img.get(2, 1) == Some(transparent()))
+    assert(img.get(3, 0).is_none() && img.get(0, -1).is_none())
+    img.set(2, 1, rgba(10, 20, 30, 40))
+    assert(img.get(2, 1) == Some(Rgba { r: 10, g: 20, b: 30, a: 40 }))
+    assert(img.pixels.slice(20, 24) == [10.to_uint8(), 20.to_uint8(), 30.to_uint8(), 40.to_uint8()])
+    assert(new_image(0, 5, transparent()).is_err())
+    assert(new_image(1 << 20, 1 << 20, transparent()).is_err())
+    assert(new_image(1, 1, Rgba { r: 256, g: 0, b: 0, a: 0 }).is_err())
+}
+
+test "round trip" {
+    var img = new_image(17, 9, rgba(0, 0, 255, 255)).unwrap()
+    for y in 0..9 {
+        for x in 0..17 {
+            img.set(x, y, rgba(x * 15, y * 28, (x * y) % 256, 255 - x))
+        }
+    }
+    let bytes = encode(img).unwrap()
+    assert(bytes.slice(0, 8) == from_hex("89504e470d0a1a0a"))
+    let back = decode(bytes).unwrap()
+    assert(back == img)
+    // A plain image compresses well: the first buffer guess is then large enough.
+    let flat = encode(new_image(200, 200, transparent()).unwrap()).unwrap()
+    assert(flat.len() < 1000)
+    assert(decode(flat).unwrap().get(199, 199) == Some(transparent()))
+    // Random-looking pixels do not compress, so the encoder must grow its buffer.
+    var noisy = new_image(64, 64, transparent()).unwrap()
+    var s = 12345
+    for i in 0..noisy.pixels.len() {
+        s = (s * 1103515245 + 12345) % 2147483648
+        noisy.pixels[i] = ((s >> 16) % 256).to_uint8()
+    }
+    assert(decode(encode(noisy).unwrap()).unwrap() == noisy)
+}
+
+test "hand-made files" {
+    // 2x2 8-bit grayscale: rows (0, 255) and (128, 64).
+    let gray = decode(from_hex("89504e470d0a1a0a0000000d494844520000000200000002080000000057dd52f80000000e4944415478da6360f8cfd0e00000054201c06d5e78a00000000049454e44ae426082")).unwrap()
+    assert(gray.width == 2 && gray.height == 2)
+    assert(gray.get(0, 0) == Some(rgba(0, 0, 0, 255)))
+    assert(gray.get(1, 0) == Some(rgba(255, 255, 255, 255)))
+    assert(gray.get(0, 1) == Some(rgba(128, 128, 128, 255)))
+    assert(gray.get(1, 1) == Some(rgba(64, 64, 64, 255)))
+    // 1x1 RGBA: red at half opacity.
+    let red = decode(from_hex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0d0000004810180f30bdca00000000049454e44ae426082")).unwrap()
+    assert(red.pixels == [255.to_uint8(), 0.to_uint8(), 0.to_uint8(), 128.to_uint8()])
+}
+
+test "errors" {
+    assert(decode([]).is_err())
+    match decode("not a png at all".bytes()) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.starts_with("png: cannot read PNG: ") && e.len() > 25),
+    }
+    let good = encode(new_image(8, 8, transparent()).unwrap()).unwrap()
+    // Truncated, and with a corrupted IHDR checksum.
+    assert(decode(good.slice(0, good.len() - 20)).is_err())
+    var bad_crc = good
+    bad_crc[29] = (bad_crc[29].to_int() ^ 255).to_uint8()
+    assert(decode(bad_crc).is_err())
+    // A 100000x100000 header (truncated data) is refused before 40 GB are allocated.
+    let huge = from_hex("89504e470d0a1a0a0000000d49484452000186a0000186a00806000000a8520bc80000000b4944415478da6360800100000a0001ec2403b90000000049454e44ae426082")
+    match decode(huge) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.contains("over the limit")),
+    }
+    assert(decode_limit(good, 63).is_err())
+    assert(decode_limit(good, 64).is_ok())
+    let broken = Image { width: 2, height: 2, pixels: [0.to_uint8()] }
+    assert(encode(broken).is_err())
+    assert(encode(Image { width: 0, height: 0, pixels: [] }).is_err())
+    assert(version().starts_with("1."))
+}

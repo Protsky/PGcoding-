@@ -1,0 +1,916 @@
+// stats: descriptive statistics on `[Float]`: sums and means, median and quantiles
+// (linear interpolation), variance and standard deviation (sample and population),
+// skewness and kurtosis, mode, histograms, covariance, Pearson and Spearman
+// correlation, simple linear regression, and a one-pass accumulator (`Running`) that
+// can be merged across chunks.
+//
+// The computations are numerically careful: sums are compensated (Kahan–Babuška /
+// Neumaier), variances and covariances use the corrected two-pass algorithm, the
+// accumulator uses Welford's update with Pébay's formulas for higher moments and
+// Chan's formulas for merging. Functions that need data say so in `requires`; inputs
+// must be finite (no NaN or infinity). Pure PG, no grants needed:
+//
+//     [dependencies]
+//     stats = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/stats" }
+//
+//     import stats
+//
+//     fn main(io: Io) {
+//         let xs = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+//         io.println("{stats.mean(xs)} {stats.pstddev(xs)} {stats.median(xs)}")   // 5.0 2.0 4.5
+//         io.println(stats.quantiles(xs, [0.25, 0.75]))                          // [4.0, 5.5]
+//         let fit = stats.linear_fit([1.0, 2.0, 3.0], [2.0, 4.1, 5.9]).unwrap()
+//         io.println("y = {fit.slope}x + {fit.intercept}, r2 = {fit.r2}")
+//         var acc = stats.running()
+//         for x in xs { acc.push(x) }
+//         io.println("{acc.mean()} {acc.variance()}")
+//     }
+//
+// Integer data converts with `stats.floats([1, 2, 3])`.
+
+/// Whether every element of `xs` is finite (not NaN or infinite), which every function
+/// taking data requires: `all_finite([1.0, 2.0])`, but not `all_finite([0.0 / 0.0])`.
+pub fn all_finite(xs: [Float]) -> Bool {
+    for x in xs {
+        if !x.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+/// `xs` as floats: `floats([1, 2]) == [1.0, 2.0]`.
+pub fn floats(xs: [Int]) -> [Float] {
+    xs.map(fn(x) { x.to_float() })
+}
+
+// ---------------------------------------------------------------------------------
+// Sums and means
+
+// Adds `x` to the compensated sum `(s, c)` (Neumaier's variant of Kahan summation).
+fn add_comp(inout s: Float, inout c: Float, x: Float) {
+    let t = s + x
+    if s.abs() >= x.abs() {
+        c += (s - t) + x
+    } else {
+        c += (x - t) + s
+    }
+    s = t
+}
+
+/// The sum of `xs` with compensated (Kahan–Babuška–Neumaier) summation, accurate to a
+/// few units in the last place whatever the order of the terms:
+/// `sum([1e100, 1.0, -1e100]) == 1.0`, where adding left to right gives `0.0`.
+pub fn sum(xs: [Float]) -> Float {
+    var s = 0.0
+    var c = 0.0
+    for x in xs {
+        add_comp(&s, &c, x)
+    }
+    s + c
+}
+
+/// The arithmetic mean: `mean([1.0, 2.0, 4.0]) == 7.0 / 3.0`. It stays within the
+/// smallest and largest element, also when the sum would overflow:
+/// `mean([1e308, 1e308]) == 1e308`.
+pub fn mean(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    let n = xs.len().to_float()
+    let s = sum(xs)
+    let m = if s.is_finite() { s / n } else { running_mean(xs) }
+    clamp_to(m, min(xs), max(xs))
+}
+
+// Welford's running mean, which cannot overflow for finite inputs.
+fn running_mean(xs: [Float]) -> Float {
+    var m = 0.0
+    var k = 0
+    for x in xs {
+        k += 1
+        m += x / k.to_float() - m / k.to_float()
+    }
+    m
+}
+
+fn clamp_to(x: Float, lo: Float, hi: Float) -> Float {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// The mean of `xs` weighted by `ws`, `None` if the weights add up to zero:
+/// `weighted_mean([1.0, 3.0], [3.0, 1.0]) == Some(1.5)`.
+pub fn weighted_mean(xs: [Float], ws: [Float]) -> Option[Float]
+    requires xs.len() == ws.len() && all_finite(xs) && all_finite(ws)
+    requires forall i in 0..ws.len(): ws[i] >= 0.0
+{
+    let total = sum(ws)
+    if total == 0.0 || !total.is_finite() {
+        return None
+    }
+    var s = 0.0
+    var c = 0.0
+    for i in 0..xs.len() {
+        add_comp(&s, &c, xs[i] * (ws[i] / total))
+    }
+    Some(s + c)
+}
+
+/// The geometric mean of positive values: `geometric_mean([1.0, 4.0, 16.0])` is 4 (up to
+/// rounding).
+pub fn geometric_mean(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+    requires forall i in 0..xs.len(): xs[i] > 0.0
+{
+    mean(xs.map(fn(x) { x.ln() })).exp()
+}
+
+/// The harmonic mean of positive values: `harmonic_mean([1.0, 4.0, 4.0]) == 2.0`.
+pub fn harmonic_mean(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+    requires forall i in 0..xs.len(): xs[i] > 0.0
+{
+    xs.len().to_float() / sum(xs.map(fn(x) { 1.0 / x }))
+}
+
+// ---------------------------------------------------------------------------------
+// Order statistics
+
+/// The smallest element: `min([3.0, -1.0, 2.0]) == -1.0`.
+pub fn min(xs: [Float]) -> Float
+    requires xs.len() > 0
+{
+    var m = xs[0]
+    for x in xs {
+        if x < m {
+            m = x
+        }
+    }
+    m
+}
+
+/// The largest element: `max([3.0, -1.0, 2.0]) == 3.0`.
+pub fn max(xs: [Float]) -> Float
+    requires xs.len() > 0
+{
+    var m = xs[0]
+    for x in xs {
+        if x > m {
+            m = x
+        }
+    }
+    m
+}
+
+/// `max(xs) - min(xs)`: `range([3.0, -1.0, 2.0]) == 4.0`.
+pub fn range(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    max(xs) - min(xs)
+}
+
+// `a + t * (b - a)` for `a <= b` and `t` in [0, 1], without overflowing when `b - a` does.
+fn lerp(a: Float, b: Float, t: Float) -> Float {
+    if t == 0.0 {
+        return a
+    }
+    let d = b - a
+    let r = if d.is_finite() { a + t * d } else { a * (1.0 - t) + b * t }
+    clamp_to(r, a, b)
+}
+
+// The `p` quantile of sorted data.
+fn quantile_sorted(s: [Float], p: Float) -> Float {
+    let n = s.len()
+    let h = (n - 1).to_float() * p
+    let lo = h.floor().to_int().max(0).min(n - 1)
+    let hi = (lo + 1).min(n - 1)
+    lerp(s[lo], s[hi], h - lo.to_float())
+}
+
+/// The `p` quantile (`p` from 0 to 1) with linear interpolation between order statistics
+/// (Hyndman and Fan's type 7, the default of R and NumPy): `quantile(xs, 0.0)` is the
+/// minimum, `quantile(xs, 1.0)` the maximum, and
+/// `quantile([1.0, 2.0, 3.0, 4.0], 0.25) == 1.75`.
+pub fn quantile(xs: [Float], p: Float) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+    requires p >= 0.0 && p <= 1.0
+{
+    quantile_sorted(xs.sorted(), p)
+}
+
+/// Several quantiles, sorting the data once:
+/// `quantiles([1.0, 2.0, 3.0, 4.0], [0.25, 0.5]) == [1.75, 2.5]`.
+pub fn quantiles(xs: [Float], ps: [Float]) -> [Float]
+    requires xs.len() > 0 && all_finite(xs)
+    requires forall i in 0..ps.len(): ps[i] >= 0.0 && ps[i] <= 1.0
+{
+    let s = xs.sorted()
+    ps.map(fn(p) { quantile_sorted(s, p) })
+}
+
+/// The median (the mean of the two middle values for an even count):
+/// `median([3.0, 1.0, 2.0]) == 2.0`, `median([4.0, 1.0, 3.0, 2.0]) == 2.5`.
+pub fn median(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    quantile(xs, 0.5)
+}
+
+/// The interquartile range, `quantile(xs, 0.75) - quantile(xs, 0.25)`:
+/// `iqr([1.0, 2.0, 3.0, 4.0, 5.0]) == 2.0`.
+pub fn iqr(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    let q = quantiles(xs, [0.25, 0.75])
+    q[1] - q[0]
+}
+
+/// The most frequent values, in ascending order (several when there is a tie):
+/// `mode([1, 2, 2, 3, 3]) == [2, 3]`, `mode(["a", "b", "a"]) == ["a"]`.
+pub fn mode[T: Hash + Ord](xs: [T]) -> [T]
+    requires xs.len() > 0
+{
+    var counts: HashMap[T, Int] = HashMap.new()
+    var best = 0
+    for x in xs {
+        let k = counts.get_or(x, 0) + 1
+        counts.set(x, k)
+        if k > best {
+            best = k
+        }
+    }
+    var out: [T] = []
+    for (x, k) in counts {
+        if k == best {
+            out.push(x)
+        }
+    }
+    out.sorted()
+}
+
+/// The ranks of the elements (1 for the smallest), ties getting the mean of the ranks
+/// they span: `ranks([10.0, 30.0, 20.0, 20.0]) == [1.0, 4.0, 2.5, 2.5]`.
+pub fn ranks(xs: [Float]) -> [Float]
+    requires all_finite(xs)
+{
+    let n = xs.len()
+    let order = range_ints(n).sort_by_key(fn(i) { xs[i] })
+    var out = [0.0].repeat(n)
+    var i = 0
+    while i < n {
+        var j = i
+        while j + 1 < n && xs[order[j + 1]] == xs[order[i]] {
+            j += 1
+        }
+        let r = (i + j + 2).to_float() / 2.0
+        for k in i..=j {
+            out[order[k]] = r
+        }
+        i = j + 1
+    }
+    out
+}
+
+fn range_ints(n: Int) -> [Int] {
+    var out: [Int] = []
+    for i in 0..n {
+        out.push(i)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------
+// Spread
+
+// Corrected two-pass sum of squared deviations from the mean (Chan, Golub, LeVeque).
+fn sum_sq_dev(xs: [Float]) -> Float {
+    let m = mean(xs)
+    var s1 = 0.0
+    var c1 = 0.0
+    var s2 = 0.0
+    var c2 = 0.0
+    for x in xs {
+        let d = x - m
+        add_comp(&s1, &c1, d)
+        add_comp(&s2, &c2, d * d)
+    }
+    let a = s1 + c1
+    let r = (s2 + c2) - a * a / xs.len().to_float()
+    if r.is_nan() {
+        1.0 / 0.0
+    } else if r < 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// The sample variance (divided by `n - 1`):
+/// `variance([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) == 32.0 / 7.0`.
+pub fn variance(xs: [Float]) -> Float
+    requires xs.len() > 1 && all_finite(xs)
+    ensures result >= 0.0
+{
+    sum_sq_dev(xs) / (xs.len() - 1).to_float()
+}
+
+/// The population variance (divided by `n`):
+/// `pvariance([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) == 4.0`.
+pub fn pvariance(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+    ensures result >= 0.0
+{
+    sum_sq_dev(xs) / xs.len().to_float()
+}
+
+/// The sample standard deviation, `variance(xs).sqrt()`.
+/// `stddev([1.0, 2.0, 3.0, 4.0]) == (5.0 / 3.0).sqrt()`.
+pub fn stddev(xs: [Float]) -> Float
+    requires xs.len() > 1 && all_finite(xs)
+    ensures result >= 0.0
+{
+    variance(xs).sqrt()
+}
+
+/// The population standard deviation, `pvariance(xs).sqrt()`:
+/// `pstddev([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) == 2.0`.
+pub fn pstddev(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+    ensures result >= 0.0
+{
+    pvariance(xs).sqrt()
+}
+
+/// The mean absolute deviation from the mean:
+/// `mean_abs_dev([1.0, 2.0, 3.0, 6.0]) == 1.5`.
+pub fn mean_abs_dev(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    let m = mean(xs)
+    mean(xs.map(fn(x) { (x - m).abs() }))
+}
+
+/// The standard scores `(x - mean) / stddev` (sample standard deviation), `None` when
+/// all values are equal: `zscores([1.0, 2.0, 3.0]) == Some([-1.0, 0.0, 1.0])`.
+pub fn zscores(xs: [Float]) -> Option[[Float]]
+    requires xs.len() > 1 && all_finite(xs)
+{
+    let m = mean(xs)
+    let s = stddev(xs)
+    if s == 0.0 || !s.is_finite() {
+        return None
+    }
+    Some(xs.map(fn(x) { (x - m) / s }))
+}
+
+// ---------------------------------------------------------------------------------
+// The running accumulator
+
+/// A one-pass accumulator of count, mean, central moments, minimum and maximum, for data
+/// that arrives one value at a time or in chunks. `push` uses Welford's update (with
+/// Pébay's formulas for the third and fourth moments) and `merge` Chan's pairwise
+/// formulas, so chunks can be summarized in parallel and combined. Values are taken
+/// relative to the first one pushed, which keeps data far from zero accurate:
+/// `var r = stats.running(); r.push(1.0); r.push(3.0); r.mean() == 2.0`.
+pub struct Running {
+    n: Int,
+    /// The first value pushed; `mean` is relative to it.
+    shift: Float,
+    mean: Float,
+    m2: Float,
+    m3: Float,
+    m4: Float,
+    lo: Float,
+    hi: Float,
+}
+
+/// An empty accumulator: `stats.running().count() == 0`.
+pub fn running() -> Running {
+    Running { n: 0, shift: 0.0, mean: 0.0, m2: 0.0, m3: 0.0, m4: 0.0, lo: 0.0, hi: 0.0 }
+}
+
+/// An accumulator holding the elements of `xs`: `running_of([1.0, 2.0]).count() == 2`.
+pub fn running_of(xs: [Float]) -> Running {
+    var r = running()
+    for x in xs {
+        r.push(x)
+    }
+    r
+}
+
+impl Running {
+    /// Adds one value: `r.push(4.5)`.
+    pub fn push(inout self, value: Float) {
+        if self.n == 0 {
+            self.shift = value
+        }
+        let x = value - self.shift
+        let n1 = self.n.to_float()
+        self.n += 1
+        let n = self.n.to_float()
+        let delta = x - self.mean
+        let dn = delta / n
+        let dn2 = dn * dn
+        let term1 = delta * dn * n1
+        self.mean += dn
+        self.m4 += term1 * dn2 * (n * n - 3.0 * n + 3.0) + 6.0 * dn2 * self.m2 - 4.0 * dn * self.m3
+        self.m3 += term1 * dn * (n - 2.0) - 3.0 * dn * self.m2
+        self.m2 += term1
+        if self.n == 1 {
+            self.lo = value
+            self.hi = value
+        } else {
+            if value < self.lo {
+                self.lo = value
+            }
+            if value > self.hi {
+                self.hi = value
+            }
+        }
+    }
+
+    /// The accumulator of both data sets: `running_of(a).merge(running_of(b))` equals
+    /// `running_of(a + b)` up to rounding.
+    pub fn merge(self, other: Running) -> Running {
+        if other.n == 0 {
+            return self
+        }
+        if self.n == 0 {
+            return other
+        }
+        let na = self.n.to_float()
+        let nb = other.n.to_float()
+        let n = na + nb
+        let d = (other.shift - self.shift) + other.mean - self.mean
+        let d2 = d * d
+        let mean = self.mean + d * (nb / n)
+        let m2 = self.m2 + other.m2 + d2 * na * nb / n
+        let m3 = self.m3 + other.m3 + d * d2 * na * nb * (na - nb) / (n * n) + 3.0 * d * (na * other.m2 - nb * self.m2) / n
+        let m4a = d2 * d2 * na * nb * (na * na - na * nb + nb * nb) / (n * n * n)
+        let m4b = 6.0 * d2 * (na * na * other.m2 + nb * nb * self.m2) / (n * n) + 4.0 * d * (na * other.m3 - nb * self.m3) / n
+        let lo = if other.lo < self.lo { other.lo } else { self.lo }
+        let hi = if other.hi > self.hi { other.hi } else { self.hi }
+        Running { n: self.n + other.n, shift: self.shift, mean: mean, m2: m2, m3: m3, m4: self.m4 + other.m4 + m4a + m4b, lo: lo, hi: hi }
+    }
+
+    /// How many values were pushed.
+    pub fn count(self) -> Int {
+        self.n
+    }
+
+    /// The mean of the values pushed: `running_of([1.0, 2.0]).mean() == 1.5`.
+    pub fn mean(self) -> Float
+        requires self.n > 0
+    {
+        self.shift + self.mean
+    }
+
+    /// The sample variance: `running_of([1.0, 2.0, 3.0]).variance() == 1.0`.
+    pub fn variance(self) -> Float
+        requires self.n > 1
+    {
+        self.m2.max(0.0) / (self.n - 1).to_float()
+    }
+
+    /// The population variance: `running_of([1.0, 3.0]).pvariance() == 1.0`.
+    pub fn pvariance(self) -> Float
+        requires self.n > 0
+    {
+        self.m2.max(0.0) / self.n.to_float()
+    }
+
+    /// The sample standard deviation.
+    pub fn stddev(self) -> Float
+        requires self.n > 1
+    {
+        self.variance().sqrt()
+    }
+
+    /// The population standard deviation.
+    pub fn pstddev(self) -> Float
+        requires self.n > 0
+    {
+        self.pvariance().sqrt()
+    }
+
+    /// The (population) skewness `g1`, 0 for symmetric data, NaN when all values are
+    /// equal: `running_of([1.0, 2.0, 3.0]).skewness() == 0.0`.
+    pub fn skewness(self) -> Float
+        requires self.n > 0
+    {
+        self.n.to_float().sqrt() * self.m3 / (self.m2 * self.m2.sqrt())
+    }
+
+    /// The (population) excess kurtosis `g2`, 0 for a normal distribution, NaN when all
+    /// values are equal: `running_of([1.0, 2.0, 3.0, 4.0]).kurtosis()` is -1.36 (up to rounding).
+    pub fn kurtosis(self) -> Float
+        requires self.n > 0
+    {
+        self.n.to_float() * self.m4 / (self.m2 * self.m2) - 3.0
+    }
+
+    /// The smallest value pushed.
+    pub fn min(self) -> Float
+        requires self.n > 0
+    {
+        self.lo
+    }
+
+    /// The largest value pushed.
+    pub fn max(self) -> Float
+        requires self.n > 0
+    {
+        self.hi
+    }
+}
+
+/// The (population) skewness of `xs`: `skewness([1.0, 2.0, 10.0]) > 0.0`.
+pub fn skewness(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    running_of(xs).skewness()
+}
+
+/// The (population) excess kurtosis of `xs`: `kurtosis([1.0, 2.0, 3.0, 4.0])` is -1.36.
+pub fn kurtosis(xs: [Float]) -> Float
+    requires xs.len() > 0 && all_finite(xs)
+{
+    running_of(xs).kurtosis()
+}
+
+// ---------------------------------------------------------------------------------
+// Summaries and histograms
+
+/// The usual one-line description of a data set.
+pub struct Summary {
+    count: Int,
+    mean: Float,
+    /// The sample standard deviation (0 for a single value).
+    stddev: Float,
+    min: Float,
+    q1: Float,
+    median: Float,
+    q3: Float,
+    max: Float,
+}
+
+/// Count, mean, standard deviation and the five-number summary, sorting once:
+/// `summary([1.0, 2.0, 3.0, 4.0, 5.0]).q3 == 4.0`.
+pub fn summary(xs: [Float]) -> Summary
+    requires xs.len() > 0 && all_finite(xs)
+{
+    let s = xs.sorted()
+    let sd = if xs.len() > 1 { stddev(xs) } else { 0.0 }
+    Summary {
+        count: xs.len(),
+        mean: mean(xs),
+        stddev: sd,
+        min: s[0],
+        q1: quantile_sorted(s, 0.25),
+        median: quantile_sorted(s, 0.5),
+        q3: quantile_sorted(s, 0.75),
+        max: s[s.len() - 1],
+    }
+}
+
+/// Counts of values in equal-width bins. Bin `i` covers `[edges[i], edges[i + 1])`,
+/// except the last, which includes its upper edge; values outside the range are
+/// counted in `below` and `above`.
+pub struct Histogram {
+    edges: [Float],
+    counts: [Int],
+    below: Int,
+    above: Int,
+}
+
+/// A histogram of `xs` with `bins` equal-width bins from its minimum to its maximum (a
+/// unit-wide range around the value when all are equal):
+/// `histogram([1.0, 2.0, 2.5, 4.0], 3).counts == [1, 2, 1]`.
+pub fn histogram(xs: [Float], bins: Int) -> Histogram
+    requires xs.len() > 0 && all_finite(xs) && bins > 0 && bins <= 1000000
+{
+    let lo = min(xs)
+    let hi = max(xs)
+    if lo == hi {
+        histogram_range(xs, lo - 0.5, hi + 0.5, bins)
+    } else {
+        histogram_range(xs, lo, hi, bins)
+    }
+}
+
+/// A histogram of `xs` with `bins` equal-width bins from `lo` to `hi`:
+/// `histogram_range([0.0, 0.5, 1.0, 7.0], 0.0, 2.0, 2).counts == [2, 1]` with `above == 1`.
+pub fn histogram_range(xs: [Float], lo: Float, hi: Float, bins: Int) -> Histogram
+    requires all_finite(xs) && lo.is_finite() && hi.is_finite() && lo < hi
+    requires bins > 0 && bins <= 1000000
+{
+    // halves keep `hi - lo` finite for any finite bounds
+    let half_width = hi / 2.0 - lo / 2.0
+    var edges: [Float] = []
+    for i in 0..bins {
+        edges.push(lo + 2.0 * (half_width * (i.to_float() / bins.to_float())))
+    }
+    edges.push(hi)
+    var counts = [0].repeat(bins)
+    var below = 0
+    var above = 0
+    for x in xs {
+        if x < lo {
+            below += 1
+        } else if x > hi {
+            above += 1
+        } else {
+            let t = (x / 2.0 - lo / 2.0) / half_width
+            var k = (t * bins.to_float()).floor().to_int()
+            if k >= bins {
+                k = bins - 1
+            }
+            if k < 0 {
+                k = 0
+            }
+            // rounding can put a value next to an edge in the neighbouring bin
+            while k > 0 && x < edges[k] {
+                k -= 1
+            }
+            while k < bins - 1 && x >= edges[k + 1] {
+                k += 1
+            }
+            counts[k] += 1
+        }
+    }
+    Histogram { edges: edges, counts: counts, below: below, above: above }
+}
+
+// ---------------------------------------------------------------------------------
+// Two variables
+
+// Corrected two-pass co-moments: (sum dx*dy, sum dx*dx, sum dy*dy).
+fn comoments(xs: [Float], ys: [Float]) -> (Float, Float, Float) {
+    let mx = mean(xs)
+    let my = mean(ys)
+    let n = xs.len().to_float()
+    var sx = 0.0
+    var cx = 0.0
+    var sy = 0.0
+    var cy = 0.0
+    var sxy = 0.0
+    var cxy = 0.0
+    var sxx = 0.0
+    var cxx = 0.0
+    var syy = 0.0
+    var cyy = 0.0
+    for i in 0..xs.len() {
+        let dx = xs[i] - mx
+        let dy = ys[i] - my
+        add_comp(&sx, &cx, dx)
+        add_comp(&sy, &cy, dy)
+        add_comp(&sxy, &cxy, dx * dy)
+        add_comp(&sxx, &cxx, dx * dx)
+        add_comp(&syy, &cyy, dy * dy)
+    }
+    let ax = sx + cx
+    let ay = sy + cy
+    let xx = (sxx + cxx) - ax * ax / n
+    let yy = (syy + cyy) - ay * ay / n
+    ((sxy + cxy) - ax * ay / n, if xx < 0.0 { 0.0 } else { xx }, if yy < 0.0 { 0.0 } else { yy })
+}
+
+/// The sample covariance (divided by `n - 1`):
+/// `covariance([1.0, 2.0, 3.0], [1.0, 3.0, 2.0]) == 0.5`.
+pub fn covariance(xs: [Float], ys: [Float]) -> Float
+    requires xs.len() == ys.len() && xs.len() > 1 && all_finite(xs) && all_finite(ys)
+{
+    comoments(xs, ys).0 / (xs.len() - 1).to_float()
+}
+
+/// The population covariance (divided by `n`):
+/// `pcovariance([1.0, 2.0, 3.0], [1.0, 3.0, 2.0]) == 1.0 / 3.0`.
+pub fn pcovariance(xs: [Float], ys: [Float]) -> Float
+    requires xs.len() == ys.len() && xs.len() > 0 && all_finite(xs) && all_finite(ys)
+{
+    comoments(xs, ys).0 / xs.len().to_float()
+}
+
+/// Pearson's correlation coefficient, from -1 to 1; `None` when either variable is
+/// constant: `correlation([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]) == Some(1.0)`.
+pub fn correlation(xs: [Float], ys: [Float]) -> Option[Float]
+    requires xs.len() == ys.len() && xs.len() > 1 && all_finite(xs) && all_finite(ys)
+{
+    let (sxy, sxx, syy) = comoments(xs, ys)
+    if sxx == 0.0 || syy == 0.0 {
+        return None
+    }
+    let prod = sxx * syy
+    let r = if prod.is_finite() && prod > 0.0 { sxy / prod.sqrt() } else { sxy / (sxx.sqrt() * syy.sqrt()) }
+    if r.is_nan() {
+        None
+    } else {
+        Some(clamp_to(r, -1.0, 1.0))
+    }
+}
+
+/// Spearman's rank correlation: Pearson's correlation of the ranks (ties get mean
+/// ranks), `None` when either variable is constant:
+/// `spearman([1.0, 2.0, 3.0, 4.0], [1.0, 8.0, 27.0, 64.0]) == Some(1.0)`.
+pub fn spearman(xs: [Float], ys: [Float]) -> Option[Float]
+    requires xs.len() == ys.len() && xs.len() > 1 && all_finite(xs) && all_finite(ys)
+{
+    correlation(ranks(xs), ranks(ys))
+}
+
+/// A least-squares line `y = slope * x + intercept`, with the coefficient of
+/// determination `r2` (1 when the line fits exactly) and the number of points.
+pub struct Fit {
+    slope: Float,
+    intercept: Float,
+    r2: Float,
+    n: Int,
+}
+
+impl Fit {
+    /// The fitted value at `x`: `linear_fit([0.0, 1.0], [1.0, 3.0]).unwrap().predict(2.0) == 5.0`.
+    pub fn predict(self, x: Float) -> Float {
+        self.slope * x + self.intercept
+    }
+}
+
+/// Simple linear regression of `ys` on `xs` by ordinary least squares; `None` when all
+/// `xs` are equal (the slope is undefined). When all `ys` are equal the fit is the
+/// horizontal line through them, with `r2 == 1.0`:
+/// `linear_fit([1.0, 2.0, 3.0], [3.0, 5.0, 7.0])` has slope 2, intercept 1 and r2 1.
+pub fn linear_fit(xs: [Float], ys: [Float]) -> Option[Fit]
+    requires xs.len() == ys.len() && xs.len() > 1 && all_finite(xs) && all_finite(ys)
+{
+    let (sxy, sxx, syy) = comoments(xs, ys)
+    if sxx == 0.0 || !sxx.is_finite() {
+        return None
+    }
+    let slope = sxy / sxx
+    let intercept = mean(ys) - slope * mean(xs)
+    let r2 = if syy == 0.0 { 1.0 } else { clamp_to(sxy / sxx * (sxy / syy), 0.0, 1.0) }
+    Some(Fit { slope: slope, intercept: intercept, r2: r2, n: xs.len() })
+}
+
+// ---------------------------------------------------------------------------------
+// Tests
+
+fn close(a: Float, b: Float, tol: Float) -> Bool {
+    (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs()))
+}
+
+test "sums and means" {
+    assert(sum([]) == 0.0)
+    assert(sum([1e100, 1.0, -1e100]) == 1.0)
+    assert(sum_float([1e100, 1.0, -1e100]) == 0.0)
+    var xs: [Float] = []
+    for i in 0..10 {
+        xs.push(0.1)
+    }
+    assert(sum(xs) == 1.0)
+    assert(mean([1.0, 2.0, 4.0]) == 7.0 / 3.0)
+    assert(mean([5.0]) == 5.0)
+    assert(mean([1e308, 1e308]) == 1e308)
+    assert(mean([1e308, 1e308, -1e308]) > 3e307)
+    assert(mean([0.1, 0.1, 0.1]) <= 0.1)
+    assert(weighted_mean([1.0, 3.0], [3.0, 1.0]) == Some(1.5))
+    assert(weighted_mean([1.0, 3.0], [0.0, 0.0]) == None)
+    assert(weighted_mean([], []) == None)
+    assert(close(geometric_mean([1.0, 4.0, 16.0]), 4.0, 1e-15))
+    assert(harmonic_mean([1.0, 4.0, 4.0]) == 2.0)
+    assert(floats([1, -2]) == [1.0, -2.0])
+    assert(all_finite([]) && !all_finite([1.0, 1.0 / 0.0]) && !all_finite([0.0 / 0.0]))
+    let mean_of = fn(v: [Float]) -> Float { mean(v) }
+    assert(expect_panic(fn() { let _ = mean_of([]) }).contains("precondition"))
+    assert(expect_panic(fn() { let _ = mean([1.0, 0.0 / 0.0]) }).contains("all_finite"))
+}
+
+test "order statistics" {
+    let xs = [3.0, -1.0, 2.0]
+    assert(min(xs) == -1.0 && max(xs) == 3.0 && range(xs) == 4.0)
+    assert(median([3.0, 1.0, 2.0]) == 2.0)
+    assert(median([4.0, 1.0, 3.0, 2.0]) == 2.5)
+    assert(median([7.0]) == 7.0)
+    assert(median([-1e308, 1e308]) == 0.0)
+    let q = [1.0, 2.0, 3.0, 4.0]
+    assert(quantile(q, 0.0) == 1.0 && quantile(q, 1.0) == 4.0)
+    assert(quantile(q, 0.25) == 1.75 && quantile(q, 0.75) == 3.25)
+    assert(quantiles(q, [0.25, 0.5]) == [1.75, 2.5])
+    assert(quantiles(q, []) == [])
+    assert(quantiles([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0], [0.25, 0.75]) == [4.0, 5.5])
+    assert(quantile([5.0], 0.3) == 5.0)
+    assert(iqr([1.0, 2.0, 3.0, 4.0, 5.0]) == 2.0)
+    let q_at = fn(p: Float) -> Float { quantile(q, p) }
+    assert(expect_panic(fn() { let _ = q_at(1.5) }).contains("precondition"))
+}
+
+test "mode and ranks" {
+    assert(mode([1, 2, 2, 3, 3]) == [2, 3])
+    assert(mode(["a", "b", "a"]) == ["a"])
+    assert(mode([1.5]) == [1.5])
+    assert(ranks([10.0, 30.0, 20.0, 20.0]) == [1.0, 4.0, 2.5, 2.5])
+    assert(ranks([]) == [])
+    assert(ranks([1.0, 1.0, 1.0]) == [2.0, 2.0, 2.0])
+}
+
+test "variance and standard deviation" {
+    let xs = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    assert(pvariance(xs) == 4.0 && pstddev(xs) == 2.0)
+    assert(variance(xs) == 32.0 / 7.0)
+    assert(stddev([1.0, 2.0, 3.0, 4.0]) == (5.0 / 3.0).sqrt())
+    assert(pvariance([3.0]) == 0.0)
+    assert(variance([1.0, 1.0, 1.0]) == 0.0)
+    assert(mean_abs_dev([1.0, 2.0, 3.0, 6.0]) == 1.5)
+    assert(zscores([1.0, 2.0, 3.0]) == Some([-1.0, 0.0, 1.0]))
+    assert(zscores([2.0, 2.0]) == None)
+    // catastrophic cancellation: a naive sum-of-squares formula gives garbage here
+    let shifted = [1e9 + 4.0, 1e9 + 7.0, 1e9 + 13.0, 1e9 + 16.0]
+    assert(variance(shifted) == 30.0)
+    let big = [1e15 + 0.25, 1e15 + 0.5, 1e15 + 0.75]
+    assert(close(pvariance(big), 0.125 / 3.0, 1e-12))
+    let var_of = fn(v: [Float]) -> Float { variance(v) }
+    assert(expect_panic(fn() { let _ = var_of([1.0]) }).contains("precondition"))
+}
+
+test "running accumulator" {
+    let xs = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    let r = running_of(xs)
+    assert(r.count() == 8 && r.mean() == 5.0 && close(r.pvariance(), 4.0, 1e-15))
+    assert(close(r.variance(), 32.0 / 7.0, 1e-15))
+    assert(r.min() == 2.0 && r.max() == 9.0)
+    assert(running_of([1.0, 2.0, 3.0]).skewness() == 0.0)
+    assert(close(running_of([1.0, 2.0, 3.0, 4.0]).kurtosis(), -1.36, 1e-12))
+    assert(skewness([1.0, 2.0, 10.0]) > 0.0 && skewness([1.0, 9.0, 10.0]) < 0.0)
+    assert(running_of([3.0, 3.0]).skewness().is_nan())
+    let a = running_of([1.0, 5.0, 2.0])
+    let b = running_of([8.0, -3.0, 4.0, 4.5, 6.0])
+    let m = a.merge(b)
+    let all = running_of([1.0, 5.0, 2.0, 8.0, -3.0, 4.0, 4.5, 6.0])
+    assert(m.count() == 8 && close(m.mean(), all.mean(), 1e-15))
+    assert(close(m.variance(), all.variance(), 1e-14))
+    assert(close(m.skewness(), all.skewness(), 1e-12))
+    assert(close(m.kurtosis(), all.kurtosis(), 1e-12))
+    assert(m.min() == -3.0 && m.max() == 8.0)
+    assert(running().merge(a) == a && a.merge(running()) == a)
+    var w = running()
+    for i in 0..1000 {
+        w.push(1e9 + (i % 10).to_float())
+    }
+    assert(close(w.pvariance(), 8.25, 1e-14) && w.mean() == 1e9 + 4.5)
+    assert(running().count() == 0)
+    assert(expect_panic(fn() { let _ = running().mean() }).contains("precondition"))
+}
+
+test "summary" {
+    let s = summary([5.0, 1.0, 4.0, 2.0, 3.0])
+    assert(s.count == 5 && s.mean == 3.0 && s.min == 1.0 && s.max == 5.0)
+    assert(s.q1 == 2.0 && s.median == 3.0 && s.q3 == 4.0)
+    assert(s.stddev == (2.5).sqrt())
+    assert(summary([2.0]).stddev == 0.0)
+}
+
+test "histograms" {
+    let h = histogram([1.0, 2.0, 2.5, 4.0], 3)
+    assert(h.counts == [1, 2, 1] && h.edges == [1.0, 2.0, 3.0, 4.0])
+    assert(h.below == 0 && h.above == 0)
+    let r = histogram_range([0.0, 0.5, 1.0, 7.0, -1.0, 2.0], 0.0, 2.0, 2)
+    assert(r.counts == [2, 2] && r.above == 1 && r.below == 1)
+    let same = histogram([3.0, 3.0], 2)
+    assert(same.counts == [0, 2] && same.edges == [2.5, 3.0, 3.5])
+    let one = histogram([1.0, 2.0], 1)
+    assert(one.counts == [2])
+    let wide = histogram([-1e308, 0.0, 1e308], 2)
+    assert(wide.counts == [1, 2] && wide.edges[1] == 0.0)
+    // 0.1 * 3 rounds above 0.3: the value on the edge still lands in the upper bin
+    let tenths = histogram_range([0.3], 0.0, 1.0, 10)
+    assert(tenths.counts[3] == 1)
+    var total = 0
+    for c in histogram([0.1, 0.2, 0.3, 0.7, 0.9, 1.3, 2.2], 7).counts {
+        total += c
+    }
+    assert(total == 7)
+}
+
+test "correlation and regression" {
+    assert(covariance([1.0, 2.0, 3.0], [1.0, 3.0, 2.0]) == 0.5)
+    assert(close(pcovariance([1.0, 2.0, 3.0], [1.0, 3.0, 2.0]), 1.0 / 3.0, 1e-15))
+    assert(correlation([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]) == Some(1.0))
+    assert(correlation([1.0, 2.0, 3.0], [6.0, 4.0, 2.0]) == Some(-1.0))
+    assert(correlation([1.0, 2.0, 3.0], [5.0, 5.0, 5.0]) == None)
+    let r = correlation([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 1.0, 4.0, 3.0, 5.0]).unwrap()
+    assert(close(r, 0.8, 1e-15))
+    assert(spearman([1.0, 2.0, 3.0, 4.0], [1.0, 8.0, 27.0, 64.0]) == Some(1.0))
+    assert(spearman([1.0, 2.0, 3.0], [3.0, 2.0, 1.0]) == Some(-1.0))
+    let f = linear_fit([1.0, 2.0, 3.0], [3.0, 5.0, 7.0]).unwrap()
+    assert(f.slope == 2.0 && f.intercept == 1.0 && f.r2 == 1.0 && f.n == 3)
+    assert(f.predict(10.0) == 21.0)
+    let flat = linear_fit([1.0, 2.0], [4.0, 4.0]).unwrap()
+    assert(flat.slope == 0.0 && flat.intercept == 4.0 && flat.r2 == 1.0)
+    assert(linear_fit([2.0, 2.0], [1.0, 3.0]) == None)
+    let noisy = linear_fit([1.0, 2.0, 3.0], [2.0, 4.1, 5.9]).unwrap()
+    assert(close(noisy.slope, 1.95, 1e-14) && noisy.r2 > 0.99 && noisy.r2 < 1.0)
+    // shifted data: centred sums keep the slope exact
+    let g = linear_fit([1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0], [1.0, 3.0, 5.0]).unwrap()
+    assert(g.slope == 2.0)
+    let cov = fn(a: [Float], b: [Float]) -> Float { covariance(a, b) }
+    assert(expect_panic(fn() { let _ = cov([1.0], [1.0, 2.0]) }).contains("precondition"))
+}
