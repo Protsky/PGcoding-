@@ -24,6 +24,55 @@ fn files(dir: &str) -> Vec<std::path::PathBuf> {
     v
 }
 
+/// How long one program of `tests/run` may take (building included) before it counts as hung.
+const PROGRAM_SECONDS: u64 = 180;
+
+/// Runs `cmd` like `output()`, but kills it after `secs` seconds: a hung program then fails with
+/// its name instead of stopping the whole suite. Output goes through files, not pipes, so a
+/// grandchild that keeps a pipe open cannot block the reader.
+fn output_within(cmd: &mut Command, secs: u64) -> Result<std::process::Output, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pg-out-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (o, e) = (dir.join("stdout"), dir.join("stderr"));
+    cmd.stdout(std::fs::File::create(&o).unwrap())
+        .stderr(std::fs::File::create(&e).unwrap());
+    let start = std::time::Instant::now();
+    let mut child = cmd.spawn().map_err(|x| format!("cannot start: {}", x))?;
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if start.elapsed().as_secs() >= secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = std::fs::read(&o).unwrap_or_default();
+    let stderr = std::fs::read(&e).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    match status {
+        Some(status) => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        None => Err(format!(
+            "did not finish in {} s (killed)\n--- stdout so far\n{}\n--- stderr so far\n{}",
+            secs,
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )),
+    }
+}
+
 #[test]
 fn run_programs() {
     let asan = std::env::var("PG_ASAN").is_ok();
@@ -73,7 +122,7 @@ fn run_programs() {
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
-            cmd.output().unwrap()
+            output_within(&mut cmd, PROGRAM_SECONDS)
         } else {
             let mut cmd = pg();
             cmd.arg("run");
@@ -84,7 +133,14 @@ fn run_programs() {
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
-            cmd.output().unwrap()
+            output_within(&mut cmd, PROGRAM_SECONDS)
+        };
+        let out = match out {
+            Ok(o) => o,
+            Err(why) => {
+                failures.push(format!("{}: {}", f.display(), why));
+                continue;
+            }
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -142,7 +198,8 @@ fn test_blocks() {
         .into_iter()
         .filter(|f| !f.ends_with("prelude.pg"));
     for f in files("tests/test").into_iter().chain(std_modules) {
-        let out = pg().arg("test").arg(&f).output().unwrap();
+        let out = output_within(pg().arg("test").arg(&f), PROGRAM_SECONDS)
+            .unwrap_or_else(|why| panic!("{}: {}", f.display(), why));
         assert!(
             out.status.success(),
             "{} failed:\n{}{}",
