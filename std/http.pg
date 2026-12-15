@@ -77,14 +77,14 @@ pub fn request(net: Net, method: Str, url: Str, headers: [(Str, Str)], body: Str
             return Err("write failed: {e}")
         }
     }
-    var text = StrBuilder.new()
+    var data: [UInt8] = []
     while true {
-        match conn.read(65536) {
+        match conn.read_bytes(65536) {
             Ok(chunk) => {
                 if chunk.len() == 0 {
                     break
                 }
-                text.push(chunk)
+                data = data + chunk
             }
             Err(e) => {
                 conn.close()
@@ -93,7 +93,22 @@ pub fn request(net: Net, method: Str, url: Str, headers: [(Str, Str)], body: Str
         }
     }
     conn.close()
-    read_response(text.to_str(), method)
+    match data.utf8() {
+        Some(text) => read_response(text, method),
+        None => Err("the response is not UTF-8 text (std.http handles text bodies only)"),
+    }
+}
+
+// The index of the first "\r\n\r\n" in `data` at or after `from`.
+fn find_head_end(data: [UInt8], from: Int) -> Option[Int] {
+    var i = max(from, 0)
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
 }
 
 /// A response with a plain-text body.
@@ -241,6 +256,18 @@ impl Response {
         out.push(self.body)
         out.to_str()
     }
+}
+
+// The `Name: value` lines of a message head (the start line and malformed lines skipped).
+fn header_lines(head: Str) -> [(Str, Str)] {
+    var out: [(Str, Str)] = []
+    for line in head.split("\r\n") {
+        match line.find(":") {
+            Some(i) => out.push((line.slice(0, i).trim(), line.slice(i + 1, line.len()).trim())),
+            None => {}
+        }
+    }
+    out
 }
 
 // Splits a message into its start line, headers and the bytes after the blank line.
@@ -411,11 +438,15 @@ pub fn url_encode(s: Str) -> Str {
 }
 
 /// Reads one request from `conn`, answers it with `handler`, and closes the connection.
+/// Malformed requests get 400, a request over 16 MiB gets 413, and a body that is not
+/// UTF-8 text gets 415: the handler only sees well-formed text requests.
 pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str] {
-    var text = ""
+    let limit = 16777216
+    var data: [UInt8] = []
     var need = -1
-    while need < 0 || text.len() < need {
-        let chunk = match conn.read(65536) {
+    var too_large = false
+    while need < 0 || data.len() < need {
+        let chunk = match conn.read_bytes(65536) {
             Ok(c) => c,
             Err(e) => {
                 conn.close()
@@ -425,29 +456,46 @@ pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str
         if chunk.len() == 0 {
             break
         }
-        text = text + chunk
-        if text.len() > 16777216 {
-            break
-        }
+        let seen = data.len()
+        data = data + chunk
         if need < 0 {
-            match text.find("\r\n\r\n") {
+            match find_head_end(data, seen - 3) {
                 Some(end) => {
-                    let len = match split_head(text) {
-                        Ok((_, hs, _)) => find_header(hs, "Content-Length").and_then(fn(n) { n.parse_int() }).unwrap_or(0),
-                        Err(_) => 0,
+                    let head = data.slice(0, end).utf8_lossy()
+                    let len = match find_header(header_lines(head), "Content-Length") {
+                        Some(n) => n.parse_int().unwrap_or(-1),
+                        None => 0,
                     }
-                    need = end + 4 + len
+                    if len < 0 {
+                        need = data.len()
+                    } else if len > limit - end - 4 {
+                        too_large = true
+                        break
+                    } else {
+                        need = end + 4 + len
+                    }
                 }
                 None => {}
             }
         }
+        if data.len() > limit {
+            too_large = true
+            break
+        }
     }
-    let reply = match parse_request(text) {
-        Ok(req) => handler(req),
-        Err(e) => response(400, e),
+    let reply = if too_large {
+        response(413, "request too large")
+    } else {
+        match data.utf8() {
+            Some(text) => match parse_request(text) {
+                Ok(req) => handler(req),
+                Err(e) => response(400, e),
+            },
+            None => response(415, "the request is not UTF-8 text"),
+        }
     }
     var out = reply.to_text()
-    if text.starts_with("HEAD ") {
+    if data.len() >= 5 && data.slice(0, 5).utf8() == Some("HEAD ") {
         // the head a GET would get, `Content-Length` included, without the body
         out = out.slice(0, out.len() - reply.body.len())
     }

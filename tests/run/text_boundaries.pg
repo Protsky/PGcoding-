@@ -1,0 +1,53 @@
+// Every Str is valid UTF-8, also when its bytes come from outside: `read_file` refuses a
+// file that is not UTF-8 (`read_bytes` reads it), `TcpConn.read` does not cut a character
+// split between two packets, and `read_bytes`/`write_bytes` move bytes as they are.
+fn main(io: Io) {
+    let fs = io.fs()
+    let path = "/tmp/pg-text-boundaries-{io.clock().unix_ms()}.bin"
+    fs.write_bytes(path, [65.to_uint8(), 128.to_uint8(), 200.to_uint8(), 10.to_uint8()]).unwrap()
+    match fs.read_file(path) {
+        Ok(s) => io.println("read_file: Ok {s.len()}"),
+        Err(e) => io.println("read_file: Err ({e.contains("not valid UTF-8")}, at byte 1: {e.contains("byte 1")})"),
+    }
+    io.println("read_bytes: {fs.read_bytes(path).unwrap()}")
+    fs.remove_file(path).unwrap()
+
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let out = concurrently(io, [
+        fn(io) {
+            let c = l.accept().unwrap()
+            // "é" is C3 A9: send its two bytes in two packets, then binary bytes
+            let e = "é".bytes()
+            c.write_bytes([104.to_uint8(), e[0]]).unwrap()
+            io.clock().sleep_ms(50)
+            c.write_bytes([e[1], 33.to_uint8()]).unwrap()
+            io.clock().sleep_ms(50)
+            c.write_bytes([0.to_uint8(), 255.to_uint8(), 128.to_uint8()]).unwrap()
+            c.close()
+            "sent"
+        },
+        fn(io) {
+            let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+            var text = ""
+            while text.chars().len() < 3 {
+                let part = c.read(100).unwrap()
+                assert(part.bytes().utf8().is_some())
+                text = text + part
+            }
+            var raw: [UInt8] = []
+            while true {
+                let b = c.read_bytes(100).unwrap()
+                if b.len() == 0 {
+                    break
+                }
+                raw = raw.concat(b)
+            }
+            c.close()
+            "text {text} bytes {raw}"
+        },
+    ])
+    for line in out {
+        io.println(line)
+    }
+}

@@ -1259,6 +1259,17 @@ impl Checker {
         }
         self.check_exclusive(&out)?;
         let changed: Vec<TPlace> = out.iter().filter_map(|a| a.inout.clone()).collect();
+        if op == Builtin::ArrConcat && changed.is_empty() && out.len() == 2 {
+            // `xs.concat(ys)` is `xs + ys`: the same code, which appends in place when
+            // the left array is not shared (`buf = buf.concat(part)` in a loop is linear)
+            let r = out.pop().unwrap().expr;
+            let l = out.pop().unwrap().expr;
+            return Ok(self.mk(
+                TExprKind::Binary(crate::ast::BinOp::Add, Box::new(l), Box::new(r)),
+                sig.ret,
+                span,
+            ));
+        }
         let e = self.mk(TExprKind::Builtin { op, args: out }, sig.ret, span);
         self.recheck_places(e, &changed, span)
     }
@@ -1352,6 +1363,16 @@ impl Checker {
             TcpPort => s(false, vec![], Ty::Int),
             TcpRead => s(false, vec![Ty::Int], res_ty(Ty::Str, Ty::Str)),
             TcpWrite => s(false, vec![Ty::Str], res_ty(Ty::Unit, Ty::Str)),
+            TcpReadBytes => s(
+                false,
+                vec![Ty::Int],
+                res_ty(Ty::Array(Box::new(Ty::IntN(IntW::U8))), Ty::Str),
+            ),
+            TcpWriteBytes => s(
+                false,
+                vec![Ty::Array(Box::new(Ty::IntN(IntW::U8)))],
+                res_ty(Ty::Unit, Ty::Str),
+            ),
             TcpClose => s(false, vec![], Ty::Unit),
             ArrLen => s(false, vec![], Ty::Int),
             ArrPush => s(true, vec![elem.clone()], Ty::Unit),
@@ -1478,6 +1499,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("TcpListener", "close") => TcpClose,
             ("TcpConn", "read") => TcpRead,
             ("TcpConn", "write") => TcpWrite,
+            ("TcpConn", "read_bytes") => TcpReadBytes,
+            ("TcpConn", "write_bytes") => TcpWriteBytes,
             ("TcpConn", "close") => TcpClose,
             _ => return None,
         },
@@ -1604,6 +1627,8 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "std.Fs" => &[
                 "read_file",
                 "write_file",
+                "read_bytes",
+                "write_bytes",
                 "append_file",
                 "exists",
                 "is_dir",
@@ -1617,7 +1642,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "std.Net" => &["tcp_connect", "tcp_listen"],
             "std.Proc" => &["run", "run_input"],
             "std.TcpListener" => &["accept", "port", "close"],
-            "std.TcpConn" => &["read", "write", "close"],
+            "std.TcpConn" => &["read", "write", "read_bytes", "write_bytes", "close"],
             _ => &["to_str"],
         },
         Ty::Array(_) => &[

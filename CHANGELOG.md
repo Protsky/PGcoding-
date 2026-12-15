@@ -9,6 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Breaking
 
+- `read_file` returns `Err` for a file that is not valid UTF-8 (use `read_bytes`): it
+  used to return a `Str` holding the raw bytes, breaking the guarantee that every `Str` is
+  UTF-8 (slicing it could panic, `chars()` miscounted). Text from arguments, the
+  environment, file names, standard input, `Proc.run` and C is made valid with U+FFFD.
+- `std.http`'s server answers a body that is not UTF-8 with 415, an oversized request
+  with 413 and a bad `Content-Length` with 400; the client returns `Err` for a non-UTF-8
+  response.
 - A call whose string-literal argument can never meet the callee's `requires` is a
   compile-time error (E0360), e.g. `pad_left_with(3, "00")`.
 - An ignored `Result` is an error (E0325); `let _ = e` ignores one on purpose.
@@ -28,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `TcpConn.read_bytes(max)` and `TcpConn.write_bytes(bs)` for binary protocols;
+  `TcpConn.read` keeps a character split between packets whole.
 - `--sanitize` (AddressSanitizer + UBSan) and `--sanitize=thread` for `run`, `test`,
   `build` and `bench`: checks the runtime, generated C and linked C code.
 - Constants may hold struct literals of non-generic structs and read their fields
@@ -104,6 +113,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `xs.concat(ys)` compiles as `xs + ys`, so `buf = buf.concat(part)` appends in place
+  (400 appends of 64 KiB: 1750 ms -> 12 ms).
 - `Map.remove` rebalances only where a level dropped (Andersson's AA deletion) and takes
   the successor in one walk: 1.4x faster on random removals (random 400k of 800k keys:
   1.08 s -> 0.6-0.8 s). `Map` is still 3.7x slower than Rust's `BTreeMap` on lookups

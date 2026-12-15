@@ -794,8 +794,12 @@ static PgAsciiStr pg_ascii_strs[128] = {PG_A32(0), PG_A32(32), PG_A32(64), PG_A3
 #undef PG_A32
 #define PG_ASCII_STR(c) ((PgStr *)&pg_ascii_strs[(unsigned char)(c)])
 
+/* text from outside the program (C code, arguments, the environment, file names, other
+ * processes, standard input): every `Str` is valid UTF-8, so each byte that does not start
+ * a valid UTF-8 sequence becomes U+FFFD */
+static PgStr *pg_str_text(const char *data, int64_t len);
 /* a string returned by C code: copied, so C keeps ownership of its buffer */
-static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_new(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
+static PgStr *pg_str_from_c(const char *p) { return p ? pg_str_text(p, (int64_t)strlen(p)) : pg_str_new("", 0); }
 static PgStr *pg_str_concat(PgStr *a, PgStr *b) {
     PG_RT("string concatenation");
     PgStr *s = pg_str_block(a->len + b->len + 1);
@@ -1766,6 +1770,31 @@ static PgStr *pg_bytes_utf8_lossy(PgArr *a) {
     }
     return pg_buf_finish(&b);
 }
+/* the length of the longest prefix of p[0..n) that is valid UTF-8 */
+static int64_t pg_utf8_valid_len(const unsigned char *p, int64_t n) {
+    int64_t i = 0;
+    while (i < n) {
+        if (p[i] < 0x80) { i++; continue; }
+        int k = pg_utf8_seq(p, n, i);
+        if (!k) break;
+        i += k;
+    }
+    return i;
+}
+static PgStr *pg_str_text(const char *data, int64_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    int64_t ok = pg_utf8_valid_len(p, len);
+    if (ok == len) return pg_str_new(data, len);
+    PgBuf b;
+    pg_buf_init(&b);
+    pg_buf_bytes(&b, data, ok);
+    for (int64_t i = ok; i < len;) {
+        int k = pg_utf8_seq(p, len, i);
+        if (k) { pg_buf_bytes(&b, data + i, k); i += k; }
+        else { pg_buf_bytes(&b, "\xEF\xBF\xBD", 3); i++; }
+    }
+    return pg_buf_finish(&b);
+}
 /* split into UTF-8 code points */
 static PgArr *pg_str_chars(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_Str, s->len);
@@ -1824,7 +1853,11 @@ static PgStr *pg_io_read_line(void) {
     }
     if (!any) { pg_buf_free(&b); return NULL; }
     if (b.len && b.data[b.len - 1] == '\r') b.len--;
-    return pg_buf_finish(&b);
+    PgStr *raw = pg_buf_finish(&b);
+    if (pg_utf8_valid_len((const unsigned char *)raw->data, raw->len) == raw->len) return raw;
+    PgStr *t = pg_str_text(raw->data, raw->len);
+    pg_str_release(raw);
+    return t;
 }
 static PgStr *pg_cstr_err(const char *what, PgStr *path) {
     PgBuf b;
@@ -1846,6 +1879,23 @@ static PgStr *pg_io_read_file(PgStr *path, PgStr **err) {
     while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) pg_buf_bytes(&b, tmp, (int64_t)n);
     fclose(f);
     return pg_buf_finish(&b);
+}
+/* `read_file`: the file as text, an error if it is not valid UTF-8 (`read_bytes` reads any file) */
+static PgStr *pg_io_read_text(PgStr *path, PgStr **err) {
+    PgStr *s = pg_io_read_file(path, err);
+    if (!s) return NULL;
+    int64_t ok = pg_utf8_valid_len((const unsigned char *)s->data, s->len);
+    if (ok == s->len) return s;
+    pg_str_release(s);
+    char msg[96];
+    snprintf(msg, sizeof msg, "' is not valid UTF-8 text (byte %lld); read it with read_bytes", (long long)ok);
+    PgBuf b;
+    pg_buf_init(&b);
+    pg_buf_cstr(&b, "'");
+    pg_buf_str(&b, path);
+    pg_buf_cstr(&b, msg);
+    *err = pg_buf_finish(&b);
+    return NULL;
 }
 static PgStr *pg_io_write_file(PgStr *path, PgStr *content) {
     FILE *f = fopen(path->data, "wb");
@@ -1873,7 +1923,7 @@ static PgStr *pg_io_write_bytes(PgStr *path, PgArr *bytes) {
 static PgArr *pg_io_args(void) {
     PgArr *a = pg_arr_new(&pg_desc_Str, pg_argc);
     for (int i = 1; i < pg_argc; i++) {
-        PgStr *s = pg_str_new(pg_argv[i], (int64_t)strlen(pg_argv[i]));
+        PgStr *s = pg_str_text(pg_argv[i], (int64_t)strlen(pg_argv[i]));
         pg_arr_push(&a, &s);
     }
     return a;
@@ -1942,7 +1992,7 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     if (n) qsort(names, n, sizeof *names, pg_cmp_cstr);
     PgArr *a = pg_arr_new(&pg_desc_Str, (int64_t)n);
     for (size_t i = 0; i < n; i++) {
-        PgStr *s = pg_str_new(names[i], (int64_t)strlen(names[i]));
+        PgStr *s = pg_str_text(names[i], (int64_t)strlen(names[i]));
         pg_arr_push(&a, &s);
         free(names[i]);
     }
@@ -2482,7 +2532,7 @@ static uint64_t pg_rng_next(void);
 static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
 static PgStr *pg_env_var(PgStr *name) {
     const char *v = getenv(name->data);
-    return v ? pg_str_new(v, (int64_t)strlen(v)) : NULL;
+    return v ? pg_str_text(v, (int64_t)strlen(v)) : NULL;
 }
 #ifdef PG_WASI
 static PgStr *pg_no_net(void) {
@@ -2495,6 +2545,8 @@ static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no
 static int64_t pg_tcp_port(int64_t fd) { (void)fd; return -1; }
 static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
 static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
+static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
+static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { (void)fd; (void)data; return pg_no_net(); }
 static void pg_tcp_close(int64_t fd) { (void)fd; }
 #else
 /* Sockets: errors come from errno, or from WSAGetLastError on Windows */
@@ -2635,30 +2687,88 @@ static int64_t pg_tcp_port(int64_t fd) {
     if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) return -1;
     return ntohs(addr.sin_port);
 }
-static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
-    if (max <= 0) max = 65536;
-    char *buf = pg_alloc((size_t)max);
+/* receive at most `max` bytes (with `flags`, such as MSG_PEEK): the count, 0 at the end
+ * of the stream, or -1 with `*err` set */
+static int64_t pg_tcp_recv(int64_t fd, char *buf, int64_t max, int flags, PgStr **err) {
     int64_t n;
     for (;;) {
-        if (!pg_wait_readable((int)fd, err)) { free(buf); return NULL; }
-        n = recv((int)fd, buf, (int)max, pg_co_self() ? MSG_DONTWAIT : 0);
+        if (!pg_wait_readable((int)fd, err)) return -1;
+        n = recv((int)fd, buf, (int)max, flags | (pg_co_self() ? MSG_DONTWAIT : 0));
         if (n < 0) errno = pg_sock_errno();
         if (n >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) break;
     }
-    if (n < 0) { free(buf); *err = pg_errno_err("read", NULL); return NULL; }
-    PgStr *s = pg_str_new(buf, n);
+    if (n < 0) { *err = pg_errno_err("read", NULL); return -1; }
+    return n;
+}
+/* the length of p[0..n) without a UTF-8 sequence that is cut off at its end */
+static int64_t pg_utf8_whole(const unsigned char *p, int64_t n) {
+    for (int64_t j = n - 1; j >= 0 && j >= n - 4; j--) {
+        unsigned c = p[j];
+        if ((c & 0xC0) == 0x80) continue;
+        int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        return n - j < len ? j : n;
+    }
+    return n;
+}
+/* `TcpConn.read`: text. A character split between two packets is not cut: its first bytes
+ * stay in the socket (looked at with MSG_PEEK) until the rest arrives; bytes that are not
+ * UTF-8 become U+FFFD (`read_bytes` returns bytes as they are). */
+static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
+    if (max <= 0) max = 65536;
+    if (max < 4) max = 4;
+    char *buf = pg_alloc((size_t)max);
+    int64_t n = pg_tcp_recv(fd, buf, max, MSG_PEEK, err);
+    if (n < 0) { free(buf); return NULL; }
+    int64_t take = pg_utf8_whole((const unsigned char *)buf, n);
+    if (n > 0 && take == 0) {
+        /* only the start of one character so far: take it and wait for the rest */
+        unsigned c = (unsigned char)buf[0];
+        int64_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2, got = 0;
+        while (got < n) {
+            int64_t r = pg_tcp_recv(fd, buf + got, n - got, 0, err);
+            if (r <= 0) { if (r < 0) { free(buf); return NULL; } break; }
+            got += r;
+        }
+        while (got < need) {
+            int64_t r = pg_tcp_recv(fd, buf + got, need - got, 0, err);
+            if (r < 0) { free(buf); return NULL; }
+            if (r == 0) break;
+            got += r;
+        }
+        take = got;
+    } else if (n > 0) {
+        /* consume what was looked at: those bytes are already here */
+        int64_t got = 0;
+        while (got < take) {
+            int64_t r = pg_tcp_recv(fd, buf + got, take - got, 0, err);
+            if (r < 0) { free(buf); return NULL; }
+            if (r == 0) break;
+            got += r;
+        }
+        take = got;
+    }
+    PgStr *s = pg_str_text(buf, take);
     free(buf);
     return s;
 }
-static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
+/* `TcpConn.read_bytes`: at most `max` bytes as they arrived (empty at the end of the stream) */
+static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) {
+    if (max <= 0) max = 65536;
+    PgArr *a = pg_arr_new(&pg_desc_u8, max);
+    int64_t n = pg_tcp_recv(fd, (char *)a->data, max, 0, err);
+    if (n < 0) { pg_arr_release(a); return NULL; }
+    a->len = n;
+    return a;
+}
+static PgStr *pg_tcp_send(int64_t fd, const char *data, int64_t len) {
     int64_t off = 0;
     int co = pg_co_self() != NULL;
 #ifdef PG_WIN
     if (co) pg_sock_nonblock((int)fd, 1);
 #endif
     PgStr *res = NULL;
-    while (off < data->len) {
-        int64_t n = send((int)fd, data->data + off, (int)(data->len - off), MSG_NOSIGNAL | (co ? MSG_DONTWAIT : 0));
+    while (off < len) {
+        int64_t n = send((int)fd, data + off, (int)(len - off), MSG_NOSIGNAL | (co ? MSG_DONTWAIT : 0));
         if (n < 0) {
             errno = pg_sock_errno();
             if (errno == EINTR) continue;
@@ -2677,6 +2787,8 @@ static PgStr *pg_tcp_write(int64_t fd, PgStr *data) {
 #endif
     return res;
 }
+static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { return pg_tcp_send(fd, data->data, data->len); }
+static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { return pg_tcp_send(fd, (const char *)data->data, data->len); }
 static void pg_tcp_close(int64_t fd) {
     if (fd >= 0) pg_sock_close(fd);
 }
@@ -2792,8 +2904,8 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     CloseHandle(pi.hThread);
     CloseHandle(out_r);
     CloseHandle(err_r);
-    *out = pg_str_new(po.buf ? po.buf : "", (int64_t)po.n);
-    *errs = pg_str_new(pe.buf ? pe.buf : "", (int64_t)pe.n);
+    *out = pg_str_text(po.buf ? po.buf : "", (int64_t)po.n);
+    *errs = pg_str_text(pe.buf ? pe.buf : "", (int64_t)pe.n);
     free(po.buf);
     free(pe.buf);
 }
@@ -2878,8 +2990,8 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     *code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
-    *out = pg_str_new(ob ? ob : "", (int64_t)on);
-    *errs = pg_str_new(eb ? eb : "", (int64_t)en);
+    *out = pg_str_text(ob ? ob : "", (int64_t)on);
+    *errs = pg_str_text(eb ? eb : "", (int64_t)en);
     free(ob);
     free(eb);
 }

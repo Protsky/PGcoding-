@@ -363,6 +363,8 @@ pub enum Builtin {
     TcpPort,
     TcpRead,
     TcpWrite,
+    TcpReadBytes,
+    TcpWriteBytes,
     TcpClose,
     // arrays
     ArrLen,

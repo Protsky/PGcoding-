@@ -1,0 +1,4 @@
+read_file: Err (true, at byte 1: true)
+read_bytes: [65, 128, 200, 10]
+sent
+text hé! bytes [0, 255, 128]

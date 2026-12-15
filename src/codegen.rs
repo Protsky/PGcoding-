@@ -5616,7 +5616,7 @@ impl<'a> Gen<'a> {
                     self.emit(format!("PgStr *{} = NULL;", errv));
                     let content = self.fresh();
                     let (ct, f) = if op == ReadFile {
-                        ("PgStr", "pg_io_read_file")
+                        ("PgStr", "pg_io_read_text")
                     } else {
                         ("PgArr", "pg_io_read_bytes")
                     };
@@ -5727,7 +5727,7 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
-            FsAppend | FsRemove | TcpWrite => {
+            FsAppend | FsRemove | TcpWrite | TcpWriteBytes => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5735,6 +5735,7 @@ impl<'a> Gen<'a> {
                 let call = match op {
                     FsAppend => format!("pg_fs_append({}, {})", v(1), v(2)),
                     FsRemove => format!("pg_fs_remove({})", v(1)),
+                    TcpWriteBytes => format!("pg_tcp_write_bytes(({}).f_fd, {})", v(0), v(1)),
                     _ => format!("pg_tcp_write(({}).f_fd, {})", v(0), v(1)),
                 };
                 self.emit(format!("PgStr *{} = {};", errv, call));
@@ -5763,7 +5764,7 @@ impl<'a> Gen<'a> {
                 code: self.materialize(format!("pg_fs_is_dir({})", v(1)), &Ty::Bool),
                 owned: false,
             },
-            FsListDir | TcpRead | TcpConnect | TcpListen | TcpAccept => {
+            FsListDir | TcpRead | TcpReadBytes | TcpConnect | TcpListen | TcpAccept => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5778,6 +5779,9 @@ impl<'a> Gen<'a> {
                 let call = match op {
                     FsListDir => format!("pg_fs_list_dir({}, &{})", v(1), errv),
                     TcpRead => format!("pg_tcp_read(({}).f_fd, {}, &{})", v(0), v(1), errv),
+                    TcpReadBytes => {
+                        format!("pg_tcp_read_bytes(({}).f_fd, {}, &{})", v(0), v(1), errv)
+                    }
                     TcpConnect => format!("pg_tcp_connect({}, {}, &{})", v(1), v(2), errv),
                     TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
                     _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),

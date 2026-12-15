@@ -81,6 +81,13 @@ write binary files. They cross `extern` as the matching C types (`uint8_t`, `int
 ...). Strings cannot be indexed; use `chars()`, `byte_at(i)` or `slice(a, b)`
 (byte offsets, which must fall on character boundaries, so a slice is always valid UTF-8).
 
+Text that comes from outside keeps that guarantee: `read_file` fails on a file that is
+not valid UTF-8 (the error names the first bad byte; `read_bytes` reads any file);
+`TcpConn.read` never splits a character between two reads; and command-line arguments,
+environment variables, file names, standard input, the output of `Proc.run` and strings
+returned by C replace each byte that does not start a valid UTF-8 sequence with U+FFFD.
+Binary data goes through `[UInt8]`: `read_bytes`/`write_bytes` on `Fs` and `TcpConn`.
+
 ### Structs
 
 ```pg
@@ -913,7 +920,8 @@ fn main(io: Io) {
 | `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr`; no shell is involved, and the call blocks its thread |
 | `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` |
 
-`TcpConn` (`read(max) -> Result[Str, Str]`, empty at end of stream; `write(s)`; `close()`)
+`TcpConn` (`read(max) -> Result[Str, Str]`, text, empty at end of stream; `write(s)`;
+`read_bytes(max) -> Result[[UInt8], Str]` and `write_bytes(bs)` for binary data; `close()`)
 and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `port()`; `close()`) are
 *resources*: holding one is the authority to use that one socket. They can be stored and
 passed around, but not created or inspected outside the standard library (E0602).

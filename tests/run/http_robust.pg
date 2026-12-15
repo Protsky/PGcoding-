@@ -1,0 +1,46 @@
+// std.http's server answers malformed, binary and oversized requests with an error status
+// instead of crashing (found by apps/kvd: a body starting with byte 0x80 took it down).
+import std.http
+
+fn ask(io: Io, port: Int, parts: [[UInt8]]) -> Str {
+    let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    for p in parts {
+        let _ = c.write_bytes(p)
+        io.clock().sleep_ms(5)
+    }
+    var got: [UInt8] = []
+    while true {
+        let b = c.read_bytes(4096).unwrap_or([])
+        if b.len() == 0 {
+            break
+        }
+        got = got + b
+    }
+    c.close()
+    let text = got.utf8_lossy()
+    text.slice(0, text.find("\r\n").unwrap_or(text.len()))
+}
+
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let head = fn(s: Str) -> [UInt8] { s.bytes() }
+    let out = concurrently(io, [
+        fn(io) { "served {http.serve(l, fn(r: http.Request) { http.response(200, "body {r.body.len()}") }, 6)}" },
+        fn(io) {
+            var lines: [Str] = []
+            lines.push(ask(io, port, [head("PUT /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n"), [128.to_uint8(), 1.to_uint8()]]))
+            lines.push(ask(io, port, [head("PUT /x HTTP/1.1\r\nContent-Length: -5\r\n\r\nab")]))
+            lines.push(ask(io, port, [head("PUT /x HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\nab")]))
+            lines.push(ask(io, port, [head("GARBAGE\r\n\r\n")]))
+            // the head split in the middle of "\r\n\r\n" and of a character
+            let e = "é".bytes()
+            lines.push(ask(io, port, [head("PUT /x HTTP/1.1\r\nContent-Length: 3\r"), head("\n\r\na"), [e[0]], [e[1]]]))
+            lines.push(ask(io, port, [head("GET /ok HTTP/1.1\r\n\r\n")]))
+            lines.join("\n")
+        },
+    ])
+    for line in out {
+        io.println(line)
+    }
+}
