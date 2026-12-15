@@ -334,6 +334,44 @@ pub fn __str_trim_start(s: Str) -> Str {
     s.slice(i, s.len())
 }
 
+/// `s.strip_prefix(p)`: `s` without `p` at its start, or `None` if it does not start
+/// with `p`: `"v1.2".strip_prefix("v") == Some("1.2")`.
+pub fn __str_strip_prefix(s: Str, p: Str) -> Option[Str] {
+    if s.starts_with(p) { Some(s.slice(p.len(), s.len())) } else { None }
+}
+
+/// `s.strip_suffix(p)`: `s` without `p` at its end, or `None` if it does not end with
+/// `p`: `"a.txt".strip_suffix(".txt") == Some("a")`.
+pub fn __str_strip_suffix(s: Str, p: Str) -> Option[Str] {
+    if s.ends_with(p) { Some(s.slice(0, s.len() - p.len())) } else { None }
+}
+
+/// `s.trim_start_matches(p)`: `s` without every repeat of `p` at its start:
+/// `"//a/".trim_start_matches("/") == "a/"`. An empty `p` leaves `s` as it is.
+pub fn __str_trim_start_matches(s: Str, p: Str) -> Str {
+    if p.len() == 0 {
+        return s
+    }
+    var i = 0
+    while i + p.len() <= s.len() && s.slice(i, i + p.len()) == p {
+        i += p.len()
+    }
+    s.slice(i, s.len())
+}
+
+/// `s.trim_end_matches(p)`: `s` without every repeat of `p` at its end:
+/// `"http://h//".trim_end_matches("/") == "http://h"`. An empty `p` leaves `s` as it is.
+pub fn __str_trim_end_matches(s: Str, p: Str) -> Str {
+    if p.len() == 0 {
+        return s
+    }
+    var j = s.len()
+    while j >= p.len() && s.slice(j - p.len(), j) == p {
+        j -= p.len()
+    }
+    s.slice(0, j)
+}
+
 /// `s.trim_end()`: `s` without its trailing ASCII whitespace.
 pub fn __str_trim_end(s: Str) -> Str {
     var j = s.len()
@@ -995,6 +1033,66 @@ pub struct ProcOutput {
     code: Int,
     stdout: Str,
     stderr: Str,
+}
+
+/// How to run a program with `Proc.exec`. Start from `proc_options()` and change what
+/// you need: `ProcOptions { timeout_ms: 5000, ..proc_options() }`.
+pub struct ProcOptions {
+    /// fed to its standard input (any bytes)
+    input: [UInt8],
+    /// the directory it starts in ("": this process's)
+    cwd: Str,
+    /// variables added to this process's environment, or replacing those of the same name
+    env: [(Str, Str)],
+    /// kill it (and every process it started in its group) after this long; -1: no limit
+    timeout_ms: Int,
+    /// keep at most this many bytes of each output stream (the rest is read and dropped,
+    /// and `truncated` is set); -1: no limit
+    max_output: Int,
+}
+
+/// The options `Proc.exec` uses when nothing is changed: no input, this process's
+/// directory and environment, no time limit and no output limit.
+pub fn proc_options() -> ProcOptions {
+    ProcOptions { input: [], cwd: "", env: [], timeout_ms: -1, max_output: -1 }
+}
+
+/// How a program run by `Proc.exec` ended. `code` is its exit status, or 128 plus the
+/// signal that ended it (`signal`, 0 when it exited); a program killed for running past
+/// its timeout has `timed_out` set. The output is kept as bytes, exactly as written.
+pub struct ProcResult {
+    code: Int,
+    signal: Int,
+    timed_out: Bool,
+    truncated: Bool,
+    elapsed_ms: Int,
+    stdout: [UInt8],
+    stderr: [UInt8],
+}
+
+impl ProcResult {
+    /// Whether it exited with status 0 in time.
+    pub fn success(self) -> Bool {
+        !self.timed_out && self.signal == 0 && self.code == 0
+    }
+}
+
+impl Proc {
+    /// Runs `cmd` (searched in `PATH`, no shell) with `args` and the options in `opts`,
+    /// and waits for it: `io.proc().exec("make", ["-j4"], ProcOptions { cwd: "src", timeout_ms: 60000, ..proc_options() })`.
+    /// Err when it cannot be started (no such program, no such directory, or an
+    /// environment variable name that is empty or holds `=` or NUL). Not available on
+    /// Windows and WASI yet (`run` is, on Windows).
+    pub fn exec(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[ProcResult, Str] {
+        var env: [Str] = []
+        for (k, v) in opts.env {
+            if k.is_empty() || k.contains("=") || k.contains(chr(0)) || v.contains(chr(0)) {
+                return Err("cannot run {cmd}: bad environment variable `{k}`")
+            }
+            env.push("{k}={v}")
+        }
+        self.__exec(cmd, args, opts.input, opts.cwd, env, opts.timeout_ms, opts.max_output)
+    }
 }
 
 /// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`, `poll(...)`. Obtained
@@ -2281,6 +2379,15 @@ pub fn par_map[T, U](xs: [T], f: fn(T) -> U) -> [U] {
 /// Like `par_map`, for tasks that need the `Io` capability.
 pub fn par_map_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U] {
     __par_map_io(io, xs, f)
+}
+
+/// Like `par_map_io`, but every element gets a thread of its own, however many cores
+/// there are, so all of them run at once: for tasks that run until told to stop, such as
+/// a server's accept loop beside its workers. `par_map_io` would start at most one thread
+/// per core and leave the rest waiting. At most 256 elements; like `par_map_io`, it
+/// returns once every task has finished.
+pub fn threads_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U] {
+    __threads_io(io, xs, f)
 }
 
 /// Run two computations in parallel and return both results.

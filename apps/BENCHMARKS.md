@@ -37,3 +37,13 @@ under a lower machine load, so compare each server with Rust measured in the sam
 kvd went from 0.22x to 0.50x of Rust on small requests (3.8x Python). Weak spots: kvd
 1 MiB PUTs (log compaction on the single loop), colq ingest (a string per field), colq
 filter/group-by 1.6-1.7x Rust.
+
+## Phase 2 (2026-12-15, shared 4-core VM)
+
+| App | Workload | PG | Python | Rust | Note |
+|---|---|---|---|---|---|
+| jobq | drain 300 queued `true` jobs | 494 jobs/s (1 worker), 818 (3), 595 (6) | - | - | each job: claim, fork/exec, compress, SHA-256, record |
+| jobq | `POST /jobs`, one connection per request | 850-1,280 req/s | - | - | single HTTP thread |
+| runtime | run `true` and collect its output | `Proc.exec` 1.08-1.15 ms | `subprocess.run` 1.11-1.17 ms | `Command::output` 0.97-1.06 ms | 2000 runs x 3; process creation dominates |
+| jobq | RSS of the server through 400 jobs + 400 requests | 9.9 -> 10.0 MB | - | - | no descriptor growth |
+

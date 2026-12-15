@@ -98,3 +98,50 @@ compiles with mingw-w64; IPv6 and Windows behaviour are not run here.
 **Still open:** shared mutable state between tasks and dynamic spawn (kvd #4); a B-tree
 `Map`. (colq #4, bindgen of `uint8_t *` + length, and snap #9, non-UTF-8 file names, are
 fixed.)
+
+## Iteration 3 (2026-12-15): leftovers of phase 1, then phase 2 (jobq)
+
+**Closed from phase 1** (BUGS #63-#69): bindgen binds `T *` + length as `inout [T]`
+(colq #4); Rust-style conversion names get a suggestion; non-UTF-8 file names, arguments
+and environment values round-trip (snap #9, with two bugs found testing it: a compiler
+panic on such an argument and an escape range that changed U+10FFFF); TCP_NODELAY and
+socket buffer sizes (kvd #11); the verifier bounds lengths by 2^57 and proves sums within
+±2^62, which removes the overflow checks of indexed loops (crc32 13 -> 9 ms per 16 MiB).
+
+**Built.** `jobq` (phase 2, project E): a job queue with an HTTP API (bearer tokens
+signed with HMAC-SHA256, per-user ownership, admins), SQLite storage in WAL mode with an
+atomic claim and crash recovery, worker threads that run commands with timeouts, retries
+with back-off and output limits, zlib-compressed output with SHA-256, a TOML
+configuration, structured logs, SIGTERM handling and a CLI client. 1,665 lines of PG in
+9 modules plus a 440-line end-to-end test; it uses 5 packages (sqlite, web, log, crypto,
+zlib) and 6 std modules.
+
+**Found** 10 findings (FINDINGS.md), **fixed at the root** (BUGS #70-#75):
+
+- sqlite had no BLOB (#70): `Value.Blob`;
+- `Proc.run` lost bytes that are not UTF-8 and had no timeout (#71): `Proc.exec` with a
+  process group per child, SIGKILL to the group past the timeout, byte I/O, cwd, env and
+  an output cap. The first runner's workaround (`timeout -s KILL`) left a `sh -c` job's
+  children running, which the new integration test checks;
+- `par_map_io` never runs more threads than cores, so a server with an accept loop and N
+  workers lost workers on a small machine and ran no job on one core (#72): `threads_io`;
+- `http.handle` waited forever for a client that sent nothing (#73): `handle_within`,
+  with a deadline and an `Exchange` for access logs;
+- `Str.strip_prefix` & co. (#74); `pg fmt` in method chains (#75).
+
+Open: a running child cannot be killed from another thread (no process handle); the
+`std.http` server answers one connection at a time; no raw strings; text-only HTTP bodies.
+
+**Measured.** jobq drains 300 queued `true` jobs at 494 jobs/s with 1 worker and 818
+with 3 (595 with 6 on 4 cores); submitting runs at 850-1,280 requests/s over fresh
+connections. `Proc.exec("true")` costs 1.08-1.15 ms per run, Python's `subprocess.run`
+1.11-1.17 ms and Rust's `Command::output` 0.97-1.06 ms on the same VM (process creation
+dominates). The server's RSS stays at ~10 MB through 400 jobs and 400 extra requests,
+with no descriptor growth.
+
+**Gates.** jobq: 47 unit tests, 84 end-to-end checks (release, ASan+UBSan, coverage
+build), reproducible release build, line coverage of its own sources 88.9%. Full Rust
+suite green (10 test binaries). tracker 120/120 and snap 24/24 after the sqlite and
+runtime changes; kvd, colq, lisp, ledger, logstat and every package's tests re-run (see
+the commit). `tests/run/proc_exec.pg` passes under tcc, gcc -O0, `--release` and
+`--sanitize`; the runtime compiles with mingw-w64.

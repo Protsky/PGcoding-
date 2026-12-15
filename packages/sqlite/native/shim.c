@@ -118,6 +118,11 @@ int64_t pgsq_bind_text(void *st, int64_t i, const uint8_t *v, int64_t n) {
     return sqlite3_bind_text64((sqlite3_stmt *)st, (int)i, n ? (const char *)v : "", (sqlite3_uint64)n,
                                SQLITE_TRANSIENT, SQLITE_UTF8);
 }
+/* bytes, stored as a BLOB (an empty one is a zero-length blob, not NULL) */
+int64_t pgsq_bind_blob(void *st, int64_t i, const uint8_t *v, int64_t n) {
+    return sqlite3_bind_blob64((sqlite3_stmt *)st, (int)i, n ? (const void *)v : "", (sqlite3_uint64)n,
+                               SQLITE_TRANSIENT);
+}
 int64_t pgsq_param_count(void *st) { return sqlite3_bind_parameter_count((sqlite3_stmt *)st); }
 int64_t pgsq_step(void *st) { return sqlite3_step((sqlite3_stmt *)st); }
 int64_t pgsq_column_count(void *st) { return sqlite3_column_count((sqlite3_stmt *)st); }
@@ -131,6 +136,15 @@ int64_t pgsq_column_bytes(void *st, int64_t i) {
 }
 void pgsq_column_copy(void *st, int64_t i, uint8_t *buf, int64_t n) {
     const unsigned char *t = sqlite3_column_text((sqlite3_stmt *)st, (int)i);
+    if (t && n > 0) memcpy(buf, t, (size_t)n);
+}
+/* a blob column's length in bytes, then its bytes */
+int64_t pgsq_column_blob_bytes(void *st, int64_t i) {
+    sqlite3_column_blob((sqlite3_stmt *)st, (int)i);
+    return sqlite3_column_bytes((sqlite3_stmt *)st, (int)i);
+}
+void pgsq_column_blob_copy(void *st, int64_t i, uint8_t *buf, int64_t n) {
+    const void *t = sqlite3_column_blob((sqlite3_stmt *)st, (int)i);
     if (t && n > 0) memcpy(buf, t, (size_t)n);
 }
 const char *pgsq_column_name(void *st, int64_t i) {

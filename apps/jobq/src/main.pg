@@ -1,0 +1,317 @@
+// jobq: a job queue. `jobq serve` runs the server (HTTP API and worker threads over one
+// SQLite database); the other commands are its client.
+//
+//     jobq serve --config jobq.toml
+//     jobq token --config jobq.toml ann            # prints ann's API token
+//     export JOBQ_TOKEN=...  JOBQ_URL=http://127.0.0.1:8090
+//     jobq submit -- sh -c 'echo hi'               # prints the job id
+//     jobq wait 1 && jobq output 1
+//
+// See README.md.
+
+import std.cli
+import std.http
+import std.json
+import std.encoding
+import log
+import crypto
+import auth
+import config
+import model
+import server
+
+fn spec() -> cli.Spec {
+    cli.app("jobq", "a job queue: an HTTP server with worker threads, and its client")
+        .option("config", "c", "the server's configuration file (serve, token)", Some("jobq.toml"))
+        .option("url", "u", "the server (default: $JOBQ_URL, else http://127.0.0.1:8090)", None)
+        .option("token", "t", "the API token (default: $JOBQ_TOKEN)", None)
+        .command(cli.app("serve", "run the server until SIGINT or SIGTERM").flag("json-log", "", "log JSON lines instead of logfmt"))
+        .command(cli.app("token", "print the API token of a user").positional("name", "the user's name"))
+        .command(
+            cli.app("submit", "queue a command; prints the job id")
+                .option("priority", "p", "higher runs first (-1000..1000)", Some("0"))
+                .option("timeout-ms", "", "kill the command after this long", None)
+                .option("attempts", "", "how many times to try it", None)
+                .option("input-file", "i", "feed this file to the command's standard input", None)
+                .positional("cmd", "the program to run (no shell: use `sh -c` for one)")
+                .rest("args", "its arguments (put `--` before them if they start with -)"),
+        )
+        .command(cli.app("list", "list jobs, newest first").option("state", "s", "only jobs in this state", None).option("limit", "n", "at most this many", Some("50")).option("owner", "", "only this user's jobs (admins)", None))
+        .command(cli.app("show", "print a job as JSON").positional("id", "the job id"))
+        .command(cli.app("output", "print a job's standard output (verified against its SHA-256)").positional("id", "the job id").flag("stderr", "e", "print its standard error instead").option("out", "o", "write the bytes to this file instead", None))
+        .command(cli.app("cancel", "cancel a queued job").positional("id", "the job id"))
+        .command(cli.app("wait", "wait until a job has finished; exit 0 if it is done, 3 if not").positional("id", "the job id").option("timeout-ms", "", "give up (exit 4) after this long", Some("600000")))
+        .command(cli.app("stats", "print the number of jobs in each state (admins)"))
+}
+
+/// An error and the exit status it calls for.
+struct Fail {
+    code: Int,
+    msg: Str,
+}
+
+fn fail(msg: Str) -> Fail {
+    Fail { code: 1, msg: msg }
+}
+
+fn usage(msg: Str) -> Fail {
+    Fail { code: 2, msg: msg }
+}
+
+fn load_config(io: Io, a: cli.Args) -> Result[config.Config, Fail] {
+    let path = a.value("config").unwrap_or("jobq.toml")
+    let text = io.fs().read_file(path).map_err(fn(e) { fail("cannot read {path}: {e}") })?
+    config.parse(text).map_err(fn(e) { fail("{path}: {e}") })
+}
+
+// ------------------------------------------------------------------- the client
+
+struct Client {
+    url: Str,
+    token: Str,
+}
+
+fn client(io: Io, a: cli.Args) -> Result[Client, Fail] {
+    let url = match a.value("url") {
+        Some(u) => u,
+        None => io.env().get("JOBQ_URL").unwrap_or("http://127.0.0.1:8090"),
+    }
+    let token = match a.value("token") {
+        Some(t) => t,
+        None => match io.env().get("JOBQ_TOKEN") {
+            Some(t) => t,
+            None => return Err(usage("no token: pass --token or set JOBQ_TOKEN (`jobq token NAME` makes one)")),
+        },
+    }
+    Ok(Client { url: url.trim_end_matches("/"), token: token })
+}
+
+/// Sends a request and parses the JSON answer; a status of 400 or more is an error that
+/// carries the server's message.
+fn call(io: Io, c: Client, method: Str, path: Str, body: Str) -> Result[(Int, json.Json), Fail] {
+    var headers = [("Authorization", "Bearer {c.token}")]
+    if body != "" {
+        headers.push(("Content-Type", "application/json"))
+    }
+    let r = http.request(io.net(), method, c.url + path, headers, body).map_err(fn(e) { fail("cannot reach {c.url}: {e}") })?
+    let j = match json.parse(r.body) {
+        Ok(j) => j,
+        Err(_) => return Err(fail("the server answered {r.status}: {r.body}")),
+    }
+    if r.status >= 400 {
+        let msg = match j.get("error") {
+            Some(e) => e.as_str().unwrap_or(r.body),
+            None => r.body,
+        }
+        return Err(fail("{msg} (HTTP {r.status})"))
+    }
+    Ok((r.status, j))
+}
+
+fn id_arg(a: cli.Args) -> Result[Int, Fail] {
+    let s = a.get("id")
+    match s.parse_int() {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(usage("the job id must be a positive integer, got `{s}`")),
+    }
+}
+
+fn opt_int(a: cli.Args, name: Str) -> Result[Option[Int], Fail] {
+    a.int(name).map_err(usage)
+}
+
+fn submit(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let input = match a.value("input-file") {
+        Some(p) => io.fs().read_file(p).map_err(fn(e) { fail("cannot read {p}: {e}") })?,
+        None => "",
+    }
+    let n = model.NewJob {
+        cmd: a.get("cmd"),
+        args: a.rest(),
+        input: input,
+        priority: opt_int(a, "priority")?.unwrap_or(0),
+        timeout_ms: opt_int(a, "timeout-ms")?,
+        max_attempts: opt_int(a, "attempts")?,
+    }
+    let (_, j) = call(io, c, "POST", "/jobs", model.new_job_json(n).to_str())?
+    io.println("{j.get("id").and_then(fn(v) { v.as_int() }).unwrap_or(0)}")
+    Ok(())
+}
+
+fn list(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    var q = "?limit={a.value("limit").unwrap_or("50")}"
+    if let Some(s) = a.value("state") {
+        q = q + "&state=" + http.url_encode(s)
+    }
+    if let Some(o) = a.value("owner") {
+        q = q + "&owner=" + http.url_encode(o)
+    }
+    let (_, j) = call(io, c, "GET", "/jobs" + q, "")?
+    let items = j.get("jobs").and_then(fn(v) { v.as_array() }).unwrap_or([])
+    for item in items {
+        let job = model.job_of_json(item).map_err(fail)?
+        let code = match job.exit_code {
+            Some(n) => "{n}",
+            None => "-",
+        }
+        let line = [job.cmd] + job.args
+        io.println("{job.id.to_str().pad_left(6)}  {job.state.pad_right(9)} {code.pad_left(4)}  {job.owner.pad_right(10)} {line.join(" ")}")
+    }
+    Ok(())
+}
+
+fn show(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let (_, j) = call(io, c, "GET", "/jobs/{id_arg(a)?}", "")?
+    io.println(j.to_str())
+    Ok(())
+}
+
+fn output(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let id = id_arg(a)?
+    let (_, j) = call(io, c, "GET", "/jobs/{id}/output", "")?
+    let text_of = fn(k: Str) -> Str { j.get(k).and_then(fn(v) { v.as_str() }).unwrap_or("") }
+    let decode = fn(s: Str) -> Result[[UInt8], Fail] {
+        if text_of("encoding") == "base64" {
+            encoding.base64_decode(s).map_err(fn(e) { fail("bad base64 from the server: {e}") })
+        } else {
+            Ok(s.bytes())
+        }
+    }
+    let out = decode(text_of("stdout"))?
+    // the stored SHA-256 is of the standard output: check what came over the wire
+    if crypto.sha256_hex(out) != text_of("sha256") {
+        return Err(fail("job {id}: the output does not match its SHA-256"))
+    }
+    let bytes = if a.flag("stderr") { decode(text_of("stderr"))? } else { out }
+    match a.value("out") {
+        Some(p) => io.fs().write_bytes(p, bytes).map_err(fn(e) { fail("cannot write {p}: {e}") })?,
+        None => match bytes.utf8() {
+            Some(t) => io.print(t),
+            None => return Err(fail("job {id}: the output is not UTF-8 text; use --out FILE")),
+        },
+    }
+    Ok(())
+}
+
+fn cancel(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let (_, j) = call(io, c, "POST", "/jobs/{id_arg(a)?}/cancel", "")?
+    io.println(j.get("state").and_then(fn(v) { v.as_str() }).unwrap_or("?"))
+    Ok(())
+}
+
+fn wait(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let id = id_arg(a)?
+    let limit = opt_int(a, "timeout-ms")?.unwrap_or(600000)
+    let t0 = io.clock().now_ms()
+    var pause = 20
+    while true {
+        let (_, j) = call(io, c, "GET", "/jobs/{id}", "")?
+        let state = j.get("state").and_then(fn(v) { v.as_str() }).unwrap_or("")
+        if state == "done" {
+            io.println(state)
+            return Ok(())
+        }
+        if state == "failed" || state == "cancelled" {
+            io.println(state)
+            return Err(Fail { code: 3, msg: "" })
+        }
+        if io.clock().now_ms() - t0 >= limit {
+            return Err(Fail { code: 4, msg: "job {id} is still {state} after {limit} ms" })
+        }
+        io.clock().sleep_ms(pause)
+        pause = min(pause * 2, 500)
+    }
+}
+
+fn stats(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let c = client(io, a)?
+    let (_, j) = call(io, c, "GET", "/stats", "")?
+    for (k, v) in j.as_object().unwrap_or([]) {
+        io.println("{k.pad_right(10)} {v.as_int().unwrap_or(0)}")
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- the server side
+
+fn serve(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let cfg = load_config(io, a)?
+    var lg = log.logger(log.Info).with([log.str("svc", "jobq")])
+    if a.flag("json-log") {
+        lg = lg.json()
+    }
+    let tallies = server.serve(io, cfg, lg).map_err(fail)?
+    for t in tallies {
+        let what = if t.worker == 0 { "http" } else { "worker" }
+        lg.at(io.clock().unix_ms()).info(io.console(), "stopped", [
+            log.str("thread", what),
+            log.int("n", t.worker),
+            log.int("ran", t.ran),
+            log.int("done", t.done),
+            log.int("retried", t.retried),
+            log.int("failed", t.failed),
+            log.int("lost", t.lost),
+            log.int("errors", t.errors),
+        ])
+    }
+    Ok(())
+}
+
+fn token(io: Io, a: cli.Args) -> Result[(), Fail] {
+    let cfg = load_config(io, a)?
+    let t = auth.make_token(cfg.secret, a.get("name")).map_err(usage)?
+    io.println(t)
+    Ok(())
+}
+
+fn dispatch(io: Io, a: cli.Args) -> Result[(), Fail] {
+    match a.command() {
+        "serve" => serve(io, a),
+        "token" => token(io, a),
+        "submit" => submit(io, a),
+        "list" => list(io, a),
+        "show" => show(io, a),
+        "output" => output(io, a),
+        "cancel" => cancel(io, a),
+        "wait" => wait(io, a),
+        "stats" => stats(io, a),
+        other => Err(usage("unknown command `{other}`; see jobq --help")),
+    }
+}
+
+fn run_main(io: Io) -> Int {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            return 2
+        }
+    }
+    if a.flag("help") || a.command() == "" {
+        io.println(s.help_for(a))
+        return if a.flag("help") { 0 } else { 2 }
+    }
+    match dispatch(io, a) {
+        Ok(()) => 0,
+        Err(f) => {
+            if f.msg != "" {
+                io.eprintln("jobq: {f.msg}")
+            }
+            f.code
+        }
+    }
+}
+
+fn main(io: Io) {
+    let code = run_main(io)
+    if code != 0 {
+        io.exit(code)
+    }
+}

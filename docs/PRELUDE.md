@@ -1,8 +1,4 @@
-<!-- Generated with: pg doc std/prelude.pg -->
-
-# The PG prelude
-
-Available in every module without an import.
+# std/prelude.pg
 
 ## trait `Eq`
 
@@ -891,6 +887,72 @@ struct ProcOutput {
 }
 ```
 
+## struct `ProcOptions`
+
+How to run a program with `Proc.exec`. Start from `proc_options()` and change what
+you need: `ProcOptions { timeout_ms: 5000, ..proc_options() }`.
+
+```pg
+struct ProcOptions {
+    input: [UInt8],
+    cwd: Str,
+    env: [(Str, Str)],
+    timeout_ms: Int,
+    max_output: Int,
+}
+```
+
+## fn `proc_options`
+
+The options `Proc.exec` uses when nothing is changed: no input, this process's
+directory and environment, no time limit and no output limit.
+
+```pg
+fn proc_options() -> ProcOptions
+```
+
+## struct `ProcResult`
+
+How a program run by `Proc.exec` ended. `code` is its exit status, or 128 plus the
+signal that ended it (`signal`, 0 when it exited); a program killed for running past
+its timeout has `timed_out` set. The output is kept as bytes, exactly as written.
+
+```pg
+struct ProcResult {
+    code: Int,
+    signal: Int,
+    timed_out: Bool,
+    truncated: Bool,
+    elapsed_ms: Int,
+    stdout: [UInt8],
+    stderr: [UInt8],
+}
+```
+
+## impl `ProcResult`
+
+### `ProcResult.success`
+
+Whether it exited with status 0 in time.
+
+```pg
+fn success(self) -> Bool
+```
+
+## impl `Proc`
+
+### `Proc.exec`
+
+Runs `cmd` (searched in `PATH`, no shell) with `args` and the options in `opts`,
+and waits for it: `io.proc().exec("make", ["-j4"], ProcOptions { cwd: "src", timeout_ms: 60000, ..proc_options() })`.
+Err when it cannot be started (no such program, no such directory, or an
+environment variable name that is empty or holds `=` or NUL). Not available on
+Windows and WASI yet (`run` is, on Windows).
+
+```pg
+fn exec(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[ProcResult, Str]
+```
+
 ## struct `Net`
 
 Network access: `tcp_connect(host, port)`, `tcp_listen(port)`, `poll(...)`. Obtained
@@ -968,13 +1030,67 @@ struct Console {
 
 An open TCP connection: `read(max)` (an empty string at end of stream),
 `write(data)`, `read_bytes(max)`, `write_bytes(bs)`, `write_some(bs)` (what the socket
-takes now, without waiting: the count written, 0 when it is full), `close()`.
+takes now, without waiting: the count written, 0 when it is full), `peer()`,
+`set_nodelay(on)`, `set_recv_buffer(n)`, `set_send_buffer(n)`, `close()`.
 Holding one is the authority to use it.
 
 ```pg
 struct TcpConn {
     fd: Int,
 }
+```
+
+## impl `TcpConn`
+
+### `TcpConn.set_nodelay`
+
+Turn Nagle's algorithm off (`true`): each write is sent at once instead of waiting
+to be joined with the next, which lowers the latency of small request/response
+exchanges.
+
+```pg
+fn set_nodelay(self, on: Bool) -> Result[(), Str]
+```
+
+### `TcpConn.nodelay`
+
+Whether Nagle's algorithm is off (`set_nodelay(true)`).
+
+```pg
+fn nodelay(self) -> Result[Bool, Str]
+```
+
+### `TcpConn.set_recv_buffer`
+
+Ask for a kernel receive buffer of `bytes` (more than 0). The kernel may round
+the size, or double it as Linux does; `recv_buffer()` says what it chose.
+
+```pg
+fn set_recv_buffer(self, bytes: Int) -> Result[(), Str]
+```
+
+### `TcpConn.set_send_buffer`
+
+Ask for a kernel send buffer of `bytes` (more than 0), as `set_recv_buffer`.
+
+```pg
+fn set_send_buffer(self, bytes: Int) -> Result[(), Str]
+```
+
+### `TcpConn.recv_buffer`
+
+The size of the kernel receive buffer, in bytes.
+
+```pg
+fn recv_buffer(self) -> Result[Int, Str]
+```
+
+### `TcpConn.send_buffer`
+
+The size of the kernel send buffer, in bytes.
+
+```pg
+fn send_buffer(self) -> Result[Int, Str]
 ```
 
 ## struct `TcpListener`
@@ -1688,6 +1804,18 @@ Like `par_map`, for tasks that need the `Io` capability.
 
 ```pg
 fn par_map_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U]
+```
+
+## fn `threads_io`
+
+Like `par_map_io`, but every element gets a thread of its own, however many cores
+there are, so all of them run at once: for tasks that run until told to stop, such as
+a server's accept loop beside its workers. `par_map_io` would start at most one thread
+per core and leave the rest waiting. At most 256 elements; like `par_map_io`, it
+returns once every task has finished.
+
+```pg
+fn threads_io[T, U](io: Io, xs: [T], f: fn(Io, T) -> U) -> [U]
 ```
 
 ## fn `par`

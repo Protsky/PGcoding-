@@ -437,22 +437,24 @@ pub fn url_encode(s: Str) -> Str {
     out.to_str()
 }
 
-/// Reads one request from `conn`, answers it with `handler`, and closes the connection.
-/// Malformed requests get 400, a request over 16 MiB gets 413, and a body that is not
-/// UTF-8 text gets 415: the handler only sees well-formed text requests.
-pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str] {
+/// What `handle_within` did with one connection: the request line (empty when no request
+/// could be read), the status sent, and the bytes received and sent.
+pub struct Exchange {
+    method: Str,
+    path: Str,
+    status: Int,
+    bytes_in: Int,
+    bytes_out: Int,
+}
+
+/// Reads one request's bytes from `conn`: everything up to the end of its body, or the
+/// peer closing. The flag is set when it is larger than 16 MiB (then reading stops).
+fn read_request_bytes(conn: TcpConn) -> Result[([UInt8], Bool), Str] {
     let limit = 16777216
     var data: [UInt8] = []
     var need = -1
-    var too_large = false
     while need < 0 || data.len() < need {
-        let chunk = match conn.read_bytes(65536) {
-            Ok(c) => c,
-            Err(e) => {
-                conn.close()
-                return Err(e)
-            }
-        }
+        let chunk = conn.read_bytes(65536)?
         if chunk.len() == 0 {
             break
         }
@@ -469,8 +471,7 @@ pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str
                     if len < 0 {
                         need = data.len()
                     } else if len > limit - end - 4 {
-                        too_large = true
-                        break
+                        return Ok((data, true))
                     } else {
                         need = end + 4 + len
                     }
@@ -479,16 +480,25 @@ pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str
             }
         }
         if data.len() > limit {
-            too_large = true
-            break
+            return Ok((data, true))
         }
     }
+    Ok((data, false))
+}
+
+/// The answer to the request in `data`: the request (when it parsed), the response, and
+/// the text to send.
+fn answer(data: [UInt8], too_large: Bool, handler: fn(Request) -> Response) -> (Option[Request], Response, Str) {
+    var req: Option[Request] = None
     let reply = if too_large {
         response(413, "request too large")
     } else {
         match data.utf8() {
             Some(text) => match parse_request(text) {
-                Ok(req) => handler(req),
+                Ok(r) => {
+                    req = Some(r)
+                    handler(r)
+                }
                 Err(e) => response(400, e),
             },
             None => response(415, "the request is not UTF-8 text"),
@@ -499,9 +509,58 @@ pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str
         // the head a GET would get, `Content-Length` included, without the body
         out = out.slice(0, out.len() - reply.body.len())
     }
+    (req, reply, out)
+}
+
+/// Reads one request from `conn`, answers it with `handler`, and closes the connection.
+/// Malformed requests get 400, a request over 16 MiB gets 413, and a body that is not
+/// UTF-8 text gets 415: the handler only sees well-formed text requests. A client that
+/// stops sending (or reading) holds this call up; servers use `handle_within`.
+pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str] {
+    let (data, too_large) = match read_request_bytes(conn) {
+        Ok(r) => r,
+        Err(e) => {
+            conn.close()
+            return Err(e)
+        }
+    }
+    let (_, _, out) = answer(data, too_large, handler)
     let sent = conn.write(out)
     conn.close()
     sent
+}
+
+/// Like `handle`, with a deadline: reading the request and sending the answer must each
+/// finish within `timeout_ms`, or the connection is closed with an error (a request that
+/// timed out is not handled). The connection is always closed exactly once. On success,
+/// says what was exchanged, for an access log.
+pub fn handle_within(io: Io, conn: TcpConn, handler: fn(Request) -> Response, timeout_ms: Int) -> Result[Exchange, Str] {
+    let got = with_timeout(io, timeout_ms, fn(io: Io) -> Result[([UInt8], Bool), Str] { read_request_bytes(conn) })
+    let (data, too_large) = match got {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
+            conn.close()
+            return Err(e)
+        }
+        None => {
+            conn.close()
+            return Err("timed out reading the request")
+        }
+    }
+    let (req, reply, out) = answer(data, too_large, handler)
+    let bytes = out.bytes()
+    let sent = with_timeout(io, timeout_ms, fn(io: Io) -> Result[(), Str] { conn.write_bytes(bytes) })
+    conn.close()
+    match sent {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => return Err(e),
+        None => return Err("timed out sending the response"),
+    }
+    let (method, path) = match req {
+        Some(r) => (r.method, r.path),
+        None => ("", ""),
+    }
+    Ok(Exchange { method: method, path: path, status: reply.status, bytes_in: data.len(), bytes_out: bytes.len() })
 }
 
 /// Answers requests on `l` with `handler`, `max` times (forever if `max` is negative).

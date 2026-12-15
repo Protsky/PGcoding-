@@ -35,6 +35,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `Proc.exec(cmd, args, opts)`: run a program with `ProcOptions` (input bytes, working
+  directory, extra environment variables, a timeout that kills its whole process group,
+  an output cap) and get a `ProcResult` (exit code, signal, `timed_out`, `truncated`,
+  elapsed time, stdout and stderr as bytes). POSIX only for now.
+- `threads_io(io, xs, f)`: `par_map_io` with a thread per element whatever the number of
+  cores, for tasks that run until told to stop (servers, workers).
+- `std.http.handle_within(io, conn, handler, timeout_ms)`: `handle` with a deadline for
+  reading the request and for sending the answer, returning an `Exchange` (method, path,
+  status, bytes) for access logs.
+- `Str.strip_prefix`, `strip_suffix` (`-> Option[Str]`), `trim_start_matches`,
+  `trim_end_matches`.
+- sqlite package: `Value.Blob([UInt8])`, bound as a BLOB and read back from BLOB columns
+  (code that matches on every `Value` variant needs a `Blob` arm).
+
 - `TcpConn.set_nodelay(on)`, `nodelay()`, `set_recv_buffer(n)`, `set_send_buffer(n)`,
   `recv_buffer()`, `send_buffer()`: TCP_NODELAY and kernel buffer sizes.
 - `pg build --coverage` and `pg coverage DIR`: the lines every run of a built program
@@ -274,6 +288,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   known (richards 6.77M -> 6.42M, towers 459k -> 452k).
 
 ### Fixed
+
+- `pg fmt` indented an argument list opened at the end of a method-chain line
+  (`.command(` / `cli.app(...)` / `)`) one level too little, and its closing bracket two.
 
 - A file whose name is not UTF-8 can be opened, renamed and told apart: names from the
   OS (`list_dir`, `read_link`, arguments, environment) keep each bad byte b as U+10FE00 + b,

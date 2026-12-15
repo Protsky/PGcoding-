@@ -1,0 +1,3 @@
+err timed out reading the request took>=300 true
+ok GET /x 200 in=61 out=103 fast=true
+client 200 hi /x

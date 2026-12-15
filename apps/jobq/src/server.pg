@@ -1,0 +1,109 @@
+// The server: one thread answers HTTP requests, one connection at a time (each gets at
+// most `server.request_timeout_ms` to send its request and to take its answer), while
+// `workers` threads run jobs. All are started with `threads_io`, so that every one runs
+// at once however many cores there are.
+// SIGINT or SIGTERM stops it: the HTTP thread stops accepting, each worker finishes the
+// job it is running, and the threads are joined before `serve` returns.
+
+import std.http
+import log
+import config
+import store
+import worker
+import api
+import web
+
+/// The HTTP thread: accepts connections until a stop is requested, answering each with
+/// `api.app`. Returns how many requests it answered, as a `worker.Tally` (worker 0).
+fn http_loop(io: Io, cfg: config.Config, l: TcpListener, lg: log.Logger) -> worker.Tally {
+    var t = worker.Tally { worker: 0, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, errors: 0 }
+    let st = match store.open(io.fs(), cfg.db) {
+        Ok(s) => s,
+        Err(e) => {
+            lg.at(io.clock().unix_ms()).error(io.console(), "cannot open the database", [log.str("error", e)])
+            t.errors += 1
+            return t
+        }
+    }
+    while !io.stop_requested() {
+        // wake up now and then to see a stop request
+        let ready = match io.net().poll([], [l], [], 250) {
+            Ok(r) => r,
+            Err(e) => {
+                t.errors += 1
+                lg.at(io.clock().unix_ms()).error(io.console(), "poll failed", [log.str("error", e)])
+                io.clock().sleep_ms(50)
+                continue
+            }
+        }
+        if ready.accepts.len() == 0 {
+            continue
+        }
+        let conn = match l.accept() {
+            Ok(c) => c,
+            Err(e) => {
+                t.errors += 1
+                lg.at(io.clock().unix_ms()).warn(io.console(), "accept failed", [log.str("error", e)])
+                // e.g. out of descriptors: back off instead of spinning
+                io.clock().sleep_ms(50)
+                continue
+            }
+        }
+        let t0 = io.clock().now_ms()
+        let now = io.clock().unix_ms()
+        let handler = fn(r: http.Request) -> http.Response { web_handle(cfg, st, now, r) }
+        match http.handle_within(io, conn, handler, cfg.request_timeout_ms) {
+            Ok(x) => {
+                t.ran += 1
+                lg.at(now).info(io.console(), "request", [
+                    log.str("method", x.method),
+                    log.str("path", x.path),
+                    log.int("status", x.status),
+                    log.int("bytes", x.bytes_out),
+                    log.int("ms", io.clock().now_ms() - t0),
+                ])
+            }
+            Err(e) => {
+                t.errors += 1
+                lg.at(now).warn(io.console(), "connection dropped", [log.str("error", e)])
+            }
+        }
+    }
+    l.close()
+    store.close(st)
+    t
+}
+
+fn web_handle(cfg: config.Config, st: store.Store, now: Int, r: http.Request) -> http.Response {
+    web.handle(api.app(cfg, st, now), r)
+}
+
+/// Runs the server until a stop is requested. Requeues the jobs a previous run left
+/// running, listens on `cfg.host`/`cfg.port`, writes the port to `cfg.port_file` (when
+/// set) once listening, and returns what each thread did (the HTTP thread first).
+pub fn serve(io: Io, cfg: config.Config, lg: log.Logger) -> Result[[worker.Tally], Str] {
+    let st = store.open(io.fs(), cfg.db)?
+    let requeued = store.recover(st)?
+    store.close(st)
+    let l = io.net().tcp_listen_on(cfg.host, cfg.port)?
+    let port = l.port()
+    if cfg.port_file != "" {
+        io.fs().write_file(cfg.port_file, "{port}\n")?
+    }
+    lg.at(io.clock().unix_ms()).info(io.console(), "listening", [
+        log.str("host", cfg.host),
+        log.int("port", port),
+        log.int("workers", cfg.workers),
+        log.int("requeued", requeued),
+    ])
+    io.watch_stop()
+    let threads = range(0, cfg.workers + 1)
+    let tallies = threads_io(io, threads, fn(io: Io, k: Int) -> worker.Tally {
+        if k == 0 {
+            http_loop(io, cfg, l, lg)
+        } else {
+            worker.work(io, cfg, k, lg)
+        }
+    })
+    Ok(tallies)
+}

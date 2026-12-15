@@ -1,0 +1,21 @@
+// jobq FINDINGS 2 (FIXED): Proc.run returned output as text, replacing bytes that are not
+// UTF-8 with U+FFFD, and had no timeout, working directory, environment or output limit.
+// A job runner had to wrap every command in coreutils `timeout -s KILL` and guess from
+// exit status 137 whether it timed out; a `sh -c` job that started a child left it
+// running. Proc.exec keeps the bytes, kills the whole process group on timeout, and says
+// so (`timed_out`).
+fn main(io: Io) {
+    match io.proc().run("printf", ["\\377"]) {
+        Ok(o) => io.println("run:  {o.stdout.bytes()}"),
+        Err(e) => io.println(e),
+    }
+    match io.proc().exec("printf", ["\\377"], proc_options()) {
+        Ok(r) => io.println("exec: {r.stdout}"),
+        Err(e) => io.println(e),
+    }
+    let opts = ProcOptions { timeout_ms: 200, ..proc_options() }
+    match io.proc().exec("sh", ["-c", "sleep 10"], opts) {
+        Ok(r) => io.println("timed_out={r.timed_out} signal={r.signal} after < 2 s: {r.elapsed_ms < 2000}"),
+        Err(e) => io.println(e),
+    }
+}

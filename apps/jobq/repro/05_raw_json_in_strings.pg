@@ -1,0 +1,6 @@
+// jobq FINDINGS 9 (open): PG has no raw string literals and `{` always starts an
+// interpolation, so JSON written in a test needs every brace escaped.
+fn main(io: Io) {
+    let body = "\{\"cmd\": \"echo\", \"args\": [\"hi\"]\}"
+    io.println(body)
+}

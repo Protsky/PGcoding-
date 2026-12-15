@@ -1,0 +1,12 @@
+// jobq FINDINGS 5 (by design): a closure cannot capture a capability, not even a Clock,
+// so a request handler (`fn(Request) -> Response`) cannot read the time. jobq builds its
+// web app for every request with the arrival time captured as an Int instead.
+//
+//     pg check repro/03_closure_cannot_capture_clock.pg   # error[E0351]
+fn handler_for(c: Clock) -> fn(Int) -> Int {
+    fn(x: Int) -> Int { x + c.now_ms() }
+}
+
+fn main(io: Io) {
+    io.println("{handler_for(io.clock())(1) > 0}")
+}

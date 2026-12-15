@@ -16,6 +16,7 @@ unsafe extern fn pgsq_bind_null(st: CPtr, i: Int) -> Int = "pgsq_bind_null"
 unsafe extern fn pgsq_bind_int(st: CPtr, i: Int, v: Int) -> Int = "pgsq_bind_int"
 unsafe extern fn pgsq_bind_float(st: CPtr, i: Int, v: Float) -> Int = "pgsq_bind_float"
 unsafe extern fn pgsq_bind_text(st: CPtr, i: Int, v: [UInt8]) -> Int = "pgsq_bind_text"
+unsafe extern fn pgsq_bind_blob(st: CPtr, i: Int, v: [UInt8]) -> Int = "pgsq_bind_blob"
 unsafe extern fn pgsq_param_count(st: CPtr) -> Int = "pgsq_param_count"
 unsafe extern fn pgsq_step(st: CPtr) -> Int = "pgsq_step"
 unsafe extern fn pgsq_column_count(st: CPtr) -> Int = "pgsq_column_count"
@@ -24,6 +25,8 @@ unsafe extern fn pgsq_column_int(st: CPtr, i: Int) -> Int = "pgsq_column_int"
 unsafe extern fn pgsq_column_float(st: CPtr, i: Int) -> Float = "pgsq_column_float"
 unsafe extern fn pgsq_column_bytes(st: CPtr, i: Int) -> Int = "pgsq_column_bytes"
 unsafe extern fn pgsq_column_copy(st: CPtr, i: Int, inout buf: [UInt8]) = "pgsq_column_copy"
+unsafe extern fn pgsq_column_blob_bytes(st: CPtr, i: Int) -> Int = "pgsq_column_blob_bytes"
+unsafe extern fn pgsq_column_blob_copy(st: CPtr, i: Int, inout buf: [UInt8]) = "pgsq_column_blob_copy"
 unsafe extern fn pgsq_column_name(st: CPtr, i: Int) -> Str = "pgsq_column_name"
 unsafe extern fn pgsq_finalize(db: CPtr, st: CPtr) -> Int = "pgsq_finalize"
 unsafe extern fn pgsq_errcode(db: CPtr) -> Int = "pgsq_errcode"
@@ -32,13 +35,21 @@ unsafe extern fn pgsq_changes(db: CPtr) -> Int = "pgsq_changes"
 unsafe extern fn pgsq_last_rowid(db: CPtr) -> Int = "pgsq_last_rowid"
 unsafe extern fn pgsq_version() -> Str = "pgsq_version"
 
-// A text (or blob) column as a string, all its bytes (a U+0000 included); bytes that are
-// not UTF-8 become U+FFFD.
+// A text column as a string, all its bytes (a U+0000 included); bytes that are not UTF-8
+// become U+FFFD.
 fn column_text(st: CPtr, i: Int) -> Str {
     let n = pgsq_column_bytes(st, i)
     var buf = [0.to_uint8()].repeat(n)
     pgsq_column_copy(st, i, &buf)
     buf.utf8_lossy()
+}
+
+// A blob column's bytes, unchanged.
+fn column_blob(st: CPtr, i: Int) -> [UInt8] {
+    let n = pgsq_column_blob_bytes(st, i)
+    var buf = [0.to_uint8()].repeat(n)
+    pgsq_column_blob_copy(st, i, &buf)
+    buf
 }
 
 /// Primary result codes, as `db.error_code() % 256` gives them after a failure.
@@ -49,12 +60,14 @@ pub const FULL: Int = 13
 pub const CONSTRAINT: Int = 19
 pub const NOTADB: Int = 26
 
-/// A value stored in or read from a column.
+/// A value stored in or read from a column. `Blob` holds bytes as they are (binary data,
+/// compressed text); `Text` is UTF-8.
 pub enum Value {
     Null,
     Int(Int),
     Float(Float),
     Text(Str),
+    Blob([UInt8]),
 }
 
 /// A query result: the column names and one array of values per row.
@@ -108,6 +121,7 @@ fn bind_all(st: CPtr, params: [Value]) -> Result[(), Str] {
             Int(n) => pgsq_bind_int(st, i + 1, n),
             Float(x) => pgsq_bind_float(st, i + 1, x),
             Text(s) => pgsq_bind_text(st, i + 1, s.bytes()),
+            Blob(b) => pgsq_bind_blob(st, i + 1, b),
         }
         if rc != 0 {
             return Err("sqlite: cannot bind parameter {i + 1} (code {rc})")
@@ -180,6 +194,8 @@ impl Db {
                     Float(pgsq_column_float(st, i))
                 } else if t == 5 {
                     Null
+                } else if t == 4 {
+                    Blob(column_blob(st, i))
                 } else {
                     Text(column_text(st, i))
                 }
@@ -310,5 +326,27 @@ test "a repeated statement is reused and sees new rows" {
     assert(db.execute("insert into u values (?)", [Int(1)]).is_ok())
     assert(db.execute("insert into u values (?)", [Int(1)]).is_err())
     assert(db.execute("insert into u values (?)", [Int(2)]).is_ok())
+    db.close()
+}
+
+test "blobs keep every byte" {
+    let db = open_memory().unwrap()
+    db.exec("create table t (id integer primary key, b blob)").unwrap()
+    var all: [UInt8] = []
+    for i in 0..256 {
+        all.push(i.to_uint8())
+    }
+    for v in [all, [], [0.to_uint8()], [255.to_uint8(), 254.to_uint8()]] {
+        db.execute("delete from t", []).unwrap()
+        assert(db.execute("insert into t (b) values (?)", [Blob(v)]).unwrap() == 1)
+        let r = db.query("select b, typeof(b) as k, length(b) as n from t", []).unwrap()
+        assert(r.get(0, "b") == Some(Blob(v)))
+        assert(r.get(0, "k") == Some(Text("blob")))
+        assert(r.get(0, "n") == Some(Int(v.len())))
+    }
+    // a blob made by SQL, and text stays text
+    let r = db.query("select x'00ff10' as b, 'é' as s", []).unwrap()
+    assert(r.get(0, "b") == Some(Blob([0.to_uint8(), 255.to_uint8(), 16.to_uint8()])))
+    assert(r.get(0, "s") == Some(Text("é")))
     db.close()
 }

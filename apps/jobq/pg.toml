@@ -1,0 +1,11 @@
+[package]
+name = "jobq"
+version = "0.1.0"
+entry = "src/main.pg"
+
+[dependencies]
+sqlite = { path = "../../packages/sqlite", allow = ["unsafe", "fs"] }
+web = { path = "../../packages/web", allow = ["net"] }
+log = { path = "../../packages/log", allow = ["console"] }
+crypto = { path = "../../packages/crypto", allow = ["unsafe", "rand"] }
+zlib = { path = "../../packages/zlib", allow = ["unsafe"] }

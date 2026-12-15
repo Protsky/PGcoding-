@@ -3,7 +3,7 @@
 [[package]]
 name = "sqlite"
 source = "path+../../packages/sqlite"
-checksum = "cd3a2b4a8b493bd378aff23efd9978721e5f7e4e137f2d63ae300113b5513a48"
+checksum = "613bf55302e846118835eec269d2d98ddf6ab2a0fe01dd6638ee9b676b7b6007"
 
 [[package]]
 name = "stats"

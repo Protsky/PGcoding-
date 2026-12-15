@@ -1,0 +1,16 @@
+// pg fmt: an argument list opened at the end of a method-chain line is indented one
+// level in from that line (it used to come out one level short).
+fn f(x: Int) -> Int {
+    x
+}
+
+fn main(io: Io) {
+    let n = [1, 2]
+        .map(fn(x) { x })
+        .concat(
+            [3, 4]
+                .map(fn(x) { x }),
+        )
+        .len()
+    io.println("{n} {f(1)}")
+}

@@ -929,7 +929,7 @@ fn main(io: Io) {
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `now_ns() -> Int` (monotonic nanoseconds, for timing short work), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |
-| `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr`; no shell is involved, and the call blocks its thread |
+| `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr` (text: bytes that are not UTF-8 become U+FFFD); `exec(cmd, args, opts) -> Result[ProcResult, Str]` with `ProcOptions { input: [UInt8], cwd, env: [(Str, Str)], timeout_ms, max_output }` (start from `proc_options()`; -1: no limit) and `ProcResult { code, signal, timed_out, truncated, elapsed_ms, stdout: [UInt8], stderr: [UInt8] }`, `success()`: the program runs in a process group of its own, which is killed (SIGKILL) past the timeout; output past `max_output` bytes per stream is dropped. `exec` is POSIX only for now (an `Err` on Windows and WASI). No shell is involved, and every call blocks its thread |
 | `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` (every interface), `tcp_listen_on(host, port)` (one address: `"127.0.0.1"` for this machine only, `"::"` for every IPv6 and IPv4 one), `poll(reads, accepts, writes, timeout_ms) -> Result[Ready, Str]` (which connections can be read or written and which listeners accepted, as indices `reads accepts writes`; -1: no time limit; in a task the others run meanwhile) |
 
 `TcpConn` (`read(max) -> Result[Str, Str]`, text, empty at end of stream; `write(s)`;
@@ -967,7 +967,7 @@ overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UIn
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str to_bits` (and `Float.from_bits(n)`), and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars bytes replace repeat lines is_empty trim_start trim_end`; `chr(n)` is the
+parse_int parse_float byte_at chars bytes replace repeat lines is_empty trim_start trim_end strip_prefix strip_suffix trim_start_matches trim_end_matches`; `chr(n)` is the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
 Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is). `parse_int` takes an optional sign
 and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;
@@ -1011,7 +1011,7 @@ functions that do I/O take the capability as a parameter like any other code.
 |---|---|
 | `std.json` | `Json` enum (`Null Boolean Integer Number Text Array Object`: a number without a fraction or exponent that fits an `Int` parses as an exact `Integer`, any other as a `Number(Float)`), `parse(text) -> Result[Json, Str]` (depth-limited, `\u` escapes and surrogate pairs), `stringify`, `pretty`, accessors `get at as_str as_float as_int as_bool as_array as_object is_null with`, constructors `int object` |
 | `std.regex` | `compile(pattern) -> Result[Regex, Str]`; `is_match matches_all find find_at find_all captures replace_all split` (`$1` in replacements), `escape`. A Pike VM: matching is linear in the input for every pattern, so there is no catastrophic backtracking. Classes, `\d \w \s`, anchors, groups `(…)`/`(?:…)`, `* + ? {m,n}` with lazy forms. Matches whole characters (code points); offsets are bytes |
-| `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`; `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
+| `std.http` | HTTP/1.1 over `Net`: `get(net, url)`, `post(net, url, type, body)`, `request(...)`; `serve(listener, handler, max)` and `handle(conn, handler)` with `fn(Request) -> Response`, and `handle_within(io, conn, handler, timeout_ms) -> Result[Exchange, Str]`, which bounds reading the request and sending the answer and says what was exchanged (`method path status bytes_in bytes_out`); `Request.header/route/query`, `response(status, body)`, `with_header`, `parse_url`, `url_encode/url_decode`; chunked responses. Plain `http://` |
 | `std.time` | `DateTime` (UTC, ms precision): `now(clock)`, `date(y, m, d)`, `from_unix_ms`, `parse_iso`; `unix_ms add_ms add_days add_months diff_ms weekday weekday_name day_of_year date_iso iso iso_ms format("YYYY-MM-DD hh:mm:ss")`; `is_leap_year days_in_month duration_text`; `Ord`, `Show` |
 | `std.path` | `join join_all base_name dir_name extension stem with_extension is_absolute normalize components` (pure string operations, `/` separated) |
 | `std.csv` | RFC 4180: `parse(text)`, `parse_with(text, sep)` (quoted fields, `""` escapes, fields spanning lines, `\r\n`), `format(rows)`, `format_row`, `quote_field`; `parse_table(text) -> Table` with a header row: `column get values len to_csv`. Errors name the line |
@@ -1033,6 +1033,7 @@ In a program, `{` starts interpolation, so a counted regex repeat is written `"a
 |---|---|
 | `xs.par_map(f)` | `xs.map(f)`, with elements processed on all cores |
 | `par_map_io(io, xs, f)` | the same for `f: fn(Io, T) -> U` |
+| `threads_io(io, xs, f)` | like `par_map_io`, with a thread per element whatever the number of cores (at most 256): for tasks that run until told to stop, such as an accept loop beside workers |
 | `par(f, g)` | run two closures in parallel, return `(f(), g())` |
 | `par_all(tasks)` | run an array of closures in parallel, results in order |
 

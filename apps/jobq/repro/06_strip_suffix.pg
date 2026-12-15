@@ -1,0 +1,6 @@
+// jobq FINDINGS 7 (FIXED): Str had no strip_prefix / strip_suffix / trim_end_matches, the
+// first methods tried to drop the trailing `/` of a URL.
+fn main(io: Io) {
+    io.println("http://h:1//".trim_end_matches("/"))
+    io.println("{"v1.2".strip_prefix("v")} {"a.txt".strip_suffix(".csv")}")
+}

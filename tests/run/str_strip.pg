@@ -1,0 +1,4 @@
+fn main(io: Io) {
+    io.println("{"v1.2".strip_prefix("v")} {"v1.2".strip_prefix("x")} {"a.txt".strip_suffix(".txt")} {"a".strip_suffix("ab")}")
+    io.println("[{"//a/".trim_start_matches("/")}] [{"http://h//".trim_end_matches("/")}] [{"aaa".trim_end_matches("aa")}] [{"x".trim_end_matches("")}] [{"ééx".trim_start_matches("é")}]")
+}

@@ -175,8 +175,8 @@ impl Checker {
                     span,
                 ));
             }
-            "__par_map" | "__par_map_io" => {
-                let io = name == "__par_map_io";
+            "__par_map" | "__par_map_io" | "__threads_io" => {
+                let io = name != "__par_map";
                 let t = self.fresh();
                 let u = self.fresh();
                 let mut ps = vec![t.clone()];
@@ -188,7 +188,9 @@ impl Checker {
                     tys.insert(0, Ty::Io);
                 }
                 let a = self.plain_args(args, &tys, span, "par_map")?;
-                let op = if io {
+                let op = if name == "__threads_io" {
+                    Builtin::ThreadsIo
+                } else if io {
                     Builtin::ParMapIo
                 } else {
                     Builtin::ParMap
@@ -1374,6 +1376,19 @@ impl Checker {
                 vec![Ty::Str, Ty::Array(Box::new(Ty::Str)), Ty::Str],
                 res_ty(std_ty("ProcOutput"), Ty::Str),
             ),
+            ProcExec => s(
+                false,
+                vec![
+                    Ty::Str,
+                    Ty::Array(Box::new(Ty::Str)),
+                    Ty::Array(Box::new(Ty::IntN(IntW::U8))),
+                    Ty::Str,
+                    Ty::Array(Box::new(Ty::Str)),
+                    Ty::Int,
+                    Ty::Int,
+                ],
+                res_ty(std_ty("ProcResult"), Ty::Str),
+            ),
             FsAppend => s(false, vec![Ty::Str, Ty::Str], res_ty(Ty::Unit, Ty::Str)),
             FsExists | FsIsDir => s(false, vec![Ty::Str], Ty::Bool),
             CPtrIsNull => s(false, vec![], Ty::Bool),
@@ -1519,7 +1534,7 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo | ParMap | ParMapIo | Par2 | TasksAll | TasksRace | Timeout => {
+            Panic | Todo | ParMap | ParMapIo | ThreadsIo | Par2 | TasksAll | TasksRace | Timeout => {
                 unreachable!()
             }
         }
@@ -1584,6 +1599,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("Console", "read_line") => ReadLine,
             ("Proc", "run") => ProcRun,
             ("Proc", "run_input") => ProcRunInput,
+            ("Proc", "__exec") => ProcExec,
             ("Net", "tcp_connect") => TcpConnect,
             ("Net", "tcp_listen") => TcpListen,
             ("Net", "tcp_listen_on") => TcpListenOn,
@@ -1765,7 +1781,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "std.Env" => &["args", "get"],
             "std.Console" => &["print", "println", "eprintln", "read_line"],
             "std.Net" => &["tcp_connect", "tcp_listen", "tcp_listen_on", "poll"],
-            "std.Proc" => &["run", "run_input"],
+            "std.Proc" => &["run", "run_input", "exec"],
             "std.TcpListener" => &["accept", "port", "close"],
             "std.TcpConn" => &[
                 "read",

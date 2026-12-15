@@ -369,6 +369,8 @@ pub enum Builtin {
     TcpListenOn,
     TcpPeer,
     TcpCtl,
+    /// `Proc.__exec`: run a program with options (`Proc.exec`)
+    ProcExec,
     /// `io.watch_stop()`, `io.stop_requested()`: SIGINT / SIGTERM as a flag
     IoWatchStop,
     IoStopRequested,
@@ -478,6 +480,8 @@ pub enum Builtin {
     // structured parallelism
     ParMap,
     ParMapIo,
+    /// `threads_io`: like ParMapIo, with a thread per element whatever the core count
+    ThreadsIo,
     Par2,
 }
 

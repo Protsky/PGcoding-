@@ -1,0 +1,11 @@
+code=0 signal=0 timed_out=false truncated=false ok=true out=[255, 0, 7] err=
+code=3 signal=0 timed_out=false truncated=false ok=false out=[255] err=e
+
+code=0 signal=0 timed_out=false truncated=false ok=true out=[47, 10] err=
+code=0 signal=0 timed_out=false truncated=false ok=true out=[50, 45, 120, 32, 121] err=
+code=137 signal=9 timed_out=true truncated=false ok=false out=[] err= fast=true
+code=0 signal=0 timed_out=false truncated=true ok=true out=[0, 0, 0] err=
+code=143 signal=15 timed_out=false truncated=false ok=false out=[] err=
+error: cannot run no-such-program-pg: No such file or directory
+error: cannot run pwd: cannot change to directory /no/such/dir: No such file or directory
+error: cannot run true: bad environment variable `A=B`

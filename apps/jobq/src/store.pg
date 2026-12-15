@@ -1,0 +1,372 @@
+// The job table in SQLite. The server thread and every worker thread open their own
+// connection to the same file; WAL mode lets readers run beside the one writer, and the
+// busy timeout makes a writer wait for another instead of failing. A job is claimed with
+// one `UPDATE ... RETURNING`, so two workers can never take the same job.
+
+import sqlite
+import std.json
+import model
+
+pub struct Store {
+    db: sqlite.Db,
+}
+
+/// What a worker needs to run a claimed job.
+pub struct Claimed {
+    id: Int,
+    cmd: Str,
+    args: [Str],
+    input: Str,
+    timeout_ms: Int,
+    attempts: Int,
+    max_attempts: Int,
+}
+
+/// How a run ended, as the worker stores it.
+pub struct Outcome {
+    exit_code: Option[Int],
+    error: Str,
+    stdout_z: [UInt8],
+    stderr_z: [UInt8],
+    output_bytes: Int,
+    sha256: Str,
+}
+
+const SCHEMA: Str = "CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL,
+    cmd TEXT NOT NULL,
+    args TEXT NOT NULL,
+    input TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    timeout_ms INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    not_before INTEGER NOT NULL DEFAULT 0,
+    worker INTEGER,
+    exit_code INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    created_ms INTEGER NOT NULL,
+    started_ms INTEGER,
+    finished_ms INTEGER,
+    output_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jobs_ready ON jobs (state, priority DESC, id);
+CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, id);
+CREATE TABLE IF NOT EXISTS outputs (
+    job INTEGER PRIMARY KEY REFERENCES jobs (id),
+    stdout BLOB NOT NULL,
+    stderr BLOB NOT NULL,
+    sha256 TEXT NOT NULL
+);"
+
+/// Opens (and creates, the first time) the database at `path`.
+pub fn open(fs: Fs, path: Str) -> Result[Store, Str] {
+    let db = sqlite.open(fs, path)?
+    db.busy_timeout(10000)?
+    let mode = db.query("PRAGMA journal_mode = WAL", [])?
+    if mode.get(0, "journal_mode") != Some(sqlite.Text("wal")) {
+        return Err("{path}: cannot use WAL mode")
+    }
+    db.exec("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
+    let st = Store { db: db }
+    let v = int_of(db.query("PRAGMA user_version", [])?.get(0, "user_version"))
+    if v > 1 {
+        return Err("{path} was written by a newer jobq (schema {v})")
+    }
+    if v == 0 {
+        transaction(st, fn(d: sqlite.Db) -> Result[(), Str] {
+            d.exec(SCHEMA)?
+            d.exec("PRAGMA user_version = 1")
+        })?
+    }
+    Ok(st)
+}
+
+/// Runs `f` in a write transaction (taken at once, so it never fails half way on a lock).
+pub fn transaction[T](st: Store, f: fn(sqlite.Db) -> Result[T, Str]) -> Result[T, Str] {
+    st.db.exec("BEGIN IMMEDIATE")?
+    match f(st.db) {
+        Ok(v) => {
+            match st.db.exec("COMMIT") {
+                Ok(_) => Ok(v),
+                Err(e) => {
+                    let _ = st.db.exec("ROLLBACK")
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => {
+            let _ = st.db.exec("ROLLBACK")
+            Err(e)
+        }
+    }
+}
+
+pub fn close(st: Store) {
+    st.db.close()
+}
+
+fn int_of(v: Option[sqlite.Value]) -> Int {
+    match v {
+        Some(sqlite.Int(n)) => n,
+        _ => 0,
+    }
+}
+
+fn opt_int_of(v: Option[sqlite.Value]) -> Option[Int] {
+    match v {
+        Some(sqlite.Int(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn text_of(v: Option[sqlite.Value]) -> Str {
+    match v {
+        Some(sqlite.Text(s)) => s,
+        _ => "",
+    }
+}
+
+fn blob_of(v: Option[sqlite.Value]) -> [UInt8] {
+    match v {
+        Some(sqlite.Blob(b)) => b,
+        _ => [],
+    }
+}
+
+fn args_text(args: [Str]) -> Str {
+    json.Array(args.map(fn(a) { json.Text(a) })).stringify()
+}
+
+fn args_of(text: Str) -> [Str] {
+    match json.parse(text) {
+        Ok(j) => j.as_array().unwrap_or([]).map(fn(x) { x.as_str().unwrap_or("") }),
+        Err(_) => [],
+    }
+}
+
+const COLS: Str = "id, owner, cmd, args, priority, timeout_ms, max_attempts, state, attempts, exit_code, error, created_ms, started_ms, finished_ms, output_bytes"
+
+fn job_at(r: sqlite.Rows, i: Int) -> model.Job {
+    model.Job {
+        id: int_of(r.get(i, "id")),
+        owner: text_of(r.get(i, "owner")),
+        cmd: text_of(r.get(i, "cmd")),
+        args: args_of(text_of(r.get(i, "args"))),
+        priority: int_of(r.get(i, "priority")),
+        timeout_ms: int_of(r.get(i, "timeout_ms")),
+        max_attempts: int_of(r.get(i, "max_attempts")),
+        state: text_of(r.get(i, "state")),
+        attempts: int_of(r.get(i, "attempts")),
+        exit_code: opt_int_of(r.get(i, "exit_code")),
+        error: text_of(r.get(i, "error")),
+        created_ms: int_of(r.get(i, "created_ms")),
+        started_ms: opt_int_of(r.get(i, "started_ms")),
+        finished_ms: opt_int_of(r.get(i, "finished_ms")),
+        output_bytes: int_of(r.get(i, "output_bytes")),
+    }
+}
+
+/// Queues a job; returns its id.
+pub fn add(st: Store, owner: Str, n: model.NewJob, timeout_ms: Int, max_attempts: Int, now: Int) -> Result[Int, Str] {
+    let _ = st.db.execute(
+        "INSERT INTO jobs (owner, cmd, args, input, priority, timeout_ms, max_attempts, state, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+        [sqlite.Text(owner), sqlite.Text(n.cmd), sqlite.Text(args_text(n.args)), sqlite.Text(n.input), sqlite.Int(n.priority), sqlite.Int(timeout_ms), sqlite.Int(max_attempts), sqlite.Int(now)],
+    )?
+    Ok(st.db.last_insert_id())
+}
+
+pub fn get(st: Store, id: Int) -> Result[Option[model.Job], Str] {
+    let r = st.db.query("SELECT {COLS} FROM jobs WHERE id = ?", [sqlite.Int(id)])?
+    if r.len() == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(job_at(r, 0)))
+    }
+}
+
+/// Jobs newest first, at most `limit`, with ids below `before` (0: no bound), of `owner`
+/// and in `state` when given.
+pub fn list(st: Store, owner: Option[Str], state: Option[Str], before: Int, limit: Int) -> Result[[model.Job], Str] {
+    var sql = "SELECT {COLS} FROM jobs WHERE 1 = 1"
+    var params: [sqlite.Value] = []
+    if let Some(o) = owner {
+        sql = sql + " AND owner = ?"
+        params.push(sqlite.Text(o))
+    }
+    if let Some(s) = state {
+        sql = sql + " AND state = ?"
+        params.push(sqlite.Text(s))
+    }
+    if before > 0 {
+        sql = sql + " AND id < ?"
+        params.push(sqlite.Int(before))
+    }
+    sql = sql + " ORDER BY id DESC LIMIT ?"
+    params.push(sqlite.Int(limit))
+    let r = st.db.query(sql, params)?
+    var out: [model.Job] = []
+    for i in 0..r.len() {
+        out.push(job_at(r, i))
+    }
+    Ok(out)
+}
+
+/// Takes the most urgent queued job that may run at `now` for `worker`, if any.
+pub fn claim(st: Store, worker: Int, now: Int) -> Result[Option[Claimed], Str] {
+    let r = st.db.query(
+        "UPDATE jobs SET state = 'running', attempts = attempts + 1, worker = ?, started_ms = ?, finished_ms = NULL WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND not_before <= ? ORDER BY priority DESC, id LIMIT 1) RETURNING id, cmd, args, input, timeout_ms, attempts, max_attempts",
+        [sqlite.Int(worker), sqlite.Int(now), sqlite.Int(now)],
+    )?
+    if r.len() == 0 {
+        return Ok(None)
+    }
+    Ok(Some(Claimed {
+        id: int_of(r.get(0, "id")),
+        cmd: text_of(r.get(0, "cmd")),
+        args: args_of(text_of(r.get(0, "args"))),
+        input: text_of(r.get(0, "input")),
+        timeout_ms: int_of(r.get(0, "timeout_ms")),
+        attempts: int_of(r.get(0, "attempts")),
+        max_attempts: int_of(r.get(0, "max_attempts")),
+    }))
+}
+
+/// Records how a run of a claimed job ended: `done` on exit status 0, otherwise queued
+/// again after `retry_delay_ms` (doubled per attempt) while attempts remain, else `failed`.
+/// Returns the job's new state.
+pub fn finish(st: Store, c: Claimed, worker: Int, o: Outcome, now: Int, retry_delay_ms: Int) -> Result[Str, Str] {
+    let ok = o.exit_code == Some(0)
+    let state = if ok {
+        "done"
+    } else if c.attempts < c.max_attempts {
+        "queued"
+    } else {
+        "failed"
+    }
+    var delay = retry_delay_ms
+    for _ in 1..c.attempts {
+        if delay < 3600000 {
+            delay = delay * 2
+        }
+    }
+    let code = match o.exit_code {
+        Some(n) => sqlite.Int(n),
+        None => sqlite.Null,
+    }
+    transaction(st, fn(d: sqlite.Db) -> Result[Str, Str] {
+        // only the worker that holds the job may finish it (a restart may have requeued it)
+        let changed = d.execute(
+            "UPDATE jobs SET state = ?, exit_code = ?, error = ?, finished_ms = ?, not_before = ?, output_bytes = ?, worker = NULL WHERE id = ? AND state = 'running' AND worker = ?",
+            [sqlite.Text(state), code, sqlite.Text(o.error), sqlite.Int(now), sqlite.Int(now + delay), sqlite.Int(o.output_bytes), sqlite.Int(c.id), sqlite.Int(worker)],
+        )?
+        if changed != 1 {
+            return Err("job {c.id} is no longer held by worker {worker}")
+        }
+        let _ = d.execute(
+            "INSERT OR REPLACE INTO outputs (job, stdout, stderr, sha256) VALUES (?, ?, ?, ?)",
+            [sqlite.Int(c.id), sqlite.Blob(o.stdout_z), sqlite.Blob(o.stderr_z), sqlite.Text(o.sha256)],
+        )?
+        Ok(state)
+    })
+}
+
+/// Cancels a queued job. Returns the state it is in afterwards (a job that is not queued
+/// keeps its state), or None if there is no such job.
+pub fn cancel(st: Store, id: Int, now: Int) -> Result[Option[Str], Str] {
+    let _ = st.db.execute(
+        "UPDATE jobs SET state = 'cancelled', finished_ms = ? WHERE id = ? AND state = 'queued'",
+        [sqlite.Int(now), sqlite.Int(id)],
+    )?
+    let r = st.db.query("SELECT state FROM jobs WHERE id = ?", [sqlite.Int(id)])?
+    if r.len() == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(text_of(r.get(0, "state"))))
+    }
+}
+
+/// After a crash, jobs left running have no worker: queue them again. Their attempt
+/// counts, so a job that crashes the server cannot run forever.
+pub fn recover(st: Store) -> Result[Int, Str] {
+    st.db.execute("UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END, error = 'interrupted by a server restart', worker = NULL WHERE state = 'running'", [])
+}
+
+/// The stored output of a job: compressed stdout, compressed stderr and the SHA-256 of
+/// the uncompressed stdout.
+pub fn output(st: Store, id: Int) -> Result[Option[([UInt8], [UInt8], Str)], Str] {
+    let r = st.db.query("SELECT stdout, stderr, sha256 FROM outputs WHERE job = ?", [sqlite.Int(id)])?
+    if r.len() == 0 {
+        return Ok(None)
+    }
+    Ok(Some((blob_of(r.get(0, "stdout")), blob_of(r.get(0, "stderr")), text_of(r.get(0, "sha256")))))
+}
+
+/// The number of jobs in each state (every state listed, in `model.STATES` order).
+pub fn counts(st: Store) -> Result[[(Str, Int)], Str] {
+    let r = st.db.query("SELECT state, count(*) AS n FROM jobs GROUP BY state", [])?
+    var out: [(Str, Int)] = []
+    for s in model.STATES {
+        var n = 0
+        for i in 0..r.len() {
+            if text_of(r.get(i, "state")) == s {
+                n = int_of(r.get(i, "n"))
+            }
+        }
+        out.push((s, n))
+    }
+    Ok(out)
+}
+
+fn new_job(cmd: Str) -> model.NewJob {
+    model.NewJob { cmd: cmd, args: ["x"], input: "", priority: 0, timeout_ms: None, max_attempts: None }
+}
+
+fn outcome(code: Int) -> Outcome {
+    Outcome { exit_code: Some(code), error: "", stdout_z: [1.to_uint8()], stderr_z: [], output_bytes: 1, sha256: "s" }
+}
+
+test "claim order, retries and recovery" (io: Io) {
+    let path = "/tmp/jobq-store-test-{io.clock().now_ns()}.db"
+    let st = open(io.fs(), path).unwrap()
+    let a = add(st, "ada", new_job("a"), 1000, 2, 1).unwrap()
+    var hi = new_job("b")
+    hi.priority = 5
+    let b = add(st, "bob", hi, 1000, 1, 2).unwrap()
+    // the higher priority first, then the older
+    let c1 = claim(st, 1, 10).unwrap().unwrap()
+    assert(c1.id == b && c1.attempts == 1 && c1.args == ["x"])
+    let c2 = claim(st, 2, 10).unwrap().unwrap()
+    assert(c2.id == a)
+    assert(claim(st, 3, 10).unwrap().is_none())
+    // a failure with attempts left is queued again, not before the retry delay
+    assert(finish(st, c2, 2, outcome(1), 20, 100).unwrap() == "queued")
+    assert(claim(st, 1, 50).unwrap().is_none())
+    let c3 = claim(st, 1, 120).unwrap().unwrap()
+    assert(c3.id == a && c3.attempts == 2)
+    // only the holder may finish a job
+    assert(finish(st, c3, 9, outcome(0), 130, 100).is_err())
+    assert(finish(st, c3, 1, outcome(1), 130, 100).unwrap() == "failed")
+    assert(finish(st, c1, 1, outcome(0), 140, 100).unwrap() == "done")
+    assert(get(st, b).unwrap().unwrap().exit_code == Some(0))
+    assert(output(st, b).unwrap().unwrap().0 == [1.to_uint8()])
+    // cancel only what is queued; recover what was running
+    let d = add(st, "ada", new_job("d"), 1000, 3, 3).unwrap()
+    let e = add(st, "ada", new_job("e"), 1000, 3, 3).unwrap()
+    assert(cancel(st, d, 200).unwrap() == Some("cancelled"))
+    assert(cancel(st, a, 200).unwrap() == Some("failed"))
+    assert(cancel(st, 999, 200).unwrap().is_none())
+    let _ = claim(st, 4, 300).unwrap().unwrap()
+    assert(recover(st).unwrap() == 1)
+    assert(get(st, e).unwrap().unwrap().state == "queued")
+    assert(counts(st).unwrap() == [("queued", 1), ("running", 0), ("done", 1), ("failed", 1), ("cancelled", 1)])
+    assert(list(st, Some("ada"), None, 0, 10).unwrap().map(fn(j) { j.id }) == [e, d, a])
+    assert(list(st, None, Some("done"), 0, 10).unwrap().len() == 1)
+    assert(list(st, None, None, e, 2).unwrap().map(fn(j) { j.id }) == [d, b])
+    close(st)
+    let _ = io.fs().remove_file(path)
+    let _ = io.fs().remove_file(path + "-wal")
+    let _ = io.fs().remove_file(path + "-shm")
+}

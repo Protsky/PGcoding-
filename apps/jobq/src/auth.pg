@@ -1,0 +1,76 @@
+// Bearer tokens: `NAME.MAC`, where MAC is the hex HMAC-SHA256 of "jobq-token:NAME" under
+// the server's secret. The server keeps no token list: anyone holding the secret can mint
+// one (`jobq token NAME`), and a token names its owner.
+
+import crypto
+import std.encoding
+
+/// Whether `name` may own jobs: 1 to 32 of `a-z 0-9 _ -`.
+pub fn valid_name(name: Str) -> Bool {
+    if name.is_empty() || name.len() > 32 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte_at(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn mac(secret: Str, name: Str) -> [UInt8] {
+    crypto.hmac_sha256(secret.bytes(), "jobq-token:{name}".bytes())
+}
+
+/// The token of `name`.
+pub fn make_token(secret: Str, name: Str) -> Result[Str, Str] {
+    if !valid_name(name) {
+        return Err("invalid name `{name}`: use 1 to 32 of a-z, 0-9, _ and -")
+    }
+    Ok(name + "." + encoding.hex_encode_bytes(mac(secret, name)))
+}
+
+/// The name a token was made for, if its MAC is right.
+pub fn check_token(secret: Str, token: Str) -> Option[Str] {
+    let dot = token.find(".")?
+    let name = token.slice(0, dot)
+    if !valid_name(name) {
+        return None
+    }
+    let given = match encoding.hex_decode(token.slice(dot + 1, token.len())) {
+        Ok(b) => b,
+        Err(_) => return None,
+    }
+    if crypto.constant_time_eq(given, mac(secret, name)) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// The token in an `Authorization: Bearer TOKEN` header value.
+pub fn bearer(header: Str) -> Option[Str] {
+    let h = header.trim()
+    if h.len() > 7 && h.slice(0, 7).to_lower() == "bearer " {
+        Some(h.slice(7, h.len()).trim())
+    } else {
+        None
+    }
+}
+
+test "tokens" {
+    let s = "0123456789abcdef"
+    let t = make_token(s, "ada").unwrap()
+    assert(t.starts_with("ada.") && t.len() == 4 + 64)
+    assert(check_token(s, t) == Some("ada"))
+    assert(check_token("another secret!!", t).is_none())
+    // a token for one name does not pass for another, nor when cut or changed
+    assert(check_token(s, "bob" + t.slice(3, t.len())).is_none())
+    assert(check_token(s, t.slice(0, t.len() - 2)).is_none())
+    assert(check_token(s, "ada").is_none() && check_token(s, "").is_none() && check_token(s, ".").is_none())
+    assert(check_token(s, "ada.zz").is_none())
+    assert(make_token(s, "Ada").is_err() && make_token(s, "").is_err() && make_token(s, "a b").is_err())
+    assert(bearer("Bearer x.y") == Some("x.y") && bearer("bearer  x ") == Some("x") && bearer("Basic x").is_none())
+}

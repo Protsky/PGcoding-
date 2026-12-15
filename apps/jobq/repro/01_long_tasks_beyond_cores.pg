@@ -1,0 +1,34 @@
+// jobq FINDINGS 4 (FIXED): par_map_io starts at most one thread per core, so tasks that
+// run until told to stop (a server's accept loop beside its workers) never all start on
+// a small machine. Every task below waits for all the others: with PG_THREADS=1 (or more
+// tasks than cores) par_map_io runs them one after another and each gives up after 1 s,
+// seeing only itself and those before it; threads_io starts them all at once.
+//
+//     PG_THREADS=1 pg run repro/01_long_tasks_beyond_cores.pg
+fn wait_all(io: Io, base: Str, k: Int, n: Int) -> Int {
+    let _ = io.fs().write_file("{base}.{k}", "x")
+    var seen = 0
+    var tries = 0
+    while seen < n && tries < 100 {
+        seen = 0
+        for j in 0..n {
+            if io.fs().exists("{base}.{j}") {
+                seen += 1
+            }
+        }
+        io.clock().sleep_ms(10)
+        tries += 1
+    }
+    seen
+}
+
+fn main(io: Io) {
+    let a = "/tmp/jobq-repro-01-a-{io.clock().now_ns()}"
+    let b = "/tmp/jobq-repro-01-b-{io.clock().now_ns()}"
+    io.println("par_map_io: {par_map_io(io, range(0, 3), fn(io: Io, k: Int) -> Int { wait_all(io, a, k, 3) })}")
+    io.println("threads_io: {threads_io(io, range(0, 3), fn(io: Io, k: Int) -> Int { wait_all(io, b, k, 3) })}")
+    for k in 0..3 {
+        let _ = io.fs().remove_file("{a}.{k}")
+        let _ = io.fs().remove_file("{b}.{k}")
+    }
+}

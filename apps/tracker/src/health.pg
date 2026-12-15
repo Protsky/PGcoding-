@@ -1,6 +1,7 @@
 // health: `tracker check`, which looks for damage SQLite can see (integrity_check,
 // foreign keys) and for broken invariants of the tracker's own data.
 import sqlite
+import std.encoding
 import store
 import schema
 
@@ -20,6 +21,8 @@ fn show_value(v: sqlite.Value) -> Str {
         sqlite.Int(n) => n.to_str(),
         sqlite.Float(x) => x.to_str(),
         sqlite.Text(s) => s,
+        // as SQL writes a blob literal
+        sqlite.Blob(b) => "x'{encoding.hex_encode_bytes(b)}'",
     }
 }
 

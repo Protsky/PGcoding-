@@ -325,6 +325,10 @@ pub fn format(src: &str, file: u32) -> Result<String> {
     let mut last_was_open = true; // suppress blank lines at the start of a block
     let mut line_indent: Vec<usize> = vec![0; lines.len()];
     let mut continued: Vec<bool> = vec![false; lines.len()];
+    let ends_open: Vec<bool> = lines
+        .iter()
+        .map(|l| l.last().is_some_and(|t| t.k == K::Punct && matches!(t.s.as_str(), "(" | "[")))
+        .collect();
     for (li, line) in lines.iter().enumerate() {
         if line.is_empty() {
             blank_pending = true;
@@ -345,14 +349,25 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         // closures)
         if let Some(&top) = tmp.last() {
             if top < li {
-                indent = indent.min(line_indent[top] + 1);
+                indent = if continued[top] && ends_open[top] {
+                    // the opener is a continuation that ends with `(` or `[` (`.concat(` in a
+                    // method chain), indented one level more than its brackets account for (a
+                    // block opened by `if a &&` / `    b {` stays one level in from the `if`)
+                    line_indent[top] + 1
+                } else {
+                    indent.min(line_indent[top] + 1)
+                };
             }
         }
         // a line that starts by closing a bracket goes no deeper than the line that opened it
         // (`}, fn(x: Int) -> Int { x * 2 })` after a block argument in the middle of a call)
         if k > 0 {
             if let Some(&opener) = stack.get(tmp.len()) {
-                indent = indent.min(line_indent[opener]);
+                indent = if continued[opener] && ends_open[opener] {
+                    line_indent[opener]
+                } else {
+                    indent.min(line_indent[opener])
+                };
             }
         }
         let first = &line[0];

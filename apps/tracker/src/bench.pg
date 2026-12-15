@@ -4,6 +4,7 @@
 // writes the SQL and parameters it uses, so that the two cannot drift apart.
 import sqlite
 import std.json
+import std.encoding
 import std.time
 import store
 import model
@@ -117,6 +118,7 @@ fn value_json(v: sqlite.Value) -> json.Json {
         sqlite.Int(n) => json.Integer(n),
         sqlite.Float(x) => json.Number(x),
         sqlite.Text(s) => json.Text(s),
+        sqlite.Blob(b) => json.Text(encoding.base64_encode_bytes(b)),
     }
 }
 

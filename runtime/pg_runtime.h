@@ -4336,6 +4336,223 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     free(eb);
 }
 #endif
+/* Proc.exec: Proc.run with options. `input` is bytes; `cwd` ("" for this process's) is the
+ * directory the program starts in; `env` holds "NAME=value" entries that are added to (or
+ * replace those of) this process's environment; past `timeout_ms` (-1: none) the program's
+ * whole process group is killed with SIGKILL; output past `max_out` bytes per stream (-1:
+ * no limit) is read and dropped. The program runs in a process group of its own, with no
+ * signal blocked or ignored. */
+#if defined(PG_WASI) || defined(PG_WIN)
+static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out,
+                         int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+    (void)cmd; (void)args; (void)input; (void)cwd; (void)env; (void)timeout_ms; (void)max_out;
+    (void)code; (void)sig; (void)timed_out; (void)trunc; (void)elapsed; (void)out; (void)errs;
+    const char *m = "Proc.exec is not available on this platform yet (Proc.run is)";
+    *err = pg_str_new(m, (int64_t)strlen(m));
+}
+#else
+extern char **environ;
+static PgArr *pg_bytes_of(const char *b, size_t n) {
+    PgArr *a = pg_arr_new(&pg_desc_u8, n > 0 ? (int64_t)n : 1);
+    if (n) memcpy(a->data, b, n);
+    a->len = (int64_t)n;
+    return a;
+}
+/* reads what `fd` has into the buffer, keeping at most `max` bytes in all (-1: no limit);
+ * closes it at end of stream */
+static void pg_exec_drain(int *fd, char **b, size_t *n, size_t *cap, int64_t max, bool *trunc) {
+    char buf[65536];
+    ssize_t r = read(*fd, buf, sizeof buf);
+    if (r > 0) {
+        size_t keep = (size_t)r;
+        if (max >= 0 && *n + keep > (size_t)max) {
+            keep = *n >= (size_t)max ? 0 : (size_t)max - *n;
+            *trunc = true;
+        }
+        if (keep) pg_buf_add(b, n, cap, buf, keep);
+    } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+static void pg_exec_kill(pid_t pid) {
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+}
+static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out,
+                         int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+    int64_t t0 = pg_now_ms();
+    int64_t deadline = timeout_ms >= 0 ? t0 + timeout_ms : -1;
+    *timed_out = false;
+    *trunc = false;
+    int pin[2], pout[2], perr[2], ready[2];
+    if (pipe(pin)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
+    if (pipe(pout)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); return; }
+    if (pipe(perr)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return; }
+    if (pipe(ready)) {
+        *err = pg_errno_err("cannot create pipe", NULL);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        return;
+    }
+    fcntl(ready[1], F_SETFD, FD_CLOEXEC);
+    /* everything the child needs is built before fork: after it, only async-signal-safe calls */
+    int64_t argc = args->len;
+    char **argv = pg_alloc(sizeof(char *) * (size_t)(2 * argc + 4));
+    char **tmp = argv + argc + 2;
+    argv[0] = PG_OS(cmd, tmp[0]);
+    for (int64_t i = 0; i < argc; i++) argv[i + 1] = PG_OS(((PgStr **)args->data)[i], tmp[i + 1]);
+    argv[argc + 1] = NULL;
+    char *cwd_tmp = NULL;
+    const char *dir = cwd->len > 0 ? PG_OS(cwd, cwd_tmp) : NULL;
+    char **envp = NULL, **env_tmp = NULL;
+    int64_t nenv = env->len, ne = 0;
+    if (nenv > 0) {
+        size_t base = 0;
+        while (environ && environ[base]) base++;
+        envp = pg_alloc(sizeof(char *) * (base + (size_t)nenv + 1));
+        env_tmp = pg_alloc(sizeof(char *) * ((size_t)nenv + 1));
+        char **set = pg_alloc(sizeof(char *) * ((size_t)nenv + 1));
+        for (int64_t i = 0; i < nenv; i++) set[i] = PG_OS(((PgStr **)env->data)[i], env_tmp[i]);
+        for (size_t i = 0; i < base; i++) {
+            const char *eq = strchr(environ[i], '=');
+            size_t kl = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
+            bool replaced = false;
+            for (int64_t j = 0; j < nenv && !replaced; j++)
+                replaced = strncmp(set[j], environ[i], kl) == 0 && set[j][kl] == '=';
+            if (!replaced) envp[ne++] = environ[i];
+        }
+        for (int64_t j = 0; j < nenv; j++) {
+            /* a later entry for the same name wins */
+            const char *eq = strchr(set[j], '=');
+            size_t kl = (size_t)(eq - set[j]);
+            bool later = false;
+            for (int64_t k = j + 1; k < nenv && !later; k++) later = strncmp(set[k], set[j], kl + 1) == 0;
+            if (!later) envp[ne++] = set[j];
+        }
+        envp[ne] = NULL;
+        free(set);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        close(ready[0]);
+        int stage = 1, e = 0;
+        if (dir && chdir(dir) != 0) {
+            e = errno;
+        } else {
+            stage = 2;
+            if (envp) environ = envp;
+            execvp(argv[0], argv);
+            e = errno;
+        }
+        int msg[2] = { stage, e };
+        ssize_t w = write(ready[1], msg, sizeof msg);
+        (void)w;
+        _exit(127);
+    }
+    int fork_errno = errno;
+    pg_proc_free_argv(argv, argc);
+    if (cwd_tmp) pg_os_done(cwd_tmp);
+    if (envp) {
+        for (int64_t i = 0; i < nenv; i++) if (env_tmp[i]) pg_os_done(env_tmp[i]);
+        free(env_tmp);
+        free(envp);
+    }
+    close(pin[0]); close(pout[1]); close(perr[1]); close(ready[1]);
+    if (pid < 0) {
+        close(pin[1]); close(pout[0]); close(perr[0]); close(ready[0]);
+        errno = fork_errno;
+        *err = pg_errno_err("cannot fork", NULL);
+        return;
+    }
+    setpgid(pid, pid); /* also here: the group must exist before a timeout kills it */
+    int msg[2] = { 0, 0 };
+    ssize_t got;
+    do { got = read(ready[0], msg, sizeof msg); } while (got < 0 && errno == EINTR);
+    close(ready[0]);
+    if (got == (ssize_t)sizeof msg) {
+        close(pin[1]); close(pout[0]); close(perr[0]);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        char m[1024];
+        if (msg[0] == 1)
+            snprintf(m, sizeof m, "cannot run %s: cannot change to directory %s: %s", cmd->data, cwd->data, strerror(msg[1]));
+        else
+            snprintf(m, sizeof m, "cannot run %s: %s", cmd->data, strerror(msg[1]));
+        *err = pg_str_new(m, (int64_t)strlen(m));
+        return;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL, 0) | O_NONBLOCK);
+    char *ob = NULL, *eb = NULL;
+    size_t on = 0, ocap = 0, en = 0, ecap = 0;
+    int64_t sent = 0, in_len = input->len;
+    const char *in_data = (const char *)input->data;
+    int fin = pin[1], fo = pout[0], fe = perr[0];
+    if (in_len == 0) { close(fin); fin = -1; }
+    while (fo >= 0 || fe >= 0) {
+        int wait = -1;
+        if (deadline >= 0) {
+            int64_t left = deadline - pg_now_ms();
+            if (left <= 0) {
+                pg_exec_kill(pid);
+                *timed_out = true;
+                break;
+            }
+            wait = left > 1000000 ? 1000000 : (int)left;
+        }
+        struct pollfd ps[3];
+        int np = 0, io = -1, ie = -1, ii = -1;
+        if (fo >= 0) { ps[np].fd = fo; ps[np].events = POLLIN; io = np++; }
+        if (fe >= 0) { ps[np].fd = fe; ps[np].events = POLLIN; ie = np++; }
+        if (fin >= 0) { ps[np].fd = fin; ps[np].events = POLLOUT; ii = np++; }
+        int pr = poll(ps, (nfds_t)np, wait);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (ii >= 0 && ps[ii].revents) {
+            ssize_t w = write(fin, in_data + sent, (size_t)(in_len - sent));
+            if (w > 0) sent += w;
+            if (w < 0 && errno != EAGAIN && errno != EINTR) sent = in_len;
+            if (sent >= in_len) { close(fin); fin = -1; }
+        }
+        if (io >= 0 && ps[io].revents) pg_exec_drain(&fo, &ob, &on, &ocap, max_out, trunc);
+        if (ie >= 0 && ps[ie].revents) pg_exec_drain(&fe, &eb, &en, &ecap, max_out, trunc);
+    }
+    if (fin >= 0) close(fin);
+    if (fo >= 0) close(fo);
+    if (fe >= 0) close(fe);
+    /* the streams are closed; the program may still run (it closed them, or was killed) */
+    int st = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &st, deadline >= 0 && !*timed_out ? WNOHANG : 0);
+        if (w == pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pg_now_ms() >= deadline) {
+            pg_exec_kill(pid);
+            *timed_out = true;
+            continue;
+        }
+        struct timespec nap = { 0, 2000000 };
+        nanosleep(&nap, NULL);
+    }
+    if (*timed_out) kill(-pid, SIGKILL); /* what is left of its group */
+    *sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+    *code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
+    *elapsed = pg_now_ms() - t0;
+    *out = pg_bytes_of(ob, on);
+    *errs = pg_bytes_of(eb, en);
+    free(ob);
+    free(eb);
+}
+#endif
 #if !defined(PG_WIN) && !defined(PG_WASI) && !defined(__SANITIZE_ADDRESS__)
 /* A segmentation fault, nearly always a stack overflow from runaway recursion: say so
  * (on a stack of its own, since the main one is full) instead of dying silently. */
@@ -4512,6 +4729,10 @@ static inline int64_t pg_abs_u(int64_t x) { return x < 0 ? -x : x; }
 static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     for (int64_t i = 0; i < n; i++) body(ctx, i);
 }
+static void pg_par_for_n(int64_t n, void (*body)(void *, int64_t), void *ctx, int every) {
+    if (every && n > 1) pg_panic("threads_io needs threads, which this target does not have", NULL);
+    pg_par_for(n, body, ctx);
+}
 #else
 static void pg_par_run(PgParJob *j) {
     PgParJob *outer_job = pg_cur_job;
@@ -4549,9 +4770,12 @@ static void *pg_par_thread(void *arg) {
 }
 
 /* Run body(ctx, 0..n) on up to pg_ncpu threads and wait for all of them:
- * no task outlives the call. A panic in any task is re-raised here. */
-static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
+ * no task outlives the call. A panic in any task is re-raised here. With `every`
+ * (threads_io), each item gets a thread of its own whatever pg_ncpu is: items that run
+ * until told to stop (servers, workers) must all be running at once. */
+static void pg_par_for_n(int64_t n, void (*body)(void *, int64_t), void *ctx, int every) {
     if (n <= 0) return;
+    if (every && n > 256) pg_panic("threads_io: at most 256 threads", NULL);
     PgParJob j;
     memset(&j, 0, sizeof j);
     j.body = body;
@@ -4560,7 +4784,7 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     j.cancel = pg_cur_cancel;
     enum { MAXT = 256 };
     pthread_t th[MAXT];
-    int want = (int)(n - 1 < pg_ncpu - 1 ? n - 1 : pg_ncpu - 1), got = 0;
+    int want = every ? (int)(n - 1) : (int)(n - 1 < pg_ncpu - 1 ? n - 1 : pg_ncpu - 1), got = 0;
 #if !defined(PG_WIN) && !defined(PG_WASI)
     /* workers block SIGINT and SIGTERM, so these reach the thread that waits in poll */
     sigset_t stop, old;
@@ -4571,10 +4795,15 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
 #endif
     while (got < want && got < MAXT) {
         int a = __atomic_load_n(&pg_active, __ATOMIC_RELAXED);
-        if (a >= pg_ncpu) break;
+        if (a >= pg_ncpu && !every) break;
         if (!__atomic_compare_exchange_n(&pg_active, &a, a + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         if (pthread_create(&th[got], NULL, pg_par_thread, &j) != 0) {
             __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
+            if (every) {
+                /* the items that did start may wait for the others forever: stop here */
+                fprintf(stderr, "threads_io: cannot start thread %d of %lld\n", got + 2, (long long)n);
+                exit(101);
+            }
             break;
         }
         got++;
@@ -4585,6 +4814,9 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     pg_par_run(&j);
     for (int k = 0; k < got; k++) pthread_join(th[k], NULL);
     if (j.panicked) pg_panic_job(&j);
+}
+static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
+    pg_par_for_n(n, body, ctx, 0);
 }
 
 #endif

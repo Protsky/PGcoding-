@@ -1,0 +1,27 @@
+// jobq FINDINGS 6 (partly fixed): std.http answers one connection at a time, and
+// `http.handle` waited for a client that stopped sending forever. `http.handle_within`
+// (added) bounds the wait, so a stalled client now delays the next one by at most the
+// timeout, here 300 ms; the server still cannot answer the second client meanwhile.
+import std.http
+
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let r = threads_io(io, [0, 1], fn(io: Io, k: Int) -> Str {
+        if k == 0 {
+            for _ in 0..2 {
+                let c = l.accept().unwrap()
+                let _ = http.handle_within(io, c, fn(r: http.Request) -> http.Response { http.response(200, "hi") }, 300)
+            }
+            ""
+        } else {
+            let stalled = io.net().tcp_connect("127.0.0.1", port).unwrap()
+            let t0 = io.clock().now_ms()
+            let got = http.get(io.net(), "http://127.0.0.1:{port}/")
+            let waited = io.clock().now_ms() - t0
+            stalled.close()
+            "second client: {got.is_ok()}, waited about the timeout: {waited >= 250}"
+        }
+    })
+    io.println(r[1])
+}

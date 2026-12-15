@@ -5811,6 +5811,47 @@ impl<'a> Gen<'a> {
                     owned: true,
                 }
             }
+            ProcExec => {
+                let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
+                let m = mangle(ty);
+                let c = self.cty(ty);
+                let ok_t = match ty {
+                    Ty::Adt(_, a) => a[0].clone(),
+                    _ => unreachable!(),
+                };
+                let okc = self.cty(&ok_t);
+                let (errv, code, sig, to, tr, el, out, errs) = (
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                    self.fresh(),
+                );
+                self.emit(format!(
+                    "PgStr *{errv} = NULL; PgArr *{out} = NULL, *{errs} = NULL; int64_t {code} = 0, {sig} = 0, {el} = 0; bool {to} = false, {tr} = false;"
+                ));
+                self.emit(format!(
+                    "pg_proc_exec({}, {}, {}, {}, {}, {}, {}, &{code}, &{sig}, &{to}, &{tr}, &{el}, &{out}, &{errs}, &{errv});",
+                    v(1),
+                    v(2),
+                    v(3),
+                    v(4),
+                    v(5),
+                    v(6),
+                    v(7)
+                ));
+                let r = self.fresh();
+                self.emit(format!(
+                    "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(({okc}){{ .f_code = {code}, .f_signal = {sig}, .f_timed_out = {to}, .f_truncated = {tr}, .f_elapsed_ms = {el}, .f_stdout = {out}, .f_stderr = {errs} }});"
+                ));
+                Val {
+                    code: r,
+                    owned: true,
+                }
+            }
             CapFs | CapNet | CapClock | CapRand | CapEnv | CapConsole | CapProc => {
                 let c = self.cty(ty);
                 let r = self.fresh();
@@ -6384,9 +6425,9 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
-            ParMap | ParMapIo => {
+            ParMap | ParMapIo | ThreadsIo => {
                 self.uses_threads = true;
-                let io = op == ParMapIo;
+                let io = op != ParMap;
                 let (xi, fi) = if io { (1, 2) } else { (0, 1) };
                 let et = match &tys[xi] {
                     Ty::Array(e) => (**e).clone(),
@@ -6434,7 +6475,11 @@ impl<'a> Gen<'a> {
                     v(xi),
                     v(fi)
                 ));
-                self.emit(format!("pg_par_for({}->len, par_body_{m}, &{ctx});", v(xi)));
+                let every = if op == ThreadsIo { 1 } else { 0 };
+                self.emit(format!(
+                    "pg_par_for_n({}->len, par_body_{m}, &{ctx}, {every});",
+                    v(xi)
+                ));
                 Val {
                     code: out,
                     owned: true,

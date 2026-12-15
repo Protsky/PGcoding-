@@ -1,0 +1,28 @@
+// Proc.exec: bytes in and out, a working directory, environment variables, a timeout that
+// kills the program's whole process group, an output limit, and the errors.
+fn show(r: Result[ProcResult, Str]) -> Str {
+    match r {
+        Ok(p) => "code={p.code} signal={p.signal} timed_out={p.timed_out} truncated={p.truncated} ok={p.success()} out={p.stdout} err={p.stderr.utf8_lossy()}",
+        Err(e) => "error: {e}",
+    }
+}
+
+fn main(io: Io) {
+    let p = io.proc()
+    let o = proc_options()
+    // bytes that are not UTF-8 pass through unchanged, both ways
+    io.println(show(p.exec("cat", [], ProcOptions { input: [255.to_uint8(), 0.to_uint8(), 7.to_uint8()], ..o })))
+    io.println(show(p.exec("sh", ["-c", "printf '\\377'; echo e >&2; exit 3"], o)))
+    io.println(show(p.exec("pwd", [], ProcOptions { cwd: "/", ..o })))
+    io.println(show(p.exec("sh", ["-c", "printf \"$A-$B\""], ProcOptions { env: [("A", "1"), ("B", "x y"), ("A", "2")], ..o })))
+    // the shell and the sleep it starts are both killed, so this ends at once
+    let t0 = io.clock().now_ms()
+    let slow = p.exec("sh", ["-c", "sleep 5; echo never"], ProcOptions { timeout_ms: 200, ..o })
+    let took = io.clock().now_ms() - t0
+    io.println(show(slow) + " fast={took < 2000}")
+    io.println(show(p.exec("sh", ["-c", "head -c 100000 /dev/zero"], ProcOptions { max_output: 3, ..o })))
+    io.println(show(p.exec("sh", ["-c", "kill -TERM $$"], o)))
+    io.println(show(p.exec("no-such-program-pg", [], o)))
+    io.println(show(p.exec("pwd", [], ProcOptions { cwd: "/no/such/dir", ..o })))
+    io.println(show(p.exec("true", [], ProcOptions { env: [("A=B", "1")], ..o })))
+}

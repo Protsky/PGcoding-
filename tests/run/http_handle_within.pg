@@ -1,0 +1,30 @@
+import std.http
+fn main(io: Io) {
+    let l = io.net().tcp_listen(0).unwrap()
+    let port = l.port()
+    let r = par_map_io(io, [0, 1], fn(io: Io, k: Int) -> Str {
+        if k == 0 {
+            var log = ""
+            for _ in 0..2 {
+                let c = l.accept().unwrap()
+                let t0 = io.clock().now_ms()
+                let e = http.handle_within(io, c, fn(r: http.Request) -> http.Response { http.response(200, "hi {r.path}") }, 300)
+                let dt = io.clock().now_ms() - t0
+                log = log + match e {
+                    Ok(x) => "ok {x.method} {x.path} {x.status} in={x.bytes_in} out={x.bytes_out} fast={dt < 250}\n",
+                    Err(m) => "err {m} took>=300 {dt >= 290 && dt < 1000}\n",
+                }
+            }
+            log
+        } else {
+            let slow = io.net().tcp_connect("127.0.0.1", port).unwrap()
+            io.clock().sleep_ms(800)
+            slow.close()
+            match http.get(io.net(), "http://127.0.0.1:{port}/x") {
+                Ok(r) => "client {r.status} {r.body}",
+                Err(e) => "client err {e}",
+            }
+        }
+    })
+    io.println(r[0] + r[1])
+}

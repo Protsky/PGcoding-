@@ -1,0 +1,181 @@
+// The server's configuration: a TOML file, every key optional except `secret`.
+//
+//     [server]
+//     host = "127.0.0.1"
+//     port = 8090              # 0: any free port
+//     port_file = ""           # write the chosen port here once listening
+//
+//     [store]
+//     db = "jobq.db"
+//
+//     [workers]
+//     count = 2                # threads that run jobs
+//     poll_ms = 100            # how often an idle worker looks for work
+//
+//     [jobs]
+//     default_timeout_ms = 60000
+//     max_timeout_ms = 600000
+//     max_attempts = 3         # a failed job is retried until it has run this often
+//     retry_delay_ms = 1000    # doubled after each failed attempt
+//     max_output_bytes = 1048576
+//     max_input_bytes = 1048576
+//
+//     [auth]
+//     secret = "..."           # tokens are HMAC-SHA256(secret, name); at least 16 bytes
+//     admins = ["ops"]         # token names that may see and cancel every job
+
+import std.toml
+
+pub struct Config {
+    host: Str,
+    port: Int,
+    port_file: Str,
+    request_timeout_ms: Int,
+    db: Str,
+    workers: Int,
+    poll_ms: Int,
+    default_timeout_ms: Int,
+    max_timeout_ms: Int,
+    max_attempts: Int,
+    retry_delay_ms: Int,
+    max_output_bytes: Int,
+    max_input_bytes: Int,
+    secret: Str,
+    admins: [Str],
+}
+
+/// The values used for every key the file leaves out (`secret` has none).
+pub fn defaults() -> Config {
+    Config {
+        host: "127.0.0.1",
+        port: 8090,
+        port_file: "",
+        request_timeout_ms: 10000,
+        db: "jobq.db",
+        workers: 2,
+        poll_ms: 100,
+        default_timeout_ms: 60000,
+        max_timeout_ms: 600000,
+        max_attempts: 3,
+        retry_delay_ms: 1000,
+        max_output_bytes: 1048576,
+        max_input_bytes: 1048576,
+        secret: "",
+        admins: [],
+    }
+}
+
+fn int_at(doc: toml.Toml, path: Str, default: Int, lo: Int, hi: Int) -> Result[Int, Str] {
+    match doc.get(path) {
+        None => Ok(default),
+        Some(v) => match v.as_int() {
+            Some(n) if n >= lo && n <= hi => Ok(n),
+            Some(n) => Err("{path} must be between {lo} and {hi}, got {n}"),
+            None => Err("{path} must be an integer"),
+        },
+    }
+}
+
+fn str_at(doc: toml.Toml, path: Str, default: Str) -> Result[Str, Str] {
+    match doc.get(path) {
+        None => Ok(default),
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(s),
+            None => Err("{path} must be a string"),
+        },
+    }
+}
+
+fn strs_at(doc: toml.Toml, path: Str) -> Result[[Str], Str] {
+    match doc.get(path) {
+        None => Ok([]),
+        Some(v) => {
+            let items = match v.as_array() {
+                Some(a) => a,
+                None => return Err("{path} must be an array of strings"),
+            }
+            var out: [Str] = []
+            for x in items {
+                match x.as_str() {
+                    Some(s) => out.push(s),
+                    None => return Err("{path} must be an array of strings"),
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+const KNOWN: [Str] = [
+    "server.host", "server.port", "server.port_file", "server.request_timeout_ms", "store.db", "workers.count", "workers.poll_ms",
+    "jobs.default_timeout_ms", "jobs.max_timeout_ms", "jobs.max_attempts", "jobs.retry_delay_ms",
+    "jobs.max_output_bytes", "jobs.max_input_bytes", "auth.secret", "auth.admins",
+]
+
+// every `table.key` of the document, so that a misspelt key is an error, not a default
+fn keys_of(doc: toml.Toml) -> [Str] {
+    var out: [Str] = []
+    for t in doc.keys() {
+        match doc.key(t) {
+            Some(toml.Table(entries)) => {
+                for (k, _) in entries {
+                    out.push("{t}.{k}")
+                }
+            }
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
+/// Reads a configuration from TOML text; the error names the key at fault.
+pub fn parse(text: Str) -> Result[Config, Str] {
+    let doc = toml.parse(text)?
+    for k in keys_of(doc) {
+        if !KNOWN.contains(k) {
+            return Err("unknown setting `{k}`")
+        }
+    }
+    let d = defaults()
+    let cfg = Config {
+        host: str_at(doc, "server.host", d.host)?,
+        port: int_at(doc, "server.port", d.port, 0, 65535)?,
+        port_file: str_at(doc, "server.port_file", d.port_file)?,
+        request_timeout_ms: int_at(doc, "server.request_timeout_ms", d.request_timeout_ms, 1, 600000)?,
+        db: str_at(doc, "store.db", d.db)?,
+        workers: int_at(doc, "workers.count", d.workers, 1, 64)?,
+        poll_ms: int_at(doc, "workers.poll_ms", d.poll_ms, 1, 60000)?,
+        default_timeout_ms: int_at(doc, "jobs.default_timeout_ms", d.default_timeout_ms, 1, 86400000)?,
+        max_timeout_ms: int_at(doc, "jobs.max_timeout_ms", d.max_timeout_ms, 1, 86400000)?,
+        max_attempts: int_at(doc, "jobs.max_attempts", d.max_attempts, 1, 100)?,
+        retry_delay_ms: int_at(doc, "jobs.retry_delay_ms", d.retry_delay_ms, 0, 3600000)?,
+        max_output_bytes: int_at(doc, "jobs.max_output_bytes", d.max_output_bytes, 0, 268435456)?,
+        max_input_bytes: int_at(doc, "jobs.max_input_bytes", d.max_input_bytes, 0, 268435456)?,
+        secret: str_at(doc, "auth.secret", "")?,
+        admins: strs_at(doc, "auth.admins")?,
+    }
+    if cfg.secret.len() < 16 {
+        return Err("auth.secret must be set, at least 16 bytes")
+    }
+    if cfg.default_timeout_ms > cfg.max_timeout_ms {
+        return Err("jobs.default_timeout_ms is larger than jobs.max_timeout_ms")
+    }
+    Ok(cfg)
+}
+
+test "defaults and overrides" {
+    let c = parse("[auth]\nsecret = \"0123456789abcdef\"\n").unwrap()
+    assert(c.port == 8090 && c.workers == 2 && c.admins == [])
+    let c2 = parse("[server]\nport = 0\n[workers]\ncount = 4\n[auth]\nsecret = \"0123456789abcdef\"\nadmins = [\"ops\"]\n").unwrap()
+    assert(c2.port == 0 && c2.workers == 4 && c2.admins == ["ops"])
+}
+
+test "bad settings" {
+    let s = "[auth]\nsecret = \"0123456789abcdef\"\n"
+    assert(parse("") == Err("auth.secret must be set, at least 16 bytes"))
+    assert(parse(s + "[server]\nport = 70000\n").is_err())
+    assert(parse(s + "[server]\nprot = 1\n") == Err("unknown setting `server.prot`"))
+    assert(parse(s + "[workers]\ncount = \"2\"\n") == Err("workers.count must be an integer"))
+    assert(parse(s + "[jobs]\ndefault_timeout_ms = 10\nmax_timeout_ms = 5\n").is_err())
+    assert(parse("x = ").is_err())
+}

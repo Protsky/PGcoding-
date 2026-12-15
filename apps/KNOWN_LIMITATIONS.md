@@ -15,7 +15,8 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 
 ## Language and library limitations
 - Enum variants are module-global: two enums in one module cannot share a variant name (E0205).
-- `{` always starts interpolation in a string literal; write `{{` for a brace.
+- `{` always starts interpolation in a string literal; write `\{` and `\}` for braces.
+  There are no raw string literals, so JSON in tests is noisy (jobq #9).
 - A package function can shadow a prelude method of the same name.
 - The verifier proves no Float contracts; Float contracts are checked at run time.
 - `Map` (ordered) is an AA tree with one entry per node: on 800k Int keys, random lookups
@@ -41,3 +42,14 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   raw byte. A C extern given such a `Str` receives the escaped bytes.
 - `io.exit` inside a task of `concurrently`/`race`: `--sanitize` reports the values of
   the frames outside the task as leaks (an exit elsewhere reports none).
+
+## Open after phase 2 (jobq)
+
+- Processes: `Proc.exec` and `Proc.run` block their thread; there is no process handle,
+  so a running child cannot be killed from another thread (only by its timeout).
+  `Proc.exec` is POSIX only (an `Err` on Windows and WASI). Children are started with
+  `fork`, which costs more for a parent with a large heap than `posix_spawn`.
+- `std.http`: the server answers one connection at a time (`handle_within` bounds how
+  long one client can hold it); bodies are text, so binary payloads need base64.
+- `threads_io` is capped at 256 threads; a closure cannot capture any capability, so
+  `web` handlers cannot read the clock or log (pass values in, or build per request).

@@ -13,7 +13,7 @@ source.pg ─ lexer.rs ─ parser.rs ─ AST (ast.rs)
                         verify.rs │  contracts, bounds and overflow proofs (Fourier-Motzkin,
                                   │  DNF, Houdini loop invariants); proved checks are dropped
                         codegen.rs▼  C11 + runtime/pg_runtime.h (RC + copy-on-write values,
-                                     slab pools, threads, I/O, sockets)
+                                     slab pools, threads incl. `threads_io`, processes, I/O, sockets)
                         build.rs  ─  tcc (debug) / gcc -O3 or clang (release), cache
 ```
 

@@ -1,0 +1,57 @@
+// Runs one job with `Proc.exec`: the command with its arguments and standard input, killed
+// (with every process it started) when it runs past its timeout, its output kept as bytes
+// and cut to `max_output` bytes per stream.
+
+import store
+
+pub struct Run {
+    exit_code: Option[Int],
+    error: Str,
+    stdout: [UInt8],
+    stderr: [UInt8],
+    truncated: Bool,
+    elapsed_ms: Int,
+}
+
+pub fn run(io: Io, c: store.Claimed, max_output: Int) -> Run {
+    let opts = ProcOptions { input: c.input.bytes(), timeout_ms: c.timeout_ms, max_output: max_output, ..proc_options() }
+    match io.proc().exec(c.cmd, c.args, opts) {
+        Ok(p) => {
+            let error = if p.timed_out {
+                "timed out after {c.timeout_ms} ms"
+            } else if p.signal != 0 {
+                "killed by signal {p.signal}"
+            } else if p.code != 0 {
+                "exit status {p.code}"
+            } else {
+                ""
+            }
+            Run {
+                exit_code: if p.timed_out || p.signal != 0 { None } else { Some(p.code) },
+                error: error,
+                stdout: p.stdout,
+                stderr: p.stderr,
+                truncated: p.truncated,
+                elapsed_ms: p.elapsed_ms,
+            }
+        }
+        Err(e) => Run { exit_code: None, error: e, stdout: [], stderr: [], truncated: false, elapsed_ms: 0 },
+    }
+}
+
+fn claimed(cmd: Str, args: [Str], input: Str, timeout_ms: Int) -> store.Claimed {
+    store.Claimed { id: 1, cmd: cmd, args: args, input: input, timeout_ms: timeout_ms, attempts: 1, max_attempts: 1 }
+}
+
+test "runs, exit codes and timeouts" (io: Io) {
+    let r = run(io, claimed("sh", ["-c", "cat; echo err >&2; exit 3"], "in put", 5000), 100)
+    assert(r.exit_code == Some(3) && r.stdout == "in put".bytes() && r.stderr == "err\n".bytes() && r.error == "exit status 3")
+    let ok = run(io, claimed("echo", ["a b", "c"], "", 5000), 100)
+    assert(ok.exit_code == Some(0) && ok.stdout == "a b c\n".bytes() && ok.error == "")
+    let slow = run(io, claimed("sh", ["-c", "sleep 5"], "", 200), 100)
+    assert(slow.exit_code.is_none() && slow.error == "timed out after 200 ms" && slow.elapsed_ms < 3000)
+    let missing = run(io, claimed("no-such-command-jobq", [], "", 1000), 100)
+    assert(missing.exit_code.is_none() && missing.error.contains("No such file"))
+    let big = run(io, claimed("sh", ["-c", "printf '\\377'; head -c 50 /dev/zero"], "", 1000), 10)
+    assert(big.truncated && big.stdout.len() == 10 && big.stdout[0] == 255.to_uint8())
+}

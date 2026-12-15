@@ -1,0 +1,26 @@
+// threads_io starts a thread per element, more than there are cores (with PG_THREADS=1
+// too): every task waits until all have written their flag file, so they must all run at once.
+fn main(io: Io) {
+    let base = "/tmp/pg-threads-io-{io.clock().now_ns()}"
+    let n = 12
+    let r = threads_io(io, range(0, n), fn(io: Io, k: Int) -> Int {
+        let _ = io.fs().write_file("{base}.{k}", "x")
+        var seen = 0
+        var tries = 0
+        while seen < n && tries < 500 {
+            seen = 0
+            for j in 0..n {
+                if io.fs().exists("{base}.{j}") {
+                    seen += 1
+                }
+            }
+            io.clock().sleep_ms(10)
+            tries += 1
+        }
+        seen
+    })
+    for k in 0..n {
+        let _ = io.fs().remove_file("{base}.{k}")
+    }
+    io.println("{r}")
+}

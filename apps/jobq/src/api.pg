@@ -1,0 +1,257 @@
+// The HTTP API. Every route but `/health` needs `Authorization: Bearer TOKEN`, a token
+// made by `jobq token NAME` with the server's secret. A user sees and changes only their
+// own jobs; a user named in `admins` sees every job.
+//
+//     POST /jobs                 {"cmd": ..., "args": [...], "input": ..., "priority": 0,
+//                                 "timeout_ms": ..., "max_attempts": ...} -> 201 {"id": N}
+//     GET  /jobs?state=S&before=ID&limit=N&owner=NAME   newest first
+//     GET  /jobs/:id
+//     GET  /jobs/:id/output      {"stdout": ..., "stderr": ..., "encoding": "utf-8" | "base64", "sha256": ...}
+//     POST /jobs/:id/cancel      200 when it is (now) cancelled, 409 when it already started
+//     GET  /stats                jobs per state (admins only)
+//     GET  /health               "ok"
+//
+// Handlers do no I/O but the database's, so the app is built per request with the time
+// it arrived (`now`): a closure may not capture the `Io` capability.
+
+import std.http
+import std.json
+import std.encoding
+import web
+import zlib
+import auth
+import config
+import model
+import store
+
+/// The caller: their name and whether they are an admin.
+pub struct Caller {
+    name: Str,
+    admin: Bool,
+}
+
+pub fn error(status: Int, msg: Str) -> http.Response {
+    web.send_json(status, json.object([("error", json.Text(msg))]))
+}
+
+/// Who sent `c`, from its bearer token; Err is the 401 to send.
+pub fn caller(cfg: config.Config, c: web.Ctx) -> Result[Caller, http.Response] {
+    let header = c.header("Authorization").unwrap_or("")
+    let token = match auth.bearer(header) {
+        Some(t) => t,
+        None => return Err(web.add_header(error(401, "missing bearer token"), "WWW-Authenticate", "Bearer")),
+    }
+    match auth.check_token(cfg.secret, token) {
+        Some(name) => Ok(Caller { name: name, admin: cfg.admins.contains(name) }),
+        None => Err(web.add_header(error(401, "invalid token"), "WWW-Authenticate", "Bearer")),
+    }
+}
+
+fn db_error(e: Str) -> http.Response {
+    error(500, "database error: {e}")
+}
+
+/// The job `id` if `who` may see it; a job of someone else is reported as missing.
+fn visible_job(st: store.Store, who: Caller, c: web.Ctx) -> Result[model.Job, http.Response] {
+    let id = c.param_int("id").ok_or(error(400, "the job id must be an integer"))?
+    match store.get(st, id) {
+        Ok(Some(j)) if who.admin || j.owner == who.name => Ok(j),
+        Ok(_) => Err(error(404, "no job {id}")),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
+/// The limits a new job runs under, or the 400 to send.
+pub fn limits(cfg: config.Config, n: model.NewJob) -> Result[(Int, Int), Str] {
+    let timeout = n.timeout_ms.unwrap_or(cfg.default_timeout_ms)
+    if timeout < 1 || timeout > cfg.max_timeout_ms {
+        return Err("`timeout_ms` must be between 1 and {cfg.max_timeout_ms}")
+    }
+    let attempts = n.max_attempts.unwrap_or(cfg.max_attempts)
+    if attempts < 1 || attempts > 100 {
+        return Err("`max_attempts` must be between 1 and 100")
+    }
+    if n.priority < -1000 || n.priority > 1000 {
+        return Err("`priority` must be between -1000 and 1000")
+    }
+    if n.input.len() > cfg.max_input_bytes {
+        return Err("`input` is longer than {cfg.max_input_bytes} bytes")
+    }
+    Ok((timeout, attempts))
+}
+
+fn submit(cfg: config.Config, st: store.Store, now: Int, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    if c.body.len() > cfg.max_input_bytes + 65536 {
+        return Err(error(413, "the request body is too large"))
+    }
+    let n = model.new_job_of_json(c.body).map_err(fn(e) { error(400, e) })?
+    let (timeout, attempts) = limits(cfg, n).map_err(fn(e) { error(400, e) })?
+    let id = store.add(st, who.name, n, timeout, attempts, now).map_err(db_error)?
+    let res = web.send_json(201, json.object([("id", json.int(id)), ("state", json.Text("queued"))]))
+    Ok(web.add_header(res, "Location", "/jobs/{id}"))
+}
+
+fn query_int(c: web.Ctx, name: Str, default: Int) -> Result[Int, http.Response] {
+    match c.query(name) {
+        None => Ok(default),
+        Some(s) => s.parse_int().ok_or(error(400, "`{name}` must be an integer")),
+    }
+}
+
+fn list_jobs(cfg: config.Config, st: store.Store, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    let state = c.query("state")
+    if let Some(s) = state {
+        if !model.STATES.contains(s) {
+            return Err(error(400, "unknown state `{s}`"))
+        }
+    }
+    let limit = query_int(c, "limit", 50)?
+    if limit < 1 || limit > 1000 {
+        return Err(error(400, "`limit` must be between 1 and 1000"))
+    }
+    let before = query_int(c, "before", 0)?
+    let owner = if who.admin { c.query("owner") } else { Some(who.name) }
+    let jobs = store.list(st, owner, state, before, limit).map_err(db_error)?
+    Ok(web.send_json(200, json.object([("jobs", json.Array(jobs.map(model.job_json)))])))
+}
+
+fn show(cfg: config.Config, st: store.Store, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    let j = visible_job(st, who, c)?
+    Ok(web.send_json(200, model.job_json(j)))
+}
+
+/// The JSON for stored output: text when both streams are UTF-8, base64 otherwise.
+pub fn output_json(out: [UInt8], err: [UInt8], sha256: Str) -> json.Json {
+    match (out.utf8(), err.utf8()) {
+        (Some(o), Some(e)) => json.object([("encoding", json.Text("utf-8")), ("stdout", json.Text(o)), ("stderr", json.Text(e)), ("sha256", json.Text(sha256))]),
+        _ => json.object([
+            ("encoding", json.Text("base64")),
+            ("stdout", json.Text(encoding.base64_encode_bytes(out))),
+            ("stderr", json.Text(encoding.base64_encode_bytes(err))),
+            ("sha256", json.Text(sha256)),
+        ]),
+    }
+}
+
+fn output(cfg: config.Config, st: store.Store, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    let j = visible_job(st, who, c)?
+    let (oz, ez, sha) = match store.output(st, j.id).map_err(db_error)? {
+        Some(t) => t,
+        None => return Err(error(404, "job {j.id} has no output yet (it is {j.state})")),
+    }
+    // the stored streams were cut to max_output_bytes, so this bound only guards against a damaged row
+    let limit = cfg.max_output_bytes + 1
+    let out = zlib.decompress_limit(oz, limit).map_err(fn(e) { error(500, "stored output is damaged: {e}") })?
+    let err = zlib.decompress_limit(ez, limit).map_err(fn(e) { error(500, "stored output is damaged: {e}") })?
+    Ok(web.send_json(200, output_json(out, err, sha)))
+}
+
+fn cancel(cfg: config.Config, st: store.Store, now: Int, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    let j = visible_job(st, who, c)?
+    let state = store.cancel(st, j.id, now).map_err(db_error)?.unwrap_or(j.state)
+    let status = if state == "cancelled" { 200 } else { 409 }
+    Ok(web.send_json(status, json.object([("id", json.int(j.id)), ("state", json.Text(state))])))
+}
+
+fn stats(cfg: config.Config, st: store.Store, c: web.Ctx) -> Result[http.Response, http.Response] {
+    let who = caller(cfg, c)?
+    if !who.admin {
+        return Err(error(403, "only admins may read the statistics"))
+    }
+    let counts = store.counts(st).map_err(db_error)?
+    Ok(web.send_json(200, json.object(counts.map(fn(p) { (p.0, json.int(p.1)) }))))
+}
+
+/// The application for a request that arrived at `now` (Unix milliseconds).
+pub fn app(cfg: config.Config, st: store.Store, now: Int) -> web.App {
+    web.app()
+        .get("/health", fn(c: web.Ctx) -> http.Response { web.text(200, "ok") })
+        .post("/jobs", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { submit(cfg, st, now, c) }))
+        .get("/jobs", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { list_jobs(cfg, st, c) }))
+        .get("/jobs/:id", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { show(cfg, st, c) }))
+        .get("/jobs/:id/output", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { output(cfg, st, c) }))
+        .post("/jobs/:id/cancel", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { cancel(cfg, st, now, c) }))
+        .get("/stats", web.fallible(fn(c: web.Ctx) -> Result[http.Response, http.Response] { stats(cfg, st, c) }))
+}
+
+// ---------------------------------------------------------------------------------
+// Tests: requests straight into the app, against a scratch database
+
+fn test_cfg() -> config.Config {
+    config.Config { secret: "0123456789abcdef-test", admins: ["root"], max_input_bytes: 100, ..config.defaults() }
+}
+
+fn req(method: Str, path: Str, user: Str, body: Str) -> http.Request {
+    let cfg = test_cfg()
+    var headers: [(Str, Str)] = []
+    if user != "" {
+        headers.push(("Authorization", "Bearer " + auth.make_token(cfg.secret, user).unwrap()))
+    }
+    http.Request { method: method, path: path, headers: headers, body: body }
+}
+
+fn field_int(r: http.Response, name: Str) -> Int {
+    json.parse(r.body).unwrap().get(name).unwrap().as_int().unwrap()
+}
+
+test "routes, ownership and validation" (io: Io) {
+    let path = "/tmp/jobq-api-test-{io.clock().now_ns()}.db"
+    let st = store.open(io.fs(), path).unwrap()
+    let a = app(test_cfg(), st, 1000)
+    assert(web.handle(a, req("GET", "/health", "", "")).body == "ok")
+    assert(web.handle(a, req("GET", "/jobs", "", "")).status == 401)
+    var bad = req("GET", "/jobs", "", "")
+    bad.headers = [("Authorization", "Bearer ann.00")]
+    assert(web.handle(a, bad).status == 401)
+
+    let made = web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"echo\", \"args\": [\"hi\"]\}"))
+    assert(made.status == 201)
+    let id = field_int(made, "id")
+    assert(made.header("Location") == Some("/jobs/{id}"))
+    assert(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"\"\}")).status == 400)
+    assert(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"x\", \"timeout_ms\": 0\}")).status == 400)
+    assert(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"x\", \"nope\": 1\}")).status == 400)
+    let long_input = "x".repeat(101)
+    assert(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"x\", \"input\": \"{long_input}\"\}")).status == 400)
+    assert(web.handle(a, req("POST", "/jobs", "ann", "not json")).status == 400)
+
+    // ann sees her job; bob does not, and cannot cancel it; root (an admin) does
+    assert(web.handle(a, req("GET", "/jobs/{id}", "ann", "")).status == 200)
+    assert(web.handle(a, req("GET", "/jobs/{id}", "bob", "")).status == 404)
+    assert(web.handle(a, req("POST", "/jobs/{id}/cancel", "bob", "")).status == 404)
+    assert(web.handle(a, req("GET", "/jobs/{id}", "root", "")).status == 200)
+    assert(web.handle(a, req("GET", "/jobs/abc", "ann", "")).status == 400)
+    let mine = json.parse(web.handle(a, req("GET", "/jobs", "bob", "")).body).unwrap()
+    assert(mine.get("jobs").unwrap().as_array().unwrap().len() == 0)
+    assert(web.handle(a, req("GET", "/jobs?state=weird", "ann", "")).status == 400)
+    assert(web.handle(a, req("GET", "/jobs?limit=0", "ann", "")).status == 400)
+    assert(web.handle(a, req("GET", "/stats", "ann", "")).status == 403)
+    assert(web.handle(a, req("GET", "/stats", "root", "")).status == 200)
+    assert(web.handle(a, req("GET", "/jobs/{id}/output", "ann", "")).status == 404)
+
+    // cancelling is idempotent; a job that already ran cannot be cancelled
+    assert(web.handle(a, req("POST", "/jobs/{id}/cancel", "ann", "")).status == 200)
+    let again = web.handle(a, req("POST", "/jobs/{id}/cancel", "ann", ""))
+    assert(again.status == 200 && again.body.contains("cancelled"))
+    let other = field_int(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"true\"\}")), "id")
+    let c = store.claim(st, 1, 2000).unwrap().unwrap()
+    assert(c.id == other)
+    let late = web.handle(a, req("POST", "/jobs/{other}/cancel", "ann", ""))
+    assert(late.status == 409 && late.body.contains("running"))
+    store.close(st)
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = io.fs().remove_file(path + suffix)
+    }
+}
+
+test "output encodings" {
+    let t = output_json("hi".bytes(), [], "s")
+    assert(t.get("encoding").unwrap().as_str() == Some("utf-8") && t.get("stdout").unwrap().as_str() == Some("hi"))
+    let b = output_json([255.to_uint8(), 0.to_uint8()], [], "s")
+    assert(b.get("encoding").unwrap().as_str() == Some("base64") && b.get("stdout").unwrap().as_str() == Some("/wA="))
+}
