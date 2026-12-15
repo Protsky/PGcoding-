@@ -38,6 +38,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- The website can be published on GitHub Pages (`.github/workflows/pages.yml`, run by
+  hand or on a release tag). On a static copy, the playground's Run shows each example's
+  output, recorded when the site was built, and explains that edited programs need
+  `pg playground`. Markdown `*emphasis*` is rendered.
+- Raw string literals `r"..."` and `r#"..."#`: no escapes and no interpolation, for
+  regular expressions, Windows paths and templates (`r"\d{2,3}"`).
 - `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `rotate_left` and `rotate_right` on the
   fixed-width integer types (modulo 2^width, two's complement for the signed ones; the
   rotation count modulo the width), and `rotate_left`/`rotate_right` on `Int`.
@@ -196,6 +202,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `Str.find`, `contains` and `replace` jump between candidate first bytes with `memchr`
+  (they compared at every offset, and `replace` copied one byte per call), and reading a
+  file checks UTF-8 eight ASCII bytes at a time: a `lines()` + `contains` scan of 28 MB
+  went from 80 to 45 ms.
 - The verifier proves that a loop index stays below a length known before the loop
   (a hash-table probe `i = (i + 1) & mask`, a ring index `(i + 1) % n`), so such loops
   lose their bounds and overflow checks; `HashMap` hashes a new key once and rebuilds

@@ -248,3 +248,41 @@ SHA-256 now matches portable C.
 **Gates.** Full Rust suite green; 600 random probe loops and 600 random counter loops,
 release vs `--no-contracts`, 0 differences; soundness oracle; every app's suite
 (lisp, logstat, ledger, snap, tracker, colq, kvd, jobq, kite, sim, pkgm); doc blocks.
+
+## Iteration 7 (2026-12-15): phase 3, F4 `rex` (regular expressions and grep)
+
+**Goal.** Keep building apps until one finds no serious bug in PG; then prepare a beta.
+
+**Built.** `rex` (1.7k lines): Python's regular-expression syntax on a Pike VM (linear
+time, Python's leftmost-first matches and groups), `sub`, and a `grep` on a DFA built on
+demand. It is checked against Python's `re` on random patterns, flags, texts and
+templates: 12k cases per run, and over 45k with 0 differences, comparing every match,
+every group, the `sub` output and which patterns are refused. On every case the DFA is
+checked against the Pike VM. The command line is checked against GNU grep.
+
+**Found (PG, BUGS #107-#110).** No serious bug. The compiler, checker and verifier
+produced correct programs throughout, under ASan + UBSan too. Two features were missing:
+code points (#107) and raw strings (#108; every regex needed `\\` and `\{ \}`). Two
+runtime functions were slow: `Str.find`/`contains`/`replace` compared at every offset
+(#109), and UTF-8 was checked a byte at a time (#110). Together these took a 28 MB
+`lines()` + `contains` scan from 80 to 45 ms. All four are fixed, with tests. The
+serious bugs were in the app (Pike VM duplicate detection inside loops, found by the
+oracle) and in the oracle itself. See [rex/FINDINGS.md](rex/FINDINGS.md).
+
+**Performance.** `grep -c` on 28 MB: 1.3-2.3x GNU grep and 1.5-15x faster than Python
+(the alternation pattern went from 3.4 s to 118 ms with the DFA).
+
+**Stopping rule.** This is the first app since the start of phase 3 that found no
+serious PG bug (kite: a silent string-literal trap and quadratic appends; sim: a
+critical `par_map` leak; pkgm: a parser bug). The app-building loop ends here, and work
+moves to the beta.
+
+**Gates.** Full Rust suite green (10 of 10); soundness oracle, 300 programs, 0 issues;
+every app's suite (lisp, logstat, ledger, snap, tracker, colq, kvd, jobq, kite, sim, pkgm,
+rex) and rex's under ASan + UBSan; doc blocks (275, 0 failures); the new string tests in
+tcc, release and ASan builds.
+
+**Beta preparation started.** The website's Markdown now renders `*emphasis*`. A static
+copy of the site (GitHub Pages: `.github/workflows/pages.yml`, by hand or on a release
+tag) shows each playground example's recorded output on Run instead of a server error.
+A release tag with a suffix (`v0.6.0-beta.1`) becomes a GitHub pre-release.

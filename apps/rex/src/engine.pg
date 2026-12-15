@@ -1,0 +1,725 @@
+// Compiling a syntax tree into instructions, and running them with a Pike VM: every
+// thread advances in step over the text, so a search takes time proportional to the
+// text times the program, whatever the pattern (no exponential backtracking). Threads
+// are kept in priority order, which gives Python's leftmost-first results.
+
+import syntax
+
+/// Instructions (`op`), with their operands in `a` and `b`.
+pub const CHAR: Int = 0
+pub const ANY: Int = 1
+pub const ANY_NL: Int = 2
+pub const SET: Int = 3
+pub const SPLIT: Int = 4
+pub const JMP: Int = 5
+pub const SAVE: Int = 6
+pub const ASSERT: Int = 7
+pub const MATCH: Int = 8
+/// end of a loop iteration: if the position has not moved since the iteration began
+/// (slot `a`), leave the loop (go to `b`), as Python does; otherwise go on to `pc + 1`
+pub const PROGRESS: Int = 9
+
+/// Programs larger than this are refused.
+pub const MAX_PROG: Int = 200000
+
+pub struct Prog {
+    op: [Int],
+    a: [Int],
+    b: [Int],
+    sets: [[syntax.Range]],
+    /// capture slots: 2 per group (group 0 is the whole match), then one per loop
+    slots: Int,
+    /// the innermost loop around each instruction (-1 for none), each loop's enclosing
+    /// loop and slot: a thread's future depends on its `pc` and on how many of the loops
+    /// around it began their iteration at the current position (`PROGRESS` reads that)
+    loop_of: [Int],
+    loop_parent: [Int],
+    loop_slot: [Int],
+    /// where each instruction's marks start (one per such count), and how many in all
+    mark_base: [Int],
+    marks: Int,
+}
+
+pub struct Regex {
+    prog: Prog,
+    groups: Int,
+    /// a string every match contains (empty if none is known)
+    literal: Str,
+}
+
+struct Compiler {
+    prog: Prog,
+    flags: syntax.Flags,
+    loops: Int,
+    groups: Int,
+    /// the loops being compiled, innermost last
+    open: [Int],
+}
+
+pub fn compile(pattern: Str, flags: Str) -> Result[Regex, Str] {
+    let f = syntax.flags_of(flags)?
+    let parsed = syntax.parse(pattern)?
+    var c = Compiler {
+        prog: Prog {
+            op: [],
+            a: [],
+            b: [],
+            sets: [],
+            slots: 0,
+            loop_of: [],
+            loop_parent: [],
+            loop_slot: [],
+            mark_base: [],
+            marks: 0,
+        },
+        flags: f,
+        loops: 0,
+        groups: parsed.groups,
+        open: [],
+    }
+    c.emit(SAVE, 0, 0)
+    c.node(parsed.node)?
+    c.emit(SAVE, 1, 0)
+    c.emit(MATCH, 0, 0)
+    // the loop slots come after the group slots: renumber them
+    let base = 2 * (parsed.groups + 1)
+    for pc in 0..c.prog.op.len() {
+        if c.prog.op[pc] == PROGRESS || (c.prog.op[pc] == SAVE && c.prog.a[pc] < 0) {
+            c.prog.a[pc] = base + (-c.prog.a[pc] - 1)
+        }
+    }
+    c.prog.slots = base + c.loops
+    for k in 0..c.prog.loop_slot.len() {
+        c.prog.loop_slot[k] = base + (-c.prog.loop_slot[k] - 1)
+    }
+    // marks: an instruction inside d loops can be reached in d + 1 different states
+    var total = 0
+    for pc in 0..c.prog.op.len() {
+        c.prog.mark_base.push(total)
+        var l = c.prog.loop_of[pc]
+        total += 1
+        while l >= 0 {
+            total += 1
+            l = c.prog.loop_parent[l]
+        }
+    }
+    c.prog.marks = total
+    let lit = if f.icase { "" } else { required_literal(parsed.node) }
+    Ok(Regex { prog: c.prog, groups: parsed.groups, literal: lit })
+}
+
+/// The longest run of literal characters that every match contains, from the top-level
+/// sequence (a prefilter: a line without it cannot match).
+fn required_literal(n: syntax.Node) -> Str {
+    let items = match n {
+        syntax.Node.Cat(xs) => xs,
+        syntax.Node.Lit(c) => [n],
+        syntax.Node.Group(_, inner) => return required_literal(inner),
+        _ => [],
+    }
+    var best = ""
+    var run = StrBuilder.new()
+    var run_len = 0
+    for x in items {
+        match x {
+            syntax.Node.Lit(c) => {
+                run.push(chr(c))
+                run_len += 1
+            }
+            _ => {
+                if run_len > best.chars().len() {
+                    best = run.to_str()
+                }
+                run = StrBuilder.new()
+                run_len = 0
+            }
+        }
+    }
+    if run_len > best.chars().len() {
+        best = run.to_str()
+    }
+    best
+}
+
+fn is_ascii_letter(c: Int) -> Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/// `rs` with the other case of every ASCII letter added (case-insensitive matching).
+fn fold(rs: [syntax.Range]) -> [syntax.Range] {
+    var out = rs
+    for r in rs {
+        // the parts of r inside a-z and A-Z, shifted to the other case
+        let lo = r.lo.max(97)
+        let hi = r.hi.min(122)
+        if lo <= hi {
+            out.push(syntax.Range { lo: lo - 32, hi: hi - 32 })
+        }
+        let lo2 = r.lo.max(65)
+        let hi2 = r.hi.min(90)
+        if lo2 <= hi2 {
+            out.push(syntax.Range { lo: lo2 + 32, hi: hi2 + 32 })
+        }
+    }
+    syntax.normalize(out)
+}
+
+impl Compiler {
+    fn emit(inout self, op: Int, a: Int, b: Int) -> Int {
+        self.prog.op.push(op)
+        self.prog.a.push(a)
+        self.prog.b.push(b)
+        self.prog.loop_of.push(match self.open.last() {
+            Some(l) => l,
+            None => -1,
+        })
+        self.prog.op.len() - 1
+    }
+
+    /// A new loop slot and loop, inside the open ones: instructions emitted until
+    /// `close` belong to it.
+    fn open_loop(inout self) -> Int {
+        self.loops += 1
+        // loop slots are numbered -1, -2, ... until `compile` knows how many groups there are
+        let slot = -self.loops
+        self.prog.loop_parent.push(match self.open.last() {
+            Some(l) => l,
+            None => -1,
+        })
+        self.prog.loop_slot.push(slot)
+        slot
+    }
+
+    fn enter(inout self) {
+        self.open.push(self.prog.loop_slot.len() - 1)
+    }
+
+    fn close(inout self) {
+        self.open.pop()
+    }
+
+    fn here(self) -> Int {
+        self.prog.op.len()
+    }
+
+    fn set(inout self, rs: [syntax.Range]) {
+        self.prog.sets.push(rs)
+        let k = self.prog.sets.len() - 1
+        self.emit(SET, k, 0)
+    }
+
+    fn node(inout self, n: syntax.Node) -> Result[(), Str] {
+        if self.here() > MAX_PROG {
+            return Err("pattern too large (more than {MAX_PROG} instructions)")
+        }
+        match n {
+            syntax.Node.Empty => {}
+            syntax.Node.Lit(c) => {
+                if self.flags.icase && is_ascii_letter(c) {
+                    self.set(fold([syntax.Range { lo: c, hi: c }]))
+                } else {
+                    self.emit(CHAR, c, 0)
+                }
+            }
+            syntax.Node.Dot => {
+                self.emit(if self.flags.dotall { ANY } else { ANY_NL }, 0, 0)
+            }
+            syntax.Node.Set(rs, neg) => {
+                let folded = if self.flags.icase { fold(rs) } else { rs }
+                self.set(if neg { syntax.complement(folded) } else { folded })
+            }
+            syntax.Node.Assert(a) => {
+                let k = match a {
+                    syntax.Anchor.LineStart => if self.flags.multiline { 1 } else { 0 },
+                    syntax.Anchor.LineEnd => if self.flags.multiline { 3 } else { 2 },
+                    syntax.Anchor.TextStart => 0,
+                    syntax.Anchor.TextEnd => 4,
+                    syntax.Anchor.WordB => 5,
+                    syntax.Anchor.NotWordB => 6,
+                }
+                self.emit(ASSERT, k, 0)
+            }
+            syntax.Node.Group(i, inner) => {
+                self.emit(SAVE, 2 * i, 0)
+                self.node(inner)?
+                self.emit(SAVE, 2 * i + 1, 0)
+            }
+            syntax.Node.Cat(xs) => {
+                for x in xs {
+                    self.node(x)?
+                }
+            }
+            syntax.Node.Alt(xs) => {
+                // SPLIT L1, next; L1: x1; JMP end; next: SPLIT L2, ...; last: xn; end:
+                var jumps: [Int] = []
+                for k in 0..xs.len() {
+                    if k + 1 < xs.len() {
+                        let split = self.emit(SPLIT, 0, 0)
+                        self.prog.a[split] = self.here()
+                        self.node(xs[k])?
+                        jumps.push(self.emit(JMP, 0, 0))
+                        self.prog.b[split] = self.here()
+                    } else {
+                        self.node(xs[k])?
+                    }
+                }
+                let end = self.here()
+                for j in jumps {
+                    self.prog.a[j] = end
+                }
+            }
+            syntax.Node.Rep(x, min, max, greedy) => {
+                for _ in 0..min {
+                    self.node(x)?
+                }
+                if max < 0 {
+                    self.star(x, greedy)?
+                } else {
+                    // (x(x(x)?)?)?: each optional copy skips to the common end
+                    var splits: [Int] = []
+                    // an optional copy that matches empty ends the repetition, as in
+                    // Python: SAVE loop; x; PROGRESS loop end
+                    let guard = max - min > 1 && nullable(x)
+                    let slot = if guard { self.open_loop() } else { 0 }
+                    var progress: [Int] = []
+                    for _ in min..max {
+                        let s = self.emit(SPLIT, 0, 0)
+                        splits.push(s)
+                        let body = self.here()
+                        if greedy {
+                            self.prog.a[s] = body
+                        } else {
+                            self.prog.b[s] = body
+                        }
+                        if guard {
+                            self.emit(SAVE, slot, 0)
+                            self.enter()
+                            self.node(x)?
+                            progress.push(self.emit(PROGRESS, slot, 0))
+                            self.close()
+                        } else {
+                            self.node(x)?
+                        }
+                    }
+                    let end = self.here()
+                    for p in progress {
+                        self.prog.b[p] = end
+                    }
+                    for s in splits {
+                        if greedy {
+                            self.prog.b[s] = end
+                        } else {
+                            self.prog.a[s] = end
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `x*` (greedy) or `x*?`: L: SPLIT body, exit; body: SAVE loop; x; PROGRESS loop exit;
+    /// JMP L; exit:
+    fn star(inout self, x: syntax.Node, greedy: Bool) -> Result[(), Str] {
+        let l = self.emit(SPLIT, 0, 0)
+        let body = self.here()
+        if nullable(x) {
+            let slot = self.open_loop()
+            self.emit(SAVE, slot, 0)
+            self.enter()
+            self.node(x)?
+            let p = self.emit(PROGRESS, slot, 0)
+            self.close()
+            self.emit(JMP, l, 0)
+            self.prog.b[p] = self.here()
+        } else {
+            // a body that always moves needs no progress check
+            self.node(x)?
+            self.emit(JMP, l, 0)
+        }
+        let exit = self.here()
+        if greedy {
+            self.prog.a[l] = body
+            self.prog.b[l] = exit
+        } else {
+            self.prog.a[l] = exit
+            self.prog.b[l] = body
+        }
+        Ok(())
+    }
+}
+
+/// Whether `n` can match the empty string.
+fn nullable(n: syntax.Node) -> Bool {
+    match n {
+        syntax.Node.Empty => true,
+        syntax.Node.Assert(_) => true,
+        syntax.Node.Group(_, inner) => nullable(inner),
+        syntax.Node.Cat(xs) => xs.all(fn(x) { nullable(x) }),
+        syntax.Node.Alt(xs) => xs.any(fn(x) { nullable(x) }),
+        syntax.Node.Rep(x, min, _, _) => min == 0 || nullable(x),
+        _ => false,
+    }
+}
+
+pub fn is_word(c: Int) -> Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+/// The symbol for a newline that ends the text (Python's `$` holds just before it).
+pub const FINAL_NL: Int = 0x110000
+
+/// The symbol at position `i` of `t`: its code point, `FINAL_NL`, or -1 at the end.
+pub fn symbol(t: [Int], i: Int) -> Int {
+    let n = t.len()
+    if i >= n {
+        -1
+    } else if t[i] == 10 && i == n - 1 {
+        FINAL_NL
+    } else {
+        t[i]
+    }
+}
+
+/// Assertion `k` (see `Compiler.node`) at position `i` of `t`.
+fn holds(k: Int, t: [Int], i: Int) -> Bool {
+    holds_between(k, if i > 0 { t[i - 1] } else { -1 }, symbol(t, i))
+}
+
+/// Assertion `k` between the code point `prev` (-1 at the start) and the symbol `next`
+/// (see `symbol`).
+pub fn holds_between(k: Int, prev: Int, next: Int) -> Bool {
+    match k {
+        0 => prev < 0,
+        1 => prev < 0 || prev == 10,
+        // Python's `$`: the end, or just before a final newline
+        2 => next < 0 || next == FINAL_NL,
+        3 => next < 0 || next == 10 || next == FINAL_NL,
+        4 => next < 0,
+        _ => {
+            let before = prev >= 0 && is_word(prev)
+            let after = next >= 0 && is_word(next)
+            // like Python before 3.14, \B never holds in an empty text
+            if k == 5 { before != after } else { !(prev < 0 && next < 0) && before == after }
+        }
+    }
+}
+
+pub fn in_set(rs: [syntax.Range], c: Int) -> Bool {
+    // binary search over sorted, disjoint ranges
+    var lo = 0
+    var hi = rs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c < rs[mid].lo {
+            hi = mid
+        } else if c > rs[mid].hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// The threads at one position, in priority order; `mark[key] == gen` once the state
+/// `key` (see `key`) is in.
+struct Threads {
+    pcs: [Int],
+    caps: [[Int]],
+    mark: [Int],
+    gen: Int,
+}
+
+fn threads(size: Int) -> Threads {
+    Threads { pcs: [], caps: [], mark: [0].repeat(size), gen: 1 }
+}
+
+impl Threads {
+    fn clear(inout self) {
+        self.pcs.truncate(0)
+        self.caps.truncate(0)
+        self.gen += 1
+    }
+}
+
+/// Add the thread at `pc` with `caps` at position `i`, following jumps, splits (in
+/// priority order), saves and assertions.
+fn add(inout l: Threads, prog: Prog, pc0: Int, caps0: [Int], t: [Int], i: Int) {
+    var stack: [(Int, [Int])] = [(pc0, caps0)]
+    while stack.len() > 0 {
+        let (pc, caps) = stack.pop().unwrap()
+        // the state: pc, and how many loops around it began this iteration here (those
+        // are innermost first, since an inner iteration begins after the outer one)
+        var key = prog.mark_base[pc]
+        var lp = prog.loop_of[pc]
+        while lp >= 0 && caps[prog.loop_slot[lp]] == i {
+            key += 1
+            lp = prog.loop_parent[lp]
+        }
+        if l.mark[key] == l.gen {
+            continue
+        }
+        l.mark[key] = l.gen
+        let op = prog.op[pc]
+        if op == JMP {
+            stack.push((prog.a[pc], caps))
+        } else if op == SPLIT {
+            stack.push((prog.b[pc], caps))
+            stack.push((prog.a[pc], caps))
+        } else if op == SAVE {
+            var c = caps
+            c[prog.a[pc]] = i
+            stack.push((pc + 1, c))
+        } else if op == ASSERT {
+            if holds(prog.a[pc], t, i) {
+                stack.push((pc + 1, caps))
+            }
+        } else if op == PROGRESS {
+            stack.push((if caps[prog.a[pc]] == i { prog.b[pc] } else { pc + 1 }, caps))
+        } else {
+            l.pcs.push(pc)
+            l.caps.push(caps)
+        }
+    }
+}
+
+impl Regex {
+    /// The leftmost-first match starting at `from` or later: its slots (`[start, end]`,
+    /// then each group's, -1 for a group that did not take part), or `None`. A match
+    /// that is empty and starts at `no_empty_at` is not taken (Python's rule after an
+    /// empty match).
+    pub fn find_at(self, t: [Int], from: Int, no_empty_at: Int) -> Option[[Int]] {
+        let prog = self.prog
+        let n = t.len()
+        let size = prog.op.len()
+        var cur = threads(prog.marks)
+        var next = threads(prog.marks)
+        var matched: Option[[Int]] = None
+        let fresh = [-1].repeat(prog.slots)
+        var i = from
+        while i <= n {
+            if matched.is_none() {
+                add(&cur, prog, 0, fresh, t, i)
+            }
+            if cur.pcs.len() == 0 {
+                if matched.is_some() {
+                    break
+                }
+                // a new generation: the marks of this position's dead threads go
+                cur.clear()
+                i += 1
+                continue
+            }
+            next.clear()
+            for k in 0..cur.pcs.len() {
+                let pc = cur.pcs[k]
+                let op = prog.op[pc]
+                if op == MATCH {
+                    let caps = cur.caps[k]
+                    if caps[1] == caps[0] && caps[0] == no_empty_at {
+                        continue
+                    }
+                    matched = Some(caps.slice(0, 2 * (self.groups + 1)))
+                    // the threads after this one have lower priority
+                    break
+                }
+                if i < n {
+                    let c = t[i]
+                    let ok = if op == CHAR {
+                        c == prog.a[pc]
+                    } else if op == ANY {
+                        true
+                    } else if op == ANY_NL {
+                        c != 10
+                    } else {
+                        in_set(prog.sets[prog.a[pc]], c)
+                    }
+                    if ok {
+                        add(&next, prog, pc + 1, cur.caps[k], t, i + 1)
+                    }
+                }
+            }
+            let tmp = cur
+            cur = next
+            next = tmp
+            i += 1
+        }
+        matched
+    }
+
+    /// Every match, left to right, as Python's `finditer` finds them.
+    pub fn find_all(self, t: [Int]) -> [[Int]] {
+        var out: [[Int]] = []
+        var pos = 0
+        var no_empty = -1
+        while pos <= t.len() {
+            match self.find_at(t, pos, no_empty) {
+                None => break,
+                Some(m) => {
+                    no_empty = if m[1] == m[0] { m[1] } else { -1 }
+                    pos = m[1]
+                    out.push(m)
+                }
+            }
+        }
+        out
+    }
+
+    pub fn program(self) -> Prog {
+        self.prog
+    }
+
+    pub fn group_count(self) -> Int {
+        self.groups
+    }
+
+    pub fn literal(self) -> Str {
+        self.literal
+    }
+}
+
+/// The code points `t[from..to]` as a string.
+pub fn text_of(t: [Int], from: Int, to: Int) -> Str {
+    var b = StrBuilder.new()
+    for k in from..to {
+        b.push(chr(t[k]))
+    }
+    b.to_str()
+}
+
+/// `t` with every match replaced by `repl`, where `\1`...`\9` and `\g<n>` stand for a
+/// group (empty if it did not take part), `\n`, `\t` and `\\` for themselves (Python's
+/// `sub`, without named groups).
+pub fn sub(r: Regex, t: [Int], repl: Str) -> Result[Str, Str] {
+    let rc = repl.code_points()
+    // check the template once
+    var parts: [(Int, Str)] = []
+    var lit = StrBuilder.new()
+    var k = 0
+    while k < rc.len() {
+        let c = rc[k]
+        if c != 92 {
+            lit.push(chr(c))
+            k += 1
+            continue
+        }
+        if k + 1 >= rc.len() {
+            return Err("bad escape (end of replacement)")
+        }
+        let d = rc[k + 1]
+        var group = -1
+        let octal = fn(c: Int) -> Bool { c >= 48 && c <= 55 }
+        let digit = fn(c: Int) -> Bool { c >= 48 && c <= 57 }
+        let at = fn(j: Int) -> Int { if j < rc.len() { rc[j] } else { -1 } }
+        if d == 48 || (octal(d) && octal(at(k + 2)) && octal(at(k + 3))) {
+            // Python's octal escape: \0, \0d, \0dd, or three octal digits
+            var v = 0
+            var j = k + 1
+            while j <= k + 3 && octal(at(j)) {
+                v = v * 8 + at(j) - 48
+                j += 1
+            }
+            if v > 255 {
+                return Err("octal escape value \\{v} outside of range 0-0o377")
+            }
+            lit.push(chr(v))
+            k = j
+            continue
+        } else if digit(d) {
+            // \1 .. \99: one or two digits name a group
+            group = d - 48
+            k += 2
+            if digit(at(k)) {
+                group = group * 10 + at(k) - 48
+                k += 1
+            }
+        } else if d == 103 {
+            // \g<n>
+            var j = k + 2
+            if j >= rc.len() || rc[j] != 60 {
+                return Err("missing < in \\g")
+            }
+            j += 1
+            var v = 0
+            var digits = 0
+            while j < rc.len() && rc[j] >= 48 && rc[j] <= 57 && digits < 6 {
+                v = v * 10 + rc[j] - 48
+                digits += 1
+                j += 1
+            }
+            if digits == 0 || j >= rc.len() || rc[j] != 62 {
+                return Err("bad group reference in \\g")
+            }
+            group = v
+            k = j + 1
+        } else {
+            let e = match d {
+                110 => "\n",
+                116 => "\t",
+                92 => "\\",
+                _ => {
+                    let ascii_letter = is_ascii_letter(d)
+                    if ascii_letter {
+                        return Err("bad escape \\{chr(d)} in replacement")
+                    }
+                    "\\" + chr(d)
+                },
+            }
+            lit.push(e)
+            k += 2
+        }
+        if group >= 0 {
+            if group > r.groups {
+                return Err("invalid group reference {group}")
+            }
+            parts.push((-1, lit.to_str()))
+            lit = StrBuilder.new()
+            parts.push((group, ""))
+        }
+    }
+    parts.push((-1, lit.to_str()))
+    var out = StrBuilder.new()
+    var last = 0
+    for m in r.find_all(t) {
+        out.push(text_of(t, last, m[0]))
+        for (g, s) in parts {
+            if g < 0 {
+                out.push(s)
+            } else if m[2 * g] >= 0 {
+                out.push(text_of(t, m[2 * g], m[2 * g + 1]))
+            }
+        }
+        last = m[1]
+    }
+    out.push(text_of(t, last, t.len()))
+    Ok(out.to_str())
+}
+
+fn spans(p: Str, f: Str, t: Str) -> [[Int]] {
+    compile(p, f).unwrap().find_all(t.code_points())
+}
+
+test "leftmost first" {
+    assert(spans("a|ab", "", "ab") == [[0, 1]])
+    assert(spans("ab|a", "", "ab") == [[0, 2]])
+    assert(spans("a*", "", "baa") == [[0, 0], [1, 3], [3, 3]])
+    assert(spans("a*?", "", "aa") == [[0, 0], [0, 1], [1, 1], [1, 2], [2, 2]])
+    // one more, empty, iteration ends the loop, as in Python: group 1 is (2, 2)
+    assert(spans("(a|)*", "", "aab") == [[0, 2, 2, 2], [2, 2, 2, 2], [3, 3, 3, 3]])
+}
+
+test "anchors and classes" {
+    assert(spans("^a$", "m", "a\nb\na") == [[0, 1], [4, 5]])
+    assert(spans("a$", "", "a\n") == [[0, 1]])
+    assert(spans(r"\bfoo\b", "", "foo food") == [[0, 3]])
+    assert(spans("[^a-c]+", "i", "xAbCy") == [[0, 1], [4, 5]])
+    assert(spans(r"\d{2,3}", "", "1 12 12345") == [[2, 4], [5, 8], [8, 10]])
+}
+
+test "sub" {
+    let r = compile(r"(\w+)@(\w+)", "").unwrap()
+    assert(sub(r, "me@host, you@there".code_points(), r"\2 at \g<1>").unwrap() == "host at me, there at you")
+    assert(sub(compile("x*", "").unwrap(), "abxd".code_points(), "-").unwrap() == "-a-b--d-")
+    assert(sub(r, "a@b".code_points(), r"\3").is_err())
+}

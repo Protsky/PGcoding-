@@ -91,3 +91,22 @@ and C alternating, best of 15).
 `bench/run.py --runs 5 --langs pg,c,rust` after these changes: geometric mean 0.84x C
 (without fib and binarytrees); no row above 1.23x, and the two rows at 1.23x (sieve,
 hashmap) are the ones checked above.
+
+## Phase 3, F4 (2026-12-15, shared 4-core VM, best of 5; rex)
+
+`grep -c` on a generated 28 MB, 400,000-line log; the line counts are the same in all three.
+
+| pattern | rex (PG) | GNU grep -E | Python `re` |
+|---|---:|---:|---:|
+| `ERROR` | 46 ms | 20 ms | 147 ms |
+| `timeout response` | 44 ms | 23 ms | 110 ms |
+| `[0-9]+\.[0-9]+\.[0-9]+\.25[0-5]` | 48 ms | 27 ms | 489 ms |
+| `(admin\|user) (request\|response)` | 118 ms | 64 ms | 247 ms |
+| `[a-z]+[0-9]+@example\.com` | 43 ms | 21 ms | 650 ms |
+| `^2026-12-0[1-3] (WARN\|ERROR)` | 70 ms | 30 ms | 103 ms |
+| `\bdelta\b.*\btimeout$` | 75 ms | 57 ms | 312 ms |
+
+Before the DFA and BUGS #109-#110, the alternation row took 3,414 ms and `ERROR` took 250 ms.
+A PG loop over `text.lines()` with `contains` on the same file went 80 -> 45 ms
+(callgrind on 5 MB: 163M -> 25M instructions). Patterns that make backtracking explode
+(`(a*)*b` on 30,000 `a`s) take 13-22 ms.

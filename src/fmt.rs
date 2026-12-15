@@ -71,6 +71,28 @@ fn scan(src: &str, file: u32) -> Result<Vec<T>> {
                 k: K::Comment,
                 s: src[s..i].to_string(),
             });
+        } else if let Some(hashes) = crate::lexer::raw_string_at(b, i) {
+            // r"..." / r#"..."#: kept as written
+            let s = i;
+            i += hashes + 2;
+            let close: Vec<u8> = std::iter::once(b'"')
+                .chain(std::iter::repeat_n(b'#', hashes))
+                .collect();
+            while i < b.len() && !b[i..].starts_with(&close) {
+                if b[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            if i >= b.len() {
+                let start = Span { file, line, col: 1 };
+                return Err(err(start, "E0004", "unterminated raw string literal"));
+            }
+            i += close.len();
+            out.push(T {
+                k: K::Str,
+                s: src[s..i].to_string(),
+            });
         } else if c == b'"' {
             let s = i;
             let start = Span {

@@ -1,0 +1,17 @@
+// Raw strings: no escapes, no interpolation; `#`s let them hold quotes.
+fn main(io: Io) {
+    let digits = r"\d+{2,3}"
+    io.println(digits)
+    io.println("{digits.len()}")
+    io.println(r#"say "hi" to {name}"#)
+    io.println(r##"a "# inside"##)
+    io.println("[" + r"" + "]")
+    io.println(r"C:\Users\pg\new")
+    let r = 7
+    io.println("r is {r}")
+    let pairs = [r"\n", "\n"]
+    io.println("{pairs[0].len()} {pairs[1].len()}")
+    io.println(r"two
+lines")
+    io.println(r"é{ü}" == "é\{ü\}")
+}

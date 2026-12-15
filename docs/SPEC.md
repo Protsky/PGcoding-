@@ -22,6 +22,10 @@ Where the implementation and this text disagree, it is a bug in one of them.
   Interpolated values must implement `Show`. A string is shown as it is, and quoted when it
   is part of a larger value (`["a b"]`, `Some("x")`), also when held by a `dyn Show`. A string literal may span several lines; its
   newlines (and the following lines' indentation) are part of the string.
+- Raw string literals: `r"..."` has no escapes and no interpolation (`r"\d+{2}"` is those
+  six characters), for regular expressions, Windows paths and templates. It ends at the
+  first `"`; to hold a `"`, open with `#`s and close with as many: `r#"say "hi""#`. A raw
+  string may span several lines too.
 
 ### Automatic semicolons
 
@@ -1045,7 +1049,8 @@ functions that do I/O take the capability as a parameter like any other code.
 | `std.bigint` | `BigInt`, arbitrary-precision and signed: `from_int parse(decimal) -> Option zero one`; `add sub mul divmod(d) -> Option` (truncating, like `Int`'s `/` and `%`) `div rem pow neg abs sign is_zero is_negative to_int -> Option to_str`; `Ord`, `Hash`, `Show` (interpolation prints the digits) |
 | `std.text` | `wrap(s, width)` `wrap_lines indent(s, prefix) dedent truncate`; `split_words snake_case camel_case pascal_case kebab_case constant_case title_case capitalize`; `levenshtein similarity closest(word, candidates, max)` ("did you mean"); `common_prefix common_suffix`; `format_int_grouped(1234567) == "1,234,567"`, `format_int_with(n, sep)`. Widths and distances count code points |
 
-In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`.
+In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`,
+or as a raw string: `r"a{2,3}"`.
 
 ### Parallelism
 

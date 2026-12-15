@@ -399,7 +399,9 @@ impl<'a> Lexer<'a> {
                 });
                 return Ok(out);
             }
-            let tok = if c.is_ascii_alphabetic() || c == b'_' {
+            let tok = if c == b'r' && raw_string_at(&self.src, self.pos).is_some() {
+                self.raw_string(span)?
+            } else if c.is_ascii_alphabetic() || c == b'_' {
                 let start = self.pos;
                 while self.peek().is_ascii_alphanumeric() || self.peek() == b'_' {
                     self.bump();
@@ -661,6 +663,33 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `r"..."` or `r#"..."#` (any number of `#`): no escapes and no interpolation; the
+    /// text ends at the first `"` followed by as many `#` as the opening had.
+    fn raw_string(&mut self, span: Span) -> Result<Tok> {
+        let hashes = raw_string_at(&self.src, self.pos).unwrap();
+        for _ in 0..hashes + 2 {
+            self.bump(); // r, the hashes, the quote
+        }
+        let start = self.pos;
+        let mut close = vec![b'"'];
+        close.extend(std::iter::repeat_n(b'#', hashes));
+        loop {
+            if self.pos >= self.src.len() {
+                let close = String::from_utf8_lossy(&close).to_string();
+                return Err(err(span, "E0004", "unterminated raw string literal")
+                    .help(format!("a raw string ends at `{close}`")));
+            }
+            if self.src[self.pos..].starts_with(&close) {
+                let text = String::from_utf8_lossy(&self.src[start..self.pos]).to_string();
+                for _ in 0..hashes + 1 {
+                    self.bump();
+                }
+                return Ok(Tok::Str(vec![RawPart::Lit(text)]));
+            }
+            self.bump();
+        }
+    }
+
     fn string(&mut self, span: Span) -> Result<Tok> {
         self.bump(); // opening quote
         let mut parts = Vec::new();
@@ -790,6 +819,22 @@ impl<'a> Lexer<'a> {
         }
         Ok(Tok::Str(parts))
     }
+}
+
+/// If a raw string literal starts at `i` (`r"` or `r#...#"`), the number of `#`.
+pub fn raw_string_at(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'r') {
+        return None;
+    }
+    // `r"` right after an identifier character is part of something else (`bar"`)
+    if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+        return None;
+    }
+    let mut j = i + 1;
+    while b.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    (b.get(j) == Some(&b'"')).then_some(j - i - 1)
 }
 
 /// Whether `t` is exactly one string literal (`"..."`): the text between `{` and `}`

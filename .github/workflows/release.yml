@@ -104,4 +104,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp install.sh install.ps1 dist/
-          gh release create "$GITHUB_REF_NAME" dist/* --title "PG $GITHUB_REF_NAME" --generate-notes
+          # a tag with a suffix (v0.6.0-beta.1) is a pre-release
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "PG $GITHUB_REF_NAME" --generate-notes $pre

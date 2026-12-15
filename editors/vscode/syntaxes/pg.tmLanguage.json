@@ -7,6 +7,9 @@
       "include": "#comments"
     },
     {
+      "include": "#raw-strings"
+    },
+    {
       "include": "#strings"
     },
     {
@@ -40,6 +43,11 @@
           "match": "//.*$"
         }
       ]
+    },
+    "raw-strings": {
+      "name": "string.quoted.raw.pg",
+      "begin": "\\br(#*)\"",
+      "end": "\"\\1"
     },
     "strings": {
       "name": "string.quoted.double.pg",

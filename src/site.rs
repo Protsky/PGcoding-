@@ -90,6 +90,21 @@ pub fn highlight(code: &str) -> String {
             let j = (i..b.len()).find(|&j| b[j] == '\n').unwrap_or(b.len());
             span(&mut o, "c", &b[i..j].iter().collect::<String>());
             i = j;
+        } else if c == 'r' && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_')) && {
+            let h = b[i + 1..].iter().take_while(|&&x| x == '#').count();
+            b.get(i + 1 + h) == Some(&'"')
+        } {
+            // r"..." / r#"..."#
+            let h = b[i + 1..].iter().take_while(|&&x| x == '#').count();
+            let mut j = i + 2 + h;
+            while j < b.len()
+                && !(b[j] == '"' && b[j + 1..].iter().take(h).filter(|&&x| x == '#').count() == h)
+            {
+                j += 1;
+            }
+            let j = (j + 1 + h).min(b.len());
+            span(&mut o, "s", &b[i..j].iter().collect::<String>());
+            i = j;
         } else if c == '"' {
             let mut j = i + 1;
             let mut depth = 0;
@@ -186,6 +201,23 @@ fn inline(s: &str, links: &dyn Fn(&str) -> Option<String>) -> String {
             }
             o.push_str("**");
             i += 2;
+        } else if c == '*'
+            && b.get(i + 1)
+                .is_some_and(|n| !n.is_whitespace() && *n != '*')
+            && (i == 0 || !b[i - 1].is_alphanumeric())
+        {
+            // *emphasis*: closed by a `*` that follows a non-space, on the same line
+            let close = (i + 2..b.len())
+                .take_while(|&j| b[j] != '\n')
+                .find(|&j| b[j] == '*' && !b[j - 1].is_whitespace());
+            if let Some(j) = close {
+                let text: String = b[i + 1..j].iter().collect();
+                let _ = write!(o, "<em>{}</em>", inline(&text, links));
+                i = j + 1;
+                continue;
+            }
+            o.push('*');
+            i += 1;
         } else if c == '[' {
             let rest: String = b[i + 1..].iter().collect();
             if let Some(close) = rest.find("](") {
@@ -611,5 +643,100 @@ pub fn language_site(
     if let Some(w) = wasm {
         std::fs::copy(w, dir.join("playground/pg.wasm"))?;
     }
+    // a static copy of the site (GitHub Pages) has no server to run programs: record
+    // what each example prints, so Run on an unchanged example still shows its output
+    if let Some(json) = example_outputs(dir) {
+        write(dir, "playground/outputs.json", &json)?;
+    }
     Ok(())
+}
+
+/// The playground's examples: (name, source), as the page embeds them.
+fn playground_examples() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let open = "<script type=\"text/x-pg\" data-name=\"";
+    let mut rest = PLAYGROUND_HTML;
+    while let Some(i) = rest.find(open) {
+        rest = &rest[i + open.len()..];
+        let Some(q) = rest.find("\">") else { break };
+        let name = rest[..q].to_string();
+        rest = &rest[q + 2..];
+        let Some(end) = rest.find("</script>") else {
+            break;
+        };
+        out.push((name, rest[..end].trim().to_string()));
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// `{"name": "output", ...}` for the examples that compile and run with this compiler
+/// and a C compiler; `None` if none does (no C compiler, say).
+fn example_outputs(dir: &Path) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let tmp = dir.join(".examples");
+    std::fs::create_dir_all(&tmp).ok()?;
+    let mut entries = Vec::new();
+    for (k, (name, src)) in playground_examples().iter().enumerate() {
+        let file = tmp.join(format!("ex{k}.pg"));
+        if std::fs::write(&file, format!("{src}\n")).is_err() {
+            continue;
+        }
+        let out = std::process::Command::new(&exe)
+            .arg("run")
+            .arg(&file)
+            .env("PG_NO_CACHE", "1")
+            .stdin(std::process::Stdio::null())
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout).to_string();
+                entries.push(format!(
+                    "{}: {}",
+                    crate::json::s(name.as_str()).to_string(),
+                    crate::json::s(text.as_str()).to_string()
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if entries.is_empty() {
+        None
+    } else {
+        Some(format!("{{\n  {}\n}}\n", entries.join(",\n  ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn emphasis() {
+        let none = |_: &str| None;
+        assert_eq!(super::inline("a *should* b", &none), "a <em>should</em> b");
+        assert_eq!(super::inline("2 * 3 * 4", &none), "2 * 3 * 4");
+        assert_eq!(
+            super::inline("**bold** and *it*", &none),
+            "<strong>bold</strong> and <em>it</em>"
+        );
+        assert_eq!(
+            super::inline("`a*b*c` x*y*", &none),
+            "<code>a*b*c</code> x*y*"
+        );
+    }
+
+    #[test]
+    fn highlight_raw_strings() {
+        let h = super::highlight(r###"let p = r#"a "b" {c}"# + r"\d""###);
+        assert!(
+            h.contains(r#"<span class="s">r#&quot;a &quot;b&quot; {c}&quot;#</span>"#),
+            "{h}"
+        );
+        assert!(
+            h.contains(r#"<span class="s">r&quot;\d&quot;</span>"#),
+            "{h}"
+        );
+        // an identifier ending in r before a string is not a raw string
+        let h = super::highlight(r#"bar"x""#);
+        assert!(!h.contains("r&quot;x"), "{h}");
+    }
 }

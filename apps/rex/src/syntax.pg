@@ -1,0 +1,490 @@
+// Regular expression syntax: the subset of Python's `re` (with `re.ASCII`) that rex
+// supports, parsed from code points into a tree.
+//
+//   literals and escapes   a  \.  \\  \n  \t  \r  \f  \v  \x41  é
+//   any character          .        (not `\n` unless the `s` flag is set)
+//   classes                [abc] [^a-z0-9] [\d_] \d \D \w \W \s \S
+//   anchors                ^ $ \A \Z \b \B   (`m` flag: ^ and $ at every line)
+//   groups                 (...) (?:...)  and alternation |
+//   repetition             * + ? {m} {m,} {,n} {m,n}, lazy with a trailing ?
+
+/// An inclusive range of code points.
+pub struct Range {
+    lo: Int,
+    hi: Int,
+}
+
+/// What an assertion tests at a position.
+pub enum Anchor {
+    LineStart,
+    LineEnd,
+    TextStart,
+    TextEnd,
+    WordB,
+    NotWordB,
+}
+
+pub enum Node {
+    Empty,
+    Lit(Int),
+    Dot,
+    Set([Range], Bool),
+    Assert(Anchor),
+    Group(Int, Node),
+    Cat([Node]),
+    Alt([Node]),
+    /// `node{min,max}` (`max` -1: no limit), greedy or lazy
+    Rep(Node, Int, Int, Bool),
+}
+
+pub struct Flags {
+    icase: Bool,
+    multiline: Bool,
+    dotall: Bool,
+}
+
+pub fn flags_of(s: Str) -> Result[Flags, Str] {
+    var f = Flags { icase: false, multiline: false, dotall: false }
+    for c in s.chars() {
+        match c {
+            "i" => f.icase = true,
+            "m" => f.multiline = true,
+            "s" => f.dotall = true,
+            _ => return Err("unknown flag `{c}` (rex knows i, m, s)"),
+        }
+    }
+    Ok(f)
+}
+
+pub struct Parsed {
+    node: Node,
+    /// the number of capturing groups
+    groups: Int,
+}
+
+/// Counts above this in `{m,n}` are refused (Python allows more; the program would be
+/// as large as the count).
+pub const MAX_COUNT: Int = 1000
+
+struct Parser {
+    cs: [Int],
+    pos: Int,
+    groups: Int,
+    depth: Int,
+}
+
+pub fn parse(pattern: Str) -> Result[Parsed, Str] {
+    var p = Parser { cs: pattern.code_points(), pos: 0, groups: 0, depth: 0 }
+    let node = p.alt()?
+    if p.pos < p.cs.len() {
+        // only a `)` stops `alt` early
+        return Err("unbalanced parenthesis at position {p.pos}")
+    }
+    Ok(Parsed { node: node, groups: p.groups })
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+fn digit_set() -> [Range] {
+    [Range { lo: 48, hi: 57 }]
+}
+
+fn word_set() -> [Range] {
+    [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 90 }, Range { lo: 95, hi: 95 }, Range { lo: 97, hi: 122 }]
+}
+
+fn space_set() -> [Range] {
+    [Range { lo: 9, hi: 13 }, Range { lo: 32, hi: 32 }]
+}
+
+/// The code points that are not in `rs` (sorted, not overlapping).
+pub fn complement(rs: [Range]) -> [Range] {
+    var out: [Range] = []
+    var next = 0
+    for r in normalize(rs) {
+        if r.lo > next {
+            out.push(Range { lo: next, hi: r.lo - 1 })
+        }
+        next = r.hi + 1
+    }
+    if next <= 0x10FFFF {
+        out.push(Range { lo: next, hi: 0x10FFFF })
+    }
+    out
+}
+
+/// `rs` sorted, with overlapping and adjacent ranges merged.
+pub fn normalize(rs: [Range]) -> [Range] {
+    let sorted = rs.sort_by(fn(a, b) { if a.lo != b.lo { a.lo - b.lo } else { a.hi - b.hi } })
+    var out: [Range] = []
+    for r in sorted {
+        let n = out.len()
+        if n > 0 && r.lo <= out[n - 1].hi + 1 {
+            if r.hi > out[n - 1].hi {
+                out[n - 1] = Range { lo: out[n - 1].lo, hi: r.hi }
+            }
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+impl Parser {
+    fn peek(self) -> Int {
+        if self.pos < self.cs.len() { self.cs[self.pos] } else { -1 }
+    }
+
+    fn at(self, c: Str) -> Bool {
+        self.peek() == c.code_points()[0]
+    }
+
+    fn alt(inout self) -> Result[Node, Str] {
+        self.depth += 1
+        if self.depth > 200 {
+            return Err("pattern nested too deeply")
+        }
+        var alts = [self.cat()?]
+        while self.at("|") {
+            self.pos += 1
+            alts.push(self.cat()?)
+        }
+        self.depth -= 1
+        Ok(if alts.len() == 1 { alts[0] } else { Node.Alt(alts) })
+    }
+
+    fn cat(inout self) -> Result[Node, Str] {
+        var items: [Node] = []
+        while self.pos < self.cs.len() && !self.at("|") && !self.at(")") {
+            items.push(self.repeat()?)
+        }
+        Ok(match items.len() {
+            0 => Node.Empty,
+            1 => items[0],
+            _ => Node.Cat(items),
+        })
+    }
+
+    fn repeat(inout self) -> Result[Node, Str] {
+        let start = self.pos
+        var node = self.atom()?
+        var repeated = false
+        while true {
+            let c = self.peek()
+            var min = 0
+            var max = -1
+            if c == 42 {
+                // *
+                self.pos += 1
+            } else if c == 43 {
+                // +
+                self.pos += 1
+                min = 1
+            } else if c == 63 {
+                // ?
+                self.pos += 1
+                max = 1
+            } else if c == 123 {
+                // {: a count if it reads as one, else a literal `{`
+                match self.count() {
+                    Some((lo, hi)) => {
+                        min = lo
+                        max = hi
+                    }
+                    None => return Ok(node),
+                }
+            } else {
+                return Ok(node)
+            }
+            if repeated {
+                return Err("multiple repeat at position {self.pos - 1}")
+            }
+            // a bare anchor cannot be repeated; one inside a group can, as in Python
+            let bare = self.cs[start] != 40
+            match node {
+                Node.Assert(_) => if bare {
+                    return Err("nothing to repeat at position {start}")
+                },
+                _ => {}
+            }
+            if max >= 0 && max < min {
+                return Err("min repeat greater than max repeat at position {self.pos}")
+            }
+            if min > MAX_COUNT || max > MAX_COUNT {
+                return Err("repeat count above {MAX_COUNT} at position {self.pos}")
+            }
+            var greedy = true
+            if self.at("?") {
+                self.pos += 1
+                greedy = false
+            }
+            node = Node.Rep(node, min, max, greedy)
+            repeated = true
+        }
+    }
+
+    /// `{m}`, `{m,}`, `{,n}`, `{m,n}` at `pos` (a `{`): the bounds, `pos` past the `}`;
+    /// `None` (and `pos` unchanged) if it is not one.
+    fn count(inout self) -> Option[(Int, Int)] {
+        var i = self.pos + 1
+        var lo = 0
+        var lo_digits = 0
+        while i < self.cs.len() && is_digit(self.cs[i]) && lo_digits < 7 {
+            lo = lo * 10 + self.cs[i] - 48
+            lo_digits += 1
+            i += 1
+        }
+        var hi = lo
+        if i < self.cs.len() && self.cs[i] == 44 {
+            i += 1
+            hi = -1
+            var hd = 0
+            var h = 0
+            while i < self.cs.len() && is_digit(self.cs[i]) && hd < 7 {
+                h = h * 10 + self.cs[i] - 48
+                hd += 1
+                i += 1
+            }
+            if hd > 0 {
+                hi = h
+            }
+        } else if lo_digits == 0 {
+            return None
+        }
+        if i >= self.cs.len() || self.cs[i] != 125 {
+            return None
+        }
+        self.pos = i + 1
+        Some((lo, hi))
+    }
+
+    fn atom(inout self) -> Result[Node, Str] {
+        let c = self.peek()
+        let at = self.pos
+        self.pos += 1
+        match c {
+            40 => {
+                // (
+                var index = -1
+                if self.at("?") {
+                    if self.pos + 1 < self.cs.len() && self.cs[self.pos + 1] == 58 {
+                        self.pos += 2
+                    } else {
+                        return Err("unsupported group syntax at position {at}")
+                    }
+                } else {
+                    self.groups += 1
+                    index = self.groups
+                }
+                let inner = self.alt()?
+                if !self.at(")") {
+                    return Err("missing ), unterminated subpattern at position {at}")
+                }
+                self.pos += 1
+                Ok(if index > 0 { Node.Group(index, inner) } else { inner })
+            }
+            41 => Err("unbalanced parenthesis at position {at}"),
+            42 | 43 | 63 => Err("nothing to repeat at position {at}"),
+            46 => Ok(Node.Dot),
+            94 => Ok(Node.Assert(Anchor.LineStart)),
+            36 => Ok(Node.Assert(Anchor.LineEnd)),
+            91 => self.class(at),
+            92 => self.escape(false),
+            _ => Ok(Node.Lit(c)),
+        }
+    }
+
+    /// After a `\`: a literal, a class or an anchor (`in_class`: no anchors).
+    fn escape(inout self, in_class: Bool) -> Result[Node, Str] {
+        if self.pos >= self.cs.len() {
+            return Err("bad escape (end of pattern)")
+        }
+        let c = self.cs[self.pos]
+        self.pos += 1
+        let ch = chr(c)
+        match ch {
+            "d" => Ok(Node.Set(digit_set(), false)),
+            "D" => Ok(Node.Set(digit_set(), true)),
+            "w" => Ok(Node.Set(word_set(), false)),
+            "W" => Ok(Node.Set(word_set(), true)),
+            "s" => Ok(Node.Set(space_set(), false)),
+            "S" => Ok(Node.Set(space_set(), true)),
+            "n" => Ok(Node.Lit(10)),
+            "t" => Ok(Node.Lit(9)),
+            "r" => Ok(Node.Lit(13)),
+            "f" => Ok(Node.Lit(12)),
+            "v" => Ok(Node.Lit(11)),
+            "a" => Ok(Node.Lit(7)),
+            "U" => {
+                let v = self.hex(8)?
+                if v > 0x10FFFF {
+                    return Err("bad escape \\U at position {self.pos - 10}")
+                }
+                Ok(Node.Lit(v))
+            }
+            "x" => Ok(Node.Lit(self.hex(2)?)),
+            "u" => Ok(Node.Lit(self.hex(4)?)),
+            "A" if !in_class => Ok(Node.Assert(Anchor.TextStart)),
+            "Z" if !in_class => Ok(Node.Assert(Anchor.TextEnd)),
+            "b" if !in_class => Ok(Node.Assert(Anchor.WordB)),
+            "B" if !in_class => Ok(Node.Assert(Anchor.NotWordB)),
+            "b" => Ok(Node.Lit(8)),
+            _ if c >= 48 && c <= 57 => self.digits(c, in_class),
+            _ => {
+                let ascii_alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                if ascii_alnum {
+                    Err("bad escape \\{ch} at position {self.pos - 2}")
+                } else {
+                    Ok(Node.Lit(c))
+                }
+            }
+        }
+    }
+
+    /// `\` then the digit `c`: an octal escape (`\0`, up to two more octal digits; or
+    /// three octal digits), or a backreference, which a regular engine cannot have.
+    fn digits(inout self, c: Int, in_class: Bool) -> Result[Node, Str] {
+        let start = self.pos - 2
+        let octal = fn(x: Int) -> Bool { x >= 48 && x <= 55 }
+        let three = !in_class && c != 48 && octal(c) && octal(self.peek())
+            && self.pos + 1 < self.cs.len() && octal(self.cs[self.pos + 1])
+        if c == 48 || three || (in_class && octal(c)) {
+            var v = c - 48
+            var more = 0
+            while more < 2 && octal(self.peek()) {
+                v = v * 8 + self.peek() - 48
+                self.pos += 1
+                more += 1
+            }
+            if v > 255 {
+                return Err("octal escape value outside of range 0-0o377 at position {start}")
+            }
+            return Ok(Node.Lit(v))
+        }
+        if in_class {
+            return Err("bad escape \\{chr(c)} at position {start}")
+        }
+        Err("backreferences are not supported (position {start})")
+    }
+
+    fn hex(inout self, n: Int) -> Result[Int, Str] {
+        var v = 0
+        for _ in 0..n {
+            let c = self.peek()
+            let d = if c >= 48 && c <= 57 {
+                c - 48
+            } else if c >= 97 && c <= 102 {
+                c - 87
+            } else if c >= 65 && c <= 70 {
+                c - 55
+            } else {
+                -1
+            }
+            if d < 0 {
+                return Err("incomplete escape at position {self.pos}")
+            }
+            v = v * 16 + d
+            self.pos += 1
+        }
+        if v >= 0xD800 && v <= 0xDFFF {
+            return Err("surrogate code point in escape")
+        }
+        Ok(v)
+    }
+
+    /// After a `[` at `at`.
+    fn class(inout self, at: Int) -> Result[Node, Str] {
+        var negated = false
+        if self.at("^") {
+            negated = true
+            self.pos += 1
+        }
+        var ranges: [Range] = []
+        var first = true
+        while true {
+            if self.pos >= self.cs.len() {
+                return Err("unterminated character set at position {at}")
+            }
+            let c = self.cs[self.pos]
+            if c == 93 && !first {
+                self.pos += 1
+                break
+            }
+            first = false
+            let lo = self.class_atom()?
+            let lo_cp = match lo {
+                Node.Lit(v) => v,
+                Node.Set(rs, neg) => {
+                    for r in if neg { complement(rs) } else { rs } {
+                        ranges.push(r)
+                    }
+                    // `[\d-z]` is an error, as in Python; `[\d-]` is not
+                    if self.at("-") && self.pos + 1 < self.cs.len() && self.cs[self.pos + 1] != 93 {
+                        return Err("bad character range at position {self.pos}")
+                    }
+                    continue
+                }
+                _ => return Err("bad class item at position {self.pos}"),
+            }
+            // a range `a-z`, unless the `-` is last
+            if self.at("-") && self.pos + 1 < self.cs.len() && self.cs[self.pos + 1] != 93 {
+                self.pos += 1
+                let hi = self.class_atom()?
+                match hi {
+                    Node.Lit(h) => {
+                        if h < lo_cp {
+                            return Err("bad character range at position {self.pos}")
+                        }
+                        ranges.push(Range { lo: lo_cp, hi: h })
+                    }
+                    _ => return Err("bad character range at position {self.pos}"),
+                }
+            } else {
+                ranges.push(Range { lo: lo_cp, hi: lo_cp })
+            }
+        }
+        Ok(Node.Set(normalize(ranges), negated))
+    }
+
+    fn class_atom(inout self) -> Result[Node, Str] {
+        let c = self.cs[self.pos]
+        self.pos += 1
+        if c == 92 {
+            self.escape(true)
+        } else {
+            Ok(Node.Lit(c))
+        }
+    }
+}
+
+test "classes are normalized" {
+    let p = parse("[c-ea-bx]").unwrap()
+    match p.node {
+        Node.Set(rs, neg) => {
+            assert(!neg)
+            assert(rs.len() == 2 && rs[0].lo == 97 && rs[0].hi == 101 && rs[1].lo == 120)
+        }
+        _ => assert(false),
+    }
+}
+
+test "errors" {
+    assert(parse("*a").is_err())
+    assert(parse("a**").is_err())
+    assert(parse("(a").is_err())
+    assert(parse("a)").is_err())
+    assert(parse("[a").is_err())
+    assert(parse("[z-a]").is_err())
+    assert(parse(r"\q").is_err())
+    assert(parse(r"[\d-z]").is_err())
+    assert(parse(r"[\d-]").is_ok())
+    assert(parse(r"\1").is_err())
+    assert(parse(r"\0\012\141[\1]").is_ok())
+    assert(parse(r"\777").is_err())
+    assert(parse(r"a{2,1}").is_err())
+    assert(parse(r"a{2,").is_ok())
+    assert(parse(r"a{,3}x{2}").unwrap().groups == 0)
+    assert(parse("(a)(?:b)(c)").unwrap().groups == 2)
+}

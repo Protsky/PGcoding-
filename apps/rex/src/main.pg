@@ -1,0 +1,248 @@
+// rex: regular expressions (Python's syntax and results, linear time) and a grep.
+// See README.md.
+//
+// Exit status: grep 0 if a line was selected, 1 if none; other commands 0 ok; 2 for a
+// usage error, a bad pattern or an I/O error.
+
+import dfa
+import engine
+import std.cli
+import std.json
+
+fn spec() -> cli.Spec {
+    cli.app("rex", "regular expressions with Python's syntax and results, in linear time")
+        .command(cli.app("find", "print every match of PATTERN in TEXT with its groups")
+            .positional("pattern", "the regular expression")
+            .positional("text", "the text")
+            .option("flags", "f", "i (ignore case), m (multiline), s (dot matches newline)", Some("")))
+        .command(cli.app("sub", "replace every match of PATTERN in FILE by REPL (\\1, \\g<1>)")
+            .positional("pattern", "the regular expression")
+            .positional("repl", "the replacement")
+            .positional("file", "the file")
+            .option("flags", "f", "i, m, s", Some("")))
+        .command(cli.app("grep", "print the lines of FILES that match PATTERN")
+            .positional("pattern", "the regular expression")
+            .rest("files", "files to search")
+            .flag("ignore-case", "i", "ignore case (ASCII letters)")
+            .flag("invert", "v", "print the lines that do not match")
+            .flag("count", "c", "print only the number of selected lines")
+            .flag("number", "n", "print line numbers")
+            .flag("only", "o", "print only the matched parts"))
+        .command(cli.app("cases", r#"differential test: one JSON case per line, {"p", "f", "t", "r"}"#)
+            .positional("file", "the cases"))
+}
+
+/// The spans of every match and group, as the oracle prints them:
+/// `[[start, end, g1start, g1end, ...], ...]`.
+fn spans_json(ms: [[Int]]) -> Str {
+    var b = StrBuilder.new()
+    b.push("[")
+    for k in 0..ms.len() {
+        if k > 0 {
+            b.push(", ")
+        }
+        b.push("[")
+        let m = ms[k]
+        for j in 0..m.len() {
+            if j > 0 {
+                b.push(", ")
+            }
+            b.push(m[j].to_str())
+        }
+        b.push("]")
+    }
+    b.push("]")
+    b.to_str()
+}
+
+fn cases(io: Io, path: Str) -> Result[(), Str] {
+    let text = io.fs().read_file(path)?
+    var out = StrBuilder.new()
+    var line_no = 0
+    for line in text.lines() {
+        line_no += 1
+        if line == "" {
+            continue
+        }
+        let j = json.parse(line)?
+        let field = fn(k: Str) -> Result[Str, Str] {
+            match j.get(k) {
+                Some(v) => match v.as_str() {
+                    Some(s) => Ok(s),
+                    None => Err("line {line_no}: `{k}` is not a string"),
+                },
+                None => Ok(""),
+            }
+        }
+        let p = field("p")?
+        let f = field("f")?
+        let t = field("t")?.code_points()
+        match engine.compile(p, f) {
+            Err(_) => out.push("ERR"),
+            Ok(r) => {
+                let all = r.find_all(t)
+                out.push(spans_json(all))
+                // the DFA must agree with the Pike VM on whether there is a match
+                var d = dfa.new(r)
+                if d.is_match(t) != (all.len() > 0) {
+                    out.push(" DFA-DISAGREES")
+                }
+                match j.get("r") {
+                    Some(rv) => {
+                        let repl = rv.as_str().unwrap_or("")
+                        out.push(" ")
+                        out.push(match engine.sub(r, t, repl) {
+                            Ok(s) => json.quote(s),
+                            Err(_) => "ERR",
+                        })
+                    }
+                    None => {}
+                }
+            }
+        }
+        out.push("\n")
+    }
+    io.print(out.to_str())
+    Ok(())
+}
+
+struct GrepOpts {
+    invert: Bool,
+    count: Bool,
+    number: Bool,
+    only: Bool,
+    many: Bool,
+}
+
+/// The selected lines of one file (printed), and how many there were.
+fn grep_text(io: Io, r: engine.Regex, name: Str, text: Str, o: GrepOpts) -> Int {
+    var out = StrBuilder.new()
+    var selected = 0
+    var line_no = 0
+    let lit = r.literal()
+    var d = dfa.new(r)
+    for line in text.lines() {
+        line_no += 1
+        // the prefilter: a line without the required literal cannot match
+        let hit = if lit != "" && !line.contains(lit) {
+            false
+        } else {
+            d.is_match(line.code_points())
+        }
+        if hit == o.invert {
+            continue
+        }
+        selected += 1
+        if o.count {
+            continue
+        }
+        let prefix = (if o.many { name + ":" } else { "" }) + (if o.number { "{line_no}:" } else { "" })
+        if o.only && !o.invert {
+            let cps = line.code_points()
+            for m in r.find_all(cps) {
+                if m[1] > m[0] {
+                    out.push(prefix)
+                    out.push(engine.text_of(cps, m[0], m[1]))
+                    out.push("\n")
+                }
+            }
+        } else {
+            out.push(prefix)
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if o.count {
+        out.push((if o.many { name + ":" } else { "" }) + "{selected}\n")
+    }
+    io.print(out.to_str())
+    selected
+}
+
+/// Ok(false): nothing selected (exit 1).
+fn run(io: Io, a: cli.Args) -> Result[Bool, Str] {
+    match a.command() {
+        "find" => {
+            let r = engine.compile(a.get("pattern"), a.value("flags").unwrap_or(""))?
+            let t = a.get("text").code_points()
+            let ms = r.find_all(t)
+            for m in ms {
+                var parts = ["{m[0]}-{m[1]} {json.quote(engine.text_of(t, m[0], m[1]))}"]
+                for g in 1..r.group_count() + 1 {
+                    parts.push(if m[2 * g] < 0 { "-" } else { "{m[2 * g]}-{m[2 * g + 1]}" })
+                }
+                io.println(parts.join(" "))
+            }
+            Ok(ms.len() > 0)
+        },
+        "sub" => {
+            let r = engine.compile(a.get("pattern"), a.value("flags").unwrap_or(""))?
+            let text = io.fs().read_file(a.get("file"))?
+            io.print(engine.sub(r, text.code_points(), a.get("repl"))?)
+            Ok(true)
+        },
+        "grep" => {
+            let flags = if a.flag("ignore-case") { "i" } else { "" }
+            let r = engine.compile(a.get("pattern"), flags)?
+            let files = a.rest()
+            if files.len() == 0 {
+                return Err("no file to search")
+            }
+            let o = GrepOpts {
+                invert: a.flag("invert"),
+                count: a.flag("count"),
+                number: a.flag("number"),
+                only: a.flag("only"),
+                many: files.len() > 1,
+            }
+            // like grep, a file that cannot be read is reported and the others are
+            // still searched; the exit status is then 2
+            var total = 0
+            var failed = false
+            for f in files {
+                match io.fs().read_file(f) {
+                    Ok(text) => total += grep_text(io, r, f, text, o),
+                    Err(e) => {
+                        io.eprintln("rex: {e}")
+                        failed = true
+                    }
+                }
+            }
+            if failed {
+                io.exit(2)
+            }
+            Ok(total > 0)
+        },
+        "cases" => {
+            cases(io, a.get("file"))?
+            Ok(true)
+        },
+        other => Err("unknown command `{other}`"),
+    }
+}
+
+fn main(io: Io) {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            io.exit(2)
+        },
+    }
+    if a.flag("help") || a.command() == "" {
+        io.println(s.help_for(a))
+        if !a.flag("help") {
+            io.exit(2)
+        }
+        return
+    }
+    match run(io, a) {
+        Ok(true) => {},
+        Ok(false) => io.exit(1),
+        Err(e) => {
+            io.eprintln("rex: {e}")
+            io.exit(2)
+        },
+    }
+}

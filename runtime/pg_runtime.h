@@ -1588,11 +1588,23 @@ static PgStr *pg_str_slice(PgStr *s, int64_t a, int64_t e, const char *loc) {
     #undef PG_CONT
     return pg_str_new(s->data + a, e - a);
 }
+/* The first index of `n` (`nl` bytes, nl > 0) in `h` (`hl` bytes) at or after `from`,
+   or -1: memchr finds each candidate first byte, the last byte is checked before the
+   rest (memmem is not on every platform). */
+static int64_t pg_mem_find(const char *h, int64_t hl, const char *n, int64_t nl, int64_t from) {
+    const char first = n[0], last = n[nl - 1];
+    for (int64_t i = from; i + nl <= hl;) {
+        const char *hit = memchr(h + i, first, (size_t)(hl - nl + 1 - i));
+        if (!hit) return -1;
+        i = hit - h;
+        if (h[i + nl - 1] == last && (nl <= 2 || memcmp(h + i + 1, n + 1, (size_t)(nl - 2)) == 0)) return i;
+        i++;
+    }
+    return -1;
+}
 static int64_t pg_str_find(PgStr *s, PgStr *n) {
     if (n->len == 0) return 0;
-    for (int64_t i = 0; i + n->len <= s->len; i++)
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) return i;
-    return -1;
+    return pg_mem_find(s->data, s->len, n->data, n->len, 0);
 }
 static bool pg_str_contains(PgStr *s, PgStr *n) { return pg_str_find(s, n) >= 0; }
 static bool pg_str_starts_with(PgStr *s, PgStr *p) {
@@ -1691,15 +1703,14 @@ static PgStr *pg_str_replace(PgStr *s, PgStr *from, PgStr *to) {
     PgBuf b;
     pg_buf_init(&b);
     int64_t i = 0;
-    while (i < s->len) {
-        if (i + from->len <= s->len && memcmp(s->data + i, from->data, (size_t)from->len) == 0) {
-            pg_buf_str(&b, to);
-            i += from->len;
-        } else {
-            pg_buf_bytes(&b, s->data + i, 1);
-            i++;
-        }
+    for (;;) {
+        int64_t j = pg_mem_find(s->data, s->len, from->data, from->len, i);
+        if (j < 0) break;
+        pg_buf_bytes(&b, s->data + i, j - i);
+        pg_buf_str(&b, to);
+        i = j + from->len;
     }
+    pg_buf_bytes(&b, s->data + i, s->len - i);
     return pg_buf_finish(&b);
 }
 static PgStr *pg_str_repeat(PgStr *s, int64_t n, const char *loc) {
@@ -2421,6 +2432,14 @@ static PgStr *pg_bytes_utf8_lossy(PgArr *a) {
 static int64_t pg_utf8_valid_len(const unsigned char *p, int64_t n) {
     int64_t i = 0;
     while (i < n) {
+        /* ASCII runs, eight bytes at a time */
+        while (i + 8 <= n) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            if (w & 0x8080808080808080ull) break;
+            i += 8;
+        }
+        if (i >= n) break;
         if (p[i] < 0x80) { i++; continue; }
         int k = pg_utf8_seq(p, n, i);
         if (!k) break;

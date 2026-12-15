@@ -1,0 +1,19 @@
+// Str.find / contains / replace: needles of every short length, at the edges, repeated,
+// overlapping, and absent (the runtime jumps between candidate first bytes).
+fn main(io: Io) {
+    let hay = ["", "a", "ab", "aaa", "abcabc", "xxabxab", "héllo wörld", "aaab", "abab"]
+    let needles = ["a", "b", "ab", "aa", "abc", "bca", "ö", "llo", "aab", "abab", "zz", "c"]
+    for h in hay {
+        var parts: [Str] = []
+        for n in needles {
+            parts.push("{h.find(n).unwrap_or(-1)}{if h.contains(n) { "+" } else { "-" }}")
+        }
+        io.println("{h}: {parts.join(" ")}")
+    }
+    io.println("aaa".replace("aa", "b"))
+    io.println("abcabc".replace("bc", ""))
+    io.println("xxabxab".replace("ab", "[ab]"))
+    io.println("héllo".replace("é", "e"))
+    io.println("abc".replace("abcd", "x"))
+    io.println("abc".replace("c", "C") + "|" + "".replace("a", "b") + "|")
+}

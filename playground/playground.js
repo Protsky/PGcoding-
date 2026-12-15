@@ -244,18 +244,39 @@ async function remote(kind) {
   show(kind === 'test' ? 'Testing…' : 'Running…', '');
   try {
     const res = await fetch('/api/' + kind, { method: 'POST', body: editor.value, headers: { 'content-type': 'text/plain' } });
-    if (!res.ok) throw new Error(res.status === 404 ? 'no server' : await res.text());
+    // a static host answers 404, 405 (GitHub Pages) or 501 to a POST
+    if (!res.ok) throw new Error([404, 405, 501].includes(res.status) ? 'no server' : await res.text());
     const r = await res.json();
     const tail = r.timed_out ? '\n[stopped: the time limit was reached]' : r.code !== 0 ? `\n[exit code ${r.code}]` : '';
     show(r.stdout + r.stderr + tail, r.code === 0 ? '' : 'err');
   } catch (e) {
+    const noServer = e.message === 'no server' || e instanceof TypeError;
+    const recorded = noServer && kind === 'run' && await recordedOutput(editor.value);
+    if (recorded !== false && recorded !== undefined) {
+      show(recorded + '\n[recorded when this site was built: this copy of the site has no server to run\n' +
+        'programs. Edit the example and run it with `pg playground` or `pg run`.]', '');
+      return;
+    }
     show(
-      e.message === 'no server' || e instanceof TypeError
+      noServer
         ? 'Running programs needs the playground server: start it with `pg playground` and open\n' +
-          'http://localhost:8080/playground/. This page can still Check, Verify, Format and Show C.'
+          'http://localhost:8080/playground/. This page can still Check, Verify, Format and Show C,\n' +
+          'and Run shows the recorded output of the examples as they are.'
         : String(e.message),
       'err');
   }
+}
+
+let outputs = null;
+/** The recorded output of the example whose text is `src` (outputs.json), or false. */
+async function recordedOutput(src) {
+  if (outputs === null) {
+    try { outputs = await (await fetch('outputs.json')).json(); } catch { outputs = {}; }
+  }
+  for (const e of document.querySelectorAll('script[type="text/x-pg"]')) {
+    if (e.textContent.trim() === src.trim() && e.dataset.name in outputs) return outputs[e.dataset.name];
+  }
+  return false;
 }
 
 function save() {

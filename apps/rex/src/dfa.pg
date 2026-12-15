@@ -1,0 +1,221 @@
+// "Is there a match?" without captures, by a DFA built lazily from the program: a state
+// is the set of instructions waiting for the next character plus what that character
+// was (start of text, newline, word character, other), which is all the assertions
+// need. Each transition is computed once, by following the program as the Pike VM
+// does, then read from a table. Priorities and captures do not matter here, so loop
+// checks (`PROGRESS`) and saves are passed through: they do not change which texts match.
+
+import engine
+import syntax
+
+/// Past this many states, the tables are dropped and built again.
+const MAX_STATES: Int = 2000
+/// Transitions on ASCII characters (and on a final newline, at index 128) are in a table.
+const WIDTH: Int = 129
+/// A transition that reaches `MATCH`.
+const MATCHED: Int = -2
+
+pub struct Dfa {
+    prog: engine.Prog,
+    /// the state with a kernel and a previous-character kind, by key
+    ids: HashMap[Str, Int],
+    kernels: [[Int]],
+    /// the last character of each state (-1 at the start: its kind is what matters)
+    prevs: [Int],
+    ascii: [Int],
+    other: HashMap[Int, Int],
+    /// -1 unknown, 0 no match at the end of the text, 1 a match
+    at_end: [Int],
+    /// scratch for following the program: `mark[pc] == gen` once visited
+    mark: [Int],
+    gen: Int,
+    /// how many times the tables were dropped
+    resets: Int,
+}
+
+pub fn new(r: engine.Regex) -> Dfa {
+    let prog = r.program()
+    var d = Dfa {
+        prog: prog,
+        ids: HashMap.new(),
+        kernels: [],
+        prevs: [],
+        ascii: [],
+        other: HashMap.new(),
+        at_end: [],
+        mark: [0].repeat(prog.op.len()),
+        gen: 0,
+        resets: 0,
+    }
+    d.state([], -1)
+    d
+}
+
+/// The kind of a previous character, as far as assertions can tell: start, newline,
+/// word character, other.
+fn kind(prev: Int) -> Int {
+    if prev < 0 {
+        -1
+    } else if prev == 10 {
+        10
+    } else if engine.is_word(prev) {
+        48
+    } else {
+        32
+    }
+}
+
+impl Dfa {
+    /// The id of the state (`kernel`, `prev`), added if new.
+    fn state(inout self, kernel: [Int], prev: Int) -> Int {
+        var key = StrBuilder.new()
+        key.push(kind(prev).to_str())
+        for pc in kernel {
+            key.push(",")
+            key.push(pc.to_str())
+        }
+        let k = key.to_str()
+        match self.ids.get(k) {
+            Some(id) => return id,
+            None => {},
+        }
+        let id = self.kernels.len()
+        self.ids.set(k, id)
+        self.kernels.push(kernel)
+        self.prevs.push(kind(prev))
+        for _ in 0..WIDTH {
+            self.ascii.push(-1)
+        }
+        self.at_end.push(-1)
+        id
+    }
+
+    /// Follow the program from the kernel of `s` (and from the start, for a search that
+    /// may begin anywhere) up to the instructions that read a character, given the next
+    /// symbol. Returns them in order, or `None` if `MATCH` is reached.
+    fn closure(inout self, s: Int, next: Int) -> Option[[Int]] {
+        self.gen += 1
+        let prev = self.prevs[s]
+        var out: [Int] = []
+        var stack: [Int] = [0]
+        let kernel = self.kernels[s]
+        var k = kernel.len()
+        while k > 0 {
+            k -= 1
+            stack.push(kernel[k])
+        }
+        while stack.len() > 0 {
+            let pc = stack.pop().unwrap()
+            if self.mark[pc] == self.gen {
+                continue
+            }
+            self.mark[pc] = self.gen
+            let op = self.prog.op[pc]
+            if op == engine.JMP {
+                stack.push(self.prog.a[pc])
+            } else if op == engine.SPLIT {
+                stack.push(self.prog.b[pc])
+                stack.push(self.prog.a[pc])
+            } else if op == engine.SAVE || op == engine.PROGRESS {
+                stack.push(pc + 1)
+            } else if op == engine.ASSERT {
+                if engine.holds_between(self.prog.a[pc], prev, next) {
+                    stack.push(pc + 1)
+                }
+            } else if op == engine.MATCH {
+                return None
+            } else {
+                out.push(pc)
+            }
+        }
+        Some(out)
+    }
+
+    /// The state after reading the symbol `sym` in state `s`, or `MATCHED`.
+    fn step(inout self, s: Int, sym: Int) -> Int {
+        let readers = match self.closure(s, sym) {
+            None => return MATCHED,
+            Some(rs) => rs,
+        }
+        let c = if sym == engine.FINAL_NL { 10 } else { sym }
+        var kernel: [Int] = []
+        for pc in readers {
+            let op = self.prog.op[pc]
+            let ok = if op == engine.CHAR {
+                c == self.prog.a[pc]
+            } else if op == engine.ANY {
+                true
+            } else if op == engine.ANY_NL {
+                c != 10
+            } else {
+                engine.in_set(self.prog.sets[self.prog.a[pc]], c)
+            }
+            if ok {
+                kernel.push(pc + 1)
+            }
+        }
+        // (the readers are distinct, so the kernel has no repeats)
+        kernel.sort()
+        if self.kernels.len() >= MAX_STATES {
+            // too many states: start the tables again (the caller does not keep the
+            // transition, since `s` is gone)
+            self.reset()
+        }
+        self.state(kernel, c)
+    }
+
+    fn reset(inout self) {
+        self.ids = HashMap.new()
+        self.kernels = []
+        self.prevs = []
+        self.ascii = []
+        self.other = HashMap.new()
+        self.at_end = []
+        self.resets += 1
+        // the start state is always state 0
+        self.state([], -1)
+    }
+
+    /// Whether the regex matches somewhere in `t`.
+    pub fn is_match(inout self, t: [Int]) -> Bool {
+        let n = t.len()
+        var s = 0
+        for i in 0..n {
+            // engine.symbol(t, i), written out: this loop is the hot one
+            let c = t[i]
+            let sym = if c == 10 && i == n - 1 { engine.FINAL_NL } else { c }
+            let slot = if sym < 128 {
+                s * WIDTH + sym
+            } else if sym == engine.FINAL_NL {
+                s * WIDTH + 128
+            } else {
+                -1
+            }
+            var nx = if slot >= 0 {
+                self.ascii[slot]
+            } else {
+                self.other.get(s * 0x110001 + sym).unwrap_or(-1)
+            }
+            if nx == -1 {
+                let resets = self.resets
+                nx = self.step(s, sym)
+                // keep the transition, unless the tables were dropped meanwhile
+                if self.resets == resets {
+                    if slot >= 0 {
+                        self.ascii[slot] = nx
+                    } else {
+                        self.other.set(s * 0x110001 + sym, nx)
+                    }
+                }
+            }
+            if nx == MATCHED {
+                return true
+            }
+            s = nx
+        }
+        if self.at_end[s] < 0 {
+            self.at_end[s] = if self.closure(s, -1).is_none() { 1 } else { 0 }
+        }
+        self.at_end[s] == 1
+    }
+}
