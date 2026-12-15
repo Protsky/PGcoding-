@@ -155,6 +155,34 @@ impl Parser {
         Ok(Module { items })
     }
 
+    /// `test "name" [(io: Io)] { ... }` (and `bench`, which shares the form)
+    fn test_decl(&mut self) -> Result<Vec<Item>> {
+        let span = self.bump().span;
+        let name = match self.peek().clone() {
+            Tok::Str(parts) if parts.len() == 1 => match &parts[0] {
+                RawPart::Lit(s) => {
+                    self.bump();
+                    s.clone()
+                }
+                _ => return Err(self.unexpected("test name string")),
+            },
+            _ => return Err(self.unexpected("test name string")),
+        };
+        let params = if self.at(&Tok::LParen) {
+            self.params(false)?
+        } else {
+            vec![]
+        };
+        let body = self.block()?;
+        Ok(vec![Item::Test(TestDecl {
+            name,
+            params,
+            bench: false,
+            body,
+            span,
+        })])
+    }
+
     fn item(&mut self) -> Result<Vec<Item>> {
         let doc = self.toks[self.pos].doc.clone();
         // `@derive(Name, ...)` before a struct or enum
@@ -217,31 +245,15 @@ impl Parser {
             }
             Tok::Impl => Ok(vec![Item::Impl(self.impl_decl()?)]),
             Tok::Trait => Ok(vec![Item::Trait(self.trait_decl(public, doc)?)]),
-            Tok::Test => {
-                let span = self.bump().span;
-                let name = match self.peek().clone() {
-                    Tok::Str(parts) if parts.len() == 1 => match &parts[0] {
-                        RawPart::Lit(s) => {
-                            self.bump();
-                            s.clone()
-                        }
-                        _ => return Err(self.unexpected("test name string")),
-                    },
-                    _ => return Err(self.unexpected("test name string")),
-                };
-                let params = if self.at(&Tok::LParen) {
-                    self.params(false)?
-                } else {
-                    vec![]
-                };
-                let body = self.block()?;
-                Ok(vec![Item::Test(TestDecl {
-                    name,
-                    params,
-                    body,
-                    span,
-                })])
+            // `bench "name" { ... }`: `bench` is a keyword only before a string
+            Tok::Ident(b) if b == "bench" && matches!(self.peek_at(1), Tok::Str(_)) => {
+                let mut v = self.test_decl()?;
+                if let Some(Item::Test(t)) = v.first_mut() {
+                    t.bench = true;
+                }
+                Ok(v)
             }
+            Tok::Test => self.test_decl(),
             Tok::Import => {
                 let span = self.bump().span;
                 let mut path = vec![self.ident("module name")?.0];

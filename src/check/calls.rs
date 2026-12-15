@@ -128,6 +128,19 @@ impl Checker {
                 let x = a.remove(0).expr;
                 return Ok(self.mk(TExprKind::Interp(vec![TPart::Expr(x)]), Ty::Str, span));
             }
+            // `black_box(x)`: the optimizer must assume `x` is used (for benchmarks)
+            "black_box" if self.lookup_var(name).is_none() && self.resolve_fn(name).is_none() => {
+                let t = self.fresh();
+                let a = self.plain_args(args, &[t.clone()], span, name)?;
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::BlackBox,
+                        args: a,
+                    },
+                    t,
+                    span,
+                ));
+            }
             "todo" => {
                 let a = self.plain_args(args, &[], span, "todo")?;
                 return Ok(self.mk(
@@ -1294,6 +1307,10 @@ impl Checker {
             CapEnv => s(false, vec![], std_ty("Env")),
             CapConsole => s(false, vec![], std_ty("Console")),
             CapProc => s(false, vec![], std_ty("Proc")),
+            BlackBox => {
+                let t = self.fresh();
+                s(false, vec![t.clone()], t)
+            }
             CatchPanic => s(
                 false,
                 vec![Ty::Fn(vec![], Box::new(Ty::Unit))],

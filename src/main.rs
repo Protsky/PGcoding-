@@ -99,6 +99,8 @@ usage:
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
+  pg bench FILE.pg [--filter TEXT]...
+                              run the `bench` blocks, optimized: median time per iteration
   pg test FILE.pg [--filter TEXT]... [--coverage]
                               run the `test` blocks (only those whose name contains TEXT);
                               --coverage reports the lines run (GCC and gcov) and writes
@@ -384,7 +386,7 @@ fn real_main() -> ExitCode {
     match cmd.as_str() {
         "fmt" => return fmt_cmd(&file, &opts),
         "fix" => return fix_cmd(&file, project),
-        "check" | "run" | "build" | "test" | "emit-c" | "verify" => {}
+        "check" | "run" | "build" | "test" | "bench" | "emit-c" | "verify" => {}
         "facts" => return facts_cmd(&file, project, &opts),
         "doc" | "audit" => {
             if cmd == "audit" {
@@ -472,6 +474,10 @@ fn real_main() -> ExitCode {
         print!("{}", verify_report(&prog, &sm));
         return ExitCode::SUCCESS;
     }
+    if cmd == "bench" {
+        // benchmarks measure optimized code
+        opts.release = true;
+    }
     let mut filters = opts.filter.clone();
     if cmd == "test" && !filters.is_empty() {
         // `module: name`, as `pg facts` lists tests, selects that test by name
@@ -520,6 +526,7 @@ fn real_main() -> ExitCode {
             moves: opts.moves,
             trace: !opts.release || opts.profile,
             all_fns: opts.coverage,
+            bench_mode: cmd == "bench",
         },
     )
     .generate_units(
@@ -825,7 +832,7 @@ fn real_main() -> ExitCode {
         wasm_runner(&exe, &build_dir, &target).and_then(|mut c| c.args(&rest).status())
     } else {
         let mut c = Command::new(&exe);
-        if cmd == "test" && !filters.is_empty() {
+        if (cmd == "test" || cmd == "bench") && !filters.is_empty() {
             c.env("PG_TEST_FILTER", filters.join("\n"));
         }
         c.args(&rest).status()

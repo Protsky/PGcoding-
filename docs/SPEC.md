@@ -1140,6 +1140,14 @@ test "parsing" {
 `--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
 
+`bench "name" { ... }` declares a benchmark (`bench` is a keyword only before a string).
+`pg test` type-checks benchmarks without running them; `pg bench FILE.pg [--filter TEXT]`
+builds optimized code and runs each one in batches until a batch takes 10 ms, then
+takes 11 samples within a time budget (`$PG_BENCH_MS`, default 300 ms) and prints the
+median time per iteration with the fastest and slowest samples. `black_box(x)` returns
+`x` and makes the optimizer assume it is used, so a result is not computed away and a
+constant argument is not folded: `bench "fib" { black_box(fib(black_box(20))) }`.
+
 `pg test --coverage` (also `pg run --coverage`) builds with GCC's coverage
 instrumentation, runs the tests, and reports for each of the program's own files the
 lines of code that ran at least once and the ranges that never did, counting functions

@@ -137,6 +137,8 @@ pub struct TestDecl {
     pub name: String,
     /// `test "name" (io: Io) { ... }`: a test may take the program's `Io`
     pub params: Vec<Param>,
+    /// `bench "name" { ... }`: a benchmark, run by `pg bench` (not by `pg test`)
+    pub bench: bool,
     pub body: Block,
     pub span: Span,
 }

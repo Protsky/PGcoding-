@@ -2976,3 +2976,31 @@ fn test_coverage() {
     assert!(text.contains("t.pg") && text.contains("not run: 3, 9-10"), "{}", text);
     assert!(lcov.contains("DA:3,0") && lcov.contains("DA:5,1"), "{}", lcov);
 }
+
+#[test]
+fn bench_blocks() {
+    let d = std::env::temp_dir().join(format!("pg-bench-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("b.pg"),
+        "fn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\n\nfn main() {}\n\ntest \"fib\" {\n    assert(fib(10) == 55)\n}\n\nbench \"fib 15\" {\n    black_box(fib(black_box(15)))\n}\n\nbench \"text\" {\n    let s = black_box(\"ab\".repeat(10))\n    black_box(s.len())\n}\n",
+    )
+    .unwrap();
+    let bench = pg().args(["bench", "b.pg"]).env("PG_BENCH_MS", "20").current_dir(&d).output().unwrap();
+    let filtered = pg()
+        .args(["bench", "b.pg", "--filter", "text"])
+        .env("PG_BENCH_MS", "20")
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let test = pg().args(["test", "b.pg"]).current_dir(&d).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let out = String::from_utf8_lossy(&bench.stdout).to_string();
+    assert!(bench.status.success(), "{}{}", out, String::from_utf8_lossy(&bench.stderr));
+    assert!(out.contains("bench fib 15") && out.contains("bench text") && out.contains("/iter"), "{}", out);
+    let f = String::from_utf8_lossy(&filtered.stdout).to_string();
+    assert!(f.contains("bench text") && !f.contains("fib 15"), "{}", f);
+    // `pg test` checks the benches but runs only the tests
+    let t = String::from_utf8_lossy(&test.stdout).to_string();
+    assert!(test.status.success() && t.contains("1 passed") && !t.contains("bench"), "{}", t);
+}

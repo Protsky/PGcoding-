@@ -383,6 +383,66 @@ static int pg_test_chosen(const char *name, const char *filters) {
     }
 }
 PG_STATE(jmp_buf pg_test_jmp, );
+/* `black_box(x)`: the compiler must assume the value at `p` is read */
+static inline void pg_black_box(void *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : : "r"(p) : "memory");
+#else
+    static void *volatile sink;
+    sink = p;
+#endif
+}
+#ifndef PG_NO_BENCH
+static double pg_bench_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+static void pg_bench_time(char *out, size_t n, double ns) {
+    if (ns < 1e3) snprintf(out, n, "%.1f ns", ns);
+    else if (ns < 1e6) snprintf(out, n, "%.2f us", ns / 1e3);
+    else if (ns < 1e9) snprintf(out, n, "%.2f ms", ns / 1e6);
+    else snprintf(out, n, "%.2f s", ns / 1e9);
+}
+static int pg_bench_cmp(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+/* `pg bench`: runs `f` in batches until a batch takes 10 ms, then takes 11 samples of
+   batches sized to share the time budget ($PG_BENCH_MS, default 300 ms), and prints the
+   median time per iteration with the fastest and slowest samples */
+static void pg_bench_run(const char *name, void (*f)(void)) {
+    double budget = 300e6;
+    const char *e = getenv("PG_BENCH_MS");
+    if (e && atof(e) > 0) budget = atof(e) * 1e6;
+    int64_t n = 1;
+    double t = 0;
+    for (;;) {
+        double a = pg_bench_ns();
+        for (int64_t i = 0; i < n; i++) f();
+        t = pg_bench_ns() - a;
+        if (t >= 1e7 || n >= ((int64_t)1 << 40)) break;
+        n *= t < 1e5 ? 10 : 2;
+    }
+    enum { K = 11 };
+    double per = t / (double)n, s[K];
+    int64_t batch = (int64_t)(budget / K / (per > 0 ? per : 1));
+    if (batch < 1) batch = 1;
+    for (int k = 0; k < K; k++) {
+        double a = pg_bench_ns();
+        for (int64_t i = 0; i < batch; i++) f();
+        s[k] = (pg_bench_ns() - a) / (double)batch;
+    }
+    qsort(s, K, sizeof(double), pg_bench_cmp);
+    char med[32], lo[32], hi[32];
+    pg_bench_time(med, sizeof med, s[K / 2]);
+    pg_bench_time(lo, sizeof lo, s[0]);
+    pg_bench_time(hi, sizeof hi, s[K - 1]);
+    printf("bench %-32s %12s/iter  (%s .. %s, %lld iterations)\n", name, med, lo, hi,
+           (long long)batch * K);
+    fflush(stdout);
+}
+#endif
 /* inside __catch_panic: panics unwind to it silently, leaving their text here */
 PG_STATE(int pg_quiet, = 0);
 PG_STATE(char pg_caught[1024], );

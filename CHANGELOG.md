@@ -28,6 +28,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `bench "name" { ... }` blocks and `pg bench`: calibrated, optimized micro-benchmarks
+  reporting the median time per iteration; `black_box(x)` keeps the optimizer from
+  removing or folding the measured work.
 - `pg test --coverage`: line coverage of the program's files (uncalled functions
   included), with LCOV output for editors and coverage services.
 - The MCP tool `pg_packages` searches the package index for agents; `pg_doc` with

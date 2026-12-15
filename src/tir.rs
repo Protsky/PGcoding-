@@ -349,6 +349,7 @@ pub enum Builtin {
     FsAppend,
     FsExists,
     FsIsDir,
+    BlackBox,
     CPtrIsNull,
     CPtrAddr,
     FsRemove,
@@ -557,6 +558,8 @@ pub struct Program {
     pub fns: HashMap<String, TFn>,
     pub externs: HashMap<String, ExternInfo>,
     pub tests: Vec<String>,
+    /// `bench` blocks, run by `pg bench`
+    pub benches: Vec<String>,
     pub main: Option<String>,
     pub main_takes_io: bool,
     pub main_returns_result: bool,

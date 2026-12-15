@@ -38,6 +38,8 @@ pub struct Options {
     pub moves: bool,
     /// debug builds: `#line` markers and a shadow stack for panic stack traces
     pub trace: bool,
+    /// `pg bench`: the entry point runs the `bench` blocks
+    pub bench_mode: bool,
     /// generate every non-generic function of the program's own files, called or not
     /// (`--coverage` counts the lines of functions no test reached)
     pub all_fns: bool,
@@ -536,7 +538,25 @@ impl<'a> Gen<'a> {
     /// Generate `main` and every function it needs; returns the C `main`.
     fn prepare(&mut self) -> String {
         let mut main_c = String::new();
-        if self.opts.test_mode {
+        if self.opts.bench_mode {
+            let benches = self.p.benches.clone();
+            let mut calls = String::new();
+            for b in &benches {
+                let c = self.request_fn(b, &[]);
+                let name = self.p.fns[b].test_name.clone().unwrap_or_default();
+                let _ = writeln!(
+                    calls,
+                    "    if (pg_test_chosen(\"{n}\", pg_filter)) {{ total++; pg_bench_run(\"{n}\", {c}); }}",
+                    n = c_escape(&name),
+                    c = c
+                );
+            }
+            let _ = write!(
+                main_c,
+                "static int pg_entry(int argc, char **argv) {{\n    pg_init(argc, argv);\n    int total = 0;\n    const char *pg_filter = getenv(\"PG_TEST_FILTER\");\n{}    if (total == 0) {{ printf(pg_filter ? \"no bench name contains a filter\\n\" : \"no bench blocks\\n\"); return 1; }}\n    return 0;\n}}\n",
+                calls
+            );
+        } else if self.opts.test_mode {
             let tests = self.p.tests.clone();
             let mut calls = String::new();
             // on WASI the driver runs one test per process: `--pg-test N`
@@ -5560,6 +5580,28 @@ impl<'a> Gen<'a> {
                 }
             }
             Args => owned_result(self, "pg_io_args()".into()),
+            BlackBox => {
+                if Self::is_unitlike(&tys[0]) {
+                    Val {
+                        code: v(0),
+                        owned: false,
+                    }
+                } else {
+                    let c = self.cty(&tys[0]);
+                    let t = self.fresh();
+                    self.emit(format!("{c} {t} = {}; pg_black_box(&{t});", v(0)));
+                    // the argument is released with the other arguments: the result holds
+                    // a reference of its own
+                    let owned = match self.retain_stmt(t.clone(), &tys[0]) {
+                        Some(r) => {
+                            self.emit(format!("{r};"));
+                            true
+                        }
+                        None => false,
+                    };
+                    Val { code: t, owned }
+                }
+            }
             Exit => {
                 self.emit(format!("fflush(stdout); exit((int){});", v(1)));
                 Val {

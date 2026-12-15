@@ -284,9 +284,15 @@ pub fn check_program(
         }
     }
     let mut test_names = Vec::new();
-    for (mi, t) in &tests {
+    let mut bench_names = Vec::new();
+    for (k, (mi, t)) in tests.iter().enumerate() {
         c.cur_mod = *mi;
-        let tname = format!("{}.__test{}", c.mods[*mi].prefix, test_names.len());
+        let tname = format!(
+            "{}.__{}{}",
+            c.mods[*mi].prefix,
+            if t.bench { "bench" } else { "test" },
+            k
+        );
         // the only parameter a test may take is the program's `Io`
         let takes_io = match t.params.as_slice() {
             [] => false,
@@ -343,7 +349,11 @@ pub fn check_program(
                 if let Some(f) = c.out_fns.iter_mut().find(|f| f.name == tname) {
                     f.test_name = Some(t.name.clone());
                 }
-                test_names.push(tname);
+                if t.bench {
+                    bench_names.push(tname);
+                } else {
+                    test_names.push(tname);
+                }
             }
             Err(e) => c.errors.push(e),
         }
@@ -359,6 +369,7 @@ pub fn check_program(
         enums: c.enums.clone(),
         file_names: c.file_names.clone(),
         tests: test_names,
+        benches: bench_names,
         trait_methods: c.trait_methods.clone(),
         lemmas: c.lemma_fns.clone(),
         methods: c.methods.clone(),
