@@ -205,7 +205,13 @@ bounds are always checked: in release builds an operation or index the verifier 
 safe on every path skips its check (debug builds keep every bounds check, as a check of
 the proofs). Simple loop invariants (a counter only grows, an array keeps its length) are
 inferred, so sieves and binary searches lose all their inner-loop checks without
-annotations.
+annotations. In a whole program it also infers bounds on parameters, results, array
+lengths and struct fields that every call site and every write establishes (Houdini, as
+in ESC/Java) and uses them only to remove checks; contracts are still judged from their
+own clauses, so a proof never depends on how the rest of the program calls a function.
+Field bounds are object invariants: an `inout` struct parameter may break them between
+writes (it is unpacked, as in Spec#) and must restore them wherever the value is used
+whole, at loop boundaries and on return.
 
 **Trade-offs.** A built-in verifier (see the roadmap) proves the common cases and
 removes their checks; the rest stay runtime checks rather than proof obligations, so a
@@ -223,7 +229,8 @@ that works is a fast debug path that does not run a heavy optimizer on every edi
 `doc`, `audit`, `emit-c`, a package manager (`new`, `add`, `fetch`, `update`, with a
 checksummed lockfile, a signed registry) and a language server (`lsp`). Debug builds
 use tcc when it is installed (else `-O0`), are cached by content and split large programs
-into C units compiled in parallel; `--release` uses `-O2`. The
+into C units compiled in parallel; `--release` uses `-O3` with GCC 12 or later (without
+procedure cloning, with the cheap vectorizer cost model) and `-O2` otherwise. The
 compiler is plain Rust with no dependencies. Errors carry stable codes and
 `help:` hints.
 

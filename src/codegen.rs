@@ -58,6 +58,7 @@ pub struct Gen<'a> {
     // registries
     types: HashMap<Ty, String>,
     managed_cache: HashMap<Ty, bool>,
+    boxed_cache: HashMap<Ty, bool>,
     descs: HashSet<Ty>,
     fns: HashMap<(String, Vec<Ty>), String>,
     work: VecDeque<(String, Vec<Ty>, String)>,
@@ -112,6 +113,10 @@ pub struct Gen<'a> {
     /// last-use reads per function, and the parameters each function takes owned
     moves: HashMap<String, HashSet<crate::lastuse::Key>>,
     owned_params: HashMap<String, Vec<bool>>,
+    /// copies of functions that borrow some consumed parameters (see `gen_call`): C name
+    /// to the mask of those parameters
+    variants: HashMap<String, u64>,
+    variant_names: HashMap<(String, Vec<Ty>, u64), String>,
     /// borrowed cursors per function (see `lastuse::cursors`)
     cursors: HashMap<String, HashSet<LocalId>>,
     cur_cursors: HashSet<LocalId>,
@@ -251,6 +256,7 @@ impl<'a> Gen<'a> {
             parts: Vec::new(),
             types: HashMap::new(),
             managed_cache: HashMap::new(),
+            boxed_cache: HashMap::new(),
             descs: HashSet::new(),
             fns: HashMap::new(),
             work: VecDeque::new(),
@@ -288,6 +294,8 @@ impl<'a> Gen<'a> {
             env_type: String::new(),
             moves: HashMap::new(),
             owned_params: HashMap::new(),
+            variants: HashMap::new(),
+            variant_names: HashMap::new(),
             cursors: HashMap::new(),
             cur_cursors: HashSet::new(),
             cur_moves: HashSet::new(),
@@ -325,16 +333,33 @@ impl<'a> Gen<'a> {
         matches!(t, Ty::Adt(n, _) if self.p.enums.contains_key(n))
     }
 
-    /// `->` for a boxed enum, `.` for one passed by value (see `managed`).
+    /// `->` for a boxed enum, `.` for one passed by value (see `boxed`).
     fn enum_arrow(&mut self, t: &Ty) -> &'static str {
-        if self.managed(t) { "->" } else { "." }
+        if self.boxed(t) { "->" } else { "." }
+    }
+
+    /// Whether enum `t` lives in a reference-counted cell: only when it can contain itself
+    /// by value (a recursive type has no finite size). Other enums are a tag and a union
+    /// passed by value, like a struct, even when their payloads hold references (`Option[T]`
+    /// of a struct with an array): no allocation per value, and a payload is read in place.
+    fn boxed(&mut self, t: &Ty) -> bool {
+        let Ty::Adt(n, _) = t else { return false };
+        if !self.p.enums.contains_key(n) {
+            return false;
+        }
+        if let Some(&b) = self.boxed_cache.get(t) {
+            return b;
+        }
+        let b = recursive_enum(self.p, t);
+        self.boxed_cache.insert(t.clone(), b);
+        b
     }
 
     /// The value of payload-free variant `i` of enum `t`.
     fn nullary(&mut self, t: &Ty, i: usize) -> String {
         let c = self.cty(t);
         let m = mangle(t);
-        if self.managed(t) {
+        if self.boxed(t) {
             format!("(({})&inst_{}_{})", c, m, i)
         } else {
             format!("mk_{}_{}()", m, i)
@@ -596,6 +621,32 @@ impl<'a> Gen<'a> {
         c
     }
 
+    /// The copy of `name` that borrows the consumed parameters in `mask`.
+    fn request_variant(&mut self, name: &str, targs: &[Ty], mask: u64) -> String {
+        let key = (name.to_string(), targs.to_vec(), mask);
+        if let Some(c) = self.variant_names.get(&key) {
+            return c.clone();
+        }
+        let c = format!("{}__b{}", self.request_fn(name, targs), mask);
+        self.variant_names.insert(key, c.clone());
+        self.variants.insert(c.clone(), mask);
+        self.work.push_back((name.to_string(), targs.to_vec(), c.clone()));
+        c
+    }
+
+    /// Whether `func` is small enough to get copies that borrow consumed parameters.
+    fn variant_ok(&self, func: &str) -> bool {
+        let Some(f) = self.p.fns.get(func) else {
+            return false;
+        };
+        if f.is_lambda || f.params.len() > 64 || !f.requires.is_empty() || !f.ensures.is_empty() {
+            return false;
+        }
+        let n = std::cell::Cell::new(0usize);
+        walk_block(&f.body, &mut |_| n.set(n.get() + 1), &mut |_| n.set(n.get() + 1));
+        n.get() <= 60
+    }
+
     /// `file:line:col`, unquoted and unescaped
     fn loc_text(&self, s: Span) -> String {
         let f = self
@@ -820,7 +871,7 @@ impl<'a> Gen<'a> {
             Ty::Adt(n, args) => {
                 let name = format!("E_{}", m);
                 self.types.insert(t.clone(), name.clone());
-                let boxed = self.managed(t);
+                let boxed = self.boxed(t);
                 if boxed {
                     let _ = writeln!(self.fwd, "typedef struct {0}_node *{0};", name);
                 } else {
@@ -1405,21 +1456,27 @@ impl<'a> Gen<'a> {
             }
             Ty::Adt(n, args) => {
                 let vs = self.enum_variants(n, args);
-                let boxed = self.managed(t);
+                let boxed = self.boxed(t);
+                let managed = self.managed(t);
                 let ar = if boxed { "->" } else { "." };
+                let mut rt_cases = String::new();
                 let mut rl_cases = String::new();
                 let mut eq_cases = String::new();
                 let mut sh_cases = String::new();
                 for (i, (vname, fs)) in vs.iter().enumerate() {
                     let mut rel = String::new();
+                    let mut ret = String::new();
                     let mut eqc = String::from("true");
                     let mut shc = format!("pg_buf_cstr(b, \"{}\");", c_escape(vname));
                     if !fs.is_empty() {
                         shc.push_str(" pg_buf_cstr(b, \"(\");");
                     }
                     for (k, ft) in fs.iter().enumerate() {
-                        if let Some(s) = self.release_stmt(format!("x->u.v{}.f{}", i, k), ft) {
+                        if let Some(s) = self.release_stmt(format!("x{}u.v{}.f{}", ar, i, k), ft) {
                             let _ = write!(rel, " {};", s);
+                        }
+                        if let Some(s) = self.retain_stmt(format!("x.u.v{}.f{}", i, k), ft) {
+                            let _ = write!(ret, " {};", s);
                         }
                         let e = self.eq_expr(
                             &format!("a{}u.v{}.f{}", ar, i, k),
@@ -1437,6 +1494,9 @@ impl<'a> Gen<'a> {
                         shc.push_str(" pg_buf_cstr(b, \")\");");
                     }
                     let _ = write!(rl_cases, " case {}:{} break;", i, rel);
+                    if !ret.is_empty() {
+                        let _ = write!(rt_cases, " case {}:{} break;", i, ret);
+                    }
                     let _ = write!(eq_cases, " case {}: return {};", i, eqc);
                     let _ = write!(sh_cases, " case {}: {} break;", i, shc);
                     // constructor / static instance
@@ -1457,7 +1517,7 @@ impl<'a> Gen<'a> {
                             writeln!(self.helper_protos, "static inline {name} mk_{m}_{i}({ps});");
                         let _ = writeln!(
                             self.helpers,
-                            "static inline {name} mk_{m}_{i}({ps}) {{ {name} x; memset(&x, 0, sizeof x); x.tag = {i};{assigns} return x; }}"
+                            "static inline {name} mk_{m}_{i}({ps}) {{ {name} x = {{ .tag = {i} }};{assigns} return x; }}"
                         );
                     } else if fs.is_empty() {
                         let _ = writeln!(
@@ -1486,6 +1546,17 @@ impl<'a> Gen<'a> {
                             "static {name} mk_{m}_{i}({ps}) {{ {name} x = pg_node_alloc(sizeof(struct {name}_node)); x->rc = 1; x->tag = {i};{assigns} return x; }}"
                         );
                     }
+                }
+                if !boxed && managed {
+                    // by value: retain / release the payload of the current variant
+                    let _ = writeln!(
+                        self.helper_protos,
+                        "static void rt_{m}({name} x);\nstatic void rl_{m}({name} x);"
+                    );
+                    let _ = writeln!(
+                        self.helpers,
+                        "static void rt_{m}({name} x) {{ switch (x.tag) {{{rt_cases} }} }}\nstatic void rl_{m}({name} x) {{ switch (x.tag) {{{rl_cases} }} }}"
+                    );
                 }
                 if !boxed {
                     let _ = writeln!(
@@ -1694,6 +1765,18 @@ impl<'a> Gen<'a> {
         self.cur_cursors = self.cursors.get(name).cloned().unwrap_or_default();
         self.cur_restores = self.restores.get(name).cloned().unwrap_or_default();
         self.move_cands.clear();
+        let bmask = self.variants.get(cname).copied().unwrap_or(0);
+        if bmask != 0 {
+            let mut o = self.owned_params.clone();
+            if let Some(v) = o.get_mut(name) {
+                for (k, b) in v.iter_mut().enumerate() {
+                    if bmask >> k & 1 == 1 {
+                        *b = false;
+                    }
+                }
+            }
+            self.cur_cursors = crate::lastuse::cursors(self.p, name, &f, &o).0;
+        }
         for (k, &pid) in f.params.iter().enumerate() {
             let l = &f.locals[pid];
             let t = self.local_tys[pid].clone();
@@ -1702,7 +1785,7 @@ impl<'a> Gen<'a> {
             if l.inout {
                 params.push(format!("{} *{}", c, pname));
                 self.locals[pid] = Some(LKind::Inout(pname));
-            } else if self.param_owned(name, k) {
+            } else if self.param_owned(name, k) && bmask >> k & 1 == 0 {
                 params.push(format!("{} {}", c, pname));
                 if self.managed(&t) {
                     self.scopes[0].push((pname.clone(), t.clone()));
@@ -2637,7 +2720,7 @@ impl<'a> Gen<'a> {
                 if lb {
                     // borrowed: nothing touched the place since the array was read from it
                     self.emit(format!(
-                        "if (PG_GET({sv}->rc) == 1) {{ {drop_front}pg_arr_drop_front({sv}, {k}); }}"
+                        "if (PG_GET({sv}->rc) == 1) {{ {drop_front}pg_arr_drop_front_sz({sv}, {k}, sizeof({ec})); }}"
                     ));
                     self.emit(format!(
                         "else {{ PgArr *{nv} = pg_arr_slice({sv}, {k}, ({sv})->len, \"\"); {rel}; *{pp} = {nv}; }}"
@@ -2645,10 +2728,10 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 self.emit(format!(
-                    "if (*{pp} == {sv} && PG_GET({sv}->rc) == 2) {{ {drop_front}pg_arr_drop_front({sv}, {k}); pg_arr_release({sv}); {sv} = NULL; }}"
+                    "if (*{pp} == {sv} && PG_GET({sv}->rc) == 2) {{ {drop_front}pg_arr_drop_front_sz({sv}, {k}, sizeof({ec})); pg_arr_release({sv}); {sv} = NULL; }}"
                 ));
                 self.emit(format!(
-                    "else {{ PgArr *{nv}; if (PG_GET({sv}->rc) == 1) {{ {drop_front}{nv} = pg_arr_drop_front({sv}, {k}); {sv} = NULL; }} else {nv} = pg_arr_slice({sv}, {k}, ({sv})->len, \"\"); {rel}; *{pp} = {nv}; }}"
+                    "else {{ PgArr *{nv}; if (PG_GET({sv}->rc) == 1) {{ {drop_front}{nv} = pg_arr_drop_front_sz({sv}, {k}, sizeof({ec})); {sv} = NULL; }} else {nv} = pg_arr_slice({sv}, {k}, ({sv})->len, \"\"); {rel}; *{pp} = {nv}; }}"
                 ));
             }
             TStmt::Assign(place, e)
@@ -2750,6 +2833,37 @@ impl<'a> Gen<'a> {
                         },
                         &t,
                     );
+                    return;
+                }
+                if t == Ty::Int
+                    && let TExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), l, r) = &e.kind
+                    && let TExprKind::Int(k) = r.kind
+                    && same_place(l, place)
+                    && k > -(1 << 31)
+                    && k < (1 << 31)
+                    && matches!(self.locals.get(place.root).cloned().flatten(), Some(LKind::Inout(_)))
+                    && place.path.is_empty()
+                    && !(self.opts.contracts
+                        && self.p.ops_static.contains(&(
+                            self.cur_fn.clone(),
+                            e.span.file,
+                            e.span.line,
+                            e.span.col,
+                        )))
+                {
+                    // `x += k` on an `inout` integer: an add in memory and a jump on overflow
+                    // (see `PG_ADD_MEM`). Not on a field: the compiler then assumes the asm
+                    // may touch the whole struct and reloads its other fields.
+                    let ptr = self.place_ptr(place);
+                    let loc = self.loc(e.span);
+                    let (k, msg) = if *op == BinOp::Add {
+                        (k, "+")
+                    } else {
+                        (-k, "-")
+                    };
+                    self.emit(format!(
+                        "PG_ADD_MEM({ptr}, INT64_C({k}), \"integer overflow in `{msg}`\", {loc});"
+                    ));
                     return;
                 }
                 if matches!(&e.kind, TExprKind::Array(xs) if xs.is_empty())
@@ -3184,7 +3298,8 @@ impl<'a> Gen<'a> {
                     let it = self.materialize(iv.code, &Ty::Int);
                     let ec = self.cty(&et);
                     let loc = self.loc(ix.span);
-                    let first = std::ptr::eq(el, &p.path[0]);
+                    // the first index, after struct fields only: the verifier checks these
+                    let first = fields.is_some();
                     let seen = match (&fields, &ix.kind) {
                         (Some(f), TExprKind::Local(i)) => {
                             self.ixc_checked((p.root, f.clone(), *i))
@@ -3491,7 +3606,7 @@ impl<'a> Gen<'a> {
                     let a = args_c.join(", ");
                     let r = self.fresh();
                     self.emit(format!(
-                        "{ct} {r} = PG_GET({scr}->rc) == 1 ? re_{m}_{index}({scr}, {a}) : mk_{m}_{index}({a}); if ({r} == {scr}) {scr} = NULL;"
+                        "{ct} {r} = {scr} && PG_GET({scr}->rc) == 1 ? re_{m}_{index}({scr}, {a}) : mk_{m}_{index}({a}); if ({r} == {scr}) {scr} = NULL;"
                     ));
                     return Val {
                         code: r,
@@ -4006,13 +4121,31 @@ impl<'a> Gen<'a> {
         let direct = !self.p.externs.contains_key(func) && !self.p.trait_methods.contains(func);
         let mut vals = vals;
         let mut handed: Vec<bool> = vec![false; vals.len()];
+        // a consumed parameter given a value the caller keeps: a copy of the function that
+        // borrows it saves the retain here and the release there (only when no argument
+        // can change anything, so the borrowed value outlives the call)
+        let may_borrow = direct
+            && self.opts.moves
+            && !has_inout
+            && !self.checks_at_call(func)
+            && args.iter().all(|a| !may_effect(&a.expr))
+            && self.variant_ok(func);
+        let mut bmask = 0u64;
         if direct {
             let mut k = 0;
             for (i, a) in args.iter().enumerate() {
                 if a.inout.is_some() {
                     continue;
                 }
-                if self.param_owned(func, i) {
+                let at = self.sub(&a.expr.ty);
+                if may_borrow
+                    && self.param_owned(func, i)
+                    && self.managed(&at)
+                    && !vals[k].owned
+                    && !self.move_cands.contains(&vals[k].code)
+                {
+                    bmask |= 1 << i;
+                } else if self.param_owned(func, i) {
                     let at = self.sub(&a.expr.ty);
                     let v = std::mem::replace(
                         &mut vals[k],
@@ -4157,7 +4290,11 @@ impl<'a> Gen<'a> {
             self.trait_call(func, targs, &codes)
         } else {
             let targs: Vec<Ty> = targs.iter().map(|t| self.sub(t)).collect();
-            let c = self.request_fn(func, &targs);
+            let c = if bmask != 0 {
+                self.request_variant(func, &targs, bmask)
+            } else {
+                self.request_fn(func, &targs)
+            };
             if self.checks_at_call(func) {
                 let mut cs = codes.clone();
                 cs.push(self.loc(span));
@@ -4556,6 +4693,25 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Variables bound directly to payload fields of an enum scrutinee held by value (an
+    /// owned temporary) take over the fields' references, as for a tuple.
+    fn take_variant_fields(&mut self, p: &TPat, scr: &str) {
+        let TPat::Variant(i, subs) = p else { return };
+        for (k, sp) in subs.iter().enumerate() {
+            if let TPat::Bind(id) = sp {
+                let t = self.local_tys[*id].clone();
+                if !self.managed(&t) {
+                    continue;
+                }
+                let c = self.cty(&t);
+                self.emit(format!("{}.u.v{}.f{} = ({}){{0}};", scr, i, k, c));
+                let name = self.local_names[*id].clone();
+                self.locals[*id] = Some(LKind::Owned(name.clone()));
+                self.scopes.last_mut().unwrap().push((name, t));
+            }
+        }
+    }
+
     fn pat_bind(&mut self, p: &TPat, v: &str, t: &Ty) {
         match p {
             TPat::Bind(id) => {
@@ -4739,8 +4895,9 @@ impl<'a> Gen<'a> {
                             }
                         }
                         self.emit(format!(
-                            "    {name} = pg_arr_drop_front({v}, {}); {v} = NULL;",
-                            pre.len()
+                            "    {name} = pg_arr_drop_front_sz({v}, {}, sizeof({})); {v} = NULL;",
+                            pre.len(),
+                            ec
                         ));
                         self.emit(format!("}} else {{ {name} = {slice};"));
                         if managed {
@@ -5026,11 +5183,21 @@ impl<'a> Gen<'a> {
                 None
             } else if self.opts.moves
                 && matches!(st, Ty::Adt(..))
-                && self.managed(&st)
-                && self.is_enum(&st)
+                && self.boxed(&st)
             {
+                // every constructor in the arm may take the cell (the first one run does)
                 let mut tails = HashSet::new();
-                tail_variants(&arm.body, &mut tails);
+                walk_expr(
+                    &arm.body,
+                    &mut |e: &TExpr| {
+                        if let TExprKind::Variant { args, .. } = &e.kind
+                            && !args.is_empty()
+                        {
+                            tails.insert((e.span.file, e.span.line, e.span.col));
+                        }
+                    },
+                    &mut |_| {},
+                );
                 Some((scr.clone(), mangle(&st), tails))
             } else {
                 None
@@ -5041,6 +5208,16 @@ impl<'a> Gen<'a> {
             }
             if self.opts.moves && !borrowed && arm.guard.is_none() && matches!(st, Ty::Tuple(_)) {
                 self.take_tuple_fields(&arm.pat, &scr);
+            }
+            if self.opts.moves
+                && !put_back
+                && !borrowed
+                && arm.guard.is_none()
+                && self.is_enum(&st)
+                && self.managed(&st)
+                && !self.boxed(&st)
+            {
+                self.take_variant_fields(&arm.pat, &scr);
             }
             self.reuse.push(slot);
             let body_block = TBlock {
@@ -5210,6 +5387,24 @@ impl<'a> Gen<'a> {
     fn gen_builtin(&mut self, op: Builtin, args: &[TArg], ty: &Ty, span: Span) -> Val {
         use Builtin::*;
         let loc = self.loc(span);
+        if let (ArrRepeat, [a, n]) = (op, args) {
+            if let (TExprKind::Array(xs), None, None) = (&a.expr.kind, &a.inout, &n.inout) {
+                let et = match self.sub(&a.expr.ty) {
+                    Ty::Array(e) => *e,
+                    _ => unreachable!(),
+                };
+                if xs.len() == 1 && !self.managed(&et) {
+                    let ec = self.cty(&et);
+                    let xv = self.gen_expr(&xs[0]);
+                    let x = self.fresh();
+                    self.emit(format!("{ec} {x} = {};", xv.code));
+                    let nv = self.gen_expr(&n.expr);
+                    let d = self.desc(&et);
+                    let r = self.materialize(format!("pg_arr_fill(&{d}, &{x}, {}, {loc})", nv.code), ty);
+                    return Val { code: r, owned: true };
+                }
+            }
+        }
         let plain: Vec<&TExpr> = args
             .iter()
             .filter(|a| a.inout.is_none())
@@ -5463,6 +5658,19 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
+            // a length the verifier proved constant
+            ArrLen if self.opts.contracts
+                && self
+                    .p
+                    .len_static
+                    .contains_key(&(self.cur_fn.clone(), span.file, span.line, span.col)) =>
+            {
+                let k = self.p.len_static[&(self.cur_fn.clone(), span.file, span.line, span.col)];
+                Val {
+                    code: format!("((void)({}), INT64_C({}))", v(0), k),
+                    owned: false,
+                }
+            }
             ArrLen => Val {
                 code: format!("({})->len", v(0)),
                 owned: false,
@@ -5713,6 +5921,19 @@ impl<'a> Gen<'a> {
                 let some = self.mk_option(ty, Some(s.clone()));
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("{} ? {} : {}", s, some, none))
+            }
+            // the verifier proved the argument is not the most negative integer
+            IntAbs
+                if self.opts.contracts
+                    && self
+                        .p
+                        .ops_static
+                        .contains(&(self.cur_fn.clone(), span.file, span.line, span.col)) =>
+            {
+                Val {
+                    code: format!("pg_abs_u({})", v(0)),
+                    owned: false,
+                }
             }
             IntAbs => Val {
                 code: format!("pg_abs_i({}, {})", v(0), loc),
@@ -6078,34 +6299,6 @@ fn block_effect(b: &TBlock) -> bool {
     }) || b.tail.as_ref().is_some_and(|t| may_effect(t))
 }
 
-/// Constructor expressions in tail position of a match arm (where the scrutinee is dead).
-pub(crate) fn tail_variants(e: &TExpr, out: &mut HashSet<(u32, u32, u32)>) {
-    match &e.kind {
-        TExprKind::Variant { args, .. } if !args.is_empty() => {
-            out.insert((e.span.file, e.span.line, e.span.col));
-        }
-        TExprKind::If(_, t, Some(el)) => {
-            if let Some(x) = &t.tail {
-                tail_variants(x, out);
-            }
-            if let Some(x) = &el.tail {
-                tail_variants(x, out);
-            }
-        }
-        TExprKind::Block(b) => {
-            if let Some(x) = &b.tail {
-                tail_variants(x, out);
-            }
-        }
-        TExprKind::Match(_, arms) => {
-            for a in arms {
-                tail_variants(&a.body, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// `e` reads exactly `p` (a local followed by field projections).
 fn same_place(e: &TExpr, p: &TPlace) -> bool {
     let mut e = e;
@@ -6224,7 +6417,7 @@ fn closure_name(name: &str, line: u32) -> String {
 }
 
 /// The place an expression reads: a local followed by fields, tuple fields and indexes.
-fn expr_place(e: &TExpr) -> Option<TPlace> {
+pub(crate) fn expr_place(e: &TExpr) -> Option<TPlace> {
     let mut path = vec![];
     let mut cur = e;
     loop {

@@ -42,19 +42,20 @@ binary trees, hashing, sorting, pipelines) PG runs at 0.64x-1.31x the time of C 
 
 `bench/awfy/` also has idiomatic safe Rust ports (`rustc -C opt-level=3`, overflow checks
 off). Instructions executed per iteration (callgrind, deterministic; 2026-12-14), PG / Rust:
-`sieve` 0.96x, `mandelbrot` 0.90x, `storage` 1.06x, `list` 1.21x, `towers` 1.24x,
-`permute` 1.30x, `bounce` 1.34x, `nbody` 1.48x (PG equals C there: the Rust port is
-compiled better by LLVM), `queens` 1.73x, `richards` 2.5x. What remains:
+`storage` 0.51x, `sieve` 0.53x, `queens` 0.70x, `permute` 0.81x, `list` 0.86x,
+`mandelbrot` 0.90x, `richards` 0.97x, `towers` 0.98x, `bounce` 0.996x, `nbody` 1.29x
+(LLVM fully unrolls the five bodies, keeps them in registers and computes two pairs at
+once with `sqrtpd`; GCC does neither, even on C written that way, and neither does
+Clang on C: the C port takes 139M instructions with GCC and 156M with Clang at `-O3`, PG 133M,
+Rust 103M). What remains:
 
-- overflow checks, which PG keeps in release builds and Rust drops (`c + r` in `queens`,
-  every `+= 1` of a counter); a `requires` that bounds a parameter lets the verifier
-  remove them;
-- copy-on-write checks on arrays that the compiler cannot prove unique: arrays reached
-  through `inout` parameters are proved unique when every function on the way only reads
-  and writes their elements (see the changelog), but an array read whole or matched with
-  `[x, ..rest]` while it stays in place (`richards`' packet queues) keeps its checks and
-  its copies;
-- reference counts on enum nodes moved between structures (`towers`).
+- overflow checks, which PG keeps in release builds and Rust drops. The verifier removes
+  those whose operands it can bound (inferred parameter, result and field bounds, sums
+  of two parameters, loop invariants); it cannot bound a counter bumped in a loop whose
+  trip count it does not know (`moves += 1` in `towers`, `holds += 1` in `richards`);
+- `nbody` (above): a backend difference that the C PG emits does not change;
+- a node taken off one list and put on another is freed and allocated again rather than
+  relinked (`towers`; the allocation reuses the freed block at once).
 
 Compiler changes that would remove more of it are proposed in
 `notes/FOR_COMPILER_SESSION.md` (sections 6, 8 and 10); the table above gives the

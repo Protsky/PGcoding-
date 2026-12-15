@@ -1,0 +1,24 @@
+// `x += k` on an inout place: an add in memory, still checked for overflow
+struct C { n: Int, m: Int }
+
+fn bump(inout x: Int) { x += 1 }
+
+fn bump_field(inout c: C, k: Int) {
+    c.n += 3
+    c.m -= 2
+    c.m = c.m - k
+}
+
+fn main(io: Io) {
+    var x = 5
+    bump(&x)
+    var c = C { n: 1, m: 1 }
+    bump_field(&c, 4)
+    io.println("{x} {c.n} {c.m}")
+    var big = 9223372036854775806 + io.args().len()
+    bump(&big)
+    io.println("{big}")
+    var low = C { n: 0, m: -9223372036854775807 }
+    bump_field(&low, 0)
+    io.println("unreachable {low.m}")
+}

@@ -437,6 +437,49 @@ pub enum Status {
     Unknown,
 }
 
+/// The number of comparisons and connectives in `f`.
+fn f_size(f: &F) -> usize {
+    match f {
+        F::And(fs) | F::Or(fs) => 1 + fs.iter().map(f_size).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// The facts connected to `goal` through shared atoms (and those with none): the others
+/// cannot help prove it unless they contradict each other.
+fn slice(facts: &[F], goal: &F) -> Vec<F> {
+    let mut vs = BTreeSet::new();
+    f_vars(goal, &mut vs);
+    let fv: Vec<BTreeSet<usize>> = facts
+        .iter()
+        .map(|f| {
+            let mut s = BTreeSet::new();
+            f_vars(f, &mut s);
+            s
+        })
+        .collect();
+    let mut taken = vec![false; facts.len()];
+    loop {
+        let mut changed = false;
+        for (i, s) in fv.iter().enumerate() {
+            if !taken[i] && (s.is_empty() || !s.is_disjoint(&vs)) {
+                taken[i] = true;
+                vs.extend(s.iter().copied());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    facts
+        .iter()
+        .zip(taken)
+        .filter(|(_, t)| *t)
+        .map(|(f, _)| f.clone())
+        .collect()
+}
+
 fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Status {
     let original = facts;
     // drop facts whose normal form is too large: weaker assumptions are still sound
@@ -604,6 +647,14 @@ struct State {
     /// bounds of `Float` values, by the key of their identity (see `fiv.rs`)
     fiv: HashMap<String, Iv>,
     dead: bool,
+    /// the field atoms already given their struct's inferred bounds in this state
+    fbound: BTreeSet<String>,
+    /// unpacked parameters (`unpacked_params`) written since they were last published:
+    /// their fields may be out of their inferred bounds
+    dirty: BTreeSet<LocalId>,
+    /// the clean value a dirty parameter had when it became dirty: a field still the same
+    /// is in its bounds
+    clean: BTreeMap<LocalId, Val>,
 }
 
 /// `forall var in lo..hi: body`, with the environment it was stated in.
@@ -651,6 +702,9 @@ pub struct Report {
     /// it is an element place (`a[i] = ...`, at the index) or a read (`a[i]`, at the
     /// expression): no bounds check needed
     pub ix_proved: HashSet<IxKey>,
+    /// array lengths (`a.len()`, by function and position) proved to be the same
+    /// constant on every path
+    pub len_const: HashMap<(String, u32, u32, u32), i128>,
 }
 
 /// The key of an array index: function, file, line, column, element place.
@@ -688,8 +742,45 @@ struct Verifier<'a> {
     infer_budget: u32,
     /// bounds outcome of each array index, by `IxKey`: proved on every evaluation so far
     ixs: HashMap<IxKey, bool>,
+    /// `a.len()` calls: the constant proved on every path so far (`None`: not one)
+    lconst: HashMap<(String, u32, u32, u32), Option<i128>>,
+    /// candidate array lengths (`len_pool`)
+    lens: Vec<i128>,
     /// while `refine` evaluates the parts of a condition again
     refining: bool,
+    /// inferred parameter bounds (Houdini): function -> (parameter index, lower?, k), each
+    /// meaning `param >= k` (lower) or `param <= k`, assumed at entry
+    hyp: HashMap<String, Vec<(usize, bool, i128)>>,
+    /// candidates a call site did not establish in this pass
+    refuted: HashSet<(String, usize, bool, i128)>,
+    /// call sites whose candidates were checked: (callee, file, line, col)
+    checked: HashSet<(String, u32, u32, u32)>,
+    /// array fields whose length is the same in every value of their struct (see
+    /// `field_lens`), and the field atoms already given that length
+    flen: HashMap<(String, usize), i128>,
+    /// `inout` array parameters (function, position) whose length the function never
+    /// changes (`len_keeping`)
+    lkeep: HashSet<(String, usize)>,
+    /// `inout` struct parameters whose fields the function writes directly (`b.x = v`),
+    /// by function (`unpacked_params`)
+    unpacked: HashMap<String, Vec<LocalId>>,
+    /// those of the function being verified
+    cur_unpacked: Vec<LocalId>,
+    flen_done: HashSet<String>,
+    /// a Houdini round: only the call sites matter, so obligations are not proved (which
+    /// can only leave out facts, and so only refute more candidates)
+    skip_goals: bool,
+    /// inferred bounds of `Int` struct fields, by (struct, field): (lower, k); the
+    /// candidates a write breaks; the write sites checked (struct literals and field
+    /// assignments, by position and field)
+    fhyp: HashMap<(String, usize), Vec<(bool, i128)>>,
+    frefuted: HashSet<(String, usize, bool, i128)>,
+    fchecked: HashSet<(u32, u32, u32, usize)>,
+    /// inferred bounds of `Int` function results: (lower, k); those a return breaks; the
+    /// functions verified in this round
+    rhyp: HashMap<String, Vec<(bool, i128)>>,
+    rrefuted: HashSet<(String, bool, i128)>,
+    rverified: HashSet<String>,
     /// atoms whose value is a function of other values (products, `/` and `%` of
     /// non-constants, call results): the procedure treats them as unknowns, so facts about
     /// them can be satisfiable for it and impossible for the program
@@ -771,6 +862,90 @@ impl<'a> Verifier<'a> {
             self.axioms.push(F::Ge(l.clone()));
         }
         Some(l)
+    }
+
+    /// The array `new` has the length of `old`: `new` shares its length atom when it has
+    /// none yet (so that a loop's "keeps its length" invariant is seen without a proof),
+    /// otherwise a fact says so.
+    fn same_len(&mut self, old: &Val, new: &Val, st: &mut State) {
+        let (Some(ko), Some(kn)) = (self.val_key(old), self.val_key(new)) else {
+            return;
+        };
+        let Some(a0) = self.len_of(old) else { return };
+        let kn = format!("len({})", kn);
+        match self.atoms.get(&kn).copied() {
+            None => {
+                if let Some(&i) = self.atoms.get(&format!("len({})", ko)) {
+                    self.atoms.insert(kn, i);
+                }
+            }
+            Some(_) => {
+                if let Some(d) = self.len_of(new).and_then(|a1| a1.sub(&a0)) {
+                    st.facts.push(F::Eq(d));
+                }
+            }
+        }
+    }
+
+    /// A write through the place `pl` that the model does not follow: its variable gets a
+    /// new value, which keeps what the write cannot change. Through `a[i]...` the array
+    /// keeps its length; through `s.f...` the other fields keep their values (integers)
+    /// and lengths (arrays), and `s.f[i]...` keeps the length of `s.f`.
+    fn havoc_place(&mut self, pl: &TPlace, st: &mut State) {
+        let old = st.env.get(&pl.root).cloned();
+        let mut s = HashSet::new();
+        s.insert(pl.root);
+        self.havoc(st, &s);
+        let (Some(old), Some(new)) = (old, st.env.get(&pl.root).cloned()) else {
+            return;
+        };
+        match pl.path.first() {
+            Some(PlaceElem::Index(_)) => self.same_len(&old, &new, st),
+            Some(PlaceElem::Field(j)) => {
+                let Some(t) = self
+                    .p
+                    .fns
+                    .get(&self.cur)
+                    .and_then(|f| f.locals.get(pl.root))
+                    .map(|l| l.ty.clone())
+                else {
+                    return;
+                };
+                if !matches!((&old, &new), (Val::Obj(_), Val::Obj(_))) {
+                    return;
+                }
+                let fts = self.struct_fields(&t).unwrap_or_default();
+                for (k, ft) in fts.iter().enumerate() {
+                    let keep_len = matches!(ft, Ty::Array(_))
+                        && (k != *j || matches!(pl.path.get(1), Some(PlaceElem::Index(_))));
+                    if k == *j && !keep_len {
+                        continue;
+                    }
+                    match ft {
+                        Ty::Int => {
+                            let (fo, fnew) = (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
+                            if let (Val::Int(a), Val::Int(b)) = (&fo, &fnew) {
+                                if let Some(d) = b.sub(a) {
+                                    st.facts.push(F::Eq(d));
+                                }
+                            }
+                        }
+                        Ty::Array(_) if keep_len => {
+                            let (fo, fnew) = (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
+                            self.same_len(&fo, &fnew, st);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The atom of the length of `v`, if it has one.
+    fn len_atom(&self, v: &Val) -> Option<usize> {
+        let k = self.val_key(v)?;
+        self.atoms.get(&format!("len({})", k)).copied()
     }
 
     /// Whether the length of the value `v` already has an atom.
@@ -949,6 +1124,375 @@ impl<'a> Verifier<'a> {
         self.opaque(k, t)
     }
 
+    /// The inferred bounds of field `i` of a struct of type `sty` for its value `f`, as
+    /// facts of `st` (the strongest each way; once per field atom and state). Facts, not
+    /// axioms: the atom may be that of the value stored, which only has the bounds from
+    /// the write on.
+    fn field_bounds(&mut self, sty: &Ty, i: usize, f: &Val, st: &mut State) {
+        let Ty::Adt(name, _) = sty else { return };
+        if !self.fhyp.contains_key(&(name.clone(), i)) {
+            return;
+        }
+        let Some(l) = self.bounded_value(name, i, f) else {
+            return;
+        };
+        let hs = &self.fhyp[&(name.clone(), i)];
+        if !st.fbound.insert(l.key()) {
+            return;
+        }
+        let lo = hs.iter().filter(|h| h.0).map(|h| h.1).max();
+        let hi = hs.iter().filter(|h| !h.0).map(|h| h.1).min();
+        if let Some(g) = lo.and_then(|k| l.sub(&Lin::konst(k))) {
+            st.facts.push(F::Ge(g));
+        }
+        if let Some(g) = hi.and_then(|k| Lin::konst(k).sub(&l)) {
+            st.facts.push(F::Ge(g));
+        }
+    }
+
+    /// What inferred bounds on a value are about: an `Int`'s value, an array's length.
+    fn bounded(&mut self, v: &Val) -> Val {
+        match v {
+            Val::Int(_) => v.clone(),
+            Val::Obj(_) => self.len_of(v).map_or(Val::Unknown, Val::Int),
+            _ => Val::Unknown,
+        }
+    }
+
+    /// What a field's inferred bounds are about: an `Int` field's value, an array field's
+    /// length.
+    fn bounded_value(&mut self, sname: &str, i: usize, f: &Val) -> Option<Lin> {
+        let ft = self.p.structs.get(sname)?.fields.get(i)?.1.clone();
+        match (ft, f) {
+            (Ty::Int, Val::Int(l)) => Some(l.clone()),
+            (Ty::Array(_), Val::Obj(_)) => self.len_of(f),
+            _ => None,
+        }
+    }
+
+    /// The term a parameter candidate bounds, from the parameters' values `vals`: the
+    /// parameter `pi` itself (an array's length), or for `pi >= PAIR` the sum of two
+    /// integer parameters (`from + to <= 3`: octagon-style relations, Miné 2006).
+    fn param_term(&mut self, pi: usize, vals: &[Val]) -> Val {
+        if pi >= PAIR {
+            let (i, j) = ((pi - PAIR) / 1024, (pi - PAIR) % 1024);
+            return match (vals.get(i), vals.get(j)) {
+                (Some(Val::Int(a)), Some(Val::Int(b))) => {
+                    a.add(b).map(Val::Int).unwrap_or(Val::Unknown)
+                }
+                _ => Val::Unknown,
+            };
+        }
+        let v = vals.get(pi).cloned().unwrap_or(Val::Unknown);
+        self.bounded(&v)
+    }
+
+    /// How many of the candidate bounds `ks` (weakest first) on `v` follow from `facts`:
+    /// `v >= k` implies every weaker one, so they hold up to some point, found by a
+    /// binary search.
+    fn holding_prefix(&self, v: &Val, lower: bool, ks: &[i128], facts: &[F]) -> usize {
+        let Val::Int(l) = v else { return 0 };
+        if ks.is_empty() {
+            return 0;
+        }
+        let goal = |k: i128| -> Option<F> {
+            if lower {
+                l.sub(&Lin::konst(k)).map(F::Ge)
+            } else {
+                Lin::konst(k).sub(l).map(F::Ge)
+            }
+        };
+        // the facts about `l` (the same for every candidate) in disjunctive normal form,
+        // once: each probe then only adds its negated goal to each conjunct
+        let mut vs = BTreeSet::new();
+        let conjs = goal(0).and_then(|g| {
+            let small: Vec<F> = facts.iter().filter(|f| f_size(f) <= 40).cloned().collect();
+            let a = slice(&small, &g);
+            for f in a.iter().chain([&g]) {
+                f_vars(f, &mut vs);
+            }
+            dnf(&F::And(a))
+        });
+        let lemmas = self.lemmas.iter().any(|(_, c)| {
+            let mut cv = BTreeSet::new();
+            f_vars(c, &mut cv);
+            !cv.is_disjoint(&vs)
+        });
+        let plain = |k: i128| -> bool {
+            let Some(ng) = goal(k).and_then(|g| g.not()) else { return false };
+            match (&conjs, &ng) {
+                (Some(cs), F::Ge(n)) => cs.iter().all(|c| {
+                    let mut c = c.clone();
+                    c.push(Atom::Ge(n.clone()));
+                    unsat(&c) == Some(true)
+                }),
+                _ => goal(k).is_some_and(|g| self.holds_quick(&g, facts)),
+            }
+        };
+        // the strongest candidate usually holds (the others follow from it)
+        if plain(ks[ks.len() - 1]) {
+            return ks.len();
+        }
+        let (mut lo, mut hi) = (0, ks.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if plain(ks[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // past what the facts alone give, the lemmas (`x & 255`, `abs(x)`) may give more
+        let (mut l2, mut h2) = (lo, if lemmas || conjs.is_none() { ks.len() } else { lo });
+        while l2 < h2 {
+            let mid = (l2 + h2) / 2;
+            if goal(ks[mid]).is_some_and(|g| self.holds_quick(&g, facts)) {
+                l2 = mid + 1;
+            } else {
+                h2 = mid;
+            }
+        }
+        l2
+    }
+
+    /// The candidates of `hs` (`(lower, k)`) that `v` does not satisfy in `st`.
+    fn failing(&mut self, hs: &[(bool, i128)], v: &Val, st: &State) -> Vec<(bool, i128)> {
+        let mut facts = self.context(st, &State::default());
+        // the unfolded definitions too (`r == a - b` of a checked operation)
+        facts.extend(st.defs.iter().cloned());
+        let mut out = vec![];
+        for lower in [true, false] {
+            let mut ks: Vec<i128> = hs.iter().filter(|h| h.0 == lower).map(|h| h.1).collect();
+            ks.sort_unstable();
+            if !lower {
+                ks.reverse();
+            }
+            ks.dedup();
+            let n = self.holding_prefix(v, lower, &ks, &facts);
+            out.extend(ks[n..].iter().map(|&k| (lower, k)));
+        }
+        out
+    }
+
+    /// In a Houdini round, at a return of the function being verified with value `v`:
+    /// refute the candidate bounds of its result that `v` does not satisfy.
+    fn check_result(&mut self, v: &Val, st: &State) {
+        if !self.skip_goals || self.quiet || self.unfolding || st.dead {
+            return;
+        }
+        let cur = self.cur.clone();
+        let Some(hs) = self.rhyp.get(&cur) else { return };
+        let hs: Vec<(bool, i128)> = hs
+            .iter()
+            .filter(|h| !self.rrefuted.contains(&(cur.clone(), h.0, h.1)))
+            .copied()
+            .collect();
+        let v = &self.bounded(v);
+        for (lo, k) in self.failing(&hs, v, st) {
+            self.rrefuted.insert((cur.clone(), lo, k));
+        }
+    }
+
+    /// The inferred bounds of every field of the clean value of the unpacked parameter `id`,
+    /// as facts.
+    fn clean_bounds(&mut self, id: LocalId, st: &mut State) {
+        let Some(v) = st.env.get(&id).cloned() else { return };
+        let Some(t) = self
+            .p
+            .fns
+            .get(&self.cur)
+            .and_then(|f| f.locals.get(id))
+            .map(|l| l.ty.clone())
+        else {
+            return;
+        };
+        let fts = self.struct_fields(&t).unwrap_or_default();
+        for (i, ft) in fts.iter().enumerate() {
+            let fv = self.field_of(&v, i, ft);
+            self.field_bounds(&t, i, &fv, st);
+        }
+    }
+
+    /// In a Houdini round, for the unpacked parameter `id` about to be joined from the
+    /// branch states `a` and `b`: per field with candidate bounds, the strongest lower and
+    /// upper candidate that holds on both sides.
+    fn field_hull(
+        &mut self,
+        id: LocalId,
+        a: &State,
+        b: &State,
+    ) -> Vec<(usize, Option<i128>, Option<i128>)> {
+        let mut out = vec![];
+        if !self.skip_goals || self.quiet || self.unfolding || self.infer_depth > 0 {
+            return out;
+        }
+        let Some(t) = self
+            .p
+            .fns
+            .get(&self.cur)
+            .and_then(|f| f.locals.get(id))
+            .map(|l| l.ty.clone())
+        else {
+            return out;
+        };
+        let Ty::Adt(sname, _) = &t else { return out };
+        let (Some(va), Some(vb)) = (a.env.get(&id).cloned(), b.env.get(&id).cloned()) else {
+            return out;
+        };
+        let fts = self.struct_fields(&t).unwrap_or_default();
+        // the plain facts of each side (no quantifier instantiation: candidate bounds
+        // are about fields set by plain arithmetic)
+        let side = |s: &State, ax: &[F]| -> Vec<F> {
+            s.facts
+                .iter()
+                .chain(ax.iter())
+                .chain(s.defs.iter())
+                .cloned()
+                .collect()
+        };
+        let (fa, fb) = (side(a, &self.axioms), side(b, &self.axioms));
+        for (i, ft) in fts.iter().enumerate() {
+            let Some(hs) = self.fhyp.get(&(sname.clone(), i)).cloned() else {
+                continue;
+            };
+            let hs: Vec<(bool, i128)> = hs
+                .iter()
+                .filter(|h| !self.frefuted.contains(&(sname.clone(), i, h.0, h.1)))
+                .copied()
+                .collect();
+            let xa = self.field_of(&va, i, ft);
+            let xb = self.field_of(&vb, i, ft);
+            // the same value on both sides keeps the facts it has
+            if same(&xa, &xb) {
+                continue;
+            }
+            let (Some(la), Some(lb)) = (
+                self.bounded_value(sname, i, &xa),
+                self.bounded_value(sname, i, &xb),
+            ) else {
+                continue;
+            };
+            let mut best = [None, None];
+            for (n, lower) in [true, false].into_iter().enumerate() {
+                let mut ks: Vec<i128> =
+                    hs.iter().filter(|h| h.0 == lower).map(|h| h.1).collect();
+                ks.sort_unstable();
+                if !lower {
+                    ks.reverse();
+                }
+                ks.dedup();
+                let na = self.holding_prefix(&Val::Int(la.clone()), lower, &ks, &fa);
+                let nb = self.holding_prefix(&Val::Int(lb.clone()), lower, &ks, &fb);
+                let m = na.min(nb);
+                if m > 0 {
+                    best[n] = Some(ks[m - 1]);
+                }
+            }
+            if best[0].is_some() || best[1].is_some() {
+                out.push((i, best[0], best[1]));
+            }
+        }
+        out
+    }
+
+    /// Publish every dirty unpacked parameter (at a loop's entry, the end of its body, a
+    /// `break` or `continue`): loop heads and exits then see their fields in bounds.
+    fn publish_dirty(&mut self, st: &mut State) {
+        let ids: Vec<LocalId> = st.dirty.iter().copied().collect();
+        for id in ids {
+            self.publish(id, st);
+        }
+        st.dirty.clear();
+        st.clean.clear();
+    }
+
+    /// In a Houdini round, where the unpacked parameter `id` is published (a return, a use
+    /// of it whole, a loop boundary): refute the candidate bounds its fields do not
+    /// satisfy.
+    fn publish(&mut self, id: LocalId, st: &State) {
+        if !self.skip_goals || self.quiet || self.unfolding || st.dead {
+            return;
+        }
+        let Some(v) = st.env.get(&id).cloned() else { return };
+        let Some(t) = self
+            .p
+            .fns
+            .get(&self.cur)
+            .and_then(|f| f.locals.get(id))
+            .map(|l| l.ty.clone())
+        else {
+            return;
+        };
+        let Ty::Adt(sname, _) = &t else { return };
+        let fts = self.struct_fields(&t).unwrap_or_default();
+        for (i, ft) in fts.iter().enumerate() {
+            let key = (sname.clone(), i);
+            let Some(hs) = self.fhyp.get(&key).cloned() else {
+                continue;
+            };
+            let fv = self.field_of(&v, i, ft);
+            if let Some(cv) = st.clean.get(&id) {
+                if same(&fv, &self.field_of(cv, i, ft)) {
+                    continue;
+                }
+            }
+            let bv = match self.bounded_value(sname, i, &fv) {
+                Some(l) => Val::Int(l),
+                None => Val::Unknown,
+            };
+            let hs: Vec<(bool, i128)> = hs
+                .iter()
+                .filter(|h| !self.frefuted.contains(&(sname.clone(), i, h.0, h.1)))
+                .copied()
+                .collect();
+            let fl = self.failing(&hs, &bv, st);
+            for (lo, k) in fl {
+                self.frefuted.insert((sname.clone(), i, lo, k));
+            }
+        }
+    }
+
+    /// In a Houdini round, the write of `v` to field `i` of struct `sname` at `site`:
+    /// refute the candidate bounds it does not establish.
+    fn check_field_write(&mut self, sname: &str, i: usize, v: &Val, site: Span, st: &State) {
+        if !self.skip_goals || self.quiet || self.unfolding || st.dead {
+            return;
+        }
+        let key = (sname.to_string(), i);
+        let Some(hs) = self.fhyp.get(&key).cloned() else {
+            return;
+        };
+        self.fchecked.insert((site.file, site.line, site.col, i));
+        let v = &match self.bounded_value(sname, i, v) {
+            Some(l) => Val::Int(l),
+            None => Val::Unknown,
+        };
+        let hs: Vec<(bool, i128)> = hs
+            .iter()
+            .filter(|h| !self.frefuted.contains(&(key.0.clone(), i, h.0, h.1)))
+            .copied()
+            .collect();
+        for (lo, k) in self.failing(&hs, v, st) {
+            self.frefuted.insert((key.0.clone(), i, lo, k));
+        }
+    }
+
+    /// `len(f) == L` for the value `f` of field `i` of a struct of type `st` whose arrays
+    /// in that field all have length `L` (an axiom: it holds of every value of the type).
+    fn field_len_axiom(&mut self, st: &Ty, i: usize, f: &Val) {
+        let Ty::Adt(name, _) = st else { return };
+        let Some(&n) = self.flen.get(&(name.clone(), i)) else {
+            return;
+        };
+        let Some(k) = self.val_key(f) else { return };
+        if !self.flen_done.insert(k) {
+            return;
+        }
+        if let Some(d) = self.len_of(f).and_then(|l| l.add(&Lin::konst(-n))) {
+            self.axioms.push(F::Eq(d));
+        }
+    }
+
     /// Make field `i` of the new struct value `nv` the value `fv`: the same atom when
     /// `fv` is one, else an equation on this path.
     fn set_field(&mut self, nv: &Val, i: usize, fv: &Val, st: &mut State) {
@@ -956,9 +1500,11 @@ impl<'a> Verifier<'a> {
             return;
         };
         match fv {
-            Val::Int(l) | Val::Obj(l) if l.k == 0 && l.c.len() == 1 => {
-                let (&id, &a) = l.c.iter().next().unwrap();
-                if a == 1 && !self.atoms.contains_key(&k) {
+            Val::Int(l) | Val::Obj(l)
+                if l.k == 0 && l.c.len() == 1 && l.c.values().all(|&a| a == 1) =>
+            {
+                let (&id, _) = l.c.iter().next().unwrap();
+                if !self.atoms.contains_key(&k) {
                     self.atoms.insert(k, id);
                     return;
                 }
@@ -968,6 +1514,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            // any other integer (`-x`, `x + 1`): an equation on this path
             Val::Int(l) => {
                 let (a, _) = self.atom(k);
                 if let Some(d) = a.sub(l) {
@@ -1058,6 +1605,25 @@ impl<'a> Verifier<'a> {
                     {
                         let mut tmp = State::default();
                         self.set_field(&r, j, &fr, &mut tmp);
+                    }
+                }
+                // an array or string: the same value, or a new one with the length of
+                // each side's
+                Ty::Array(_) | Ty::Str => {
+                    let (fa, fb) = (self.field_of(a, j, ft), self.field_of(b, j, ft));
+                    if same(&fa, &fb) {
+                        let mut tmp = State::default();
+                        self.set_field(&r, j, &fa, &mut tmp);
+                    } else if self.has_len(&fa) || self.has_len(&fb) {
+                        let fr = self.field_of(&r, j, ft);
+                        if let (Some(lr), Some(la), Some(lb)) =
+                            (self.len_of(&fr), self.len_of(&fa), self.len_of(&fb))
+                        {
+                            if let (Some(da), Some(db)) = (lr.sub(&la), lr.sub(&lb)) {
+                                side_a.push(F::Eq(da));
+                                side_b.push(F::Eq(db));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1385,7 +1951,7 @@ impl<'a> Verifier<'a> {
 
     /// In a lemma, a panic must be unreachable: an erased proof cannot stop the program.
     fn lemma_unreachable(&mut self, span: Span, st: &State) {
-        if self.quiet || st.dead || !self.p.lemmas.contains(&self.cur) {
+        if self.quiet || self.skip_goals || st.dead || !self.p.lemmas.contains(&self.cur) {
             return;
         }
         let status = self.lin_status(F::Ge(Lin::konst(-1)), st);
@@ -1401,6 +1967,50 @@ impl<'a> Verifier<'a> {
     }
 
     /// Whether formula `g` holds in state `st`.
+    /// Whether `g` follows from the facts connected to it (no unfolded definitions, no
+    /// solver): a cheap check for the many candidate bounds Houdini tries.
+    fn holds_quick(&self, g: &F, facts: &[F]) -> bool {
+        // small facts only (at most 40 nodes): a large disjunction costs far more
+        // than one candidate bound is worth
+        fn small(f: &F, budget: &mut i32) -> bool {
+            *budget -= 1;
+            *budget >= 0
+                && match f {
+                    F::And(fs) | F::Or(fs) => fs.iter().all(|f| small(f, budget)),
+                    _ => true,
+                }
+        }
+        let small_facts: Vec<F> = facts
+            .iter()
+            .filter(|f| small(f, &mut 40))
+            .cloned()
+            .collect();
+        let mut a = slice(&small_facts, g);
+        let Some(ng) = g.not() else { return false };
+        a.push(ng);
+        if unsat_all(&a, &[]) == Some(true) {
+            return true;
+        }
+        // the lemmas about the atoms in play (`x & 255`, `abs(x)`): their premises are
+        // checked case by case, as in `prove`
+        let mut vs = BTreeSet::new();
+        for f in &a {
+            f_vars(f, &mut vs);
+        }
+        let lemmas: Vec<(F, F)> = self
+            .lemmas
+            .iter()
+            .filter(|(_, c)| {
+                let mut cv = BTreeSet::new();
+                f_vars(c, &mut cv);
+                cv.iter().any(|v| vs.contains(v))
+            })
+            .take(16)
+            .cloned()
+            .collect();
+        !lemmas.is_empty() && unsat_all(&a, &lemmas) == Some(true)
+    }
+
     fn lin_status(&mut self, g: F, st: &State) -> Status {
         let facts = self.context(st, &State::default());
         self.prove_with_defs(facts, &g, st, &State::default())
@@ -1476,7 +2086,7 @@ impl<'a> Verifier<'a> {
         let TExprKind::Assert(c, text) = &inv.kind else {
             return;
         };
-        if self.quiet {
+        if self.quiet || self.skip_goals {
             return;
         }
         let mut est = st.clone();
@@ -1506,6 +2116,24 @@ impl<'a> Verifier<'a> {
     /// `i64::MAX`); the first B that holds also bounds the product by ±B² for what
     /// follows, when B² is at most 2^52 (true on every path that continues, since an
     /// overflow stops the program).
+    /// `x.abs()` at `span` with result `v`: it cannot overflow when `|x|` is small (only
+    /// the most negative integer has no absolute value); recorded like an operation.
+    fn abs_site(&mut self, span: Span, v: &Val, st: &mut State) {
+        if st.dead || self.skip_goals || self.quiet || self.unfolding {
+            return;
+        }
+        const LIM: i128 = 1 << 52;
+        let proved = match v {
+            Val::Int(l) => match Lin::konst(LIM).sub(l) {
+                Some(g) => self.lin_status(F::Ge(g), st) == Status::Proved,
+                None => false,
+            },
+            _ => false,
+        };
+        let key = (self.cur.clone(), span.file, span.line, span.col);
+        *self.ops.entry(key).or_insert(true) &= proved;
+    }
+
     fn overflow(&mut self, op: BinOp, span: Span, v: &Val, st: &mut State) {
         if st.dead {
             return;
@@ -1527,6 +2155,9 @@ impl<'a> Verifier<'a> {
             }
             _ => None,
         };
+        if self.skip_goals {
+            return;
+        }
         let record = !self.quiet && !self.unfolding;
         let proved = match &product {
             Some((x, y)) => {
@@ -1567,13 +2198,98 @@ impl<'a> Verifier<'a> {
     }
 
     /// Record whether index `i` is provably within the bounds of the array with value `a`
+    /// An element passed `inout` (`&a[i]`, `&s.f[i].g`, the receiver of `s.f[i].q.push(x)`):
+    /// the generated code indexes the array as a place, so the first index (after struct
+    /// fields) is recorded as an element place's. Only an index without calls, which can
+    /// be evaluated again.
+    fn inout_index(&mut self, pl: &TPlace, st: &mut State) {
+        let (fp, ix) = match pl.path.first() {
+            Some(PlaceElem::Index(ix)) => (vec![], ix),
+            _ => match fields_index_more(&pl.path).or_else(|| field_then_index(&pl.path)) {
+                Some(x) => x,
+                None => return,
+            },
+        };
+        if !simple_index(ix) {
+            return;
+        }
+        let Some(mut arr) = st.env.get(&pl.root).cloned() else {
+            return;
+        };
+        let mut t = self
+            .p
+            .fns
+            .get(&self.cur)
+            .and_then(|f| f.locals.get(pl.root))
+            .map(|l| l.ty.clone());
+        for &i in &fp {
+            let ft = t
+                .as_ref()
+                .and_then(|t| self.struct_fields(t))
+                .and_then(|fs| fs.get(i).cloned());
+            arr = match (&arr, &ft) {
+                (Val::Obj(_), Some(ft)) => {
+                    let fv = self.field_of(&arr, i, ft);
+                    if let Some(t) = &t {
+                        self.field_len_axiom(t, i, &fv);
+                        if !st.dirty.contains(&pl.root) {
+                            self.field_bounds(t, i, &fv, st);
+                        }
+                    }
+                    fv
+                }
+                _ => Val::Unknown,
+            };
+            t = ft;
+        }
+        if let (Val::Obj(_), Some(Ty::Array(_))) = (&arr, &t) {
+            let iv = self.eval(ix, st);
+            self.bounds(ix.span, true, &arr, &iv, st);
+        }
+    }
+
+    /// The length `v` given by `a.len()` at `span`: recorded when it is the same constant
+    /// on every path (found among the candidate lengths), under the same conditions as
+    /// `bounds`.
+    fn len_site(&mut self, span: Span, v: &Val, st: &State) {
+        if st.dead || self.refining || self.infer_depth > 0 || self.skip_goals {
+            return;
+        }
+        let key = (self.cur.clone(), span.file, span.line, span.col);
+        if self.quiet || self.unfolding {
+            self.lconst.insert(key, None);
+            return;
+        }
+        let mut k = None;
+        if let Val::Int(l) = v {
+            if let Some(c) = l.as_const() {
+                k = Some(c);
+            } else {
+                let facts = self.context(st, &State::default());
+                let up: Vec<i128> = self.lens.clone();
+                let n = self.holding_prefix(v, true, &up, &facts);
+                if n > 0 {
+                    let lo = up[n - 1];
+                    let hi = Lin::konst(lo).sub(l);
+                    if hi.is_some_and(|g| self.holds_quick(&F::Ge(g), &facts)) {
+                        k = Some(lo);
+                    }
+                }
+            }
+        }
+        let e = self.lconst.entry(key).or_insert(k);
+        if *e != k {
+            *e = None;
+        }
+    }
+
     /// in state `st`, for the index at `span` (`place`: an element place).
     /// An index evaluated where the generated code may evaluate it in other states (a
     /// contract or measure translated quietly, an unfolded body) is recorded as not
     /// proved; one evaluated again by `refine`, or in a loop-inference run (whose
     /// assumptions are not yet proved), is not recorded.
     fn bounds(&mut self, span: Span, place: bool, a: &Val, i: &Val, st: &State) {
-        if st.dead || self.refining || self.infer_depth > 0 {
+        if st.dead || self.refining || self.infer_depth > 0 || self.skip_goals {
             return;
         }
         let key = (self.cur.clone(), span.file, span.line, span.col, place);
@@ -1773,6 +2489,13 @@ impl<'a> Verifier<'a> {
             }
             TExprKind::Float(x) => self.fval(Iv::konst(*x), st),
             TExprKind::Bool(b) => Val::Bool(if *b { F::True } else { F::False }),
+            // a dirty unpacked parameter used whole: published here
+            TExprKind::Local(id) if st.dirty.contains(id) => {
+                self.publish(*id, st);
+                st.dirty.remove(id);
+                st.clean.remove(id);
+                st.env.get(id).cloned().unwrap_or(Val::Unknown)
+            }
             TExprKind::Local(id) => match st.env.get(id) {
                 Some(v) => v.clone(),
                 None => {
@@ -1811,12 +2534,38 @@ impl<'a> Verifier<'a> {
                 if matches!(op, Builtin::Panic | Builtin::Todo) {
                     self.lemma_unreachable(e.span, st);
                 }
-                self.builtin(*op, args, &e.ty, st)
+                for a in args {
+                    if let Some(pl) = &a.inout {
+                        self.inout_index(pl, st);
+                    }
+                }
+                let v = self.builtin(*op, args, &e.ty, st);
+                if *op == Builtin::ArrLen {
+                    self.len_site(e.span, &v, st);
+                }
+                if *op == Builtin::IntAbs {
+                    self.abs_site(e.span, &v, st);
+                }
+                v
             }
             TExprKind::Field(b, i) => {
-                let bv = self.eval(b, st);
+                // a field of an unpacked parameter written since it was published: read
+                // without publishing the value, and without the inferred bounds
+                let dirty = match &b.kind {
+                    TExprKind::Local(id) => st.dirty.contains(id),
+                    _ => false,
+                };
+                let bv = match (&b.kind, dirty) {
+                    (TExprKind::Local(id), true) => st.env.get(id).cloned().unwrap_or(Val::Unknown),
+                    _ => self.eval(b, st),
+                };
                 let k = self.val_key(&bv).map(|k| format!("({}).f{}", k, i));
-                self.opaque(k, &e.ty)
+                let fv = self.opaque(k, &e.ty);
+                self.field_len_axiom(&b.ty, *i, &fv);
+                if !dirty {
+                    self.field_bounds(&b.ty, *i, &fv, st);
+                }
+                fv
             }
             TExprKind::TupleField(b, i) => {
                 let bv = self.eval(b, st);
@@ -1854,7 +2603,7 @@ impl<'a> Verifier<'a> {
                     None
                 });
                 if let Some((rest, kind)) = kind {
-                    if !self.quiet {
+                    if !self.quiet && !self.skip_goals {
                         let base = st.clone();
                         let mut est = st.clone();
                         let status = self.goal(c, &mut est, &base);
@@ -1895,6 +2644,10 @@ impl<'a> Verifier<'a> {
             }
             TExprKind::Match(s, arms) => {
                 let sv = self.eval(s, st);
+                // a scrutinee that is a place (`s.tasks[c].q1`): its index as a place
+                if let Some(pl) = crate::codegen::expr_place(s) {
+                    self.inout_index(&pl, st);
+                }
                 let mut outs = Vec::new();
                 for a in arms {
                     let mut sa = st.clone();
@@ -1907,6 +2660,8 @@ impl<'a> Verifier<'a> {
                         self.refine(g, true, &mut sa);
                     }
                     let v = self.eval(&a.body, &mut sa);
+                    // the arms join: dirty unpacked parameters are published at each arm's end
+                    self.publish_dirty(&mut sa);
                     outs.push((sa, v));
                 }
                 // after the match: what all live arms agree on is lost, keep the old facts
@@ -1915,6 +2670,8 @@ impl<'a> Verifier<'a> {
                     acc
                 });
                 self.havoc(st, &assigned);
+                st.dirty.clear();
+                st.clean.clear();
                 if outs.iter().all(|(s, _)| s.dead) {
                     st.dead = true;
                 }
@@ -1930,7 +2687,38 @@ impl<'a> Verifier<'a> {
                     {
                         Val::Int(l.clone())
                     }
-                    _ => self.fresh_val(&e.ty),
+                    _ => {
+                        let r = self.fresh_val(&e.ty);
+                        // an integer: it is one arm's value, with what that arm knows of it
+                        // (its facts about the value's atoms, a few small ones)
+                        let base = st.facts.len();
+                        if let Val::Int(rl) = &r {
+                            let mut alts = vec![];
+                            for (sa, v) in outs.iter().filter(|(s, _)| !s.dead) {
+                                let Val::Int(vl) = v else {
+                                    alts.clear();
+                                    break;
+                                };
+                                let Some(d) = rl.sub(vl) else {
+                                    alts.clear();
+                                    break;
+                                };
+                                let new: Vec<F> = sa.facts.get(base..).unwrap_or(&[]).to_vec();
+                                let mut conj = vec![F::Eq(d)];
+                                conj.extend(
+                                    slice(&new, &F::Ge(vl.clone()))
+                                        .into_iter()
+                                        .filter(|f| f_size(f) <= 8)
+                                        .take(6),
+                                );
+                                alts.push(F::And(conj));
+                            }
+                            if !alts.is_empty() && alts.len() <= 8 {
+                                st.facts.push(F::Or(alts));
+                            }
+                        }
+                        r
+                    }
                 }
             }
             TExprKind::Try(x, _) => {
@@ -1943,6 +2731,11 @@ impl<'a> Verifier<'a> {
                 // a fresh identity whose integer fields are known: reading `.f{i}` (or
                 // `.t{i}`) of it later gives the same term as the value stored here
                 let vals: Vec<Val> = xs.iter().map(|x| self.eval(x, st)).collect();
+                if let (TExprKind::StructLit(_), Ty::Adt(name, _)) = (&e.kind, &e.ty) {
+                    for (i, fv) in vals.iter().enumerate() {
+                        self.check_field_write(name, i, fv, e.span, st);
+                    }
+                }
                 let v = self.fresh_val(&e.ty);
                 if let Val::Obj(l) = &v {
                     let tag = if matches!(e.kind, TExprKind::Tuple(_)) {
@@ -2015,8 +2808,8 @@ impl<'a> Verifier<'a> {
     fn join(
         &mut self,
         st: &mut State,
-        t: State,
-        el: State,
+        mut t: State,
+        mut el: State,
         tv: Val,
         ev: Val,
         cf: Option<F>,
@@ -2033,6 +2826,40 @@ impl<'a> Verifier<'a> {
                 assigned.insert(*id);
             }
         }
+        // the branches join: an unpacked parameter dirty on one side only gets, on the
+        // clean side, the bounds of its fields as facts of that side, and stays dirty
+        let both: BTreeSet<LocalId> = t.dirty.union(&el.dirty).copied().collect();
+        for &id in &both {
+            if !t.dead && !t.dirty.contains(&id) {
+                self.clean_bounds(id, &mut t);
+            }
+            if !el.dead && !el.dirty.contains(&id) {
+                self.clean_bounds(id, &mut el);
+            }
+        }
+        st.dirty = both.clone();
+        st.clean = both
+            .iter()
+            .filter_map(|id| {
+                let side = |s: &State| -> Option<Val> {
+                    if s.dirty.contains(id) { s.clean.get(id).cloned() } else { s.env.get(id).cloned() }
+                };
+                match (t.dead, el.dead) {
+                    (true, _) => side(&el).map(|v| (*id, v)),
+                    (_, true) => side(&t).map(|v| (*id, v)),
+                    _ => match (side(&t), side(&el)) {
+                        (Some(a), Some(b)) if same(&a, &b) => Some((*id, a)),
+                        _ => None,
+                    },
+                }
+            })
+            .collect();
+        let hulls: Vec<(LocalId, Vec<(usize, Option<i128>, Option<i128>)>)> =
+            if t.dead || el.dead {
+                vec![]
+            } else {
+                both.iter().map(|&id| (id, self.field_hull(id, &t, &el))).collect()
+            };
         match (t.dead, el.dead) {
             (true, true) => {
                 st.dead = true;
@@ -2153,6 +2980,35 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        // the bounds the fields of a dirty unpacked parameter have on both sides, as plain
+        // facts (the joined facts are a disjunction too large for the candidate checks)
+        for (id, hs) in hulls {
+            let Some(v) = st.env.get(&id).cloned() else { continue };
+            let Some(Ty::Adt(sname, _)) = self
+                .p
+                .fns
+                .get(&self.cur)
+                .and_then(|f| f.locals.get(id))
+                .map(|l| l.ty.clone())
+            else {
+                continue;
+            };
+            let Some(t) = self.p.fns.get(&self.cur).and_then(|f| f.locals.get(id)).map(|l| l.ty.clone()) else {
+                continue;
+            };
+            let fts = self.struct_fields(&t).unwrap_or_default();
+            for (i, lo, hi) in hs {
+                let Some(ft) = fts.get(i) else { continue };
+                let fv = self.field_of(&v, i, ft);
+                let Some(l) = self.bounded_value(&sname, i, &fv) else { continue };
+                if let Some(g) = lo.and_then(|k| l.sub(&Lin::konst(k))) {
+                    st.facts.push(F::Ge(g));
+                }
+                if let Some(g) = hi.and_then(|k| Lin::konst(k).sub(&l)) {
+                    st.facts.push(F::Ge(g));
+                }
+            }
+        }
         let res = match (tv, ev) {
             (Val::Int(a), Val::Int(b)) => {
                 let r = self.fresh();
@@ -2263,6 +3119,12 @@ impl<'a> Verifier<'a> {
                 })
             }
             (Cand::Len(..), Some(h @ Val::Obj(_)), Some(e @ Val::Obj(_))) if same(h, e) => {
+                Some(true)
+            }
+            // a new value that shares the length atom (`same_len`)
+            (Cand::Len(..), Some(h @ Val::Obj(_)), Some(e @ Val::Obj(_)))
+                if self.len_atom(h).is_some() && self.len_atom(h) == self.len_atom(e) =>
+            {
                 Some(true)
             }
             _ => None,
@@ -2625,9 +3487,7 @@ impl<'a> Verifier<'a> {
         // inout arguments (`xs.push(1)`) change their variable
         for a in args {
             if let Some(pl) = &a.inout {
-                let mut s = HashSet::new();
-                s.insert(pl.root);
-                self.havoc(st, &s);
+                self.havoc_place(pl, st);
             }
         }
         if let Some((root, l0)) = pushed {
@@ -2825,7 +3685,7 @@ impl<'a> Verifier<'a> {
         let callee = self.p.fns.get(func);
         // the precondition at this call site
         if let Some(f) = callee {
-            if !f.requires.is_empty() && !self.quiet {
+            if !f.requires.is_empty() && !self.quiet && !self.skip_goals {
                 let mut cst = State {
                     fiv: st.fiv.clone(),
                     ..State::default()
@@ -2851,10 +3711,53 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        // the inferred parameter bounds at this call site
+        if !self.quiet && !self.unfolding {
+            if let Some(hs) = self.hyp.get(func).cloned() {
+                self.checked.insert((
+                    func.to_string(),
+                    span.file,
+                    span.line,
+                    span.col,
+                ));
+                // per parameter and direction, the candidates still standing, weakest
+                // first: `p >= k` implies every weaker one, so a binary search finds the
+                // strongest that holds here and refutes those above it
+                let mut groups: BTreeMap<(usize, bool), Vec<i128>> = BTreeMap::new();
+                for (pi, lower, k) in hs {
+                    if !self.refuted.contains(&(func.to_string(), pi, lower, k)) {
+                        groups.entry((pi, lower)).or_default().push(k);
+                    }
+                }
+                let facts = if groups.is_empty() {
+                    vec![]
+                } else {
+                    self.context(st, &State::default())
+                };
+                for ((pi, lower), mut ks) in groups {
+                    // weakest first: the smallest `k` of `p >= k`, the largest of `p <= k`
+                    ks.sort_unstable();
+                    if !lower {
+                        ks.reverse();
+                    }
+                    ks.dedup();
+                    let v = self.param_term(pi, &vals);
+                    let lo = self.holding_prefix(&v, lower, &ks, &facts);
+                    for &k in &ks[lo..] {
+                        self.refuted.insert((func.to_string(), pi, lower, k));
+                    }
+                }
+            }
+        }
         // each `inout` argument gets a new value; the values the callee's parameters end
         // with are those (`None` for a place the model cannot follow)
+        for a in args {
+            if let Some(pl) = &a.inout {
+                self.inout_index(pl, st);
+            }
+        }
         let mut post: Option<Vec<Val>> = Some(vec![]);
-        for (a, v) in args.iter().zip(vals.iter()) {
+        for (ai, (a, v)) in args.iter().zip(vals.iter()).enumerate() {
             let Some(pl) = &a.inout else {
                 if let Some(p) = &mut post {
                     p.push(v.clone());
@@ -2890,14 +3793,16 @@ impl<'a> Verifier<'a> {
             }
             match done {
                 Some(nv) => {
+                    // a callee that keeps the array's length
+                    if self.lkeep.contains(&(func.to_string(), ai)) {
+                        self.same_len(v, &nv, st);
+                    }
                     if let Some(p) = &mut post {
                         p.push(nv);
                     }
                 }
                 None => {
-                    let mut s = HashSet::new();
-                    s.insert(pl.root);
-                    self.havoc(st, &s);
+                    self.havoc_place(pl, st);
                     post = None;
                 }
             }
@@ -2917,6 +3822,22 @@ impl<'a> Verifier<'a> {
         );
         if let Val::Int(l) | Val::Obj(l) = &res {
             self.derived.extend(l.c.keys().copied());
+        }
+        // the inferred bounds of the result (the strongest each way)
+        let rb = if self.rhyp.contains_key(func) {
+            self.bounded(&res)
+        } else {
+            Val::Unknown
+        };
+        if let (Some(hs), Val::Int(l)) = (self.rhyp.get(func), &rb) {
+            let lo = hs.iter().filter(|h| h.0).map(|h| h.1).max();
+            let hi = hs.iter().filter(|h| !h.0).map(|h| h.1).min();
+            if let Some(g) = lo.and_then(|k| l.sub(&Lin::konst(k))) {
+                st.facts.push(F::Ge(g));
+            }
+            if let Some(g) = hi.and_then(|k| Lin::konst(k).sub(l)) {
+                st.facts.push(F::Ge(g));
+            }
         }
         // a pure call equals the callee's body over the arguments (unfolded one level)
         if let (Some(f), Val::Int(r), true) = (callee, &res, pure && !self.unfolding) {
@@ -3017,6 +3938,28 @@ impl<'a> Verifier<'a> {
             }
             TStmt::Assign(pl, e) => {
                 let v = self.eval(e, st);
+                if let (Some(PlaceElem::Field(j)), Some(f)) =
+                    (pl.path.last(), self.p.fns.get(&self.cur))
+                {
+                    if pl.path.len() == 1 && !self.unfolding && self.cur_unpacked.contains(&pl.root) {
+                        // checked where the value is published; the clean value it
+                        // leaves has every field in bounds, so the fields not written
+                        // keep them
+                        if !st.dirty.contains(&pl.root) {
+                            self.clean_bounds(pl.root, st);
+                            if let Some(cv) = st.env.get(&pl.root).cloned() {
+                                st.clean.insert(pl.root, cv);
+                            }
+                        }
+                        st.dirty.insert(pl.root);
+                        if self.skip_goals && !self.quiet && !st.dead {
+                            self.fchecked
+                                .insert((pl.span.file, pl.span.line, pl.span.col, *j));
+                        }
+                    } else if let Some((Some(owner), _)) = place_owner(self.p, f, pl) {
+                        self.check_field_write(&owner, *j, &v, pl.span, st);
+                    }
+                }
                 if pl.path.is_empty() {
                     let v = match v {
                         Val::Unknown => self.fresh_val(&pl.ty),
@@ -3072,13 +4015,23 @@ impl<'a> Verifier<'a> {
                             .and_then(|t| self.struct_fields(t))
                             .and_then(|fs| fs.get(i).cloned());
                         arr = match (&arr, &ft) {
-                            (Val::Obj(_), Some(ft)) => self.field_of(&arr, i, ft),
+                            (Val::Obj(_), Some(ft)) => {
+                                let fv = self.field_of(&arr, i, ft);
+                                if let Some(t) = &t {
+                                    self.field_len_axiom(t, i, &fv);
+                                    if !st.dirty.contains(&pl.root) {
+                                        self.field_bounds(t, i, &fv, st);
+                                    }
+                                }
+                                fv
+                            }
                             _ => Val::Unknown,
                         };
                         t = ft;
                     }
                     let na = Val::Obj(self.fresh());
                     if let (Val::Obj(_), Some(Ty::Array(_))) = (&arr, &t) {
+                        self.bounds(ix.span, true, &arr, &iv, st);
                         if let (Some(l0), Some(l1)) = (self.len_of(&arr), self.len_of(&na)) {
                             if let Some(d) = l1.sub(&l0) {
                                 st.facts.push(F::Eq(d));
@@ -3100,6 +4053,43 @@ impl<'a> Verifier<'a> {
                             self.havoc(st, &s);
                         }
                     }
+                } else if let Some((fp, ix)) = fields_index_more(&pl.path) {
+                    // `s.f[i].g... = v`: the index checked against the array in the field
+                    // (evaluated after the value, as in the generated code); the struct
+                    // variable gets a new value
+                    let old = st.env.get(&pl.root).cloned().unwrap_or(Val::Unknown);
+                    let iv = self.eval(ix, st);
+                    let mut t = self
+                        .p
+                        .fns
+                        .get(&self.cur)
+                        .and_then(|f| f.locals.get(pl.root))
+                        .map(|l| l.ty.clone());
+                    let mut arr = old;
+                    for &i in &fp {
+                        let ft = t
+                            .as_ref()
+                            .and_then(|t| self.struct_fields(t))
+                            .and_then(|fs| fs.get(i).cloned());
+                        arr = match (&arr, &ft) {
+                            (Val::Obj(_), Some(ft)) => {
+                                let fv = self.field_of(&arr, i, ft);
+                                if let Some(t) = &t {
+                                    self.field_len_axiom(t, i, &fv);
+                                    if !st.dirty.contains(&pl.root) {
+                                        self.field_bounds(t, i, &fv, st);
+                                    }
+                                }
+                                fv
+                            }
+                            _ => Val::Unknown,
+                        };
+                        t = ft;
+                    }
+                    if let (Val::Obj(_), Some(Ty::Array(_))) = (&arr, &t) {
+                        self.bounds(ix.span, true, &arr, &iv, st);
+                    }
+                    self.havoc_place(pl, st);
                 } else {
                     // an element place `a[i]...` of an array variable: the index is
                     // evaluated after the value (as in the generated code), and the
@@ -3141,6 +4131,7 @@ impl<'a> Verifier<'a> {
                 self.eval(e, st);
             }
             TStmt::While(c, body) => {
+                self.publish_dirty(st);
                 // invariants are asserts at the start of the condition block
                 let (invs, cond): (Vec<TExpr>, &TExpr) = match &c.kind {
                     TExprKind::Block(b) if b.stmts.iter().any(is_invariant) => (
@@ -3207,6 +4198,7 @@ impl<'a> Verifier<'a> {
                     self.termination(e, status, "non-negative");
                 }
                 self.block(body, &mut sb);
+                self.publish_dirty(&mut sb);
                 let cont = has_jump(body, true);
                 if !sb.dead || cont {
                     for inv in &invs {
@@ -3247,6 +4239,7 @@ impl<'a> Verifier<'a> {
                 inv,
                 body,
             } => {
+                self.publish_dirty(st);
                 let lv = self.eval(lo, st);
                 let hv = self.eval(hi, st);
                 let l = match lv {
@@ -3298,6 +4291,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 self.block(body, &mut sb);
+                self.publish_dirty(&mut sb);
                 if !inv.is_empty() {
                     let cont = has_jump(body, true);
                     if !sb.dead || cont {
@@ -3343,6 +4337,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             TStmt::ForArray { var, arr, body } => {
+                self.publish_dirty(st);
                 self.eval(arr, st);
                 let mut assigned = HashSet::new();
                 assigned_block(body, &mut assigned);
@@ -3355,6 +4350,7 @@ impl<'a> Verifier<'a> {
                 let v = self.fresh_val(&t);
                 sb.env.insert(*var, v);
                 self.block(body, &mut sb);
+                self.publish_dirty(&mut sb);
                 self.havoc(st, &assigned);
             }
             TStmt::Return(e, span) => {
@@ -3365,7 +4361,10 @@ impl<'a> Verifier<'a> {
                 self.check_ensures(v, *span, st);
                 st.dead = true;
             }
-            TStmt::Break | TStmt::Continue => st.dead = true,
+            TStmt::Break | TStmt::Continue => {
+                self.publish_dirty(st);
+                st.dead = true;
+            }
         }
     }
 
@@ -3426,6 +4425,10 @@ impl<'a> Verifier<'a> {
             TExprKind::Block(b) => self.block_tail(b, st, e.span),
             TExprKind::Match(s, arms) => {
                 let sv = self.eval(s, st);
+                // a scrutinee that is a place (`s.tasks[c].q1`): its index as a place
+                if let Some(pl) = crate::codegen::expr_place(s) {
+                    self.inout_index(&pl, st);
+                }
                 for a in arms {
                     let mut sa = st.clone();
                     self.bind_pattern(&a.pat, &sv, &s.ty, &mut sa);
@@ -3449,7 +4452,11 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_ensures(&mut self, v: Val, span: Span, st: &State) {
-        if st.dead || self.quiet {
+        for &id in &st.dirty {
+            self.publish(id, st);
+        }
+        self.check_result(&v, st);
+        if st.dead || self.quiet || self.skip_goals {
             return;
         }
         let Some(f) = self.p.fns.get(&self.cur) else {
@@ -3493,8 +4500,12 @@ impl<'a> Verifier<'a> {
 
     fn function(&mut self, name: &str, f: &TFn) {
         self.cur = name.to_string();
+        if self.skip_goals && !self.quiet {
+            self.rverified.insert(name.to_string());
+        }
         self.atoms.clear();
         self.axioms.clear();
+        self.flen_done.clear();
         self.terms.clear();
         self.lemmas.clear();
         self.reads.clear();
@@ -3512,12 +4523,39 @@ impl<'a> Verifier<'a> {
                 st.env.insert(id, v);
             }
         }
+        self.cur_unpacked = self.unpacked.get(name).cloned().unwrap_or_default();
         // assume the preconditions
         for r in &f.requires {
             if let TExprKind::Assert(c, _) = &r.kind {
                 let saved = std::mem::replace(&mut self.quiet, true);
                 self.assume(c, &mut st);
                 self.quiet = saved;
+            }
+        }
+        // assume the inferred parameter bounds
+        // (the strongest per parameter and direction: it implies the others)
+        if let Some(hs) = self.hyp.get(name).cloned() {
+            let mut best: BTreeMap<(usize, bool), i128> = BTreeMap::new();
+            for (pi, lower, k) in hs {
+                let e = best.entry((pi, lower)).or_insert(k);
+                *e = if lower { (*e).max(k) } else { (*e).min(k) };
+            }
+            let pvals: Vec<Val> = f
+                .params
+                .iter()
+                .map(|pid| st.env.get(pid).cloned().unwrap_or(Val::Unknown))
+                .collect();
+            for ((pi, lower), k) in best {
+                if let Val::Int(l) = self.param_term(pi, &pvals) {
+                    let g = if lower {
+                        l.sub(&Lin::konst(k))
+                    } else {
+                        Lin::konst(k).sub(&l)
+                    };
+                    if let Some(g) = g {
+                        st.facts.push(F::Ge(g));
+                    }
+                }
             }
         }
         let start = self.out.len();
@@ -3530,6 +4568,26 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+}
+
+/// A place path of one or more fields, an index and more (`.f[i].g`): the fields and the
+/// index.
+fn fields_index_more(path: &[PlaceElem]) -> Option<(Vec<usize>, &TExpr)> {
+    let k = path.iter().position(|e| matches!(e, PlaceElem::Index(_)))?;
+    if k == 0 || k + 1 == path.len() {
+        return None;
+    }
+    let PlaceElem::Index(ix) = &path[k] else {
+        return None;
+    };
+    let fp = path[..k]
+        .iter()
+        .map(|e| match e {
+            PlaceElem::Field(i) => Some(*i),
+            _ => None,
+        })
+        .collect::<Option<Vec<usize>>>()?;
+    Some((fp, ix))
 }
 
 /// A place path of one or more fields and then an index (`.f.g[i]`).
@@ -3549,6 +4607,16 @@ fn field_then_index(path: &[PlaceElem]) -> Option<(Vec<usize>, &TExpr)> {
         })
         .collect::<Option<Vec<usize>>>()?;
     Some((fp, ix))
+}
+
+/// An index expression without calls (locals, constants, arithmetic): evaluating it again
+/// changes nothing.
+fn simple_index(e: &TExpr) -> bool {
+    match &e.kind {
+        TExprKind::Local(_) | TExprKind::Int(_) => true,
+        TExprKind::Binary(_, a, b) => simple_index(a) && simple_index(b),
+        _ => false,
+    }
 }
 
 fn same(a: &Val, b: &Val) -> bool {
@@ -3848,7 +4916,23 @@ pub fn escaping_fns(p: &Program) -> HashSet<String> {
 }
 
 pub fn verify(p: &Program) -> Report {
-    let mut v = Verifier {
+    let escaping = escaping_fns(p);
+    // Houdini (Flanagan & Leino, FME 2001): guess bounds on the `Int` parameters of the
+    // functions whose every call site is known, assume them at entry, check them at every
+    // call site, drop those some site does not establish, and repeat until none fails. The
+    // survivors hold at every call by induction on the calls, and let the bodies prove
+    // their arithmetic cannot overflow (`n - 1` under `n != 0` with `n >= 0`).
+    let lens = len_pool(p);
+    let pool = bound_pool(p);
+    let mut hyp = houdini_candidates(p, &escaping, &lens, &pool);
+    let flen = field_lens(p);
+    let lkeep = len_keeping(p);
+    let unpacked = unpacked_params(p);
+    let (mut fhyp, fsites) = field_candidates(p, &pool);
+    let mut rhyp = result_candidates(p, &pool, &lens);
+    let new_v = |hyp: &HashMap<String, Vec<(usize, bool, i128)>>,
+                 fhyp: &HashMap<(String, usize), Vec<(bool, i128)>>,
+                 rhyp: &HashMap<String, Vec<(bool, i128)>>| Verifier {
         p,
         atoms: HashMap::new(),
         axioms: vec![],
@@ -3873,8 +4957,151 @@ pub fn verify(p: &Program) -> Report {
         infer_depth: 0,
         infer_budget: 0,
         ixs: HashMap::new(),
+        lconst: HashMap::new(),
+        lens: lens.clone(),
         refining: false,
+        hyp: hyp.clone(),
+        refuted: HashSet::new(),
+        checked: HashSet::new(),
+        flen: flen.clone(),
+        lkeep: lkeep.clone(),
+        unpacked: unpacked.clone(),
+        cur_unpacked: vec![],
+        flen_done: HashSet::new(),
+        skip_goals: false,
+        fhyp: fhyp.clone(),
+        frefuted: HashSet::new(),
+        fchecked: HashSet::new(),
+        rhyp: rhyp.clone(),
+        rrefuted: HashSet::new(),
+        rverified: HashSet::new(),
     };
+    // every function but the standard library's, verified in each round while the field
+    // bounds are in play (they are facts everywhere a field is read)
+    let user: BTreeSet<&str> = p
+        .fns
+        .keys()
+        .filter(|n| !n.starts_with("std."))
+        .map(|n| n.as_str())
+        .collect();
+    if !hyp.is_empty() || !fhyp.is_empty() || !rhyp.is_empty() {
+        let sites = call_sites(p);
+        let mut callers: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for (f, ss) in &sites {
+            for s in ss {
+                callers.entry(f.as_str()).or_default().insert(s.3.as_str());
+            }
+        }
+        // only the callers of a candidate's function can refute it; after the first round,
+        // only the functions whose own assumptions weakened
+        let mut dirty: BTreeSet<&str> = hyp
+            .keys()
+            .filter_map(|f| callers.get(f.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        if !fhyp.is_empty() || !rhyp.is_empty() {
+            dirty = user.clone();
+        }
+        let readers = field_readers(p);
+        let mut hv = new_v(&hyp, &fhyp, &rhyp);
+        hv.skip_goals = true;
+        let mut round = 0;
+        while !dirty.is_empty() {
+            hv.hyp = hyp.clone();
+            hv.fhyp = fhyp.clone();
+            hv.rhyp = rhyp.clone();
+            hv.refuted.clear();
+            for f in &dirty {
+                if let Some(tf) = p.fns.get(*f) {
+                    hv.function(f, tf);
+                }
+            }
+            hv.out.clear();
+            let mut next = BTreeSet::new();
+            hyp.retain(|f, hs| {
+                // a call site the walk did not check (code it does not visit) refutes all
+                let all_seen = sites.get(f).map_or(true, |ss| {
+                    ss.iter()
+                        .all(|s| hv.checked.contains(&(f.clone(), s.0, s.1, s.2)))
+                });
+                let before = hs.len();
+                if !all_seen {
+                    hs.clear();
+                } else {
+                    hs.retain(|&(pi, lo, k)| !hv.refuted.contains(&(f.clone(), pi, lo, k)));
+                }
+                if hs.len() != before {
+                    if let Some((k, _)) = p.fns.get_key_value(f) {
+                        next.insert(k.as_str());
+                    }
+                }
+                !hs.is_empty()
+            });
+            // field bounds: refutations stay (the candidates only shrink), and so do the
+            // checked sites (one is checked again whenever the facts there may weaken:
+            // the functions reading a field whose bounds weakened, or calling a function
+            // whose result bounds did, are verified again)
+            let mut fchanged: Vec<(String, usize)> = vec![];
+            fhyp.retain(|key, hs| {
+                let all_seen = fsites.get(key).map_or(false, |ss| {
+                    ss.iter().all(|s| hv.fchecked.contains(s))
+                });
+                let before = hs.len();
+                if !all_seen {
+                    hs.clear();
+                } else {
+                    hs.retain(|&(lo, k)| !hv.frefuted.contains(&(key.0.clone(), key.1, lo, k)));
+                }
+                if hs.len() != before {
+                    fchanged.push(key.clone());
+                }
+                !hs.is_empty()
+            });
+            // result bounds: a function not verified in this round (none of its returns
+            // checked) keeps none
+            let mut rchanged: Vec<String> = vec![];
+            rhyp.retain(|f, hs| {
+                let before = hs.len();
+                if !hv.rverified.contains(f) {
+                    hs.clear();
+                } else {
+                    hs.retain(|&(lo, k)| !hv.rrefuted.contains(&(f.clone(), lo, k)));
+                }
+                if hs.len() != before {
+                    rchanged.push(f.clone());
+                }
+                !hs.is_empty()
+            });
+            for k in &fchanged {
+                next.extend(readers.get(k).into_iter().flatten().copied());
+            }
+            for f in &rchanged {
+                next.extend(callers.get(f.as_str()).into_iter().flatten().copied());
+            }
+            next.retain(|f| user.contains(f));
+            if std::env::var("PG_HOUDINI_DEBUG").is_ok() {
+                let mut ks: Vec<_> = hyp.iter().collect();
+                ks.sort();
+                eprintln!("round {} {:?}", round, ks);
+                let mut fs: Vec<_> = fhyp.iter().collect();
+                fs.sort();
+                eprintln!("fields {:?}", fs);
+                let mut rs: Vec<_> = rhyp.iter().collect();
+                rs.sort();
+                eprintln!("results {:?}", rs);
+            }
+            dirty = next;
+            round += 1;
+            if round >= 40 {
+                hyp.clear();
+                fhyp.clear();
+                rhyp.clear();
+                break;
+            }
+        }
+    }
+    let mut v = new_v(&hyp, &fhyp, &rhyp);
     let mut names: Vec<&String> = p.fns.keys().collect();
     names.sort();
     for name in names {
@@ -3883,11 +5110,26 @@ pub fn verify(p: &Program) -> Report {
     }
     let v_ops = std::mem::take(&mut v.ops);
     let v_ixs = std::mem::take(&mut v.ixs);
+    let v_lconst = std::mem::take(&mut v.lconst);
+    // Inferred hypotheses hold for this whole program only: they may remove overflow and
+    // bounds checks, but contracts are judged (proved, left to run time or reported as
+    // broken) modularly, from their own clauses, as without inference.
+    let out = if hyp.is_empty() && fhyp.is_empty() && rhyp.is_empty() {
+        v.out
+    } else {
+        let (h0, f0, r0) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut pv = new_v(&h0, &f0, &r0);
+        let mut names: Vec<&String> = p.fns.keys().collect();
+        names.sort();
+        for name in names {
+            pv.function(name, &p.fns[name]);
+        }
+        pv.out
+    };
     let mut rep = Report {
-        obligations: v.out,
+        obligations: out,
         ..Default::default()
     };
-    let escaping = escaping_fns(p);
     let mut req_ok: HashMap<String, bool> = HashMap::new();
     let mut ens_ok: HashMap<String, bool> = HashMap::new();
     let mut inv_ok: HashMap<(u32, u32, u32), bool> = HashMap::new();
@@ -3924,6 +5166,10 @@ pub fn verify(p: &Program) -> Report {
     }
     rep.ops_proved = v_ops.into_iter().filter(|e| e.1).map(|e| e.0).collect();
     rep.ix_proved = v_ixs.into_iter().filter(|e| e.1).map(|e| e.0).collect();
+    rep.len_const = v_lconst
+        .into_iter()
+        .filter_map(|(k, c)| c.map(|c| (k, c)))
+        .collect();
     rep
 }
 
@@ -3944,4 +5190,636 @@ fn cmp_of(op: BinOp) -> Option<Cmp> {
         BinOp::Ne => Cmp::Ne,
         _ => return None,
     })
+}
+
+/// The calls of each function in the program, by position (bodies and contracts).
+/// Array fields of non-generic structs with the same length `L` in every value: every
+/// struct literal gives the field an array literal of `L` elements or `[x].repeat(k)`
+/// with `k` a literal, and no place ending at a field of that position is assigned or
+/// passed `inout` anywhere (so nothing pushes, pops or replaces it; storing to an element
+/// keeps the length). Then `len(s.f) == L` holds of every value of the struct: the only
+/// other ways to make one copy a value that has it. A library's users may build
+/// values it cannot see: whole programs only.
+fn field_lens(p: &Program) -> HashMap<(String, usize), i128> {
+    if p.main.is_none() {
+        return HashMap::new();
+    }
+    fn lit_len(e: &TExpr) -> Option<i128> {
+        match &e.kind {
+            TExprKind::Array(xs) => Some(xs.len() as i128),
+            TExprKind::Builtin {
+                op: Builtin::ArrRepeat,
+                args,
+            } if args.len() == 2 => {
+                let TExprKind::Array(xs) = &args[0].expr.kind else {
+                    return None;
+                };
+                let TExprKind::Int(k) = args[1].expr.kind else {
+                    return None;
+                };
+                (k >= 0).then(|| xs.len() as i128 * k as i128)
+            }
+            _ => None,
+        }
+    }
+    let mut cand: HashMap<(String, usize), Option<i128>> = HashMap::new();
+    let mut changed: HashSet<(Option<String>, usize)> = HashSet::new();
+    for f in p.fns.values() {
+        let mut ch2: Vec<(Option<String>, usize)> = vec![];
+        let mut ve = |e: &TExpr| match (&e.kind, &e.ty) {
+            (TExprKind::StructLit(args), Ty::Adt(name, _)) => {
+                let Some(si) = p.structs.get(name) else { return };
+                if !si.type_params.is_empty() {
+                    return;
+                }
+                for (j, a) in args.iter().enumerate() {
+                    if !matches!(si.fields.get(j), Some((_, Ty::Array(_)))) {
+                        continue;
+                    }
+                    let l = lit_len(a);
+                    let c = cand.entry((name.clone(), j)).or_insert(l);
+                    if *c != l {
+                        *c = None;
+                    }
+                }
+            }
+            (TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. }, _) => {
+                for pl in args.iter().filter_map(|a| a.inout.as_ref()) {
+                    changed.extend(place_owner(p, f, pl));
+                }
+            }
+            _ => {}
+        };
+        let mut vs = |s: &TStmt| {
+            if let TStmt::Assign(pl, _) = s {
+                ch2.extend(place_owner(p, f, pl));
+            }
+        };
+        walk_block(&f.body, &mut ve, &mut vs);
+        for c in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(c, &mut ve, &mut vs);
+        }
+        changed.extend(ch2);
+    }
+    cand.into_iter()
+        .filter_map(|((s, j), l)| {
+            let gone = changed.contains(&(Some(s.clone()), j)) || changed.contains(&(None, j));
+            (!gone).then_some(((s, j), l?))
+        })
+        .collect()
+}
+
+/// The struct fields (by name and position) a place goes through.
+fn place_fields(p: &Program, f: &TFn, pl: &TPlace, keys: &mut Vec<(String, usize)>) {
+    let mut t = f.locals.get(pl.root).map(|l| l.ty.clone());
+    for el in &pl.path {
+        t = match (el, t) {
+            (PlaceElem::Field(j), Some(Ty::Adt(n, targs))) => {
+                keys.push((n.clone(), *j));
+                p.structs.get(&n).and_then(|si| {
+                    let sub: HashMap<String, Ty> =
+                        si.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    si.fields.get(*j).map(|(_, ft)| ft.subst(&sub))
+                })
+            }
+            (PlaceElem::TupleField(j), Some(Ty::Tuple(ts))) => ts.get(*j).cloned(),
+            (PlaceElem::Index(_), Some(Ty::Array(e))) => Some(*e),
+            _ => None,
+        };
+    }
+}
+
+/// The functions reading each struct field (by name and position): field expressions,
+/// and the fields a place goes through.
+fn field_readers(p: &Program) -> HashMap<(String, usize), BTreeSet<&str>> {
+    let mut out: HashMap<(String, usize), BTreeSet<&str>> = HashMap::new();
+    for (name, f) in &p.fns {
+        let mut keys: Vec<(String, usize)> = vec![];
+        let mut pk: Vec<(String, usize)> = vec![];
+        let mut ve = |e: &TExpr| match &e.kind {
+            TExprKind::Field(b, i) => {
+                if let Ty::Adt(n, _) = &b.ty {
+                    keys.push((n.clone(), *i));
+                }
+            }
+            TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                for pl in args.iter().filter_map(|a| a.inout.as_ref()) {
+                    place_fields(p, f, pl, &mut keys);
+                }
+            }
+            _ => {}
+        };
+        let mut vs = |st: &TStmt| {
+            if let TStmt::Assign(pl, _) = st {
+                place_fields(p, f, pl, &mut pk);
+            }
+        };
+        walk_block(&f.body, &mut ve, &mut vs);
+        for c in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(c, &mut ve, &mut vs);
+        }
+        for k in keys.into_iter().chain(pk) {
+            out.entry(k).or_default().insert(name.as_str());
+        }
+    }
+    out
+}
+
+/// The struct whose field a place ends at (`None`: not known, so any struct's), and the
+/// field.
+fn place_owner(p: &Program, f: &TFn, pl: &TPlace) -> Option<(Option<String>, usize)> {
+    let (Some(PlaceElem::Field(i)), prefix) = (pl.path.last(), &pl.path[..pl.path.len().saturating_sub(1)]) else {
+        return None;
+    };
+    let mut t = f.locals.get(pl.root).map(|l| l.ty.clone());
+    for el in prefix {
+        t = match (el, t) {
+            (PlaceElem::Field(j), Some(Ty::Adt(n, targs))) => p.structs.get(&n).and_then(|si| {
+                let sub: HashMap<String, Ty> =
+                    si.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+                si.fields.get(*j).map(|(_, ft)| ft.subst(&sub))
+            }),
+            (PlaceElem::TupleField(j), Some(Ty::Tuple(ts))) => ts.get(*j).cloned(),
+            (PlaceElem::Index(_), Some(Ty::Array(e))) => Some(*e),
+            _ => None,
+        };
+    }
+    match t {
+        Some(Ty::Adt(n, _)) => Some((Some(n), *i)),
+        _ => Some((None, *i)),
+    }
+}
+
+/// The constants bounds are guessed from: those of the program's own functions, their
+/// negations and the neighbours of both, and 0: the 48 nearest zero.
+fn bound_pool(p: &Program) -> Vec<i128> {
+    let mut ks = BTreeSet::new();
+    for (name, f) in &p.fns {
+        if name.starts_with("std.") {
+            continue;
+        }
+        walk_block(
+            &f.body,
+            &mut |e: &TExpr| {
+                if let TExprKind::Int(k) = &e.kind {
+                    ks.insert(*k as i128);
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    let mut cand = BTreeSet::new();
+    cand.insert(0i128);
+    for k in ks {
+        // and their negations: `x - 150` makes `-150` a bound
+        if k.abs() <= 1 << 40 {
+            cand.extend([k - 1, k, k + 1, -k - 1, -k, -k + 1]);
+        }
+    }
+    let mut cand: Vec<i128> = cand.into_iter().collect();
+    cand.sort_by_key(|k| (k.abs(), *k));
+    cand.truncate(48);
+    cand
+}
+
+/// Candidate bounds for the `Int` results of the functions with a direct call (inferred
+/// postconditions): `>=` and `<=` each constant of the pool. Each return of the function
+/// must establish them, as the function is verified with all its candidates assumed at
+/// its calls. Whole programs only.
+fn result_candidates(
+    p: &Program,
+    pool: &[i128],
+    lens: &[i128],
+) -> HashMap<String, Vec<(bool, i128)>> {
+    let mut out = HashMap::new();
+    if p.main.is_none() {
+        return out;
+    }
+    let mut called: HashSet<String> = HashSet::new();
+    for f in p.fns.values() {
+        walk_block(
+            &f.body,
+            &mut |e: &TExpr| {
+                if let TExprKind::Call { func, .. } = &e.kind {
+                    called.insert(func.clone());
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    for (name, f) in &p.fns {
+        let ks = match f.ret {
+            Ty::Int => pool,
+            // an array result's bounds are about its length
+            Ty::Array(_) => lens,
+            _ => continue,
+        };
+        if name.starts_with("std.")
+            || f.test_name.is_some()
+            || p.trait_methods.contains(name)
+            || !called.contains(name)
+        {
+            continue;
+        }
+        let hs: Vec<(bool, i128)> = ks.iter().flat_map(|&k| [(true, k), (false, k)]).collect();
+        out.insert(name.clone(), hs);
+    }
+    out
+}
+
+/// Candidate bounds for the `Int` fields of non-generic structs (Houdini object
+/// invariants, as in ESC/Java): `>=` and `<=` each small constant of the functions that
+/// write the field (and their neighbours), and 0; with every write site of each field
+/// (struct literals and assignments to a place ending at it). A field passed `inout`
+/// somewhere, or written through a place whose struct is not known, gets none; nor does
+/// a struct an `extern` function returns. Whole programs only.
+#[allow(clippy::type_complexity)]
+fn field_candidates(
+    p: &Program,
+    pool: &[i128],
+) -> (
+    HashMap<(String, usize), Vec<(bool, i128)>>,
+    HashMap<(String, usize), Vec<(u32, u32, u32, usize)>>,
+) {
+    let mut out = HashMap::new();
+    let mut sites: HashMap<(String, usize), Vec<(u32, u32, u32, usize)>> = HashMap::new();
+    if p.main.is_none() {
+        return (out, sites);
+    }
+    // the lengths of the program's array literals and `[x].repeat(k)`, for array fields
+    let lens = len_pool(p);
+    let eligible = |n: &str| {
+        p.structs.get(n).is_some_and(|si| si.type_params.is_empty())
+            && !p
+                .externs
+                .values()
+                .any(|x| matches!(&x.ret, Ty::Adt(m, _) if m == n))
+    };
+    let mut writers: HashMap<(String, usize), BTreeSet<String>> = HashMap::new();
+    let mut excluded: HashSet<(String, usize)> = HashSet::new();
+    let mut excluded_idx: HashSet<usize> = HashSet::new();
+    for (name, f) in &p.fns {
+        let mut found: Vec<((String, usize), (u32, u32, u32, usize))> = vec![];
+        let mut inout: Vec<(Option<String>, usize)> = vec![];
+        let mut assigned: Vec<(Option<String>, usize, (u32, u32, u32))> = vec![];
+        let mut ve = |e: &TExpr| match (&e.kind, &e.ty) {
+            (TExprKind::StructLit(xs), Ty::Adt(n, _)) => {
+                for (j, x) in xs.iter().enumerate() {
+                    if matches!(x.ty, Ty::Int | Ty::Array(_)) {
+                        found.push(((n.clone(), j), (e.span.file, e.span.line, e.span.col, j)));
+                    }
+                }
+            }
+            (TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. }, _) => {
+                for pl in args.iter().filter_map(|a| a.inout.as_ref()) {
+                    inout.extend(place_owner(p, f, pl));
+                }
+            }
+            _ => {}
+        };
+        let mut vs = |st: &TStmt| {
+            if let TStmt::Assign(pl, _) = st {
+                if let Some((o, j)) = place_owner(p, f, pl) {
+                    assigned.push((o, j, (pl.span.file, pl.span.line, pl.span.col)));
+                }
+            }
+        };
+        walk_block(&f.body, &mut ve, &mut vs);
+        for c in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(c, &mut ve, &mut vs);
+        }
+        for (o, j) in inout {
+            match o {
+                Some(o) => excluded.insert((o, j)),
+                None => excluded_idx.insert(j),
+            };
+        }
+        for (o, j, (fl, l, c)) in assigned {
+            match o {
+                Some(o) => found.push(((o, j), (fl, l, c, j))),
+                None => {
+                    excluded_idx.insert(j);
+                }
+            }
+        }
+        for (k, site) in found {
+            writers.entry(k.clone()).or_default().insert(name.clone());
+            sites.entry(k).or_default().push(site);
+        }
+    }
+    for (key, ws) in &writers {
+        let (sn, j) = key;
+        let ft = p.structs.get(sn).and_then(|si| si.fields.get(*j)).map(|f| &f.1);
+        let pool = match ft {
+            Some(Ty::Int) => pool,
+            Some(Ty::Array(_)) => &lens[..],
+            _ => continue,
+        };
+        if !eligible(sn) || excluded.contains(key) || excluded_idx.contains(j) {
+            continue;
+        }
+        let _ = ws;
+        let hs: Vec<(bool, i128)> = pool.iter().flat_map(|&k| [(true, k), (false, k)]).collect();
+        out.insert(key.clone(), hs);
+    }
+    sites.retain(|k, _| out.contains_key(k));
+    (out, sites)
+}
+
+fn call_sites(p: &Program) -> HashMap<String, Vec<(u32, u32, u32, String)>> {
+    let mut out: HashMap<String, Vec<(u32, u32, u32, String)>> = HashMap::new();
+    for (name, f) in &p.fns {
+        let mut ve = |e: &TExpr| {
+            if let TExprKind::Call { func, .. } = &e.kind {
+                out.entry(func.clone()).or_default().push((
+                    e.span.file,
+                    e.span.line,
+                    e.span.col,
+                    name.clone(),
+                ));
+            }
+        };
+        walk_block(&f.body, &mut ve, &mut |_| {});
+        for c in f.requires.iter().chain(f.ensures.iter()) {
+            walk_expr(c, &mut ve, &mut |_| {});
+        }
+    }
+    out
+}
+
+/// The `inout` struct parameters of each function that it writes a field of directly
+/// (`b.x = v`) and no closure of it captures. Their inferred field bounds hold where the
+/// value is published (each return, each use of it whole, each loop boundary) rather
+/// than after every write, so a field may leave its range between two writes
+/// (`b.x += b.xv` before a clamp), as with an unpacked object in Boogie or Spec#.
+fn unpacked_params(p: &Program) -> HashMap<String, Vec<LocalId>> {
+    let mut out = HashMap::new();
+    for (name, f) in &p.fns {
+        let mut written: BTreeSet<LocalId> = BTreeSet::new();
+        let mut captured: HashSet<LocalId> = HashSet::new();
+        walk_block(
+            &f.body,
+            &mut |e: &TExpr| {
+                if let TExprKind::Lambda { captures, .. } = &e.kind {
+                    captured.extend(captures.iter().copied());
+                }
+            },
+            &mut |s: &TStmt| {
+                if let TStmt::Assign(pl, _) = s {
+                    if matches!(pl.path.as_slice(), [PlaceElem::Field(_)]) {
+                        written.insert(pl.root);
+                    }
+                }
+            },
+        );
+        let ids: Vec<LocalId> = written
+            .into_iter()
+            .filter(|id| {
+                !captured.contains(id)
+                    && f.params.contains(id)
+                    && f.locals.get(*id).is_some_and(|l| {
+                        l.inout
+                            && matches!(&l.ty, Ty::Adt(n, a) if a.is_empty() && p.structs.contains_key(n))
+                    })
+            })
+            .collect();
+        if !ids.is_empty() {
+            out.insert(name.clone(), ids);
+        }
+    }
+    out
+}
+
+/// The `inout` array parameters (function, position) whose length the function never
+/// changes: it writes only their elements (`v[i] = x`, `v[i].f = x`, `&v[i]`), and passes
+/// them whole only to parameters of the same kind (the greatest such set: recursion keeps
+/// the length if every call does).
+fn len_keeping(p: &Program) -> HashSet<(String, usize)> {
+    let mut keep: HashSet<(String, usize)> = HashSet::new();
+    for (name, f) in &p.fns {
+        for (i, pid) in f.params.iter().enumerate() {
+            let arr = f
+                .locals
+                .get(*pid)
+                .is_some_and(|l| l.inout && matches!(l.ty, Ty::Array(_)));
+            if arr {
+                keep.insert((name.clone(), i));
+            }
+        }
+    }
+    let elem = |pl: &TPlace| matches!(pl.path.first(), Some(PlaceElem::Index(_)));
+    loop {
+        let mut gone = vec![];
+        for (name, i) in &keep {
+            let f = &p.fns[name];
+            let pid = f.params[*i];
+            let ok = std::cell::Cell::new(true);
+            walk_block(
+                &f.body,
+                &mut |e: &TExpr| match &e.kind {
+                    TExprKind::Call { func, args, .. } => {
+                        for (ai, a) in args.iter().enumerate() {
+                            if let Some(pl) = &a.inout {
+                                if pl.root == pid
+                                    && !elem(pl)
+                                    && !(pl.path.is_empty() && keep.contains(&(func.clone(), ai)))
+                                {
+                                    ok.set(false);
+                                }
+                            }
+                        }
+                    }
+                    TExprKind::Builtin { args, .. } => {
+                        for a in args {
+                            if let Some(pl) = &a.inout {
+                                if pl.root == pid && !elem(pl) {
+                                    ok.set(false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                &mut |s: &TStmt| {
+                    if let TStmt::Assign(pl, _) = s {
+                        if pl.root == pid && !elem(pl) {
+                            ok.set(false);
+                        }
+                    }
+                },
+            );
+            if !ok.get() {
+                gone.push((name.clone(), *i));
+            }
+        }
+        if gone.is_empty() {
+            return keep;
+        }
+        for g in gone {
+            keep.remove(&g);
+        }
+    }
+}
+
+/// The lengths of the program's array literals and `[x].repeat(k)` (and 0), at most 32:
+/// the candidate bounds on array lengths.
+fn len_pool(p: &Program) -> Vec<i128> {
+    let mut lens = BTreeSet::new();
+    lens.insert(0i128);
+    for (name, f) in &p.fns {
+        if name.starts_with("std.") {
+            continue;
+        }
+        walk_block(
+            &f.body,
+            &mut |e: &TExpr| match &e.kind {
+                TExprKind::Array(xs) => {
+                    lens.insert(xs.len() as i128);
+                }
+                TExprKind::Builtin {
+                    op: Builtin::ArrRepeat,
+                    args,
+                } if args.len() == 2 => {
+                    if let (TExprKind::Array(xs), TExprKind::Int(k)) =
+                        (&args[0].expr.kind, &args[1].expr.kind)
+                    {
+                        if *k >= 0 && *k <= 1 << 40 {
+                            lens.insert(xs.len() as i128 * *k as i128);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            &mut |_| {},
+        );
+    }
+    let mut lens: Vec<i128> = lens.into_iter().collect();
+    lens.truncate(32);
+    lens
+}
+
+/// Candidate bounds for Houdini: for each `Int` parameter of a function called only
+/// directly, `>=` and `<=` each small constant of the function and its callers (and their
+/// neighbours), and 0.
+/// Parameter candidates at or above this index bound the sum of two parameters.
+const PAIR: usize = 1 << 20;
+
+fn houdini_candidates(
+    p: &Program,
+    escaping: &HashSet<String>,
+    lens: &[i128],
+    pool: &[i128],
+) -> HashMap<String, Vec<(usize, bool, i128)>> {
+    fn lits(b: &TBlock, out: &mut BTreeSet<i128>) {
+        walk_block(
+            b,
+            &mut |e: &TExpr| {
+                if let TExprKind::Int(k) = &e.kind {
+                    out.insert(*k as i128);
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    let mut callers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (name, f) in &p.fns {
+        walk_block(
+            &f.body,
+            &mut |e: &TExpr| {
+                if let TExprKind::Call { func, .. } = &e.kind {
+                    callers.entry(func.clone()).or_default().insert(name.clone());
+                }
+            },
+            &mut |_| {},
+        );
+    }
+    let mut out = HashMap::new();
+    // a library's functions may have callers outside it
+    if p.main.is_none() {
+        return out;
+    }
+    for (name, f) in &p.fns {
+        if escaping.contains(name)
+            || f.is_lambda
+            || !f.captures.is_empty()
+            || f.test_name.is_some()
+            || p.trait_methods.contains(name)
+            || name.starts_with("std.")
+            || !callers.contains_key(name)
+        {
+            continue;
+        }
+        let ints: Vec<usize> = f
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, pid)| f.locals.get(**pid).map_or(false, |l| l.ty == Ty::Int))
+            .map(|(i, _)| i)
+            .collect();
+        let arrs: Vec<usize> = f
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, pid)| {
+                f.locals
+                    .get(**pid)
+                    .map_or(false, |l| matches!(l.ty, Ty::Array(_)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if ints.is_empty() && arrs.is_empty() {
+            continue;
+        }
+        let mut ks = BTreeSet::new();
+        lits(&f.body, &mut ks);
+        for c in &callers[name] {
+            if let Some(cf) = p.fns.get(c) {
+                lits(&cf.body, &mut ks);
+            }
+        }
+        let mut cand = BTreeSet::new();
+        cand.insert(0i128);
+        for k in ks {
+            if k.abs() <= 1 << 40 {
+                cand.insert(k - 1);
+                cand.insert(k);
+                cand.insert(k + 1);
+            }
+        }
+        // the constants nearest zero first, at most 16, and those of the whole program
+        let mut cand: Vec<i128> = cand.into_iter().collect();
+        cand.sort_by_key(|k| k.abs());
+        cand.truncate(16);
+        cand.extend(pool.iter().copied());
+        cand.sort_unstable();
+        cand.dedup();
+        let mut hs = vec![];
+        for &i in &ints {
+            for &k in &cand {
+                hs.push((i, true, k));
+                hs.push((i, false, k));
+            }
+        }
+        // sums of two integer parameters, bounded by the small constants
+        if ints.len() <= 4 {
+            let small: Vec<i128> = cand.iter().copied().filter(|k| k.abs() <= 64).collect();
+            for (a, &i) in ints.iter().enumerate() {
+                for &j in &ints[a + 1..] {
+                    for &k in &small {
+                        hs.push((PAIR + i * 1024 + j, true, k));
+                        hs.push((PAIR + i * 1024 + j, false, k));
+                    }
+                }
+            }
+        }
+        // an array parameter's bounds are about its length
+        for i in arrs {
+            for &k in lens {
+                hs.push((i, true, k));
+                hs.push((i, false, k));
+            }
+        }
+        out.insert(name.clone(), hs);
+    }
+    out
 }

@@ -33,6 +33,9 @@ jobs:
       - name: Verifier soundness (no false claim may be proved)
         if: always()
         run: python3 tools/soundness/soundness.py --seed "$SEED" -n 400 -j 4 --keep "$RUNNER_TEMP/soundness"
+      - name: Inferred field bounds (debug and release agree)
+        if: always()
+        run: python3 tools/soundness/fields.py --pg target/release/pg --seed "$SEED" -n 300 -j 4 --keep "$RUNNER_TEMP/fields"
       - name: Documentation code blocks
         if: always()
         run: python3 tools/doctest/doctest.py
@@ -57,4 +60,5 @@ jobs:
             ${{ runner.temp }}/pgsmith
             ${{ runner.temp }}/emi
             ${{ runner.temp }}/soundness
+            ${{ runner.temp }}/fields
           if-no-files-found: ignore

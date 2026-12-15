@@ -1,0 +1,21 @@
+// Array lengths through calls: a function that only writes elements keeps the length;
+// one that grows the array, or passes it on to one that does, does not; a length that
+// differs between call sites, or between returns, is no constant
+fn set(inout v: [Int], i: Int, x: Int) { v[i] = x }
+fn grow(inout v: [Int]) { v.push(7) }
+fn via(inout v: [Int]) { grow(&v) }
+fn cut(inout v: [Int]) { v = [v[0]] }
+fn last(v: [Int]) -> Int { v[v.len() - 1] }
+fn width(v: [Int]) -> Int { v.len() * 2 }
+fn mk(n: Int) -> [Int] { if n > 0 { [1, 2, 3] } else { [1, 2, 3, 4, 5] } }
+
+fn main(io: Io) {
+    var a = [0].repeat(3)
+    set(&a, 2, 9)
+    via(&a)
+    io.println("{a[3]} {last(a)} {last([1, 2, 3, 4, 5])} {width(a)} {mk(1).len()} {mk(0).len()}")
+    var b = [0].repeat(2)
+    set(&b, 1, 1)
+    cut(&b)
+    io.println(b[1])
+}

@@ -490,29 +490,33 @@ static char *pg_strdup(const char *s) {
 #else
 #define PG_POOL_TLS
 #endif
-PG_STATE(PG_POOL_TLS void *pg_node_lists[PG_NODE_CLASSES], = {0});
+/* The lists hold addresses as integers (`uintptr_t`, never stored through any other
+ * type): a store to a pointer-typed place cannot change them, so when a block is freed
+ * and one of its class allocated soon after, the compiler sees the same block come back
+ * and keeps it in a register (the node is reused in place). */
+PG_STATE(PG_POOL_TLS uintptr_t pg_node_lists[PG_NODE_CLASSES], = {0});
 /* an empty list goes to malloc out of line: the hit path needs no saved registers */
 static PG_COLD void *pg_node_alloc_slow(size_t n) { return pg_alloc(n); }
 static inline void *pg_node_alloc(size_t n) {
     size_t c = (n + 15) >> 4;
     if (c < PG_NODE_CLASSES) {
-        void *p = pg_node_lists[c];
-        if (__builtin_expect(p != NULL, 1)) { pg_node_lists[c] = *(void **)p; return p; }
+        uintptr_t p = pg_node_lists[c];
+        if (__builtin_expect(p != 0, 1)) { pg_node_lists[c] = *(uintptr_t *)p; return (void *)p; }
         return pg_node_alloc_slow(c << 4);
     }
     return pg_alloc(n);
 }
 static inline void pg_node_free(void *p, size_t n) {
     size_t c = (n + 15) >> 4;
-    if (c < PG_NODE_CLASSES) { *(void **)p = pg_node_lists[c]; pg_node_lists[c] = p; return; }
+    if (c < PG_NODE_CLASSES) { *(uintptr_t *)p = pg_node_lists[c]; pg_node_lists[c] = (uintptr_t)p; return; }
     free(p);
 }
 /* give this thread's free blocks back to malloc (a worker thread, as it ends) */
 static void pg_node_flush(void) {
     for (int c = 0; c < PG_NODE_CLASSES; c++) {
-        void *p = pg_node_lists[c];
-        while (p) { void *next = *(void **)p; free(p); p = next; }
-        pg_node_lists[c] = NULL;
+        uintptr_t p = pg_node_lists[c];
+        while (p) { uintptr_t next = *(uintptr_t *)p; free((void *)p); p = next; }
+        pg_node_lists[c] = 0;
     }
 }
 #else
@@ -533,6 +537,18 @@ static inline int64_t pg_sub_i(int64_t a, int64_t b, const char *loc) {
     if (__builtin_sub_overflow(a, b, &r)) pg_panic("integer overflow in `-`", loc);
     return r;
 }
+/* `place += k` (k a constant) on a place behind a pointer: one read-modify-write
+   instruction and a jump on overflow, where GCC and Clang would load, add, test and store.
+   x86-64 with GCC 11+ or Clang 11+ (`asm goto` with an output); elsewhere the checked add. */
+#if defined(__OPTIMIZE__) && defined(__x86_64__) && !defined(__TINYC__) && \
+    ((defined(__clang__) && __clang_major__ >= 11) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+#define PG_ADD_MEM(p, k, msg, loc) do { __label__ pg_ovf_; \
+    __asm__ goto ("addq %1, %0\n\tjo %l[pg_ovf_]" : "+m"(*(p)) : "e"((int64_t)(k)) : "cc" : pg_ovf_); \
+    if (0) { pg_ovf_: pg_panic(msg, loc); } } while (0)
+#else
+#define PG_ADD_MEM(p, k, msg, loc) do { int64_t *pg_p_ = (p); \
+    if (__builtin_add_overflow(*pg_p_, (int64_t)(k), pg_p_)) pg_panic(msg, loc); } while (0)
+#endif
 static inline int64_t pg_mul_i(int64_t a, int64_t b, const char *loc) {
     int64_t r;
     if (__builtin_mul_overflow(a, b, &r)) pg_panic("integer overflow in `*`", loc);
@@ -1155,13 +1171,29 @@ static inline PgArr *pg_arr_drop_front(PgArr *a, int64_t k) {
     }
     return a;
 }
+/* the same with the element size known to the compiler (`sizeof` of the element's C
+ * type): no division by a loaded size */
+static inline PgArr *pg_arr_drop_front_sz(PgArr *a, int64_t k, size_t sz) {
+    size_t b = sz * (size_t)k;
+    a->data += b;
+    a->off += b;
+    a->len -= k;
+    a->cap -= k;
+    if (a->len == 0) {
+        a->cap += (int64_t)(a->off / sz);
+        a->data -= a->off;
+        a->off = 0;
+    }
+    return a;
+}
 static void pg_arr_reserve(PgArr *a, int64_t n) {
     PG_RT("array growth");
     if (n > a->cap) {
         size_t sz = a->desc->size;
         /* taken front elements outnumber the live ones: moving the live ones back costs
-         * no more than the pops that made the room */
-        if (a->off && a->off / sz >= (size_t)a->len) {
+         * no more than the pops that made the room. A small queue first grows to 16
+         * elements, so that it is not moved back at every push */
+        if (a->off && a->off / sz >= (size_t)a->len && a->cap + (int64_t)(a->off / sz) >= 16) {
             pg_arr_pack(a);
             if (n <= a->cap) return;
         }
@@ -1278,6 +1310,18 @@ static PgArr *pg_arr_append(PgArr *a, PgArr *b) {
         for (int64_t i = 0; i < n; i++) a->desc->retain(a->data + (size_t)(a->len + i) * sz);
     a->len += n;
     return a;
+}
+/* `[x].repeat(n)` for an element with no reference counts: one allocation filled with
+   copies of `*x`, with no one-element array built first. */
+static PgArr *pg_arr_fill(const PgTypeDesc *d, const void *x, int64_t n, const char *loc) {
+    if (n < 0) pg_panic("repeat count is negative", loc);
+    if ((uint64_t)n > SIZE_MAX / d->size) pg_panic("repeated array is too large", loc);
+    PgArr *c = pg_arr_new(d, n);
+    size_t sz = d->size;
+    if (sz == 1) memset(c->data, *(const unsigned char *)x, (size_t)n);
+    else for (int64_t i = 0; i < n; i++) memcpy(c->data + (size_t)i * sz, x, sz);
+    c->len = n;
+    return c;
 }
 static PgArr *pg_arr_repeat(PgArr *a, int64_t n, const char *loc) {
     if (n < 0) pg_panic("repeat count is negative", loc);
@@ -2834,6 +2878,8 @@ static inline int64_t pg_abs_i(int64_t x, const char *loc) {
     if (x == INT64_MIN) pg_panic("integer overflow in abs", loc);
     return x < 0 ? -x : x;
 }
+/* abs of an argument the verifier proved is not INT64_MIN */
+static inline int64_t pg_abs_u(int64_t x) { return x < 0 ? -x : x; }
 
 /* ------------------------------------------------------------------ structured parallelism */
 

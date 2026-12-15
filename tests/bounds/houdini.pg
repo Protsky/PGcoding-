@@ -1,0 +1,32 @@
+// Inferred parameter bounds (Houdini): each check that a call site can break stays
+fn inc(x: Int) -> Int { x + 1 }
+
+fn down(n: Int, acc: Int) -> Int {
+    if n == 0 { acc } else { down(n - 1, acc + 1) }
+}
+
+fn twice(k: Int) -> Int { k * 2 }
+
+fn edge(x: Int) -> Int { x + 10 }
+
+fn rec(c: Int) -> Int {
+    if c == 7 { return c }
+    rec(c + 1)
+}
+
+fn in_req(a: Int) -> Int
+    requires a + 1 > 0
+{
+    a
+}
+
+fn via_value(x: Int) -> Int { x + 1 }
+
+fn main(io: Io) {
+    io.println("{inc(1)} {down(5, 0)} {twice(21)} {rec(0)} {in_req(3)}")
+    let f = via_value
+    io.println("{f(41)}")
+    let big = io.args().len() + 9223372036854775798
+    io.println("{edge(-5)}")
+    io.println("{edge(big)}")
+}

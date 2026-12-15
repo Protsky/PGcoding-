@@ -1,0 +1,22 @@
+// `abs` of a field: no check where the field's bounds keep it away from the most
+// negative integer, which has no absolute value
+struct Acc { n: Int }
+
+fn flip(inout a: Acc, k: Int) -> Int {
+    a.n = k
+    let r = a.n.abs()
+    a.n = 3
+    r
+}
+
+fn mag(inout a: Acc) -> Int {
+    a.n = 0 - a.n.abs()
+    a.n
+}
+
+fn main(io: Io) {
+    var a = Acc { n: 2 }
+    io.println("{mag(&a)} {mag(&a)}")
+    io.println(flip(&a, -5))
+    io.println(flip(&a, -9223372036854775807 - 1))
+}

@@ -286,22 +286,27 @@ impl<'a> Live<'a> {
 
 /// Reads grouped by statement-level unit; also records the sink context of each read.
 #[derive(Default)]
-struct Units {
+struct Units<'a> {
     sole: HashSet<Key>,
     seen: HashMap<Key, usize>,
     sinks: Vec<(Key, Sink, Option<String>)>,
+    /// the program, to tell boxed (recursive) enums
+    p: Option<&'a Program>,
 }
 
-impl Units {
+impl Units<'_> {
     /// A `match` consumes its scrutinee only if an arm has a guard or builds a value of the
     /// scrutinee's type in tail position (which can reuse the matched cell). Otherwise the
     /// scrutinee is read where it is: a match that only reads scalars borrows it, and so
     /// does one on a borrowed parameter, whose bindings then borrow its fields (see
     /// `Codegen::gen_match`). A parameter matched like this stays borrowed.
     fn match_sink(&self, s: &TExpr, arms: &[TArm]) -> Sink {
-        let uses = arms
-            .iter()
-            .any(|a| a.guard.is_some() || tail_builds(&a.body, &s.ty));
+        // a recursive enum's cell can also be reused by a constructor anywhere in the arm
+        // (as in Lean's borrow inference: a parameter whose cell is reused is owned)
+        let rec = self.p.is_some_and(|p| recursive_enum(p, &s.ty));
+        let uses = arms.iter().any(|a| {
+            a.guard.is_some() || tail_builds(&a.body, &s.ty) || (rec && builds(&a.body, &s.ty))
+        });
         if uses { Sink::Direct } else { Sink::No }
     }
 
@@ -610,7 +615,7 @@ fn param_matches(f: &TFn) -> Vec<(Key, LocalId, Vec<LocalId>)> {
     out
 }
 
-pub fn analyze(f: &TFn) -> FnMoves {
+pub fn analyze(p: &Program, f: &TFn) -> FnMoves {
     let mut exit: Set = HashSet::new();
     for e in &f.ensures {
         locals_in(e, &mut exit);
@@ -626,7 +631,10 @@ pub fn analyze(f: &TFn) -> FnMoves {
     };
     let mut live = exit;
     lv.block(&f.body, &mut live);
-    let mut u = Units::default();
+    let mut u = Units {
+        p: Some(p),
+        ..Units::default()
+    };
     u.block_pos(&f.body);
     let movable: HashSet<Key> = lv
         .last
@@ -858,7 +866,7 @@ pub fn analyze_program(
     let mut restores = HashMap::new();
     let mut all: Vec<(String, FnMoves)> = vec![];
     for (name, f) in &p.fns {
-        all.push((name.clone(), analyze(f)));
+        all.push((name.clone(), analyze(p, f)));
     }
     let eligible = |name: &str| {
         let f = &p.fns[name];
@@ -932,6 +940,24 @@ pub fn analyze_program(
 }
 
 /// `e` builds a variant of type `ty` in tail position.
+/// Whether `e` builds a value of type `ty` with a payload anywhere.
+fn builds(e: &TExpr, ty: &Ty) -> bool {
+    let mut found = false;
+    walk_expr(
+        e,
+        &mut |x: &TExpr| {
+            if let TExprKind::Variant { args, .. } = &x.kind
+                && !args.is_empty()
+                && &x.ty == ty
+            {
+                found = true;
+            }
+        },
+        &mut |_| {},
+    );
+    found
+}
+
 fn tail_builds(e: &TExpr, ty: &Ty) -> bool {
     match &e.kind {
         TExprKind::Variant { args, .. } => !args.is_empty() && &e.ty == ty,

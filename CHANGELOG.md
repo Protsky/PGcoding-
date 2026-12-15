@@ -103,6 +103,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   iteration).
 - `[Int]` sorts of 1024 elements or more use an LSD radix sort that skips constant bytes
   (sort benchmark 0.33 s -> 0.15 s, below Rust's `sort` in instructions).
+- The verifier infers facts about the whole program and uses them only to remove
+  overflow and bounds checks (contracts are still judged from their own clauses): bounds
+  on the integer parameters and the array parameters' lengths of functions whose every
+  call is known (Houdini, as in ESC/Java), bounds on `Int` results and on array results'
+  lengths, and object invariants on struct fields (`Int` values, array lengths) checked
+  at every write. An `inout` array parameter that a function only indexes keeps its
+  length across calls; an element passed `inout` (`&a[i]`) leaves the array's length as
+  it was. A `len()` proved constant becomes the constant (constant loop bounds). permute
+  323k -> 235k, sieve 138k -> 80k, queens 148k -> 92k, nbody 155M -> 133M instructions
+  per iteration.
+- Enums that cannot contain themselves are values (a tag and a union passed like a
+  struct), not reference-counted cells; a recursive enum's cell is reused by a
+  constructor anywhere in the arm that frees it; small functions get copies that borrow
+  consumed parameters the caller keeps (no retain/release around the call); `x += k` on
+  an `inout` integer is an add in memory and a jump on overflow; `[x].repeat(n)` of a
+  plain value fills the new array directly (storage 2.08M -> 1.06M).
+- `--release` uses `-O3` with GCC 12 or later (without procedure cloning, with the cheap
+  vectorizer cost model, with a larger budget before a function counts as large) and
+  `-fno-math-errno` with every compiler (`sqrt` is one instruction); free lists hold
+  addresses as integers, so a node freed and one allocated soon after are seen as the
+  same block (towers 506k -> 473k).
+- `inout` struct parameters are unpacked, as objects are in Spec# and Boogie: their
+  inferred field bounds may be broken between writes and are checked where the value is
+  used whole, at loop boundaries and on return; the bounds the two branches of an `if`
+  give a field are kept as plain facts; inferred bounds may also bound the sum of two
+  integer parameters (`from + to` in `towers`, octagon-style); `x.abs()` of an argument
+  bounded away from the most negative integer has no check; an index in an `inout`
+  argument (`&balls[j]`, `s.tasks[t].wkq.push(q)`) or in a `match` or `if let` on a place
+  (`if let [p, ..rest] = s.tasks[c].q1`) is proved like one in an assignment (bounce
+  132k -> 125k, towers 473k -> 459k, richards 6.92M -> 6.77M).
+- A small array used as a queue (`[x, ..rest]` at the front, `push` at the back) grows to
+  16 elements before its live elements are moved back to the start, instead of moving
+  them at every `push` once full; `[x, ..rest]` drops the front with the element size
+  known (richards 6.77M -> 6.42M, towers 459k -> 452k).
 
 ### Fixed
 

@@ -121,8 +121,9 @@ Inside a project, FILE.pg may be omitted: the manifest's entry is used.
 
 options:
   --json            machine-readable diagnostics (one JSON object per line)
-  --release         optimize (-O2); default is a fast debug build (-O0 -g, with tcc
-                    when installed and the program starts no threads; PG_NO_TCC=1 opts out)
+  --release         optimize (-O3 with GCC 12 or later, else -O2); default is a fast
+                    debug build (-O0 -g, with tcc when installed and the program starts
+                    no threads; PG_NO_TCC=1 opts out)
   --profile         run optimized and sample where the time goes: a table of functions
                     at exit and folded stacks for flame graphs in pg-profile.folded
                     ($PG_PROFILE_OUT); Linux and macOS
@@ -644,7 +645,26 @@ fn real_main() -> ExitCode {
         cflags.push("-DPG_PROFILE".into());
     }
     if opts.release {
-        cflags.push("-O2".into());
+        if !wasm && gcc_major(&compiler).is_some_and(|v| v >= 12) {
+            // GCC's -O3 without procedure cloning (which can blow up compile time on
+            // recursive code) and with -O2's cautious vectorizer: fewer instructions than
+            // -O2 on most programs, at the same compile time; and a larger budget before a
+            // function counts as large, so that functions called once (a scheduler's task
+            // bodies) are inlined into their big caller
+            cflags.extend(
+                [
+                    "-O3",
+                    "-fno-ipa-cp-clone",
+                    "-fvect-cost-model=very-cheap",
+                    "--param=large-function-insns=6000",
+                ]
+                .map(String::from),
+            );
+        } else {
+            cflags.push("-O2".into());
+        }
+        // PG never reads `errno`: `sqrt` and the like compile to single instructions
+        cflags.push("-fno-math-errno".into());
     } else if wasm {
         cflags.push("-O1".into());
     } else {
@@ -819,6 +839,22 @@ fn on_path(p: &str) -> Option<String> {
             .find(|f| f.is_file())
             .map(|f| f.to_string_lossy().to_string())
     })
+}
+
+/// The major version of `cc` when it is GCC (not Clang, which may answer as `cc` or `gcc`).
+fn gcc_major(cc: &str) -> Option<u32> {
+    let out = |a: &str| {
+        Command::new(cc)
+            .arg(a)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+    };
+    if out("--version")?.to_lowercase().contains("clang") {
+        return None;
+    }
+    out("-dumpversion")?.trim().split('.').next()?.parse().ok()
 }
 
 /// The C compiler when $CC is not set: `cc`, else `gcc`, else `clang`.

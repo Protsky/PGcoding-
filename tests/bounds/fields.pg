@@ -1,0 +1,45 @@
+// Inferred bounds of struct fields and function results (Houdini): an index through a
+// field is proved only when every write of the field keeps it in range
+struct Cur { i: Int, xs: [Int] }
+
+fn get(c: Cur) -> Int { c.xs[c.i] }
+
+fn bump(inout c: Cur) {
+    c.i = if c.i == 3 { 0 } else { c.i + 1 }
+}
+
+struct Bad { i: Int, xs: [Int] }
+
+fn bad_get(b: Bad) -> Int { b.xs[b.i] }
+
+struct Out { i: Int, xs: [Int] }
+
+fn set_seven(inout i: Int) { i = 7 }
+
+fn out_get(o: Out) -> Int { o.xs[o.i] }
+
+fn wrap(k: Int) -> Int { if k > 2 { 2 } else if k < 0 { 0 } else { k } }
+
+fn far(k: Int) -> Int { if k > 2 { 9 } else { 0 } }
+
+fn main(io: Io) {
+    let xs = [10, 20, 30, 40]
+    var c = Cur { i: 0, xs: xs }
+    var t = 0
+    for k in 0..10 {
+        t += get(c)
+        bump(&c)
+    }
+    io.println("{t}")
+    let arr = [1, 2, 3]
+    let n = io.args().len()
+    io.println("{arr[wrap(n + 1)]} {arr[wrap(n - 5)]}")
+    var o = Out { i: 1, xs: [5, 6, 7] }
+    io.println("{out_get(o)}")
+    set_seven(&o.i)
+    var b = Bad { i: 1, xs: [5, 6, 7, 8] }
+    io.println("{bad_get(b)}")
+    io.println("{arr[far(n)]}")
+    b.i = 4
+    io.println("{bad_get(b)}")
+}

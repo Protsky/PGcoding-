@@ -499,6 +499,7 @@ pub fn check_program(
     prog.invariants_static = rep.invariants_proved.clone();
     prog.ops_static = rep.ops_proved.clone();
     prog.ix_static = rep.ix_proved.clone();
+    prog.len_static = rep.len_const.clone();
     prog.contracts = rep.obligations;
     Ok(prog)
 }

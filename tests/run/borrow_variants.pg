@@ -1,0 +1,53 @@
+// A function that consumes a parameter gets a copy that borrows it, for callers that keep
+// their value: every value must stay intact and be released exactly once.
+enum L { Nil, Cons(Int, L) }
+
+struct Box { l: L, tag: Str }
+
+fn mk(n: Int) -> L {
+    if n == 0 { Nil } else { Cons(n, mk(n - 1)) }
+}
+
+fn len(l: L) -> Int {
+    var n = 0
+    var c = l
+    while let Cons(_, r) = c {
+        n += 1
+        c = r
+    }
+    n
+}
+
+fn rest(l: L) -> L {
+    match l {
+        Nil => Nil,
+        Cons(_, r) => r,
+    }
+}
+
+fn keep(l: L) -> L { l }
+
+fn wrap(l: L, s: Str) -> Box { Box { l: l, tag: s } }
+
+fn pick(a: L, b: L, c: Bool) -> L { if c { a } else { b } }
+
+fn main(io: Io) {
+    let a = mk(5)
+    let b = rest(a)
+    let c = rest(rest(a))
+    io.println("{len(a)} {len(b)} {len(c)}")
+    let k = keep(a)
+    let w = wrap(a, "t")
+    let w2 = wrap(b, w.tag)
+    io.println("{len(k)} {len(w.l)} {len(w2.l)} {w2.tag}")
+    let p = pick(a, b, false)
+    let q = pick(a, b, true)
+    io.println("{len(p)} {len(q)} {len(a)} {len(b)}")
+    var cur = mk(3)
+    var steps = 0
+    while len(cur) > 0 {
+        cur = rest(cur)
+        steps += 1
+    }
+    io.println("{steps} {len(rest(Nil))}")
+}

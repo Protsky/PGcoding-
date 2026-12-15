@@ -579,6 +579,9 @@ pub struct Program {
     pub ops_static: HashSet<(String, u32, u32, u32)>,
     /// array indexes (see `verify::IxKey`) proved in bounds: no run-time bounds check
     pub ix_static: HashSet<crate::verify::IxKey>,
+    /// `a.len()` calls (function, position) proved to give the same constant on every
+    /// path: the constant replaces the load
+    pub len_static: HashMap<(String, u32, u32, u32), i128>,
     /// every use of a struct field by name (access, assignment, literal): (span of the
     /// name, struct, field index), for references and rename
     pub field_uses: Vec<(crate::ast::Span, String, usize)>,
@@ -682,4 +685,47 @@ pub fn walk_expr(e: &TExpr, v: &mut dyn FnMut(&TExpr), s: &mut dyn FnMut(&TStmt)
         }
         _ => {}
     }
+}
+
+/// Whether enum `t` contains itself by value (through struct fields, tuple elements and
+/// enum payloads; arrays, strings and closures hold references): such an enum has no
+/// finite size and lives in a reference-counted cell. Other enums are passed by value.
+pub fn recursive_enum(p: &Program, t: &Ty) -> bool {
+    fn fields(p: &Program, t: &Ty) -> Vec<Ty> {
+        let sub = |tps: &[String], args: &[Ty]| -> HashMap<String, Ty> {
+            tps.iter().cloned().zip(args.iter().cloned()).collect()
+        };
+        match t {
+            Ty::Tuple(ts) => ts.clone(),
+            Ty::Adt(n, args) => {
+                if let Some(e) = p.enums.get(n) {
+                    let s = sub(&e.type_params, args);
+                    e.variants
+                        .iter()
+                        .flat_map(|(_, fs)| fs.iter().map(|f| f.subst(&s)))
+                        .collect()
+                } else if let Some(st) = p.structs.get(n) {
+                    let s = sub(&st.type_params, args);
+                    st.fields.iter().map(|(_, f)| f.subst(&s)).collect()
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        }
+    }
+    if !matches!(t, Ty::Adt(n, _) if p.enums.contains_key(n)) {
+        return false;
+    }
+    let mut seen: HashSet<Ty> = HashSet::new();
+    let mut todo = fields(p, t);
+    while let Some(ft) = todo.pop() {
+        if ft == *t {
+            return true;
+        }
+        if seen.insert(ft.clone()) {
+            todo.extend(fields(p, &ft));
+        }
+    }
+    false
 }

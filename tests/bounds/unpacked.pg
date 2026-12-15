@@ -1,0 +1,35 @@
+// Fields of an `inout` struct parameter may leave their bounds between writes: the
+// bounds are checked where the value is used whole, at loop boundaries and on return.
+// A bound that a use whole breaks is no bound (`scale` overflows).
+struct Ball { x: Int, v: Int }
+struct Acc { n: Int }
+
+fn step(inout b: Ball) {
+    b.x += b.v
+    if b.x > 100 { b.x = 100
+        b.v = 0 - b.v.abs() }
+    if b.x < 0 { b.x = 0
+        b.v = b.v.abs() }
+}
+
+fn scale(a: Acc) -> Int { a.n * 1000000000000 }
+
+fn spike(inout a: Acc) -> Int {
+    a.n = 10000000
+    let r = scale(a)
+    a.n = 1
+    r
+}
+
+fn main(io: Io) {
+    var b = Ball { x: 50, v: 7 }
+    var hits = 0
+    for i in 0..40 {
+        step(&b)
+        if b.x == 0 || b.x == 100 { hits += 1 }
+    }
+    io.println("{b.x} {b.v} {hits}")
+    var a = Acc { n: 2 }
+    io.println(scale(a))
+    io.println(spike(&a))
+}
