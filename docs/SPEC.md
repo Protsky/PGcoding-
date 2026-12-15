@@ -913,7 +913,7 @@ fn main(io: Io) {
 |---|---|---|
 | `Io` | `main` | everything below, plus `print println eprintln read_line read_file write_file args exit clock_ms random_int` |
 | `Console` | `io.console()` | `print(s)`, `println(s)`, `eprintln(s)`, `read_line() -> Option[Str]` |
-| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `is_dir(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
+| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `is_dir(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)`, `read_range(p, offset, len) -> Result[[UInt8], Str]`, `stat(p)`/`lstat(p) -> Result[FileInfo, Str]` (`size modified_ms mode is_file is_dir is_symlink`), `create_dir(p)`, `create_dir_all(p)`, `remove_dir(p)`, `rename(from, to)`, `symlink(target, p)`, `read_link(p) -> Result[Str, Str]`, `set_mode(p, mode)`, `sync(p)` (fsync), `truncate(p, len)` |
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `now_ns() -> Int` (monotonic nanoseconds, for timing short work), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |

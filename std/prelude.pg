@@ -747,9 +747,95 @@ pub fn maximum[T: Ord](xs: [T]) -> Option[T] {
 
 // ------------------------------------------------------------------ capabilities
 
-/// File system access: `read_file`, `write_file`, `append_file`, `exists`,
-/// `remove_file`, `list_dir`. Obtained with `io.fs()`.
+/// File system access: `read_file`, `write_file`, `read_bytes`, `write_bytes`,
+/// `append_file`, `read_range`, `exists`, `is_dir`, `stat`, `lstat`, `list_dir`,
+/// `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `rename`, `symlink`,
+/// `read_link`, `set_mode`, `sync`, `truncate`. Obtained with `io.fs()`.
 pub struct Fs {}
+
+/// What `Fs.stat` and `Fs.lstat` tell about a file: its size in bytes, when it was last
+/// modified (milliseconds since 1970 UTC), its permission bits (`0o644` is 420) and kind.
+pub struct FileInfo {
+    size: Int,
+    modified_ms: Int,
+    mode: Int,
+    is_file: Bool,
+    is_dir: Bool,
+    is_symlink: Bool,
+}
+
+fn file_info(v: [Int]) -> FileInfo {
+    FileInfo {
+        size: v[0],
+        modified_ms: v[1],
+        mode: v[2],
+        is_file: v[3] == 1,
+        is_dir: v[3] == 2,
+        is_symlink: v[3] == 3,
+    }
+}
+
+impl Fs {
+    /// Create the directory `path`; its parent must exist, and `path` must not.
+    pub fn create_dir(self, path: Str) -> Result[(), Str] {
+        let _ = self.__sys(0, path, "", 511)?
+        Ok(())
+    }
+
+    /// Create the directory `path` and any missing parents; one that exists is fine.
+    pub fn create_dir_all(self, path: Str) -> Result[(), Str] {
+        let _ = self.__sys(1, path, "", 511)?
+        Ok(())
+    }
+
+    /// Remove the directory `path`, which must be empty.
+    pub fn remove_dir(self, path: Str) -> Result[(), Str] {
+        let _ = self.__sys(2, path, "", 0)?
+        Ok(())
+    }
+
+    /// Rename (move) `from` to `to`, replacing a file at `to`: atomic on one file system,
+    /// which makes "write a temporary file, then rename it" a safe way to replace a file.
+    pub fn rename(self, from: Str, to: Str) -> Result[(), Str] {
+        let _ = self.__sys(3, from, to, 0)?
+        Ok(())
+    }
+
+    /// Size, modification time, mode and kind of `path`, following symbolic links.
+    pub fn stat(self, path: Str) -> Result[FileInfo, Str] {
+        Ok(file_info(self.__sys(4, path, "", 0)?))
+    }
+
+    /// As `stat`, but of a symbolic link itself rather than what it points to.
+    pub fn lstat(self, path: Str) -> Result[FileInfo, Str] {
+        Ok(file_info(self.__sys(5, path, "", 0)?))
+    }
+
+    /// Create a symbolic link at `path` that points to `target`.
+    pub fn symlink(self, target: Str, path: Str) -> Result[(), Str] {
+        let _ = self.__sys(6, target, path, 0)?
+        Ok(())
+    }
+
+    /// Set the permission bits of `path`, e.g. `fs.set_mode(p, 0o600)`.
+    pub fn set_mode(self, path: Str, mode: Int) -> Result[(), Str] {
+        let _ = self.__sys(7, path, "", mode)?
+        Ok(())
+    }
+
+    /// Make what was written to the file (or directory entry) `path` durable: flush it
+    /// from the operating system's cache to the disk.
+    pub fn sync(self, path: Str) -> Result[(), Str] {
+        let _ = self.__sys(8, path, "", 0)?
+        Ok(())
+    }
+
+    /// Cut the file `path` to `len` bytes (or extend it with zero bytes).
+    pub fn truncate(self, path: Str, len: Int) -> Result[(), Str] {
+        let _ = self.__sys(9, path, "", len)?
+        Ok(())
+    }
+}
 
 /// Running other programs: `run(cmd, args)` and `run_input(cmd, args, stdin)`, each
 /// `-> Result[ProcOutput, Str]`. No shell is involved. Obtained with `io.proc()`.

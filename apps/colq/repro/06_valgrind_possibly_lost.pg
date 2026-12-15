@@ -1,0 +1,18 @@
+// Finding 6 (runtime / tooling): every PG executable fails a plain valgrind leak check.
+//
+// Commands:  pg build --release repro/06_valgrind_possibly_lost.pg -o /tmp/hello
+//            valgrind --leak-check=full --error-exitcode=9 /tmp/hello; echo $?
+//
+// Expected: a program that allocates nothing reports no leak and exits 0.
+// Actual:   "288 bytes in 1 blocks are possibly lost" (the TLS of the thread that runs
+//           `main`, allocated in pthread_create from the runtime's main), and exit 9,
+//           since valgrind counts "possibly lost" as an error by default. The process
+//           exits from that thread while the first thread waits in pthread_join.
+//           Without PG_NO_SLAB=1 a real program also reports every 64 KB node slab as
+//           "possibly lost" (slabs are never freed by design); PG_NO_SLAB is mentioned
+//           only in a comment of tests/memcheck_pools.sh, not in the user docs.
+// Workaround in colq: run valgrind with PG_NO_SLAB=1 and read the "definitely lost"
+//           and error lines; the 288 bytes are ignored as runtime noise.
+fn main(io: Io) {
+    io.println("hi")
+}

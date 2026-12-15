@@ -1,0 +1,234 @@
+// lexer: SQL text to tokens. Keywords are case-insensitive and come out upper-case;
+// identifiers keep their case ("double quotes" make any text an identifier); strings
+// use single quotes with '' for a quote. Every token records its byte offset so
+// errors can point at it.
+
+pub enum Tok {
+    TIdent(Str),
+    TKw(Str),
+    TInt(Int),
+    TFloat(Float),
+    TStr(Str),
+    TSym(Str),
+    TEnd,
+}
+
+pub struct Token {
+    tok: Tok,
+    pos: Int,
+}
+
+const KEYWORDS: [Str] = [
+    "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "OFFSET",
+    "AS", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "IS", "IN", "BETWEEN", "LIKE", "ASC",
+    "DESC", "NULLS", "FIRST", "LAST", "JOIN", "INNER", "ON", "CASE", "WHEN", "THEN", "ELSE",
+    "END", "CAST",
+]
+
+pub fn tok_text(t: Tok) -> Str {
+    match t {
+        TIdent(s) => "identifier `{s}`",
+        TKw(s) => "`{s}`",
+        TInt(n) => "number {n}",
+        TFloat(x) => "number {x}",
+        TStr(s) => "string '{s}'",
+        TSym(s) => "`{s}`",
+        TEnd => "the end of the query",
+    }
+}
+
+/// An error message with the query and a caret under byte `pos`.
+pub fn located(src: Str, pos: Int, msg: Str) -> Str {
+    let p = pos.max(0).min(src.len())
+    // the line holding `pos`, and the column within it in characters
+    var start = 0
+    var line = 1
+    for i in 0..p {
+        if src.byte_at(i) == 10 {
+            start = i + 1
+            line += 1
+        }
+    }
+    var end = p
+    while end < src.len() && src.byte_at(end) != 10 {
+        end += 1
+    }
+    let text = src.slice(start, end)
+    var col = 0
+    var i = start
+    while i < p {
+        // count characters, not bytes: skip UTF-8 continuation bytes
+        if src.byte_at(i) < 128 || src.byte_at(i) >= 192 {
+            col += 1
+        }
+        i += 1
+    }
+    "query error at line {line}, column {col + 1}: {msg}\n  {text}\n  {" ".repeat(col)}^"
+}
+
+fn is_ident_start(c: Int) -> Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+pub fn tokenize(src: Str) -> Result[[Token], Str] {
+    var out: [Token] = []
+    let n = src.len()
+    var i = 0
+    while i < n {
+        let c = src.byte_at(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        // -- comment to the end of the line
+        if c == 45 && i + 1 < n && src.byte_at(i + 1) == 45 {
+            while i < n && src.byte_at(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        let start = i
+        if is_ident_start(c) {
+            while i < n && (is_ident_start(src.byte_at(i)) || is_digit(src.byte_at(i))) {
+                i += 1
+            }
+            let word = src.slice(start, i)
+            let up = word.to_upper()
+            if KEYWORDS.contains(up) {
+                out.push(Token { tok: TKw(up), pos: start })
+            } else {
+                out.push(Token { tok: TIdent(word), pos: start })
+            }
+            continue
+        }
+        if is_digit(c) || (c == 46 && i + 1 < n && is_digit(src.byte_at(i + 1))) {
+            var float = false
+            while i < n && is_digit(src.byte_at(i)) {
+                i += 1
+            }
+            if i < n && src.byte_at(i) == 46 {
+                float = true
+                i += 1
+                while i < n && is_digit(src.byte_at(i)) {
+                    i += 1
+                }
+            }
+            if i < n && (src.byte_at(i) == 101 || src.byte_at(i) == 69) {
+                var j = i + 1
+                if j < n && (src.byte_at(j) == 43 || src.byte_at(j) == 45) {
+                    j += 1
+                }
+                if j < n && is_digit(src.byte_at(j)) {
+                    float = true
+                    i = j
+                    while i < n && is_digit(src.byte_at(i)) {
+                        i += 1
+                    }
+                }
+            }
+            if i < n && is_ident_start(src.byte_at(i)) {
+                return Err(located(src, start, "malformed number `{src.slice(start, i + 1)}`"))
+            }
+            let text = src.slice(start, i)
+            if float {
+                match text.parse_float() {
+                    Some(x) => out.push(Token { tok: TFloat(x), pos: start }),
+                    None => return Err(located(src, start, "malformed number `{text}`")),
+                }
+            } else {
+                let after_minus = out.len() > 0 && out[out.len() - 1].tok == TSym("-")
+                match text.parse_int() {
+                    Some(x) => out.push(Token { tok: TInt(x), pos: start }),
+                    // 2^63 only exists negated: the parser folds `-` into it
+                    None if after_minus && text == "9223372036854775808" => out.push(Token { tok: TInt(Int.MIN), pos: start }),
+                    None => return Err(located(src, start, "integer {text} does not fit in 64 bits")),
+                }
+            }
+            continue
+        }
+        if c == 39 || c == 34 {
+            // 'string' or "identifier"; a doubled quote stands for itself
+            var sb = StrBuilder.new()
+            i += 1
+            var seg = i
+            var closed = false
+            while i < n {
+                if src.byte_at(i) == c {
+                    if i + 1 < n && src.byte_at(i + 1) == c {
+                        sb.push(src.slice(seg, i + 1))
+                        i += 2
+                        seg = i
+                        continue
+                    }
+                    sb.push(src.slice(seg, i))
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                let what = if c == 39 { "string" } else { "quoted identifier" }
+                return Err(located(src, start, "unterminated {what}"))
+            }
+            let s = sb.to_str()
+            if c == 39 {
+                out.push(Token { tok: TStr(s), pos: start })
+            } else {
+                if s == "" {
+                    return Err(located(src, start, "empty quoted identifier"))
+                }
+                out.push(Token { tok: TIdent(s), pos: start })
+            }
+            continue
+        }
+        let two = if i + 1 < n { src.slice(i, i + 2) } else { "" }
+        if two == "<=" || two == ">=" || two == "!=" || two == "<>" || two == "||" || two == "==" {
+            out.push(Token { tok: TSym(if two == "<>" { "!=" } else if two == "==" { "=" } else { two }), pos: start })
+            i += 2
+            continue
+        }
+        let one = src.slice(i, i + 1)
+        if "=<>+-*/%(),.;".contains(one) && c < 128 {
+            out.push(Token { tok: TSym(one), pos: start })
+            i += 1
+            continue
+        }
+        // a whole character, for the message
+        var j = i + 1
+        while j < n && src.byte_at(j) >= 128 && src.byte_at(j) < 192 {
+            j += 1
+        }
+        return Err(located(src, start, "unexpected character `{src.slice(i, j)}`"))
+    }
+    out.push(Token { tok: TEnd, pos: n })
+    Ok(out)
+}
+
+fn toks(src: Str) -> [Tok] {
+    tokenize(src).unwrap().map(fn(t) { t.tok })
+}
+
+test "keywords, identifiers, numbers, strings, symbols" {
+    assert(toks("select Name, 42, 2.5e3 FROM t") == [TKw("SELECT"), TIdent("Name"), TSym(","), TInt(42), TSym(","), TFloat(2500.0), TKw("FROM"), TIdent("t"), TEnd])
+    assert(toks("'it''s' \"my col\" <> <= || .5") == [TStr("it's"), TIdent("my col"), TSym("!="), TSym("<="), TSym("||"), TFloat(0.5), TEnd])
+    assert(toks("a -- comment\n b") == [TIdent("a"), TIdent("b"), TEnd])
+    assert(toks("x.y") == [TIdent("x"), TSym("."), TIdent("y"), TEnd])
+    assert(tokenize("1e").is_err())
+}
+
+test "lexical errors point at the problem" {
+    let e = tokenize("select 'abc").err().unwrap()
+    assert(e.contains("unterminated string") && e.contains("column 8"))
+    let e2 = tokenize("select a # b").err().unwrap()
+    assert(e2.contains("unexpected character `#`") && e2.contains("column 10") && e2.ends_with("\n           ^"))
+    assert(tokenize("select 99999999999999999999").err().unwrap().contains("64 bits"))
+    assert(tokenize("select 12abc").err().unwrap().contains("malformed number"))
+    assert(tokenize("select \"\"").is_err())
+    let e3 = tokenize("select é, a ? b").err().unwrap()
+    assert(e3.contains("column 13"))
+}

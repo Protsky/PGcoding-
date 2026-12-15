@@ -1,0 +1,477 @@
+// types: the value types of colq and the column vector that the executor works on.
+// A `Col` holds one batch of one column: the values of its type in one typed array
+// (no per-value boxing), plus a null flag per row when any row is null.
+
+/// A column type. `TNull` is the type of the literal `NULL` before it meets a context.
+pub enum Ty {
+    TInt,
+    TFloat,
+    TStr,
+    TBool,
+    TNull,
+}
+
+pub fn ty_name(t: Ty) -> Str {
+    match t {
+        TInt => "Int",
+        TFloat => "Float",
+        TStr => "Str",
+        TBool => "Bool",
+        TNull => "Null",
+    }
+}
+
+/// The type code stored in a colq file header.
+pub fn ty_code(t: Ty) -> Int {
+    match t {
+        TInt => 1,
+        TFloat => 2,
+        TStr => 3,
+        TBool => 4,
+        TNull => 5,
+    }
+}
+
+pub fn ty_from_code(c: Int) -> Option[Ty] {
+    match c {
+        1 => Some(TInt),
+        2 => Some(TFloat),
+        3 => Some(TStr),
+        4 => Some(TBool),
+        5 => Some(TNull),
+        _ => None,
+    }
+}
+
+pub fn is_numeric(t: Ty) -> Bool {
+    t == TInt || t == TFloat
+}
+
+/// A single value: literals in queries, block statistics, rows in sort runs.
+pub enum Val {
+    VNull,
+    VInt(Int),
+    VFloat(Float),
+    VStr(Str),
+    VBool(Bool),
+}
+
+pub fn val_ty(v: Val) -> Ty {
+    match v {
+        VNull => TNull,
+        VInt(_) => TInt,
+        VFloat(_) => TFloat,
+        VStr(_) => TStr,
+        VBool(_) => TBool,
+    }
+}
+
+/// Orders two non-null values the way SQL does: numbers by value (an `Int` and a
+/// `Float` compare as numbers), strings by their bytes, `false` before `true`.
+/// Values of unrelated types are ordered by type so the order stays total.
+pub fn val_cmp(a: Val, b: Val) -> Int {
+    match (a, b) {
+        (VNull, VNull) => 0,
+        (VNull, _) => -1,
+        (_, VNull) => 1,
+        (VInt(x), VInt(y)) => x.cmp(y),
+        (VFloat(x), VFloat(y)) => float_cmp(x, y),
+        (VInt(x), VFloat(y)) => int_float_cmp(x, y),
+        (VFloat(x), VInt(y)) => 0 - int_float_cmp(y, x),
+        (VStr(x), VStr(y)) => x.cmp(y),
+        (VBool(x), VBool(y)) => x.cmp(y),
+        (x, y) => ty_code(val_ty(x)).cmp(ty_code(val_ty(y))),
+    }
+}
+
+/// Total order on floats: -inf < ... < inf < NaN.
+pub fn float_cmp(x: Float, y: Float) -> Int {
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else if x == y {
+        0
+    } else {
+        x.cmp(y)
+    }
+}
+
+/// Compares an `Int` with a `Float` exactly (no rounding of large integers).
+pub fn int_float_cmp(x: Int, y: Float) -> Int {
+    if y.is_nan() {
+        return -1
+    }
+    if y >= 9223372036854775808.0 {
+        return -1
+    }
+    if y < -9223372036854775808.0 {
+        return 1
+    }
+    let t = y.trunc()
+    let ti = t.to_int()
+    if x < ti {
+        -1
+    } else if x > ti {
+        1
+    } else if y > t {
+        -1
+    } else if y < t {
+        1
+    } else {
+        0
+    }
+}
+
+/// One batch of one column.
+pub struct Col {
+    ty: Ty,
+    /// `TInt` values, and `TBool` as 0 / 1
+    ints: [Int],
+    flts: [Float],
+    strs: [Str],
+    /// empty when no row is null, otherwise one flag per row
+    nulls: [Bool],
+    n: Int,
+}
+
+pub fn new_col(ty: Ty) -> Col {
+    Col { ty: ty, ints: [], flts: [], strs: [], nulls: [], n: 0 }
+}
+
+pub fn int_col(xs: [Int]) -> Col {
+    Col { ty: TInt, ints: xs, flts: [], strs: [], nulls: [], n: xs.len() }
+}
+
+pub fn float_col(xs: [Float]) -> Col {
+    Col { ty: TFloat, ints: [], flts: xs, strs: [], nulls: [], n: xs.len() }
+}
+
+pub fn str_col(xs: [Str]) -> Col {
+    Col { ty: TStr, ints: [], flts: [], strs: xs, nulls: [], n: xs.len() }
+}
+
+pub fn bool_col(xs: [Bool]) -> Col {
+    Col { ty: TBool, ints: xs.map(fn(b) { if b { 1 } else { 0 } }), flts: [], strs: [], nulls: [], n: xs.len() }
+}
+
+/// A column of `n` copies of `v` (a `NULL` of type `ty` when `v` is `VNull`).
+pub fn const_col(v: Val, ty: Ty, n: Int) -> Col {
+    match v {
+        VInt(x) => int_col([x].repeat(n)),
+        VFloat(x) => float_col([x].repeat(n)),
+        VStr(x) => str_col([x].repeat(n)),
+        VBool(x) => Col { ty: TBool, ..int_col([if x { 1 } else { 0 }].repeat(n)) },
+        VNull => null_col(ty, n),
+    }
+}
+
+/// `n` nulls of type `ty`.
+pub fn null_col(ty: Ty, n: Int) -> Col {
+    var c = new_col(ty)
+    match ty {
+        TFloat => c.flts = [0.0].repeat(n),
+        TStr => c.strs = [""].repeat(n),
+        _ => c.ints = [0].repeat(n),
+    }
+    c.nulls = [true].repeat(n)
+    c.n = n
+    c
+}
+
+impl Col {
+    pub fn is_null(self, i: Int) -> Bool {
+        self.nulls.len() > 0 && self.nulls[i]
+    }
+
+    pub fn has_nulls(self) -> Bool {
+        self.nulls.len() > 0
+    }
+
+    pub fn null_count(self) -> Int {
+        var k = 0
+        for b in self.nulls {
+            if b {
+                k += 1
+            }
+        }
+        k
+    }
+
+    fn mark(inout self, null: Bool) {
+        if null && self.nulls.len() == 0 {
+            self.nulls = [false].repeat(self.n)
+            self.nulls.push(true)
+        } else if self.nulls.len() > 0 {
+            self.nulls.push(null)
+        }
+        self.n += 1
+    }
+
+    pub fn push_null(inout self) {
+        match self.ty {
+            TFloat => self.flts.push(0.0),
+            TStr => self.strs.push(""),
+            _ => self.ints.push(0),
+        }
+        self.mark(true)
+    }
+
+    pub fn push_int(inout self, x: Int) {
+        self.ints.push(x)
+        self.mark(false)
+    }
+
+    pub fn push_float(inout self, x: Float) {
+        self.flts.push(x)
+        self.mark(false)
+    }
+
+    pub fn push_str(inout self, x: Str) {
+        self.strs.push(x)
+        self.mark(false)
+    }
+
+    pub fn push_bool(inout self, x: Bool) {
+        self.ints.push(if x { 1 } else { 0 })
+        self.mark(false)
+    }
+
+    pub fn push_val(inout self, v: Val) {
+        match v {
+            VNull => self.push_null(),
+            VInt(x) => if self.ty == TFloat { self.push_float(x.to_float()) } else { self.push_int(x) },
+            VFloat(x) => self.push_float(x),
+            VStr(x) => self.push_str(x),
+            VBool(x) => self.push_bool(x),
+        }
+    }
+
+    /// Appends row `i` of `src`, which has the same type.
+    pub fn push_from(inout self, src: Col, i: Int) {
+        let null = src.is_null(i)
+        match self.ty {
+            TFloat => self.flts.push(src.flts[i]),
+            TStr => self.strs.push(src.strs[i]),
+            _ => self.ints.push(src.ints[i]),
+        }
+        self.mark(null)
+    }
+
+    /// Row `i` as a `Val`.
+    pub fn get(self, i: Int) -> Val {
+        if self.is_null(i) {
+            return VNull
+        }
+        match self.ty {
+            TInt => VInt(self.ints[i]),
+            TFloat => VFloat(self.flts[i]),
+            TStr => VStr(self.strs[i]),
+            TBool => VBool(self.ints[i] != 0),
+            TNull => VNull,
+        }
+    }
+
+    /// The rows at `idx`, in that order.
+    pub fn gather(self, idx: [Int]) -> Col {
+        var c = new_col(self.ty)
+        match self.ty {
+            TFloat => c.flts = idx.map(fn(i) { self.flts[i] }),
+            TStr => c.strs = idx.map(fn(i) { self.strs[i] }),
+            _ => c.ints = idx.map(fn(i) { self.ints[i] }),
+        }
+        if self.nulls.len() > 0 {
+            c.nulls = idx.map(fn(i) { self.nulls[i] })
+        }
+        c.n = idx.len()
+        c
+    }
+
+    /// The rows where `keep` is true.
+    pub fn filter_mask(self, keep: [Bool]) -> Col {
+        var idx: [Int] = []
+        for i in 0..keep.len() {
+            if keep[i] {
+                idx.push(i)
+            }
+        }
+        self.gather(idx)
+    }
+
+    /// Rows `a` to `b` (exclusive).
+    pub fn slice(self, a: Int, b: Int) -> Col {
+        Col {
+            ty: self.ty,
+            ints: if self.ints.len() > 0 { self.ints.slice(a, b) } else { [] },
+            flts: if self.flts.len() > 0 { self.flts.slice(a, b) } else { [] },
+            strs: if self.strs.len() > 0 { self.strs.slice(a, b) } else { [] },
+            nulls: if self.nulls.len() > 0 { self.nulls.slice(a, b) } else { [] },
+            n: b - a,
+        }
+    }
+
+    /// Appends all rows of `other` (same type), in place.
+    pub fn append(inout self, other: Col) {
+        // `nulls` is empty both for "no nulls" and for an empty column, so decide first
+        let keep = self.nulls.len() > 0 || other.nulls.len() > 0
+        if other.nulls.len() > 0 && self.nulls.len() == 0 {
+            self.nulls = [false].repeat(self.n)
+        }
+        if keep {
+            if other.nulls.len() > 0 {
+                for b in other.nulls {
+                    self.nulls.push(b)
+                }
+            } else {
+                for _ in 0..other.n {
+                    self.nulls.push(false)
+                }
+            }
+        }
+        match self.ty {
+            TFloat => for x in other.flts {
+                self.flts.push(x)
+            },
+            TStr => for x in other.strs {
+                self.strs.push(x)
+            },
+            _ => for x in other.ints {
+                self.ints.push(x)
+            },
+        }
+        self.n += other.n
+    }
+
+    /// An estimate of the memory the column holds, in bytes.
+    pub fn mem_bytes(self) -> Int {
+        var b = self.n * 9 + 64
+        if self.ty == TStr {
+            for s in self.strs {
+                b += s.len() + 24
+            }
+        }
+        b
+    }
+}
+
+/// Compares row `i` of `a` with row `j` of `b`; nulls first.
+pub fn cell_cmp(a: Col, i: Int, b: Col, j: Int) -> Int {
+    let an = a.is_null(i)
+    let bn = b.is_null(j)
+    if an || bn {
+        return if an && bn { 0 } else if an { -1 } else { 1 }
+    }
+    match (a.ty, b.ty) {
+        (TInt, TInt) => a.ints[i].cmp(b.ints[j]),
+        (TBool, TBool) => a.ints[i].cmp(b.ints[j]),
+        (TStr, TStr) => a.strs[i].cmp(b.strs[j]),
+        (TFloat, TFloat) => float_cmp(a.flts[i], b.flts[j]),
+        (TInt, TFloat) => int_float_cmp(a.ints[i], b.flts[j]),
+        (TFloat, TInt) => 0 - int_float_cmp(b.ints[j], a.flts[i]),
+        _ => val_cmp(a.get(i), b.get(j)),
+    }
+}
+
+/// A batch of rows: one `Col` per column, all of length `n`.
+pub struct Batch {
+    cols: [Col],
+    n: Int,
+}
+
+pub fn empty_batch(tys: [Ty]) -> Batch {
+    Batch { cols: tys.map(new_col), n: 0 }
+}
+
+impl Batch {
+    pub fn gather(self, idx: [Int]) -> Batch {
+        Batch { cols: self.cols.map(fn(c) { c.gather(idx) }), n: idx.len() }
+    }
+
+    pub fn filter_mask(self, keep: [Bool]) -> Batch {
+        var idx: [Int] = []
+        for i in 0..keep.len() {
+            if keep[i] {
+                idx.push(i)
+            }
+        }
+        self.gather(idx)
+    }
+
+    pub fn slice(self, a: Int, b: Int) -> Batch {
+        Batch { cols: self.cols.map(fn(c) { c.slice(a, b) }), n: b - a }
+    }
+
+    pub fn append(inout self, other: Batch) {
+        for k in 0..self.cols.len() {
+            self.cols[k].append(other.cols[k])
+        }
+        self.n += other.n
+    }
+
+    pub fn mem_bytes(self) -> Int {
+        self.cols.fold(0, fn(acc, c) { acc + c.mem_bytes() })
+    }
+}
+
+test "int and float compare exactly" {
+    assert(int_float_cmp(3, 3.0) == 0)
+    assert(int_float_cmp(3, 3.5) < 0)
+    assert(int_float_cmp(-3, -3.5) > 0)
+    assert(int_float_cmp(9007199254740993, 9007199254740992.0) > 0)
+    assert(int_float_cmp(Int.MAX, 9223372036854775808.0) < 0)
+    assert(int_float_cmp(0, 0.0 / 0.0) < 0)
+    assert(val_cmp(VFloat(2.5), VInt(2)) > 0)
+    assert(val_cmp(VNull, VInt(-100)) < 0)
+}
+
+test "float order is total" {
+    let nan = 0.0 / 0.0
+    assert(float_cmp(1.0, nan) < 0)
+    assert(float_cmp(nan, nan) == 0)
+    assert(float_cmp(-1.0 / 0.0, -1e308) < 0)
+}
+
+test "columns with nulls: push, gather, filter, append" {
+    var z = new_col(TStr)
+    z.push_null()
+    z.push_str("a")
+    assert(z.is_null(0) && !z.is_null(1) && z.null_count() == 1)
+    var c = new_col(TInt)
+    c.push_int(1)
+    c.push_int(2)
+    assert(!c.has_nulls())
+    c.push_null()
+    c.push_int(4)
+    assert(c.n == 4 && c.null_count() == 1 && c.is_null(2) && !c.is_null(3))
+    let g = c.gather([3, 2, 0])
+    assert(g.get(0) == VInt(4) && g.get(1) == VNull && g.get(2) == VInt(1))
+    let f = c.filter_mask([false, true, true, false])
+    assert(f.n == 2 && f.get(1) == VNull)
+    var e = new_col(TInt)
+    e.append(c)
+    assert(e.null_count() == 1 && e.is_null(2))
+    var a = int_col([7])
+    a.append(c)
+    assert(a.n == 5 && a.is_null(3) && a.get(4) == VInt(4))
+    let s = a.slice(2, 4)
+    assert(s.n == 2 && s.get(1) == VNull)
+}
+
+test "constant and null columns" {
+    let k = const_col(VStr("x"), TStr, 3)
+    assert(k.n == 3 && k.strs == ["x", "x", "x"])
+    let z = const_col(VNull, TFloat, 2)
+    assert(z.null_count() == 2 && z.flts.len() == 2)
+    let b = const_col(VBool(true), TBool, 2)
+    assert(b.get(1) == VBool(true))
+    assert(cell_cmp(z, 0, k, 0) < 0)
+    assert(cell_cmp(int_col([2]), 0, float_col([2.5]), 0) < 0)
+}
+
+test "type codes round trip" {
+    for t in [TInt, TFloat, TStr, TBool, TNull] {
+        assert(ty_from_code(ty_code(t)) == Some(t))
+    }
+    assert(ty_from_code(9) == None)
+    assert(ty_name(TFloat) == "Float")
+}

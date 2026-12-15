@@ -1,0 +1,294 @@
+// bytes: the binary encodings of the colq format. `Out` appends little-endian
+// integers, LEB128 varints, zigzag-coded signed varints, IEEE doubles and
+// length-prefixed strings to a byte buffer; `In` reads them back. `In` never panics on
+// bad input: a read past the end or an invalid string sets `bad` and returns a zero
+// value, and the caller checks `ok()` once at the end of a section, so a corrupted
+// file gives an error instead of a crash.
+import fileio
+
+/// Low 57 bits set: masks the sign extension of an arithmetic `>> 7`.
+const LOW57: Int = 0x01ffffffffffffff
+
+/// An append-only byte buffer.
+pub struct Out {
+    b: [UInt8],
+}
+
+pub fn out() -> Out {
+    Out { b: [] }
+}
+
+/// Zigzag code of a signed value: 0, -1, 1, -2, ... become 0, 1, 2, 3, ...
+/// (as the unsigned 64-bit pattern, which may read as a negative `Int`).
+pub fn zigzag(x: Int) -> Int {
+    x.wrapping_add(x) ^ (x >> 63)
+}
+
+/// The inverse of `zigzag`.
+pub fn unzigzag(z: Int) -> Int {
+    ((z >> 1) & Int.MAX) ^ (0 - (z & 1))
+}
+
+/// Number of bytes `varint` uses for `x` (taken as unsigned).
+pub fn varint_len(x: Int) -> Int {
+    var v = x
+    var n = 1
+    while v < 0 || v >= 128 {
+        v = (v >> 7) & LOW57
+        n += 1
+    }
+    n
+}
+
+impl Out {
+    pub fn len(self) -> Int {
+        self.b.len()
+    }
+
+    pub fn u8(inout self, x: Int) {
+        self.b.push((x & 255).to_uint8())
+    }
+
+    /// `x` as 4 little-endian bytes (low 32 bits).
+    pub fn u32(inout self, x: Int) {
+        self.b.push((x & 255).to_uint8())
+        self.b.push(((x >> 8) & 255).to_uint8())
+        self.b.push(((x >> 16) & 255).to_uint8())
+        self.b.push(((x >> 24) & 255).to_uint8())
+    }
+
+    /// `x` as 8 little-endian bytes.
+    pub fn i64(inout self, x: Int) {
+        var v = x
+        for _ in 0..8 {
+            self.b.push((v & 255).to_uint8())
+            v = v >> 8
+        }
+    }
+
+    /// LEB128 of `x` read as an unsigned 64-bit number.
+    pub fn varint(inout self, x: Int) {
+        var v = x
+        while v < 0 || v >= 128 {
+            self.b.push(((v & 127) | 128).to_uint8())
+            v = (v >> 7) & LOW57
+        }
+        self.b.push(v.to_uint8())
+    }
+
+    /// A signed value: zigzag, then LEB128.
+    pub fn svarint(inout self, x: Int) {
+        self.varint(zigzag(x))
+    }
+
+    pub fn f64(inout self, x: Float) {
+        self.i64(fileio.f64_bits(x))
+    }
+
+    /// A string: its byte length as a varint, then its UTF-8 bytes.
+    pub fn str(inout self, s: Str) {
+        self.varint(s.len())
+        for i in 0..s.len() {
+            self.b.push(s.byte_at(i).to_uint8())
+        }
+    }
+
+    pub fn bytes(inout self, bs: [UInt8]) {
+        for x in bs {
+            self.b.push(x)
+        }
+    }
+}
+
+/// A reader over a byte buffer.
+pub struct In {
+    b: [UInt8],
+    pos: Int,
+    bad: Bool,
+}
+
+pub fn reader(b: [UInt8]) -> In {
+    In { b: b, pos: 0, bad: false }
+}
+
+impl In {
+    /// Whether every read so far was within the buffer and well formed.
+    pub fn ok(self) -> Bool {
+        !self.bad
+    }
+
+    pub fn at_end(self) -> Bool {
+        self.pos >= self.b.len()
+    }
+
+    pub fn remaining(self) -> Int {
+        self.b.len() - self.pos
+    }
+
+    pub fn u8(inout self) -> Int {
+        if self.pos >= self.b.len() {
+            self.bad = true
+            return 0
+        }
+        let x = self.b[self.pos].to_int()
+        self.pos += 1
+        x
+    }
+
+    pub fn u32(inout self) -> Int {
+        if self.pos + 4 > self.b.len() {
+            self.bad = true
+            self.pos = self.b.len()
+            return 0
+        }
+        let p = self.pos
+        self.pos += 4
+        self.b[p].to_int() | (self.b[p + 1].to_int() << 8) | (self.b[p + 2].to_int() << 16) | (self.b[p + 3].to_int() << 24)
+    }
+
+    pub fn i64(inout self) -> Int {
+        if self.pos + 8 > self.b.len() {
+            self.bad = true
+            self.pos = self.b.len()
+            return 0
+        }
+        var v = 0
+        var i = 7
+        while i >= 0 {
+            // `<<` panics when bits fall off the top (no wrapping shift: FINDINGS.md #3)
+            v = v.wrapping_mul(256) | self.b[self.pos + i].to_int()
+            i -= 1
+        }
+        self.pos += 8
+        v
+    }
+
+    pub fn varint(inout self) -> Int {
+        var v = 0
+        var shift = 0
+        while true {
+            if self.pos >= self.b.len() || shift > 63 {
+                self.bad = true
+                return 0
+            }
+            let byte = self.b[self.pos].to_int()
+            self.pos += 1
+            if shift == 63 && byte > 1 {
+                self.bad = true
+                return 0
+            }
+            if shift == 63 {
+                if byte == 1 {
+                    v = v | Int.MIN
+                }
+            } else {
+                v = v | ((byte & 127) << shift)
+            }
+            if byte < 128 {
+                break
+            }
+            shift += 7
+        }
+        v
+    }
+
+    pub fn svarint(inout self) -> Int {
+        unzigzag(self.varint())
+    }
+
+    /// A varint that must be a count between 0 and `max`.
+    pub fn count(inout self, max: Int) -> Int {
+        let n = self.varint()
+        if n < 0 || n > max {
+            self.bad = true
+            return 0
+        }
+        n
+    }
+
+    pub fn f64(inout self) -> Float {
+        fileio.f64_from_bits(self.i64())
+    }
+
+    pub fn str(inout self) -> Str {
+        let n = self.count(self.remaining())
+        if self.bad {
+            return ""
+        }
+        let start = self.pos
+        self.pos += n
+        match self.b.slice(start, start + n).utf8() {
+            Some(s) => s,
+            None => {
+                self.bad = true
+                ""
+            },
+        }
+    }
+
+    /// The next `n` raw bytes.
+    pub fn take(inout self, n: Int) -> [UInt8] {
+        if n < 0 || n > self.remaining() {
+            self.bad = true
+            self.pos = self.b.len()
+            return []
+        }
+        let start = self.pos
+        self.pos += n
+        self.b.slice(start, start + n)
+    }
+}
+
+test "varint round trip, including negative patterns" {
+    let xs = [0, 1, 127, 128, 300, 16383, 16384, Int.MAX, -1, Int.MIN, -5, 1 << 62]
+    var o = out()
+    for x in xs {
+        o.varint(x)
+        o.svarint(x)
+    }
+    var r = reader(o.b)
+    for x in xs {
+        assert(r.varint() == x)
+        assert(r.svarint() == x)
+    }
+    assert(r.ok() && r.at_end())
+    assert(varint_len(0) == 1 && varint_len(128) == 2 && varint_len(-1) == 10)
+}
+
+test "zigzag maps small magnitudes to small codes" {
+    assert(zigzag(0) == 0 && zigzag(-1) == 1 && zigzag(1) == 2 && zigzag(-2) == 3)
+    assert(zigzag(Int.MAX) == -2 && zigzag(Int.MIN) == -1)
+    for x in [0, 5, -5, Int.MAX, Int.MIN, 123456789] {
+        assert(unzigzag(zigzag(x)) == x)
+    }
+}
+
+test "fixed-width, float and string fields" {
+    var o = out()
+    o.u32(4000000000)
+    o.i64(-123456789012345)
+    o.f64(-0.5)
+    o.str("héllo")
+    o.u8(7)
+    var r = reader(o.b)
+    assert(r.u32() == 4000000000)
+    assert(r.i64() == -123456789012345)
+    assert(r.f64() == -0.5)
+    assert(r.str() == "héllo")
+    assert(r.u8() == 7)
+    assert(r.ok())
+}
+
+test "reads past the end or malformed data set bad, never panic" {
+    var r = reader([1, 2])
+    assert(r.u32() == 0 && !r.ok())
+    var r2 = reader([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1])
+    let _ = r2.varint()
+    assert(!r2.ok())
+    var r3 = reader([5, 104, 105])
+    assert(r3.str() == "" && !r3.ok())
+    var r4 = reader([2, 255, 254])
+    assert(r4.str() == "" && !r4.ok())
+    var r5 = reader([200])
+    assert(r5.count(10) == 0 && !r5.ok())
+}

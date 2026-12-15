@@ -1,0 +1,477 @@
+// exec: runs a plan. The pipeline is block-at-a-time and vectorized:
+//
+//   scan (per block: skip by min/max, read the needed column chunks)
+//     -> pushed-down filter -> [hash join probe -> residual filter]
+//     -> either hash aggregation (then HAVING and projection at the end)
+//        or projection
+//     -> [DISTINCT] -> [sort, in memory or external] -> output (OFFSET/LIMIT)
+//
+// Each stage takes and gives a `Batch` of up to one block of rows, so memory is bounded
+// by a block, the hash tables (join build side, groups) and the sort budget. A query
+// without ORDER BY or aggregation stops reading as soon as LIMIT is reached.
+import agg
+import ast
+import colfile
+import eval
+import lexer
+import output
+import parser
+import plan
+import sort
+import types
+
+pub struct Options {
+    format: Str,
+    null_text: Str,
+    header: Bool,
+    mem_budget: Int,
+    tmpdir: Str,
+}
+
+pub struct Stats {
+    blocks: Int,
+    skipped: Int,
+    rows_scanned: Int,
+    build_rows: Int,
+    groups: Int,
+    rows_out: Int,
+    sort_external: Bool,
+    runs: Int,
+    spilled_bytes: Int,
+    merge_passes: Int,
+}
+
+fn no_stats() -> Stats {
+    Stats { blocks: 0, skipped: 0, rows_scanned: 0, build_rows: 0, groups: 0, rows_out: 0, sort_external: false, runs: 0, spilled_bytes: 0, merge_passes: 0 }
+}
+
+// ---------------------------------------------------------------- block skipping
+
+fn flip(op: ast.BinOp) -> ast.BinOp {
+    match op {
+        ast.Lt => ast.Gt,
+        ast.Le => ast.Ge,
+        ast.Gt => ast.Lt,
+        ast.Ge => ast.Le,
+        o => o,
+    }
+}
+
+/// Whether no row of a chunk can satisfy `col op v`, judging by its min/max and nulls.
+fn cmp_impossible(op: ast.BinOp, ch: colfile.Chunk, rows: Int, v: types.Val) -> Bool {
+    if ch.nulls == rows {
+        return true
+    }
+    if !ch.stats.has {
+        return false
+    }
+    let lo = types.val_cmp(ch.stats.min, v)
+    let hi = types.val_cmp(ch.stats.max, v)
+    match op {
+        ast.Eq => lo > 0 || hi < 0,
+        ast.Ne => lo == 0 && hi == 0,
+        ast.Lt => lo >= 0,
+        ast.Le => lo > 0,
+        ast.Gt => hi <= 0,
+        ast.Ge => hi < 0,
+        _ => false,
+    }
+}
+
+/// Whether block `bm` certainly has no row for which `e` is true. Conservative: false
+/// whenever the statistics cannot tell.
+pub fn can_skip(e: plan.BExpr, bm: colfile.BlockMeta) -> Bool {
+    match e {
+        plan.BCmp(_, _, plan.BLit(types.VNull, _)) => true,
+        plan.BCmp(_, plan.BLit(types.VNull, _), _) => true,
+        plan.BCmp(op, plan.BCol(c, _), plan.BLit(v, _)) => cmp_impossible(op, bm.chunks[c], bm.rows, v),
+        plan.BCmp(op, plan.BLit(v, _), plan.BCol(c, _)) => cmp_impossible(flip(op), bm.chunks[c], bm.rows, v),
+        plan.BIsNull(plan.BCol(c, _), neg) => if neg { bm.chunks[c].nulls == bm.rows } else { bm.chunks[c].nulls == 0 },
+        plan.BIn(plan.BCol(c, _), vals, false) => vals.all(fn(v) { v == types.VNull || cmp_impossible(ast.Eq, bm.chunks[c], bm.rows, v) }),
+        plan.BAnd(a, b) => can_skip(a, bm) || can_skip(b, bm),
+        plan.BOr(a, b) => can_skip(a, bm) && can_skip(b, bm),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- scanning
+
+/// Reads block `b` of `t` (only `cols`), or None if the skip conjuncts rule it out.
+fn read_block(t: colfile.Table, b: Int, cols: [Int], skip: [plan.BExpr], inout st: Stats) -> Result[Option[types.Batch], Str] {
+    st.blocks += 1
+    let bm = t.blocks[b]
+    if skip.any(fn(e) { can_skip(e, bm) }) {
+        st.skipped += 1
+        return Ok(None)
+    }
+    var out: [types.Col] = []
+    for c in cols {
+        out.push(t.read_chunk(b, c)?)
+    }
+    st.rows_scanned += bm.rows
+    Ok(Some(types.Batch { cols: out, n: bm.rows }))
+}
+
+fn apply_filter(f: Option[plan.BExpr], b: types.Batch) -> Result[types.Batch, Str] {
+    match f {
+        Some(e) => {
+            let m = eval.true_mask(eval.eval(e, b)?)
+            if m.all(fn(x) { x }) {
+                Ok(b)
+            } else {
+                Ok(b.filter_mask(m))
+            }
+        },
+        None => Ok(b),
+    }
+}
+
+// ---------------------------------------------------------------- hash join
+
+/// The build side of a hash join: the right table's rows, and for each key the first
+/// matching row, with `next` chaining rows that share a key (in table order).
+struct HashTable {
+    rows: types.Batch,
+    int_head: HashMap[Int, Int],
+    str_head: HashMap[Str, Int],
+    next: [Int],
+    int_keys: Bool,
+    key_tys: [types.Ty],
+}
+
+/// The type both sides' key is compared in.
+fn key_type(a: types.Ty, b: types.Ty) -> types.Ty {
+    if a == b { a } else if types.is_numeric(a) && types.is_numeric(b) { types.TFloat } else { types.TStr }
+}
+
+fn key_cols(exprs: [plan.BExpr], tys: [types.Ty], b: types.Batch) -> Result[[types.Col], Str] {
+    var out: [types.Col] = []
+    for k in 0..exprs.len() {
+        out.push(eval.coerce(eval.eval(exprs[k], b)?, tys[k]))
+    }
+    Ok(out)
+}
+
+fn row_key(cols: [types.Col], i: Int) -> Option[Str] {
+    var sb = StrBuilder.new()
+    for c in cols {
+        if c.ty == types.TNull || c.is_null(i) {
+            return None
+        }
+        sb.push(agg.key_text(c, i))
+        sb.push("\u{1}")
+    }
+    Some(sb.to_str())
+}
+
+fn build(rows: types.Batch, exprs: [plan.BExpr], tys: [types.Ty]) -> Result[HashTable, Str] {
+    let kc = key_cols(exprs, tys, rows)?
+    let int_keys = tys.len() == 1 && (tys[0] == types.TInt || tys[0] == types.TBool)
+    var ht = HashTable { rows: rows, int_head: HashMap.new(), str_head: HashMap.new(), next: [-1].repeat(rows.n), int_keys: int_keys, key_tys: tys }
+    // insert from the last row so that each chain lists rows in table order
+    var i = rows.n - 1
+    while i >= 0 {
+        if int_keys {
+            if !kc[0].is_null(i) {
+                let k = kc[0].ints[i]
+                ht.next[i] = ht.int_head.get_or(k, -1)
+                ht.int_head.set(k, i)
+            }
+        } else if let Some(k) = row_key(kc, i) {
+            ht.next[i] = ht.str_head.get_or(k, -1)
+            ht.str_head.set(k, i)
+        }
+        i -= 1
+    }
+    Ok(ht)
+}
+
+fn probe(ht: HashTable, left: types.Batch, exprs: [plan.BExpr]) -> Result[types.Batch, Str] {
+    let kc = key_cols(exprs, ht.key_tys, left)?
+    var li: [Int] = []
+    var ri: [Int] = []
+    for i in 0..left.n {
+        var j = -1
+        if ht.int_keys {
+            if !kc[0].is_null(i) {
+                j = ht.int_head.get_or(kc[0].ints[i], -1)
+            }
+        } else if let Some(k) = row_key(kc, i) {
+            j = ht.str_head.get_or(k, -1)
+        }
+        while j >= 0 {
+            li.push(i)
+            ri.push(j)
+            j = ht.next[j]
+        }
+    }
+    let l = left.gather(li)
+    let r = ht.rows.gather(ri)
+    Ok(types.Batch { cols: l.cols.concat(r.cols), n: li.len() })
+}
+
+// ---------------------------------------------------------------- the query
+
+/// Where the rows of a query go after the scan: aggregation state, DISTINCT, the
+/// sorter and the printer.
+struct Sink {
+    p: plan.Plan,
+    grouper: agg.Grouper,
+    accs: [agg.Acc],
+    seen: Set[Str],
+    sorter: sort.Sorter,
+    out: output.Printer,
+}
+
+fn out_tys(p: plan.Plan) -> [types.Ty] {
+    p.outs.map(fn(e) { if plan.bty(e) == types.TNull { types.TStr } else { plan.bty(e) } })
+}
+
+impl Sink {
+    /// Takes scanned (and joined, filtered) rows.
+    fn rows(inout self, io: Io, b: types.Batch) -> Result[(), Str] {
+        if b.n == 0 {
+            return Ok(())
+        }
+        if self.p.grouped {
+            let kc = key_cols(self.p.keys, self.p.keys.map(plan.bty), b)?
+            let gids = self.grouper.assign(kc, b.n)
+            for k in 0..self.accs.len() {
+                self.accs[k].grow(self.grouper.ngroups)
+                let arg = match self.p.aggs[k].arg {
+                    Some(e) => eval.eval(e, b)?,
+                    None => types.new_col(types.TInt),
+                }
+                self.accs[k].update(gids, arg)
+            }
+            return Ok(())
+        }
+        self.project(io, b)
+    }
+
+    /// Computes the output columns of rows (input rows, or aggregated rows).
+    fn project(inout self, io: Io, b: types.Batch) -> Result[(), Str] {
+        let tys = out_tys(self.p)
+        var cols: [types.Col] = []
+        for k in 0..self.p.outs.len() {
+            cols.push(eval.coerce(eval.eval(self.p.outs[k], b)?, tys[k]))
+        }
+        var pb = types.Batch { cols: cols, n: b.n }
+        if self.p.distinct {
+            var keep: [Bool] = []
+            for i in 0..pb.n {
+                var sb = StrBuilder.new()
+                for k in 0..self.p.visible {
+                    sb.push(agg.key_text(pb.cols[k], i))
+                    sb.push("\u{1}")
+                }
+                keep.push(self.seen.insert(sb.to_str()))
+            }
+            pb = pb.filter_mask(keep)
+        }
+        if self.p.order.len() > 0 {
+            self.sorter.add(io.fs(), pb)?
+        } else {
+            self.out.write(io, pb)
+        }
+        Ok(())
+    }
+
+    fn done(self) -> Bool {
+        !self.p.grouped && self.p.order.len() == 0 && self.out.done()
+    }
+
+    /// After the scan: aggregates, sorts and writes what is left.
+    fn finish(inout self, io: Io, inout st: Stats) -> Result[(), Str] {
+        if self.p.grouped {
+            let n = self.grouper.ngroups
+            st.groups = n
+            var cols = self.grouper.keys
+            for a in self.accs {
+                cols.push(a.finish(n)?)
+            }
+            let post = apply_filter(self.p.having, types.Batch { cols: cols, n: n })?
+            // project in slices so the output stage sees bounded batches
+            var i = 0
+            while i < post.n {
+                let hi = (i + 65536).min(post.n)
+                self.project(io, if i == 0 && hi == post.n { post } else { post.slice(i, hi) })?
+                i = hi
+            }
+        }
+        if self.p.order.len() > 0 {
+            var m = self.sorter.finish(io.fs())?
+            st.sort_external = self.sorter.external() || self.sorter.merge_passes > 0 || m.runs.len() > 0
+            st.runs = m.runs.len()
+            st.spilled_bytes = self.sorter.spilled_bytes
+            st.merge_passes = self.sorter.merge_passes
+            while !self.out.done() {
+                match m.next_batch()? {
+                    Some(b) => self.out.write(io, b),
+                    None => break,
+                }
+            }
+            m.close()
+        }
+        self.out.finish(io)
+        st.rows_out = self.out.rows_out
+        Ok(())
+    }
+}
+
+/// The table a FROM or JOIN source names: a quoted path, or the main file.
+fn source_path(src: Str, s: ast.Source, main_path: Str, from: ast.Source, is_join: Bool) -> Result[Str, Str] {
+    if s.quoted {
+        return Ok(s.name)
+    }
+    if !is_join || s.name == from.name {
+        return Ok(main_path)
+    }
+    Err(lexer.located(src, s.pos, "unknown table `{s.name}`: the joined table must be a quoted path ('other.colq') or `{from.name}` itself"))
+}
+
+fn info_of(t: colfile.Table, alias: Str) -> plan.TableInfo {
+    plan.TableInfo { path: t.path, alias: alias, names: t.names, tys: t.tys }
+}
+
+/// Parses, plans and runs `sql` over `main_path`, writing the result to standard output.
+pub fn run_query(io: Io, sql: Str, main_path: Str, opt: Options, explain_only: Bool) -> Result[Stats, Str] {
+    let r = run(io, sql, main_path, opt, explain_only, false)?
+    Ok(r.0)
+}
+
+/// Runs a query and returns its statistics and output text instead of printing (for tests).
+pub fn query_capture(io: Io, sql: Str, main_path: Str, opt: Options) -> Result[(Stats, Str), Str] {
+    run(io, sql, main_path, opt, false, true)
+}
+
+/// The plan of a query as text.
+pub fn explain_text(io: Io, sql: Str, main_path: Str) -> Result[Str, Str] {
+    let opt = Options { format: "csv", null_text: "", header: true, mem_budget: 1 << 20, tmpdir: "/tmp" }
+    let r = run(io, sql, main_path, opt, true, true)?
+    Ok(r.1)
+}
+
+fn run(io: Io, sql: Str, main_path: Str, opt: Options, explain_only: Bool, capture: Bool) -> Result[(Stats, Str), Str] {
+    let fs = io.fs()
+    let q = parser.parse(sql)?
+    let lpath = source_path(sql, q.from, main_path, q.from, false)?
+    let left = colfile.open(fs, lpath)?
+    var right_t: Option[colfile.Table] = None
+    if let Some(j) = q.join {
+        let rpath = source_path(sql, j.src, main_path, q.from, true)?
+        right_t = Some(colfile.open(fs, rpath)?)
+    }
+    let right_info = right_t.map(fn(t) { info_of(t, q.join.unwrap().src.alias) })
+    let lalias = if q.from.alias == "" { "t" } else { q.from.alias }
+    let p = plan.plan(sql, q, info_of(left, lalias), right_info)?
+    if explain_only {
+        if capture {
+            return Ok((no_stats(), plan.explain(p)))
+        }
+        io.print(plan.explain(p))
+        return Ok((no_stats(), ""))
+    }
+    var st = no_stats()
+    let tys = out_tys(p)
+    var sink = Sink {
+        p: p,
+        grouper: agg.grouper(p.keys.map(plan.bty)),
+        accs: p.aggs.map(agg.acc),
+        seen: Set.new(),
+        sorter: sort.sorter(p.order, tys, opt.mem_budget, opt.tmpdir),
+        out: output.printer(opt.format, opt.null_text, opt.header, p.out_names, p.visible, p.offset, p.limit, tys),
+    }
+    sink.out.capture = capture
+    // the build side of a join is read first, whole
+    var ht: Option[HashTable] = None
+    if let Some(rt) = right_t {
+        var rows = types.empty_batch(p.right_cols.map(fn(c) { rt.tys[c] }))
+        for b in 0..rt.blocks.len() {
+            if let Some(batch) = read_block(rt, b, p.right_cols, p.right_skip, &st)? {
+                rows.append(apply_filter(p.right_filter, batch)?)
+            }
+        }
+        st.build_rows = rows.n
+        let ltys = p.join_keys.map(fn(k) { plan.bty(k.0) })
+        let rtys = p.join_keys.map(fn(k) { plan.bty(k.1) })
+        var ktys: [types.Ty] = []
+        for k in 0..ltys.len() {
+            ktys.push(key_type(ltys[k], rtys[k]))
+        }
+        ht = Some(build(rows, p.join_keys.map(fn(k) { k.1 }), ktys)?)
+        rt.close()
+    }
+    for b in 0..left.blocks.len() {
+        if sink.done() {
+            break
+        }
+        match read_block(left, b, p.left_cols, p.left_skip, &st)? {
+            Some(batch) => {
+                var rows = apply_filter(p.left_filter, batch)?
+                if let Some(h) = ht {
+                    if rows.n > 0 {
+                        rows = probe(h, rows, p.join_keys.map(fn(k) { k.0 }))?
+                        rows = apply_filter(p.residual, rows)?
+                    }
+                }
+                sink.rows(io, rows)?
+            },
+            None => {},
+        }
+    }
+    left.close()
+    sink.finish(io, &st)?
+    Ok((st, sink.out.kept.to_str()))
+}
+
+/// Reads and checks every chunk of a file; a description of what was found.
+pub fn verify(fs: Fs, path: Str) -> Result[Str, Str] {
+    let t = colfile.open(fs, path)?
+    var rows = 0
+    for b in 0..t.blocks.len() {
+        for c in 0..t.names.len() {
+            let col = t.read_chunk(b, c)?
+            let ch = t.blocks[b].chunks[c]
+            if ch.stats.has {
+                // the recorded min and max must bound the values
+                for i in 0..col.n {
+                    if !col.is_null(i) {
+                        let v = col.get(i)
+                        if types.val_cmp(v, ch.stats.min) < 0 || types.val_cmp(v, ch.stats.max) > 0 {
+                            t.close()
+                            return Err("{path}: block {b}, column `{t.names[c]}`: value outside the recorded min/max")
+                        }
+                    }
+                }
+            }
+        }
+        rows += t.blocks[b].rows
+    }
+    t.close()
+    Ok("{path}: ok ({rows} rows, {t.blocks.len()} blocks, {t.names.len()} columns, every checksum verified)")
+}
+
+/// The schema and storage of a file.
+pub fn info(fs: Fs, path: Str) -> Result[Str, Str] {
+    let t = colfile.open(fs, path)?
+    var sb = StrBuilder.new()
+    sb.push_line("{path}: {t.rows} rows, {t.blocks.len()} blocks of up to {t.block_rows} rows, {t.size} bytes")
+    for c in 0..t.names.len() {
+        var bytes = 0
+        var nulls = 0
+        var encs: [Str] = []
+        for bm in t.blocks {
+            let ch = bm.chunks[c]
+            bytes += ch.len
+            nulls += ch.nulls
+            let e = colfile.enc_name(ch.enc)
+            if !encs.contains(e) {
+                encs.push(e)
+            }
+        }
+        sb.push_line("  {t.names[c]}: {types.ty_name(t.tys[c])}, {nulls} nulls, {bytes} bytes, encodings {encs.join("/")}")
+    }
+    t.close()
+    Ok(sb.to_str())
+}

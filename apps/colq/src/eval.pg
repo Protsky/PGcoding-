@@ -1,0 +1,669 @@
+// eval: vectorized evaluation of bound expressions. `eval(e, batch)` computes a whole
+// column at once: each operator is one loop over typed arrays, so the per-row cost is
+// a few array reads and writes, with no dynamic dispatch and no boxing. NULL follows
+// SQL: it propagates through operators and functions, AND/OR use three-valued logic,
+// and a WHERE keeps only rows whose condition is true (not NULL). As in SQLite,
+// division by zero gives NULL; integer overflow is an error.
+import ast
+import plan
+import types
+
+/// Text of a value inside an expression (|| and CAST to text).
+pub fn val_text(c: types.Col, i: Int) -> Str {
+    match c.ty {
+        types.TInt => c.ints[i].to_str(),
+        types.TFloat => c.flts[i].to_str(),
+        types.TBool => if c.ints[i] != 0 { "true" } else { "false" },
+        _ => c.strs[i],
+    }
+}
+
+/// The null flags of a result computed from `a` and `b`: null where either is.
+fn nulls2(a: types.Col, b: types.Col) -> [Bool] {
+    if !a.has_nulls() {
+        return b.nulls
+    }
+    if !b.has_nulls() {
+        return a.nulls
+    }
+    var out: [Bool] = []
+    for i in 0..a.n {
+        out.push(a.nulls[i] || b.nulls[i])
+    }
+    out
+}
+
+fn floats_of(c: types.Col) -> [Float] {
+    if c.ty == types.TFloat {
+        c.flts
+    } else if c.ty == types.TNull {
+        [0.0].repeat(c.n)
+    } else {
+        c.ints.map(fn(x) { x.to_float() })
+    }
+}
+
+fn ints_of(c: types.Col) -> [Int] {
+    if c.ty == types.TNull {
+        [0].repeat(c.n)
+    } else {
+        c.ints
+    }
+}
+
+/// `c` as a column of type `ty` (Int to Float, NULL literal to any type).
+pub fn coerce(c: types.Col, ty: types.Ty) -> types.Col {
+    if c.ty == ty {
+        return c
+    }
+    if c.ty == types.TNull {
+        return types.null_col(ty, c.n)
+    }
+    if c.ty == types.TInt && ty == types.TFloat {
+        return types.Col { ty: types.TFloat, ints: [], flts: floats_of(c), strs: [], nulls: c.nulls, n: c.n }
+    }
+    c
+}
+
+fn bool_result(vals: [Int], nulls: [Bool]) -> types.Col {
+    types.Col { ty: types.TBool, ints: vals, flts: [], strs: [], nulls: nulls, n: vals.len() }
+}
+
+fn test_cmp(op: ast.BinOp, c: Int) -> Bool {
+    match op {
+        ast.Eq => c == 0,
+        ast.Ne => c != 0,
+        ast.Lt => c < 0,
+        ast.Le => c <= 0,
+        ast.Gt => c > 0,
+        _ => c >= 0,
+    }
+}
+
+/// The rows where `c` (a condition) is true.
+pub fn true_mask(c: types.Col) -> [Bool] {
+    var out: [Bool] = []
+    if c.ty == types.TNull {
+        return [false].repeat(c.n)
+    }
+    if c.has_nulls() {
+        for i in 0..c.n {
+            out.push(c.ints[i] != 0 && !c.nulls[i])
+        }
+    } else {
+        for x in c.ints {
+            out.push(x != 0)
+        }
+    }
+    out
+}
+
+pub fn eval(e: plan.BExpr, b: types.Batch) -> Result[types.Col, Str] {
+    match e {
+        plan.BCol(i, _) => Ok(b.cols[i]),
+        plan.BLit(v, t) => Ok(types.const_col(v, t, b.n)),
+        plan.BNeg(x, t) => {
+            let c = eval(x, b)?
+            if c.ty == types.TFloat {
+                return Ok(types.Col { flts: c.flts.map(fn(v) { 0.0 - v }), ..c })
+            }
+            var out: [Int] = []
+            for v in ints_of(c) {
+                if v == Int.MIN {
+                    return Err("integer overflow: -({v}) does not fit in 64 bits")
+                }
+                out.push(0 - v)
+            }
+            Ok(types.Col { ty: t, ints: out, flts: [], strs: [], nulls: if c.ty == types.TNull { [true].repeat(c.n) } else { c.nulls }, n: c.n })
+        },
+        plan.BNot(x) => {
+            let c = eval(x, b)?
+            if c.ty == types.TNull {
+                return Ok(types.null_col(types.TBool, c.n))
+            }
+            Ok(bool_result(c.ints.map(fn(v) { 1 - v }), c.nulls))
+        },
+        plan.BAnd(x, y) => {
+            let c = eval(x, b)?
+            let d = eval(y, b)?
+            Ok(logic(c, d, true))
+        },
+        plan.BOr(x, y) => {
+            let c = eval(x, b)?
+            let d = eval(y, b)?
+            Ok(logic(c, d, false))
+        },
+        plan.BCmp(op, x, y) => {
+            if let plan.BLit(v, _) = y {
+                if v != types.VNull {
+                    let c = eval(x, b)?
+                    return Ok(cmp_scalar(op, c, v))
+                }
+            }
+            let c = eval(x, b)?
+            let d = eval(y, b)?
+            Ok(cmp_cols(op, c, d))
+        },
+        plan.BArith(op, x, y, t) => {
+            let c = eval(x, b)?
+            let d = eval(y, b)?
+            arith(op, c, d, t, e)
+        },
+        plan.BConcat(x, y) => {
+            let c = eval(x, b)?
+            let d = eval(y, b)?
+            let nulls = if c.ty == types.TNull || d.ty == types.TNull { [true].repeat(b.n) } else { nulls2(c, d) }
+            var out: [Str] = []
+            for i in 0..b.n {
+                if nulls.len() > 0 && nulls[i] {
+                    out.push("")
+                } else {
+                    out.push(val_text(c, i) + val_text(d, i))
+                }
+            }
+            Ok(types.Col { ty: types.TStr, ints: [], flts: [], strs: out, nulls: nulls, n: b.n })
+        },
+        plan.BIsNull(x, neg) => {
+            let c = eval(x, b)?
+            var out: [Int] = []
+            for i in 0..c.n {
+                let isn = c.ty == types.TNull || c.is_null(i)
+                out.push(if isn != neg { 1 } else { 0 })
+            }
+            Ok(bool_result(out, []))
+        },
+        plan.BIn(x, vals, neg) => {
+            let c = eval(x, b)?
+            let has_null = vals.contains(types.VNull)
+            let vs = vals.filter(fn(v) { v != types.VNull })
+            var out: [Int] = []
+            var nulls: [Bool] = []
+            for i in 0..c.n {
+                if c.ty == types.TNull || c.is_null(i) {
+                    out.push(0)
+                    nulls.push(true)
+                    continue
+                }
+                let v = c.get(i)
+                let hit = vs.any(fn(w) { types.val_cmp(v, w) == 0 })
+                if hit {
+                    out.push(if neg { 0 } else { 1 })
+                    nulls.push(false)
+                } else if has_null {
+                    out.push(0)
+                    nulls.push(true)
+                } else {
+                    out.push(if neg { 1 } else { 0 })
+                    nulls.push(false)
+                }
+            }
+            Ok(bool_result(out, if nulls.contains(true) { nulls } else { [] }))
+        },
+        plan.BLike(x, pat, neg) => {
+            let c = eval(x, b)?
+            if c.ty == types.TNull {
+                return Ok(types.null_col(types.TBool, c.n))
+            }
+            let p = pat.to_lower()
+            var out: [Int] = []
+            for i in 0..c.n {
+                let m = !c.is_null(i) && like(c.strs[i].to_lower(), p)
+                out.push(if m != neg { 1 } else { 0 })
+            }
+            Ok(bool_result(out, c.nulls))
+        },
+        plan.BFunc(f, args, t) => {
+            var cols: [types.Col] = []
+            for a in args {
+                cols.push(eval(a, b)?)
+            }
+            func(f, cols, t, b.n)
+        },
+        plan.BCase(arms, other, t) => {
+            var choice: [Int] = [-1].repeat(b.n)
+            var vals: [types.Col] = []
+            for (k, (cond, v)) in arms.enumerate() {
+                let m = true_mask(eval(cond, b)?)
+                for i in 0..b.n {
+                    if choice[i] < 0 && m[i] {
+                        choice[i] = k
+                    }
+                }
+                vals.push(coerce(eval(v, b)?, t))
+            }
+            let dflt = coerce(eval(other, b)?, t)
+            var out = types.new_col(t)
+            for i in 0..b.n {
+                let k = choice[i]
+                out.push_from(if k < 0 { dflt } else { vals[k] }, i)
+            }
+            Ok(out)
+        },
+        plan.BCast(x, t) => {
+            let c = eval(x, b)?
+            Ok(cast(c, t))
+        },
+    }
+}
+
+fn logic(c: types.Col, d: types.Col, and: Bool) -> types.Col {
+    let n = c.n
+    var out: [Int] = []
+    var nulls: [Bool] = []
+    var any_null = false
+    for i in 0..n {
+        let cn = c.ty == types.TNull || c.is_null(i)
+        let dn = d.ty == types.TNull || d.is_null(i)
+        let cv = !cn && c.ints[i] != 0
+        let dv = !dn && d.ints[i] != 0
+        // the value that decides: false for AND, true for OR
+        let decided = if and { (!cn && !cv) || (!dn && !dv) } else { cv || dv }
+        if decided {
+            out.push(if and { 0 } else { 1 })
+            nulls.push(false)
+        } else if cn || dn {
+            out.push(0)
+            nulls.push(true)
+            any_null = true
+        } else {
+            out.push(if and { 1 } else { 0 })
+            nulls.push(false)
+        }
+    }
+    bool_result(out, if any_null { nulls } else { [] })
+}
+
+fn cmp_scalar(op: ast.BinOp, c: types.Col, v: types.Val) -> types.Col {
+    var out: [Int] = []
+    match (c.ty, v) {
+        (types.TInt, types.VInt(k)) => for x in c.ints { out.push(if test_cmp(op, x.cmp(k)) { 1 } else { 0 }) },
+        (types.TFloat, types.VFloat(k)) => for x in c.flts { out.push(if test_cmp(op, types.float_cmp(x, k)) { 1 } else { 0 }) },
+        (types.TFloat, types.VInt(k)) => for x in c.flts { out.push(if test_cmp(op, 0 - types.int_float_cmp(k, x)) { 1 } else { 0 }) },
+        (types.TInt, types.VFloat(k)) => for x in c.ints { out.push(if test_cmp(op, types.int_float_cmp(x, k)) { 1 } else { 0 }) },
+        (types.TStr, types.VStr(k)) => for x in c.strs { out.push(if test_cmp(op, x.cmp(k)) { 1 } else { 0 }) },
+        (types.TNull, _) => return types.null_col(types.TBool, c.n),
+        _ => for i in 0..c.n { out.push(if test_cmp(op, types.val_cmp(c.get(i), v)) { 1 } else { 0 }) },
+    }
+    bool_result(out, c.nulls)
+}
+
+fn cmp_cols(op: ast.BinOp, c: types.Col, d: types.Col) -> types.Col {
+    if c.ty == types.TNull || d.ty == types.TNull {
+        return types.null_col(types.TBool, c.n)
+    }
+    var out: [Int] = []
+    for i in 0..c.n {
+        out.push(if test_cmp(op, types.cell_cmp(c, i, d, i)) { 1 } else { 0 })
+    }
+    bool_result(out, nulls2(c, d))
+}
+
+fn arith(op: ast.BinOp, c: types.Col, d: types.Col, t: types.Ty, e: plan.BExpr) -> Result[types.Col, Str] {
+    let n = c.n
+    if c.ty == types.TNull || d.ty == types.TNull {
+        return Ok(types.null_col(t, n))
+    }
+    var nulls = nulls2(c, d)
+    if t == types.TFloat {
+        let x = floats_of(c)
+        let y = floats_of(d)
+        var out: [Float] = []
+        var zero: [Int] = []
+        for i in 0..n {
+            let r = match op {
+                ast.Add => x[i] + y[i],
+                ast.Sub => x[i] - y[i],
+                ast.Mul => x[i] * y[i],
+                _ => {
+                    if y[i] == 0.0 {
+                        zero.push(i)
+                        0.0
+                    } else {
+                        x[i] / y[i]
+                    }
+                },
+            }
+            out.push(r)
+        }
+        if zero.len() > 0 {
+            if nulls.len() == 0 {
+                nulls = [false].repeat(n)
+            }
+            for i in zero {
+                nulls[i] = true
+            }
+        }
+        return Ok(types.Col { ty: types.TFloat, ints: [], flts: out, strs: [], nulls: nulls, n: n })
+    }
+    let x = c.ints
+    let y = d.ints
+    var out: [Int] = []
+    var zero: [Int] = []
+    for i in 0..n {
+        if nulls.len() > 0 && nulls[i] {
+            out.push(0)
+            continue
+        }
+        let r = match op {
+            ast.Add => x[i].checked_add(y[i]),
+            ast.Sub => x[i].checked_sub(y[i]),
+            ast.Mul => x[i].checked_mul(y[i]),
+            ast.Div => if y[i] == 0 {
+                zero.push(i)
+                Some(0)
+            } else if x[i] == Int.MIN && y[i] == -1 {
+                None
+            } else {
+                Some(x[i] / y[i])
+            },
+            _ => if y[i] == 0 {
+                zero.push(i)
+                Some(0)
+            } else if y[i] == -1 {
+                Some(0)
+            } else {
+                Some(x[i] % y[i])
+            },
+        }
+        match r {
+            Some(v) => out.push(v),
+            None => return Err("integer overflow: {x[i]} {ast.op_text(op)} {y[i]} does not fit in 64 bits"),
+        }
+    }
+    if zero.len() > 0 {
+        if nulls.len() == 0 {
+            nulls = [false].repeat(n)
+        }
+        for i in zero {
+            nulls[i] = true
+        }
+    }
+    Ok(types.Col { ty: types.TInt, ints: out, flts: [], strs: [], nulls: nulls, n: n })
+}
+
+/// SQL LIKE on lower-cased text: `%` matches any run of characters, `_` one character.
+/// Greedy with one backtrack point, so it is linear for patterns with a single `%`
+/// and never exponential.
+pub fn like(s: Str, p: Str) -> Bool {
+    var i = 0
+    var j = 0
+    var star_j = -1
+    var star_i = 0
+    let n = s.len()
+    let m = p.len()
+    while i < n {
+        if j < m && p.byte_at(j) == 37 {
+            star_j = j
+            j += 1
+            star_i = i
+        } else if j < m && p.byte_at(j) == 95 {
+            i = next_char(s, i)
+            j += 1
+        } else if j < m && p.byte_at(j) == s.byte_at(i) {
+            i += 1
+            j += 1
+        } else if star_j >= 0 {
+            star_i = next_char(s, star_i)
+            i = star_i
+            j = star_j + 1
+        } else {
+            return false
+        }
+    }
+    while j < m && p.byte_at(j) == 37 {
+        j += 1
+    }
+    j == m
+}
+
+fn next_char(s: Str, i: Int) -> Int {
+    var k = i + 1
+    while k < s.len() && s.byte_at(k) >= 128 && s.byte_at(k) < 192 {
+        k += 1
+    }
+    k
+}
+
+/// Spaces-only trimming, as SQLite's trim() with one argument.
+fn trim_spaces(s: Str, left: Bool, right: Bool) -> Str {
+    var a = 0
+    var b = s.len()
+    if left {
+        while a < b && s.byte_at(a) == 32 {
+            a += 1
+        }
+    }
+    if right {
+        while b > a && s.byte_at(b - 1) == 32 {
+            b -= 1
+        }
+    }
+    s.slice(a, b)
+}
+
+/// SQLite's substr(s, start, len) on characters: start is 1-based, negative counts
+/// from the end, a negative length takes characters before start.
+pub fn substr(s: Str, start: Int, len: Option[Int]) -> Str {
+    let cs = s.chars()
+    let n = cs.len()
+    var b = if start > 0 { start - 1 } else if start < 0 { n + start } else { -1 }
+    var e = match len {
+        Some(l) => if l >= 0 { b + l } else { b },
+        None => n,
+    }
+    if let Some(l) = len {
+        if l < 0 {
+            b = b + l
+            if start == 0 {
+                b += 1
+                e += 1
+            }
+        } else if start == 0 {
+            e = (l - 1).max(0)
+            b = 0
+        }
+    }
+    if start == 0 && len.is_none() {
+        b = 0
+    }
+    let lo = b.max(0).min(n)
+    let hi = e.max(0).min(n)
+    if hi <= lo {
+        return ""
+    }
+    cs.slice(lo, hi).join("")
+}
+
+fn char_index(s: Str, sub: Str) -> Int {
+    match s.find(sub) {
+        Some(byte_at) => s.slice(0, byte_at).char_count() + 1,
+        None => 0,
+    }
+}
+
+fn func(f: Str, cols: [types.Col], t: types.Ty, n: Int) -> Result[types.Col, Str] {
+    if f == "coalesce" || f == "ifnull" {
+        var cs = cols.map(fn(c) { coerce(c, t) })
+        var out = types.new_col(t)
+        for i in 0..n {
+            var k = 0
+            while k < cs.len() - 1 && cs[k].is_null(i) {
+                k += 1
+            }
+            out.push_from(cs[k], i)
+        }
+        return Ok(out)
+    }
+    if f == "nullif" {
+        let a = cols[0]
+        let b = cols[1]
+        var out = types.new_col(t)
+        for i in 0..n {
+            if a.ty == types.TNull || a.is_null(i) || (!b.is_null(i) && b.ty != types.TNull && types.cell_cmp(a, i, b, i) == 0) {
+                out.push_null()
+            } else {
+                out.push_from(coerce(a, t), i)
+            }
+        }
+        return Ok(out)
+    }
+    var out = types.new_col(t)
+    for i in 0..n {
+        if cols.any(fn(c) { c.ty == types.TNull || c.is_null(i) }) {
+            out.push_null()
+            continue
+        }
+        match f {
+            "upper" => out.push_str(cols[0].strs[i].to_upper()),
+            "lower" => out.push_str(cols[0].strs[i].to_lower()),
+            "trim" => out.push_str(trim_spaces(cols[0].strs[i], true, true)),
+            "ltrim" => out.push_str(trim_spaces(cols[0].strs[i], true, false)),
+            "rtrim" => out.push_str(trim_spaces(cols[0].strs[i], false, true)),
+            "length" => out.push_int(cols[0].strs[i].char_count()),
+            "substr" => out.push_str(substr(cols[0].strs[i], cols[1].ints[i], if cols.len() > 2 { Some(cols[2].ints[i]) } else { None })),
+            "replace" => {
+                let s = cols[0].strs[i]
+                let from = cols[1].strs[i]
+                out.push_str(if from == "" { s } else { s.replace(from, cols[2].strs[i]) })
+            },
+            "instr" => out.push_int(char_index(cols[0].strs[i], cols[1].strs[i])),
+            "abs" => {
+                if cols[0].ty == types.TFloat {
+                    out.push_float(cols[0].flts[i].abs())
+                } else {
+                    let v = cols[0].ints[i]
+                    if v == Int.MIN {
+                        return Err("integer overflow in abs({v})")
+                    }
+                    out.push_int(v.abs())
+                }
+            },
+            "round" => {
+                let x = if cols[0].ty == types.TFloat { cols[0].flts[i] } else { cols[0].ints[i].to_float() }
+                let d = if cols.len() > 1 { cols[1].ints[i].max(0).min(15) } else { 0 }
+                let k = 10.0.pow(d.to_float())
+                // round half away from zero, as SQLite
+                out.push_float(if d == 0 { x.round() } else { (x * k).round() / k })
+            },
+            _ => return Err("internal error: no function `{f}`"),
+        }
+    }
+    Ok(out)
+}
+
+fn cast(c: types.Col, t: types.Ty) -> types.Col {
+    if c.ty == t {
+        return c
+    }
+    if c.ty == types.TNull {
+        return types.null_col(t, c.n)
+    }
+    var out = types.new_col(t)
+    for i in 0..c.n {
+        if c.is_null(i) {
+            out.push_null()
+            continue
+        }
+        match t {
+            types.TStr => out.push_str(val_text(c, i)),
+            types.TFloat => match c.ty {
+                types.TStr => match c.strs[i].trim().parse_float() {
+                    Some(x) => out.push_float(x),
+                    None => out.push_null(),
+                },
+                _ => out.push_float(c.ints[i].to_float()),
+            },
+            types.TInt => match c.ty {
+                types.TStr => match c.strs[i].trim().parse_int() {
+                    Some(x) => out.push_int(x),
+                    None => match c.strs[i].trim().parse_float() {
+                        Some(x) => if x.is_finite() && x.abs() < 9.2e18 { out.push_int(x.trunc().to_int()) } else { out.push_null() },
+                        None => out.push_null(),
+                    },
+                },
+                types.TFloat => {
+                    let x = c.flts[i]
+                    if x.is_finite() && x.abs() < 9.2e18 { out.push_int(x.trunc().to_int()) } else { out.push_null() }
+                },
+                _ => out.push_int(c.ints[i]),
+            },
+            types.TBool => match c.ty {
+                types.TStr => match c.strs[i].to_lower() {
+                    "true" => out.push_bool(true),
+                    "false" => out.push_bool(false),
+                    _ => out.push_null(),
+                },
+                types.TFloat => out.push_bool(c.flts[i] != 0.0),
+                _ => out.push_bool(c.ints[i] != 0),
+            },
+            types.TNull => out.push_null(),
+        }
+    }
+    out
+}
+
+test "LIKE matches SQL patterns" {
+    assert(like("hello", "h%o") && like("hello", "%") && like("", "%") && like("hello", "_ello"))
+    assert(!like("hello", "h%x") && !like("hello", "hell") && like("abcabc", "%abc") && like("aaa", "%a%a%a%"))
+    assert(like("é!", "_!") && !like("ab", "a_b") && like("a%b", "a%b"))
+}
+
+test "substr follows SQLite" {
+    assert(substr("hello", 2, Some(3)) == "ell")
+    assert(substr("hello", 2, None) == "ello")
+    assert(substr("hello", -3, None) == "llo")
+    assert(substr("hello", -3, Some(2)) == "ll")
+    assert(substr("héllo", 2, Some(2)) == "él")
+    assert(substr("hello", 10, None) == "")
+    assert(substr("hello", 0, Some(2)) == "h")
+    assert(substr("hello", 4, Some(-2)) == "el")
+}
+
+test "three-valued logic" {
+    let t = bool_result([1, 0, 0], [false, false, true])
+    let u = bool_result([0, 0, 1], [true, false, false])
+    let a = logic(t, u, true)
+    assert(a.get(0) == types.VNull && a.get(1) == types.VBool(false) && a.get(2) == types.VNull)
+    let o = logic(t, u, false)
+    assert(o.get(0) == types.VBool(true) && o.get(1) == types.VBool(false) && o.get(2) == types.VBool(true))
+    assert(true_mask(a) == [false, false, false])
+}
+
+test "arithmetic: overflow is an error, division by zero is NULL" {
+    let b = types.Batch { cols: [types.int_col([Int.MAX, 6, 7]), types.int_col([1, 0, -2])], n: 3 }
+    let add = plan.BArith(ast.Add, plan.BCol(0, types.TInt), plan.BCol(1, types.TInt), types.TInt)
+    assert(eval(add, b).err().unwrap().contains("integer overflow"))
+    let div = plan.BArith(ast.Div, plan.BCol(0, types.TInt), plan.BCol(1, types.TInt), types.TInt)
+    let d = eval(div, b).unwrap()
+    assert(d.get(0) == types.VInt(Int.MAX) && d.get(1) == types.VNull && d.get(2) == types.VInt(-3))
+    let fdiv = plan.BArith(ast.Div, plan.BCol(0, types.TInt), plan.BLit(types.VFloat(0.0), types.TFloat), types.TFloat)
+    assert(eval(fdiv, b).unwrap().null_count() == 3)
+    let m = eval(plan.BArith(ast.Mod, plan.BLit(types.VInt(-7), types.TInt), plan.BLit(types.VInt(2), types.TInt), types.TInt), b).unwrap()
+    assert(m.get(0) == types.VInt(-1))
+}
+
+test "comparisons with literals and between columns" {
+    let b = types.Batch { cols: [types.int_col([1, 5, 9]), types.float_col([1.5, 5.0, 2.0])], n: 3 }
+    let gt = eval(plan.BCmp(ast.Gt, plan.BCol(0, types.TInt), plan.BLit(types.VFloat(4.5), types.TFloat)), b).unwrap()
+    assert(true_mask(gt) == [false, true, true])
+    let eq = eval(plan.BCmp(ast.Eq, plan.BCol(0, types.TInt), plan.BCol(1, types.TFloat)), b).unwrap()
+    assert(true_mask(eq) == [false, true, false])
+    let nul = eval(plan.BCmp(ast.Eq, plan.BCol(0, types.TInt), plan.BLit(types.VNull, types.TNull)), b).unwrap()
+    assert(nul.null_count() == 3)
+}
+
+test "functions and casts" {
+    let b = types.Batch { cols: [types.str_col(["  Ab c ", "xyz"]), types.int_col([2, -3])], n: 2 }
+    let up = func("upper", [b.cols[0]], types.TStr, 2).unwrap()
+    assert(up.strs == ["  AB C ", "XYZ"])
+    assert(func("trim", [b.cols[0]], types.TStr, 2).unwrap().strs == ["Ab c", "xyz"])
+    assert(func("length", [b.cols[0]], types.TInt, 2).unwrap().ints == [7, 3])
+    assert(func("instr", [b.cols[0], types.str_col(["c", "q"])], types.TInt, 2).unwrap().ints == [6, 0])
+    assert(func("abs", [b.cols[1]], types.TInt, 2).unwrap().ints == [2, 3])
+    let co = func("coalesce", [types.null_col(types.TInt, 2), b.cols[1]], types.TInt, 2).unwrap()
+    assert(co.ints == [2, -3] && !co.has_nulls())
+    assert(cast(types.str_col(["12", "x", "3.7"]), types.TInt).get(1) == types.VNull)
+    assert(cast(types.str_col(["12", "x", "3.7"]), types.TInt).get(2) == types.VInt(3))
+    assert(cast(types.float_col([2.5]), types.TStr).strs == ["2.5"])
+    assert(func("round", [types.float_col([2.5, -2.5, 1.2345])], types.TFloat, 3).unwrap().flts == [3.0, -3.0, 1.0])
+}

@@ -1,0 +1,903 @@
+// plan: semantic analysis and planning. The binder resolves names against the tables'
+// schemas, type-checks every expression and turns the AST into bound expressions
+// (`BExpr`) that refer to columns by position. The planner then
+//   - splits WHERE into conjuncts and pushes each one to the table it reads (so the
+//     scan filters early and can skip blocks whose min/max rule it out),
+//   - turns JOIN ... ON into hash-join keys plus a residual filter,
+//   - collects the aggregates of a grouped query and rewrites the select list, HAVING
+//     and ORDER BY over the aggregated rows (group keys first, then aggregates),
+//   - resolves ORDER BY items to output columns or hidden sort columns,
+//   - and finally keeps only the columns the query reads, renumbered.
+import std.text
+import ast
+import lexer
+import types
+
+pub enum BExpr {
+    BCol(Int, types.Ty),
+    BLit(types.Val, types.Ty),
+    BNeg(BExpr, types.Ty),
+    BNot(BExpr),
+    BArith(ast.BinOp, BExpr, BExpr, types.Ty),
+    BConcat(BExpr, BExpr),
+    BCmp(ast.BinOp, BExpr, BExpr),
+    BAnd(BExpr, BExpr),
+    BOr(BExpr, BExpr),
+    BIsNull(BExpr, Bool),
+    BIn(BExpr, [types.Val], Bool),
+    BLike(BExpr, Str, Bool),
+    BFunc(Str, [BExpr], types.Ty),
+    BCase([(BExpr, BExpr)], BExpr, types.Ty),
+    BCast(BExpr, types.Ty),
+}
+
+pub fn bty(e: BExpr) -> types.Ty {
+    match e {
+        BCol(_, t) => t,
+        BLit(_, t) => t,
+        BNeg(_, t) => t,
+        BArith(_, _, _, t) => t,
+        BConcat(_, _) => types.TStr,
+        BFunc(_, _, t) => t,
+        BCase(_, _, t) => t,
+        BCast(_, t) => t,
+        _ => types.TBool,
+    }
+}
+
+/// A canonical text of a bound expression (columns by position): equal texts mean
+/// equal expressions.
+pub fn bshow(e: BExpr) -> Str {
+    show_with(e, [])
+}
+
+fn lit_text(v: types.Val) -> Str {
+    match v {
+        types.VNull => "NULL",
+        types.VInt(x) => "{x}",
+        types.VFloat(x) => "{x}F",
+        types.VStr(s) => "'{s.replace("'", "''")}'",
+        types.VBool(b) => if b { "TRUE" } else { "FALSE" },
+    }
+}
+
+/// The text of a bound expression, naming column i `names[i]` (or `#i`).
+pub fn show_with(e: BExpr, names: [Str]) -> Str {
+    let r = fn(x: BExpr) -> Str { show_with(x, names) }
+    match e {
+        BCol(i, _) => if i < names.len() { names[i] } else { "#{i}" },
+        BLit(v, _) => lit_text(v),
+        BNeg(x, _) => "-({r(x)})",
+        BNot(x) => "NOT({r(x)})",
+        BArith(op, a, b, _) => "({r(a)} {ast.op_text(op)} {r(b)})",
+        BConcat(a, b) => "({r(a)} || {r(b)})",
+        BCmp(op, a, b) => "({r(a)} {ast.op_text(op)} {r(b)})",
+        BAnd(a, b) => "({r(a)} AND {r(b)})",
+        BOr(a, b) => "({r(a)} OR {r(b)})",
+        BIsNull(x, neg) => "({r(x)} IS {if neg { "NOT " } else { "" }}NULL)",
+        BIn(x, vs, neg) => "({r(x)} {if neg { "NOT " } else { "" }}IN ({vs.map(lit_text).join(", ")}))",
+        BLike(x, p, neg) => "({r(x)} {if neg { "NOT " } else { "" }}LIKE {lit_text(types.VStr(p))})",
+        BFunc(f, args, _) => "{f}({args.map(r).join(", ")})",
+        BCase(arms, other, _) => "CASE{arms.map(fn(a) { " WHEN {r(a.0)} THEN {r(a.1)}" }).join("")} ELSE {r(other)} END",
+        BCast(x, t) => "CAST({r(x)} AS {types.ty_name(t)})",
+    }
+}
+
+/// The input columns an expression reads.
+pub fn used_cols(e: BExpr, inout out: [Int]) {
+    match e {
+        BCol(i, _) => if !out.contains(i) { out.push(i) },
+        BLit(_, _) => {},
+        BNeg(x, _) => used_cols(x, &out),
+        BNot(x) => used_cols(x, &out),
+        BArith(_, a, b, _) => {
+            used_cols(a, &out)
+            used_cols(b, &out)
+        },
+        BConcat(a, b) => {
+            used_cols(a, &out)
+            used_cols(b, &out)
+        },
+        BCmp(_, a, b) => {
+            used_cols(a, &out)
+            used_cols(b, &out)
+        },
+        BAnd(a, b) => {
+            used_cols(a, &out)
+            used_cols(b, &out)
+        },
+        BOr(a, b) => {
+            used_cols(a, &out)
+            used_cols(b, &out)
+        },
+        BIsNull(x, _) => used_cols(x, &out),
+        BIn(x, _, _) => used_cols(x, &out),
+        BLike(x, _, _) => used_cols(x, &out),
+        BFunc(_, args, _) => for a in args { used_cols(a, &out) },
+        BCase(arms, other, _) => {
+            for (c, v) in arms {
+                used_cols(c, &out)
+                used_cols(v, &out)
+            }
+            used_cols(other, &out)
+        },
+        BCast(x, _) => used_cols(x, &out),
+    }
+}
+
+/// The expression with every column `i` replaced by `map[i]`.
+pub fn remap(e: BExpr, map: [Int]) -> BExpr {
+    let r = fn(x: BExpr) -> BExpr { remap(x, map) }
+    match e {
+        BCol(i, t) => BCol(map[i], t),
+        BLit(v, t) => BLit(v, t),
+        BNeg(x, t) => BNeg(r(x), t),
+        BNot(x) => BNot(r(x)),
+        BArith(op, a, b, t) => BArith(op, r(a), r(b), t),
+        BConcat(a, b) => BConcat(r(a), r(b)),
+        BCmp(op, a, b) => BCmp(op, r(a), r(b)),
+        BAnd(a, b) => BAnd(r(a), r(b)),
+        BOr(a, b) => BOr(r(a), r(b)),
+        BIsNull(x, neg) => BIsNull(r(x), neg),
+        BIn(x, vs, neg) => BIn(r(x), vs, neg),
+        BLike(x, p, neg) => BLike(r(x), p, neg),
+        BFunc(f, args, t) => BFunc(f, args.map(r), t),
+        BCase(arms, other, t) => BCase(arms.map(fn(a) { (r(a.0), r(a.1)) }), r(other), t),
+        BCast(x, t) => BCast(r(x), t),
+    }
+}
+
+/// The conjuncts of an AND chain.
+pub fn conjuncts(e: BExpr) -> [BExpr] {
+    match e {
+        BAnd(a, b) => conjuncts(a).concat(conjuncts(b)),
+        _ => [e],
+    }
+}
+
+fn and_all(xs: [BExpr]) -> Option[BExpr] {
+    if xs.len() == 0 {
+        return None
+    }
+    var e = xs[0]
+    for i in 1..xs.len() {
+        e = BAnd(e, xs[i])
+    }
+    Some(e)
+}
+
+pub struct AggSpec {
+    func: Str,
+    /// None for count(*)
+    arg: Option[BExpr],
+    distinct: Bool,
+    ty: types.Ty,
+}
+
+pub struct SortKey {
+    col: Int,
+    desc: Bool,
+    nulls_first: Bool,
+}
+
+/// The schema of one table of the query.
+pub struct TableInfo {
+    path: Str,
+    alias: Str,
+    names: [Str],
+    tys: [types.Ty],
+}
+
+pub struct Plan {
+    left: TableInfo,
+    right: Option[TableInfo],
+    /// the columns each table must read (table column indices, ascending)
+    left_cols: [Int],
+    right_cols: [Int],
+    /// conjuncts over one table, in that table's column numbering (for block skipping)
+    left_skip: [BExpr],
+    right_skip: [BExpr],
+    /// filters over the scanned batches (renumbered)
+    left_filter: Option[BExpr],
+    right_filter: Option[BExpr],
+    /// hash join keys: left expression, right expression (renumbered over each side)
+    join_keys: [(BExpr, BExpr)],
+    residual: Option[BExpr],
+    grouped: Bool,
+    keys: [BExpr],
+    aggs: [AggSpec],
+    having: Option[BExpr],
+    /// projected columns: the visible output, then hidden sort columns
+    outs: [BExpr],
+    out_names: [Str],
+    visible: Int,
+    order: [SortKey],
+    distinct: Bool,
+    limit: Option[Int],
+    offset: Int,
+}
+
+const AGGS: [Str] = ["count", "sum", "total", "min", "max", "avg", "stddev", "variance"]
+
+pub fn is_agg(f: Str) -> Bool {
+    AGGS.contains(f)
+}
+
+fn has_agg(e: ast.Expr) -> Bool {
+    match e {
+        ast.EFunc(f, args, _, _) => is_agg(f) || args.any(has_agg),
+        ast.ENeg(x, _) => has_agg(x),
+        ast.ENot(x, _) => has_agg(x),
+        ast.EBin(_, a, b, _) => has_agg(a) || has_agg(b),
+        ast.EIsNull(x, _, _) => has_agg(x),
+        ast.EBetween(x, a, b, _, _) => has_agg(x) || has_agg(a) || has_agg(b),
+        ast.EIn(x, xs, _, _) => has_agg(x) || xs.any(has_agg),
+        ast.ELike(x, p, _, _) => has_agg(x) || has_agg(p),
+        ast.ECase(arms, o, _) => arms.any(fn(a) { has_agg(a.0) || has_agg(a.1) }) || (if let Some(x) = o { has_agg(x) } else { false }),
+        ast.ECast(x, _, _) => has_agg(x),
+        _ => false,
+    }
+}
+
+struct Binder {
+    src: Str,
+    names: [Str],
+    quals: [Str],
+    tys: [types.Ty],
+    post: Bool,
+    ctx: Str,
+    keys: [BExpr],
+    key_strs: [Str],
+    aggs: [AggSpec],
+    agg_strs: [Str],
+}
+
+fn numeric(t: types.Ty) -> Bool {
+    t == types.TInt || t == types.TFloat || t == types.TNull
+}
+
+/// The common type of two operands of a comparison, CASE or coalesce, if any.
+fn unify(a: types.Ty, b: types.Ty) -> Option[types.Ty] {
+    if a == types.TNull {
+        return Some(b)
+    }
+    if b == types.TNull || a == b {
+        return Some(a)
+    }
+    if types.is_numeric(a) && types.is_numeric(b) {
+        return Some(types.TFloat)
+    }
+    None
+}
+
+impl Binder {
+    fn err(self, pos: Int, msg: Str) -> Str {
+        lexer.located(self.src, pos, msg)
+    }
+
+    fn resolve(self, q: Str, n: Str, pos: Int) -> Result[BExpr, Str] {
+        var found: [Int] = []
+        for i in 0..self.names.len() {
+            if self.names[i] == n && (q == "" || self.quals[i] == q) {
+                found.push(i)
+            }
+        }
+        if found.len() == 1 {
+            return Ok(BCol(found[0], self.tys[found[0]]))
+        }
+        let full = if q == "" { n } else { "{q}.{n}" }
+        if found.len() > 1 {
+            let opts = found.map(fn(i) { "{self.quals[i]}.{n}" }).join(" or ")
+            return Err(self.err(pos, "ambiguous column `{n}` (could be {opts})"))
+        }
+        if q != "" && !self.quals.contains(q) {
+            return Err(self.err(pos, "unknown table `{q}` (tables: {unique(self.quals).join(", ")})"))
+        }
+        let hint = match text.closest(n, self.names, 2) {
+            Some(c) => " (did you mean `{c}`?)",
+            None => " (columns: {self.names.join(", ")})",
+        }
+        Err(self.err(pos, "unknown column `{full}`{hint}"))
+    }
+
+    fn bind(inout self, e: ast.Expr) -> Result[BExpr, Str] {
+        if self.post && !has_agg(e) {
+            self.post = false
+            let r = self.bind(e)
+            self.post = true
+            let b = r?
+            if let Some(k) = self.key_strs.position(fn(s) { s == bshow(b) }) {
+                return Ok(BCol(k, bty(b)))
+            }
+            match e {
+                ast.ECol(_, n, p) => return Err(self.err(p, "column `{n}` must appear in GROUP BY or be used in an aggregate function")),
+                ast.ELit(_, _) => return Ok(b),
+                _ => {},
+            }
+        }
+        let pos = ast.pos_of(e)
+        match e {
+            ast.ELit(v, _) => Ok(BLit(v, types.val_ty(v))),
+            ast.ECol(q, n, p) => {
+                if self.post {
+                    return Err(self.err(p, "column `{n}` must appear in GROUP BY or be used in an aggregate function"))
+                }
+                self.resolve(q, n, p)
+            },
+            ast.EStar(_, p) => Err(self.err(p, "`*` is only allowed as a whole select item or in count(*)")),
+            ast.ENeg(x, p) => {
+                let b = self.bind(x)?
+                if !numeric(bty(b)) {
+                    return Err(self.err(p, "cannot negate a {types.ty_name(bty(b))}"))
+                }
+                Ok(BNeg(b, if bty(b) == types.TNull { types.TInt } else { bty(b) }))
+            },
+            ast.ENot(x, p) => {
+                let b = self.bind_bool(x, "NOT")?
+                Ok(BNot(b))
+            },
+            ast.EBin(op, a, b, p) => self.bind_bin(op, a, b, p),
+            ast.EIsNull(x, neg, _) => Ok(BIsNull(self.bind(x)?, neg)),
+            ast.EBetween(x, lo, hi, neg, p) => {
+                // x BETWEEN lo AND hi is lo <= x AND x <= hi
+                let ge = self.bind_bin(ast.Ge, x, lo, p)?
+                let le = self.bind_bin(ast.Le, x, hi, p)?
+                if neg {
+                    Ok(BNot(BAnd(ge, le)))
+                } else {
+                    Ok(BAnd(ge, le))
+                }
+            },
+            ast.EIn(x, xs, neg, p) => {
+                let b = self.bind(x)?
+                var vals: [types.Val] = []
+                for item in xs {
+                    match item {
+                        ast.ELit(v, vp) => {
+                            if unify(bty(b), types.val_ty(v)).is_none() {
+                                return Err(self.err(vp, "IN list value {ast.show_expr(item)} is not comparable with a {types.ty_name(bty(b))}"))
+                            }
+                            vals.push(v)
+                        },
+                        _ => return Err(self.err(ast.pos_of(item), "IN lists may only hold literal values")),
+                    }
+                }
+                Ok(BIn(b, vals, neg))
+            },
+            ast.ELike(x, pat, neg, p) => {
+                let b = self.bind(x)?
+                if bty(b) != types.TStr && bty(b) != types.TNull {
+                    return Err(self.err(p, "LIKE needs a string on its left, found {types.ty_name(bty(b))}"))
+                }
+                match pat {
+                    ast.ELit(types.VStr(s), _) => Ok(BLike(b, s, neg)),
+                    _ => Err(self.err(ast.pos_of(pat), "the LIKE pattern must be a string literal")),
+                }
+            },
+            ast.EFunc(f, args, distinct, p) => self.bind_func(f, args, distinct, p),
+            ast.ECase(arms, other, p) => {
+                var barms: [(BExpr, BExpr)] = []
+                var ty = types.TNull
+                for (c, v) in arms {
+                    let bc = self.bind_bool(c, "CASE WHEN")?
+                    let bv = self.bind(v)?
+                    ty = match unify(ty, bty(bv)) {
+                        Some(t) => t,
+                        None => return Err(self.err(ast.pos_of(v), "CASE branches have different types ({types.ty_name(ty)} and {types.ty_name(bty(bv))})")),
+                    }
+                    barms.push((bc, bv))
+                }
+                var belse = BLit(types.VNull, types.TNull)
+                if let Some(o) = other {
+                    belse = self.bind(o)?
+                    ty = match unify(ty, bty(belse)) {
+                        Some(t) => t,
+                        None => return Err(self.err(ast.pos_of(o), "CASE branches have different types ({types.ty_name(ty)} and {types.ty_name(bty(belse))})")),
+                    }
+                }
+                Ok(BCase(barms, belse, if ty == types.TNull { types.TStr } else { ty }))
+            },
+            ast.ECast(x, t, _) => Ok(BCast(self.bind(x)?, t)),
+        }
+    }
+
+    fn bind_bool(inout self, e: ast.Expr, what: Str) -> Result[BExpr, Str] {
+        let b = self.bind(e)?
+        let t = bty(b)
+        if t != types.TBool && t != types.TNull {
+            return Err(self.err(ast.pos_of(e), "{what} needs a boolean condition, found {types.ty_name(t)} (`{ast.show_expr(e)}`)"))
+        }
+        Ok(b)
+    }
+
+    fn bind_bin(inout self, op: ast.BinOp, a: ast.Expr, b: ast.Expr, p: Int) -> Result[BExpr, Str] {
+        if op == ast.And || op == ast.Or {
+            let x = self.bind_bool(a, ast.op_text(op))?
+            let y = self.bind_bool(b, ast.op_text(op))?
+            return Ok(if op == ast.And { BAnd(x, y) } else { BOr(x, y) })
+        }
+        let x = self.bind(a)?
+        let y = self.bind(b)?
+        let (tx, ty) = (bty(x), bty(y))
+        if op == ast.Concat {
+            return Ok(BConcat(x, y))
+        }
+        if op == ast.Add || op == ast.Sub || op == ast.Mul || op == ast.Div || op == ast.Mod {
+            if !numeric(tx) || !numeric(ty) {
+                return Err(self.err(p, "`{ast.op_text(op)}` needs numbers, found {types.ty_name(tx)} and {types.ty_name(ty)} (use || to join strings)"))
+            }
+            if op == ast.Mod && (tx == types.TFloat || ty == types.TFloat) {
+                return Err(self.err(p, "`%` needs integers, found {types.ty_name(tx)} and {types.ty_name(ty)}"))
+            }
+            let t = if tx == types.TFloat || ty == types.TFloat { types.TFloat } else { types.TInt }
+            return Ok(BArith(op, x, y, t))
+        }
+        if unify(tx, ty).is_none() {
+            return Err(self.err(p, "cannot compare {types.ty_name(tx)} with {types.ty_name(ty)} (`{ast.show_expr(ast.EBin(op, a, b, p))}`)"))
+        }
+        Ok(BCmp(op, x, y))
+    }
+
+    fn bind_func(inout self, f: Str, args: [ast.Expr], distinct: Bool, p: Int) -> Result[BExpr, Str] {
+        if is_agg(f) {
+            if !self.post {
+                return Err(self.err(p, "aggregate function `{f}` is not allowed in {self.ctx}"))
+            }
+            if args.any(has_agg) {
+                return Err(self.err(p, "aggregate functions cannot be nested"))
+            }
+            if distinct && f != "count" {
+                return Err(self.err(p, "DISTINCT is only supported in count(DISTINCT x)"))
+            }
+            var arg: Option[BExpr] = None
+            if f == "count" && args.len() == 1 && args[0] == ast.EStar("", ast.pos_of(args[0])) {
+                if distinct {
+                    return Err(self.err(p, "count(DISTINCT *) is not supported"))
+                }
+            } else {
+                if args.len() != 1 {
+                    return Err(self.err(p, "`{f}` takes one argument, found {args.len()}"))
+                }
+                self.post = false
+                let r = self.bind(args[0])
+                self.post = true
+                arg = Some(r?)
+            }
+            let at = match arg {
+                Some(a) => bty(a),
+                None => types.TInt,
+            }
+            let ty = match f {
+                "count" => types.TInt,
+                "sum" => if at == types.TFloat { types.TFloat } else { types.TInt },
+                "min" => at,
+                "max" => at,
+                _ => types.TFloat,
+            }
+            if (f == "sum" || f == "total" || f == "avg" || f == "stddev" || f == "variance") && !numeric(at) {
+                return Err(self.err(p, "`{f}` needs a number, found {types.ty_name(at)}"))
+            }
+            let spec = AggSpec { func: f, arg: arg, distinct: distinct, ty: if ty == types.TNull { types.TInt } else { ty } }
+            let key = "{f}{if distinct { "D" } else { "" }}({match arg { Some(a) => bshow(a), None => "*" }})"
+            let k = match self.agg_strs.position(fn(s) { s == key }) {
+                Some(k) => k,
+                None => {
+                    self.aggs.push(spec)
+                    self.agg_strs.push(key)
+                    self.aggs.len() - 1
+                },
+            }
+            return Ok(BCol(self.keys.len() + k, spec.ty))
+        }
+        if distinct {
+            return Err(self.err(p, "DISTINCT is only allowed in aggregate functions"))
+        }
+        var bargs: [BExpr] = []
+        for a in args {
+            bargs.push(self.bind(a)?)
+        }
+        let tys = bargs.map(bty)
+        let n = bargs.len()
+        let src = self.src
+        let arity = fn(lo: Int, hi: Int) -> Result[(), Str] {
+            if n < lo || n > hi {
+                let want = if lo == hi { "{lo}" } else { "{lo} to {hi}" }
+                return Err(lexer.located(src, p, "`{f}` takes {want} argument(s), found {n}"))
+            }
+            Ok(())
+        }
+        let need = fn(i: Int, ok: Bool, what: Str) -> Result[(), Str] {
+            if !ok {
+                return Err(lexer.located(src, ast.pos_of(args[i]), "argument {i + 1} of `{f}` must be {what}, found {types.ty_name(tys[i])}"))
+            }
+            Ok(())
+        }
+        let is_str = fn(t: types.Ty) -> Bool { t == types.TStr || t == types.TNull }
+        let is_int = fn(t: types.Ty) -> Bool { t == types.TInt || t == types.TNull }
+        let ty = match f {
+            "upper" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TStr },
+            "lower" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TStr },
+            "trim" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TStr },
+            "ltrim" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TStr },
+            "rtrim" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TStr },
+            "length" => { arity(1, 1)?; need(0, is_str(tys[0]), "a string")?; types.TInt },
+            "substr" => {
+                arity(2, 3)?
+                need(0, is_str(tys[0]), "a string")?
+                for i in 1..n {
+                    need(i, is_int(tys[i]), "an integer")?
+                }
+                types.TStr
+            },
+            "replace" => {
+                arity(3, 3)?
+                for i in 0..3 {
+                    need(i, is_str(tys[i]), "a string")?
+                }
+                types.TStr
+            },
+            "instr" => {
+                arity(2, 2)?
+                need(0, is_str(tys[0]), "a string")?
+                need(1, is_str(tys[1]), "a string")?
+                types.TInt
+            },
+            "abs" => { arity(1, 1)?; need(0, numeric(tys[0]), "a number")?; if tys[0] == types.TFloat { types.TFloat } else { types.TInt } },
+            "round" => {
+                arity(1, 2)?
+                need(0, numeric(tys[0]), "a number")?
+                if n == 2 {
+                    need(1, is_int(tys[1]), "an integer")?
+                }
+                types.TFloat
+            },
+            _ => {
+                // coalesce, ifnull, nullif
+                if f == "coalesce" { arity(1, 64)? } else { arity(2, 2)? }
+                var t = types.TNull
+                for i in 0..n {
+                    t = match unify(t, tys[i]) {
+                        Some(u) => u,
+                        None => return Err(self.err(ast.pos_of(args[i]), "arguments of `{f}` have different types ({types.ty_name(t)} and {types.ty_name(tys[i])})")),
+                    }
+                }
+                if f == "nullif" { if tys[0] == types.TNull { types.TStr } else { tys[0] } } else if t == types.TNull { types.TStr } else { t }
+            },
+        }
+        Ok(BFunc(f, bargs, ty))
+    }
+}
+
+fn unique(xs: [Str]) -> [Str] {
+    var out: [Str] = []
+    for x in xs {
+        if !out.contains(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+fn out_name(it: ast.SelItem) -> Str {
+    if it.alias != "" {
+        return it.alias
+    }
+    match it.expr {
+        ast.ECol(_, n, _) => n,
+        e => ast.show_expr(e),
+    }
+}
+
+/// Which tables an expression reads: bit 1 left, bit 2 right.
+fn sides(e: BExpr, nleft: Int) -> Int {
+    var cols: [Int] = []
+    used_cols(e, &cols)
+    var s = 0
+    for c in cols {
+        s = s | (if c < nleft { 1 } else { 2 })
+    }
+    s
+}
+
+pub fn plan(src: Str, q: ast.Query, left: TableInfo, right: Option[TableInfo]) -> Result[Plan, Str] {
+    let nleft = left.names.len()
+    var names = left.names
+    var quals: [Str] = [left.alias].repeat(nleft)
+    var tys = left.tys
+    if let Some(r) = right {
+        if r.alias == left.alias {
+            return Err(lexer.located(src, q.join.unwrap().src.pos, "both tables are called `{left.alias}`: give the joined table another alias"))
+        }
+        names = names.concat(r.names)
+        quals = quals.concat([r.alias].repeat(r.names.len()))
+        tys = tys.concat(r.tys)
+    }
+    var bd = Binder { src: src, names: names, quals: quals, tys: tys, post: false, ctx: "WHERE", keys: [], key_strs: [], aggs: [], agg_strs: [] }
+
+    // expand * and t.* in the select list
+    var items: [ast.SelItem] = []
+    for it in q.items {
+        match it.expr {
+            ast.EStar(qual, p) => {
+                if qual != "" && !quals.contains(qual) {
+                    return Err(lexer.located(src, p, "unknown table `{qual}` in `{qual}.*`"))
+                }
+                for i in 0..names.len() {
+                    if qual == "" || quals[i] == qual {
+                        items.push(ast.SelItem { expr: ast.ECol(quals[i], names[i], p), alias: names[i] })
+                    }
+                }
+            },
+            _ => items.push(it),
+        }
+    }
+
+    // WHERE, split into conjuncts and assigned to the tables they read
+    var lconj: [BExpr] = []
+    var rconj: [BExpr] = []
+    var resid: [BExpr] = []
+    if let Some(w) = q.filter {
+        bd.ctx = "WHERE"
+        let b = bd.bind_bool(w, "WHERE")?
+        for c in conjuncts(b) {
+            let s = sides(c, nleft)
+            if s == 2 {
+                rconj.push(c)
+            } else if s == 3 {
+                resid.push(c)
+            } else {
+                lconj.push(c)
+            }
+        }
+    }
+
+    // JOIN ... ON: equalities between the two sides become hash keys
+    var jkeys: [(BExpr, BExpr)] = []
+    if let Some(j) = q.join {
+        bd.ctx = "JOIN ... ON"
+        let on = bd.bind_bool(j.on, "ON")?
+        for c in conjuncts(on) {
+            var used = false
+            if let BCmp(ast.Eq, a, b) = c {
+                let (sa, sb) = (sides(a, nleft), sides(b, nleft))
+                if sa == 1 && sb == 2 {
+                    jkeys.push((a, b))
+                    used = true
+                } else if sa == 2 && sb == 1 {
+                    jkeys.push((b, a))
+                    used = true
+                }
+            }
+            if !used {
+                let s = sides(c, nleft)
+                if s == 1 {
+                    lconj.push(c)
+                } else if s == 2 {
+                    rconj.push(c)
+                } else {
+                    resid.push(c)
+                }
+            }
+        }
+        if jkeys.len() == 0 {
+            return Err(lexer.located(src, ast.pos_of(j.on), "JOIN ... ON needs an equality between a column of each table (colq runs a hash join)"))
+        }
+    }
+
+    let grouped = q.group.len() > 0 || items.any(fn(it) { has_agg(it.expr) }) || q.having.is_some()
+    if q.having.is_some() && q.group.len() == 0 && !items.any(fn(it) { has_agg(it.expr) }) {
+        return Err(lexer.located(src, ast.pos_of(q.having.unwrap()), "HAVING needs GROUP BY or an aggregate in the select list"))
+    }
+
+    // GROUP BY keys: expressions, select-list positions or select-list aliases
+    if grouped {
+        bd.ctx = "GROUP BY"
+        for g in q.group {
+            var ge = g
+            match g {
+                ast.ELit(types.VInt(k), p) => {
+                    if k < 1 || k > items.len() {
+                        return Err(lexer.located(src, p, "GROUP BY position {k} is out of range (the select list has {items.len()} items)"))
+                    }
+                    ge = items[k - 1].expr
+                },
+                ast.ECol("", n, _) => {
+                    if !names.contains(n) {
+                        if let Some(it) = items.find(fn(it) { it.alias == n }) {
+                            ge = it.expr
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if has_agg(ge) {
+                return Err(lexer.located(src, ast.pos_of(g), "aggregate functions are not allowed in GROUP BY"))
+            }
+            let b = bd.bind(ge)?
+            bd.keys.push(b)
+            bd.key_strs.push(bshow(b))
+        }
+        bd.post = true
+        bd.ctx = "the select list"
+    }
+
+    // the select list
+    var outs: [BExpr] = []
+    var out_names: [Str] = []
+    bd.ctx = if grouped { "the select list" } else { "the select list of a query without GROUP BY" }
+    for it in items {
+        if !grouped && has_agg(it.expr) {
+            return Err(lexer.located(src, ast.pos_of(it.expr), "aggregate in a query without grouping"))
+        }
+        outs.push(bd.bind(it.expr)?)
+        out_names.push(out_name(it))
+    }
+    var having: Option[BExpr] = None
+    if let Some(h) = q.having {
+        having = Some(bd.bind_bool(h, "HAVING")?)
+    }
+
+    // ORDER BY: a position, an output alias, or an expression (hidden if not output)
+    let visible = outs.len()
+    var order: [SortKey] = []
+    for o in q.order {
+        var col = -1
+        match o.expr {
+            ast.ELit(types.VInt(k), p) => {
+                if k < 1 || k > visible {
+                    return Err(lexer.located(src, p, "ORDER BY position {k} is out of range (the select list has {visible} items)"))
+                }
+                col = k - 1
+            },
+            ast.ECol("", n, _) => {
+                if let Some(i) = items.position(fn(it) { it.alias == n }) {
+                    col = i
+                }
+            },
+            _ => {},
+        }
+        if col < 0 {
+            bd.ctx = "ORDER BY"
+            let b = bd.bind(o.expr)?
+            col = match outs.position(fn(x) { bshow(x) == bshow(b) }) {
+                Some(i) => i,
+                None => {
+                    if q.distinct {
+                        return Err(lexer.located(src, ast.pos_of(o.expr), "with SELECT DISTINCT, ORDER BY items must appear in the select list"))
+                    }
+                    outs.push(b)
+                    out_names.push(ast.show_expr(o.expr))
+                    outs.len() - 1
+                },
+            }
+        }
+        // SQLite's order: NULL is the smallest value
+        let nf = match o.nulls_first {
+            Some(x) => x,
+            None => !o.desc,
+        }
+        order.push(SortKey { col: col, desc: o.desc, nulls_first: nf })
+    }
+
+    // keep only the columns that are read, renumbered: left ones first, then right ones
+    var used: [Int] = []
+    for c in lconj.concat(rconj).concat(resid) {
+        used_cols(c, &used)
+    }
+    for (a, b) in jkeys {
+        used_cols(a, &used)
+        used_cols(b, &used)
+    }
+    if grouped {
+        for k in bd.keys {
+            used_cols(k, &used)
+        }
+        for a in bd.aggs {
+            if let Some(x) = a.arg {
+                used_cols(x, &used)
+            }
+        }
+    } else {
+        for o in outs {
+            used_cols(o, &used)
+        }
+    }
+    used.sort()
+    var map: [Int] = [-1].repeat(names.len())
+    var lcols: [Int] = []
+    var rcols: [Int] = []
+    for (i, c) in used.enumerate() {
+        map[c] = i
+        if c < nleft {
+            lcols.push(c)
+        } else {
+            rcols.push(c - nleft)
+        }
+    }
+    // the right side's own numbering for its filter and keys: its columns come after
+    // the left ones in a joined batch, but are numbered from 0 in its own scan
+    var rmap: [Int] = [-1].repeat(names.len())
+    for (i, c) in used.enumerate() {
+        if c >= nleft {
+            rmap[c] = i - lcols.len()
+        }
+    }
+    let rm = fn(e: BExpr) -> BExpr { remap(e, map) }
+    let to_right_table = [-1].repeat(nleft).concat(range(0, names.len() - nleft))
+    Ok(Plan {
+        left: left,
+        right: right,
+        left_cols: lcols,
+        right_cols: rcols,
+        left_skip: lconj,
+        right_skip: rconj.map(fn(e) { remap(e, to_right_table) }),
+        left_filter: and_all(lconj.map(rm)),
+        right_filter: and_all(rconj.map(fn(e) { remap(e, rmap) })),
+        join_keys: jkeys.map(fn(k) { (rm(k.0), remap(k.1, rmap)) }),
+        residual: and_all(resid.map(rm)),
+        grouped: grouped,
+        keys: bd.keys.map(rm),
+        aggs: bd.aggs.map(fn(a) { AggSpec { arg: a.arg.map(rm), ..a } }),
+        having: having,
+        outs: if grouped { outs } else { outs.map(rm) },
+        out_names: out_names,
+        visible: visible,
+        order: order,
+        distinct: q.distinct,
+        limit: q.limit,
+        offset: q.offset,
+    })
+}
+
+/// A readable description of the plan (`colq explain`).
+pub fn explain(p: Plan) -> Str {
+    var s = StrBuilder.new()
+    let lnames = p.left_cols.map(fn(c) { p.left.names[c] })
+    // names of the scanned (renumbered) columns, then of the aggregated row
+    var scan_names = lnames.map(fn(n) { "{p.left.alias}.{n}" })
+    var rnames: [Str] = []
+    if let Some(r) = p.right {
+        rnames = p.right_cols.map(fn(c) { "{r.alias}.{r.names[c]}" })
+        scan_names = scan_names.concat(rnames)
+    }
+    let post_names = p.keys.map(fn(k) { show_with(k, scan_names) }).concat(p.aggs.map(fn(a) { "{a.func}({if a.distinct { "DISTINCT " } else { "" }}{match a.arg { Some(x) => show_with(x, scan_names), None => "*" }})" }))
+    let out_names = if p.grouped { post_names } else { scan_names }
+    s.push_line("scan {p.left.path} as {p.left.alias}: columns [{lnames.join(", ")}]")
+    if p.left_skip.len() > 0 {
+        s.push_line("  skip blocks by min/max: {p.left_skip.map(fn(e) { show_with(e, p.left.names) }).join(" AND ")}")
+    }
+    if let Some(f) = p.left_filter {
+        s.push_line("  filter {show_with(f, scan_names)}")
+    }
+    if let Some(r) = p.right {
+        s.push_line("hash join with {r.path} as {r.alias}: columns [{p.right_cols.map(fn(c) { r.names[c] }).join(", ")}]")
+        s.push_line("  build side {r.alias}, keys: {p.join_keys.map(fn(k) { "{show_with(k.0, scan_names)} = {show_with(k.1, rnames)}" }).join(", ")}")
+        if p.right_skip.len() > 0 {
+            s.push_line("  skip {r.alias} blocks by min/max: {p.right_skip.map(fn(e) { show_with(e, r.names) }).join(" AND ")}")
+        }
+        if let Some(f) = p.right_filter {
+            s.push_line("  build filter {show_with(f, rnames)}")
+        }
+    }
+    if let Some(f) = p.residual {
+        s.push_line("filter {show_with(f, scan_names)}")
+    }
+    if p.grouped {
+        s.push_line("hash aggregate: keys [{p.keys.map(fn(k) { show_with(k, scan_names) }).join(", ")}], aggregates [{post_names.slice(p.keys.len(), post_names.len()).join(", ")}]")
+        if let Some(h) = p.having {
+            s.push_line("having {show_with(h, post_names)}")
+        }
+    }
+    let shown = p.outs.map(fn(e) { show_with(e, out_names) })
+    s.push_line("project [{shown.slice(0, p.visible).join(", ")}]{if p.outs.len() > p.visible { " + hidden sort columns [{shown.slice(p.visible, shown.len()).join(", ")}]" } else { "" }}")
+    if p.distinct {
+        s.push_line("distinct")
+    }
+    if p.order.len() > 0 {
+        s.push_line("sort by {p.order.map(fn(k) { "{shown[k.col]} {if k.desc { "DESC" } else { "ASC" }} NULLS {if k.nulls_first { "FIRST" } else { "LAST" }}" }).join(", ")} (in memory, or external merge sort above the memory budget)")
+    }
+    if let Some(l) = p.limit {
+        s.push_line("limit {l} offset {p.offset}")
+    }
+    s.to_str()
+}

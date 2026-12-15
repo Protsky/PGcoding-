@@ -1,0 +1,22 @@
+// Finding 5 (missing API): `collections.Heap` needs `T: Ord`; there is no heap ordered
+// by a comparator chosen at run time.
+//
+// Command:   pg check repro/05_heap_no_comparator.pg
+//
+// A k-way merge of sorted runs orders the run heads by an ORDER BY that is only known
+// at run time (several keys, each ASC/DESC, NULLS FIRST/LAST). Arrays have
+// `sort_by(fn(a, b) -> Int)`, but the heap has no `heap_by(cmp)`. An `impl Ord` cannot
+// see the sort keys unless every element carries a copy of them.
+//
+// Expected: something like `collections.heap_by(fn(a: Int, b: Int) -> Int { ... })`.
+// Actual:   error: `heap_by` is not defined in collections (see the compiler output).
+// Workaround in colq: a 30-line binary heap of run indices with the comparator passed
+//           in (src/sort.pg, `Merger`).
+import std.collections
+
+fn main(io: Io) {
+    let keys = [3, 1, 2]
+    var h = collections.heap_by(fn(a: Int, b: Int) -> Int { keys[b] - keys[a] })
+    h.push(0)
+    io.println("{h.len()}")
+}

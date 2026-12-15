@@ -1,0 +1,18 @@
+// Finding 7 (diagnostics): trying to import names from a module gives a bare parse error.
+//
+// Command:   pg check repro/07_selective_import_message.pg
+// (`pg fmt --check` cannot format this file either: it does not parse.)
+//
+// `import std.collections.{Heap}` is a common form in other languages. PG has no
+// selective imports (SPEC §10: `import a.b` binds `b`), which is fine, but the error
+// does not say so.
+//
+// Expected: an error that says selective imports are not supported and suggests the
+//           qualified name (`collections.Heap`) or `import std.collections as c`.
+// Actual:   "error[E0100]: expected module name, found `{`".
+// Workaround in colq: every cross-module name is qualified (`types.TInt`, ...).
+import std.collections.{Heap}
+
+fn main(io: Io) {
+    io.println("unreachable")
+}

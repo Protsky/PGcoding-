@@ -1,0 +1,582 @@
+// parser: tokens to a `Query` by recursive descent. Precedence, loosest first:
+// OR, AND, NOT, comparisons (= != < <= > >= IS BETWEEN IN LIKE), + -, * / %, ||,
+// unary minus. Errors say what was expected and point at the token found.
+import ast
+import lexer
+import types
+
+struct P {
+    toks: [lexer.Token],
+    i: Int,
+    src: Str,
+}
+
+pub fn parse(src: Str) -> Result[ast.Query, Str] {
+    let toks = lexer.tokenize(src)?
+    var p = P { toks: toks, i: 0, src: src }
+    let q = p.query()?
+    if p.is_sym(";") {
+        p.i += 1
+    }
+    if p.peek() != lexer.TEnd {
+        return Err(p.err_here("expected the end of the query"))
+    }
+    Ok(q)
+}
+
+/// Parses a single expression (used by tests and `--where`-style helpers).
+pub fn parse_expr(src: Str) -> Result[ast.Expr, Str] {
+    let toks = lexer.tokenize(src)?
+    var p = P { toks: toks, i: 0, src: src }
+    let e = p.expr()?
+    if p.peek() != lexer.TEnd {
+        return Err(p.err_here("expected the end of the expression"))
+    }
+    Ok(e)
+}
+
+const FUNCS: [Str] = [
+    "count", "sum", "min", "max", "avg", "stddev", "variance", "total", "upper", "lower", "length",
+    "substr", "trim", "ltrim", "rtrim", "replace", "abs", "coalesce", "ifnull", "instr", "round",
+    "nullif",
+]
+
+impl P {
+    fn peek(self) -> lexer.Tok {
+        self.toks[self.i].tok
+    }
+
+    fn pos(self) -> Int {
+        self.toks[self.i].pos
+    }
+
+    fn err_here(self, msg: Str) -> Str {
+        lexer.located(self.src, self.pos(), "{msg}, found {lexer.tok_text(self.peek())}")
+    }
+
+    fn is_kw(self, k: Str) -> Bool {
+        self.peek() == lexer.TKw(k)
+    }
+
+    fn is_sym(self, s: Str) -> Bool {
+        self.peek() == lexer.TSym(s)
+    }
+
+    fn eat_kw(inout self, k: Str) -> Bool {
+        if self.is_kw(k) {
+            self.i += 1
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_sym(inout self, s: Str) -> Bool {
+        if self.is_sym(s) {
+            self.i += 1
+            true
+        } else {
+            false
+        }
+    }
+
+    fn want_kw(inout self, k: Str) -> Result[(), Str] {
+        if !self.eat_kw(k) {
+            return Err(self.err_here("expected `{k}`"))
+        }
+        Ok(())
+    }
+
+    fn want_sym(inout self, s: Str) -> Result[(), Str] {
+        if !self.eat_sym(s) {
+            return Err(self.err_here("expected `{s}`"))
+        }
+        Ok(())
+    }
+
+    fn ident(inout self, what: Str) -> Result[Str, Str] {
+        match self.peek() {
+            lexer.TIdent(s) => {
+                self.i += 1
+                Ok(s)
+            },
+            lexer.TKw(k) => Err(self.err_here("expected {what} (`{k}` is a keyword: write \"{k.to_lower()}\" to use it as a name)")),
+            _ => Err(self.err_here("expected {what}")),
+        }
+    }
+
+    fn query(inout self) -> Result[ast.Query, Str] {
+        self.want_kw("SELECT")?
+        let distinct = self.eat_kw("DISTINCT")
+        var items: [ast.SelItem] = []
+        while true {
+            items.push(self.sel_item()?)
+            if !self.eat_sym(",") {
+                break
+            }
+        }
+        if !self.is_kw("FROM") {
+            return Err(self.err_here("expected `,` or `FROM` after the select list"))
+        }
+        self.i += 1
+        let from = self.source()?
+        var join: Option[ast.JoinClause] = None
+        if self.is_kw("JOIN") || self.is_kw("INNER") {
+            if self.eat_kw("INNER") {
+                self.want_kw("JOIN")?
+            } else {
+                self.i += 1
+            }
+            let src = self.source()?
+            self.want_kw("ON")?
+            let on = self.expr()?
+            join = Some(ast.JoinClause { src: src, on: on })
+        }
+        var filter: Option[ast.Expr] = None
+        if self.eat_kw("WHERE") {
+            filter = Some(self.expr()?)
+        }
+        var group: [ast.Expr] = []
+        if self.eat_kw("GROUP") {
+            self.want_kw("BY")?
+            while true {
+                group.push(self.expr()?)
+                if !self.eat_sym(",") {
+                    break
+                }
+            }
+        }
+        var having: Option[ast.Expr] = None
+        if self.eat_kw("HAVING") {
+            having = Some(self.expr()?)
+        }
+        var order: [ast.OrderItem] = []
+        if self.eat_kw("ORDER") {
+            self.want_kw("BY")?
+            while true {
+                let e = self.expr()?
+                var desc = false
+                if self.eat_kw("DESC") {
+                    desc = true
+                } else {
+                    let _ = self.eat_kw("ASC")
+                }
+                var nf: Option[Bool] = None
+                if self.eat_kw("NULLS") {
+                    if self.eat_kw("FIRST") {
+                        nf = Some(true)
+                    } else if self.eat_kw("LAST") {
+                        nf = Some(false)
+                    } else {
+                        return Err(self.err_here("expected `FIRST` or `LAST` after `NULLS`"))
+                    }
+                }
+                order.push(ast.OrderItem { expr: e, desc: desc, nulls_first: nf })
+                if !self.eat_sym(",") {
+                    break
+                }
+            }
+        }
+        var limit: Option[Int] = None
+        var offset = 0
+        if self.eat_kw("LIMIT") {
+            limit = Some(self.count("LIMIT")?)
+            if self.eat_kw("OFFSET") {
+                offset = self.count("OFFSET")?
+            }
+        }
+        Ok(ast.Query { distinct: distinct, items: items, from: from, join: join, filter: filter, group: group, having: having, order: order, limit: limit, offset: offset })
+    }
+
+    fn count(inout self, what: Str) -> Result[Int, Str] {
+        match self.peek() {
+            lexer.TInt(n) => {
+                self.i += 1
+                Ok(n)
+            },
+            _ => Err(self.err_here("expected a non-negative integer after `{what}`")),
+        }
+    }
+
+    fn sel_item(inout self) -> Result[ast.SelItem, Str] {
+        let p = self.pos()
+        if self.eat_sym("*") {
+            return Ok(ast.SelItem { expr: ast.EStar("", p), alias: "" })
+        }
+        // t.*
+        if let lexer.TIdent(q) = self.peek() {
+            if self.toks[self.i + 1].tok == lexer.TSym(".") && self.toks[self.i + 2].tok == lexer.TSym("*") {
+                self.i += 3
+                return Ok(ast.SelItem { expr: ast.EStar(q, p), alias: "" })
+            }
+        }
+        let e = self.expr()?
+        var alias = ""
+        if self.eat_kw("AS") {
+            alias = self.ident("a column alias after `AS`")?
+        } else if let lexer.TIdent(a) = self.peek() {
+            alias = a
+            self.i += 1
+        }
+        Ok(ast.SelItem { expr: e, alias: alias })
+    }
+
+    fn source(inout self) -> Result[ast.Source, Str] {
+        let p = self.pos()
+        let (name, quoted) = match self.peek() {
+            lexer.TIdent(s) => (s, false),
+            lexer.TStr(s) => (s, true),
+            _ => return Err(self.err_here("expected a table name or a 'file.colq' path")),
+        }
+        self.i += 1
+        var alias = if quoted { "" } else { name }
+        if self.eat_kw("AS") {
+            alias = self.ident("a table alias after `AS`")?
+        } else if let lexer.TIdent(a) = self.peek() {
+            alias = a
+            self.i += 1
+        }
+        Ok(ast.Source { name: name, alias: alias, quoted: quoted, pos: p })
+    }
+
+    pub fn expr(inout self) -> Result[ast.Expr, Str] {
+        self.or_expr()
+    }
+
+    fn or_expr(inout self) -> Result[ast.Expr, Str] {
+        var e = self.and_expr()?
+        while self.is_kw("OR") {
+            let p = self.pos()
+            self.i += 1
+            let r = self.and_expr()?
+            e = ast.EBin(ast.Or, e, r, p)
+        }
+        Ok(e)
+    }
+
+    fn and_expr(inout self) -> Result[ast.Expr, Str] {
+        var e = self.not_expr()?
+        while self.is_kw("AND") {
+            let p = self.pos()
+            self.i += 1
+            let r = self.not_expr()?
+            e = ast.EBin(ast.And, e, r, p)
+        }
+        Ok(e)
+    }
+
+    fn not_expr(inout self) -> Result[ast.Expr, Str] {
+        let p = self.pos()
+        if self.eat_kw("NOT") {
+            let e = self.not_expr()?
+            return Ok(ast.ENot(e, p))
+        }
+        self.cmp_expr()
+    }
+
+    fn cmp_expr(inout self) -> Result[ast.Expr, Str] {
+        let l = self.add_expr()?
+        let p = self.pos()
+        let op = match self.peek() {
+            lexer.TSym("=") => Some(ast.Eq),
+            lexer.TSym("!=") => Some(ast.Ne),
+            lexer.TSym("<") => Some(ast.Lt),
+            lexer.TSym("<=") => Some(ast.Le),
+            lexer.TSym(">") => Some(ast.Gt),
+            lexer.TSym(">=") => Some(ast.Ge),
+            _ => None,
+        }
+        if let Some(o) = op {
+            self.i += 1
+            let r = self.add_expr()?
+            if self.is_sym("=") || self.is_sym("<") || self.is_sym(">") || self.is_sym("!=") || self.is_sym("<=") || self.is_sym(">=") {
+                return Err(self.err_here("comparisons cannot be chained (write `a < b AND b < c`)"))
+            }
+            return Ok(ast.EBin(o, l, r, p))
+        }
+        if self.eat_kw("IS") {
+            let neg = self.eat_kw("NOT")
+            self.want_kw("NULL")?
+            return Ok(ast.EIsNull(l, neg, p))
+        }
+        var neg = false
+        if self.is_kw("NOT") {
+            let next = self.toks[self.i + 1].tok
+            if next == lexer.TKw("BETWEEN") || next == lexer.TKw("IN") || next == lexer.TKw("LIKE") {
+                neg = true
+                self.i += 1
+            }
+        }
+        if self.eat_kw("BETWEEN") {
+            let lo = self.add_expr()?
+            self.want_kw("AND")?
+            let hi = self.add_expr()?
+            return Ok(ast.EBetween(l, lo, hi, neg, p))
+        }
+        if self.eat_kw("IN") {
+            self.want_sym("(")?
+            if self.is_kw("SELECT") {
+                return Err(self.err_here("subqueries are not supported; expected a list of values"))
+            }
+            var xs: [ast.Expr] = []
+            while true {
+                xs.push(self.expr()?)
+                if !self.eat_sym(",") {
+                    break
+                }
+            }
+            self.want_sym(")")?
+            return Ok(ast.EIn(l, xs, neg, p))
+        }
+        if self.eat_kw("LIKE") {
+            let pat = self.add_expr()?
+            return Ok(ast.ELike(l, pat, neg, p))
+        }
+        Ok(l)
+    }
+
+    fn add_expr(inout self) -> Result[ast.Expr, Str] {
+        var e = self.mul_expr()?
+        while self.is_sym("+") || self.is_sym("-") {
+            let p = self.pos()
+            let op = if self.is_sym("+") { ast.Add } else { ast.Sub }
+            self.i += 1
+            let r = self.mul_expr()?
+            e = ast.EBin(op, e, r, p)
+        }
+        Ok(e)
+    }
+
+    fn mul_expr(inout self) -> Result[ast.Expr, Str] {
+        var e = self.concat_expr()?
+        while self.is_sym("*") || self.is_sym("/") || self.is_sym("%") {
+            let p = self.pos()
+            let op = if self.is_sym("*") { ast.Mul } else if self.is_sym("/") { ast.Div } else { ast.Mod }
+            self.i += 1
+            let r = self.concat_expr()?
+            e = ast.EBin(op, e, r, p)
+        }
+        Ok(e)
+    }
+
+    fn concat_expr(inout self) -> Result[ast.Expr, Str] {
+        var e = self.unary()?
+        while self.is_sym("||") {
+            let p = self.pos()
+            self.i += 1
+            let r = self.unary()?
+            e = ast.EBin(ast.Concat, e, r, p)
+        }
+        Ok(e)
+    }
+
+    fn unary(inout self) -> Result[ast.Expr, Str] {
+        let p = self.pos()
+        if self.eat_sym("-") {
+            // fold a minus into a numeric literal, so -9223372036854775808 stays an Int
+            match self.peek() {
+                lexer.TInt(n) => {
+                    self.i += 1
+                    return Ok(ast.ELit(types.VInt(if n == Int.MIN { n } else { 0 - n }), p))
+                },
+                lexer.TFloat(x) => {
+                    self.i += 1
+                    return Ok(ast.ELit(types.VFloat(0.0 - x), p))
+                },
+                _ => {},
+            }
+            let e = self.unary()?
+            return Ok(ast.ENeg(e, p))
+        }
+        if self.eat_sym("+") {
+            return self.unary()
+        }
+        self.primary()
+    }
+
+    fn primary(inout self) -> Result[ast.Expr, Str] {
+        let p = self.pos()
+        match self.peek() {
+            lexer.TInt(n) if n == Int.MIN => Err(self.err_here("integer 9223372036854775808 does not fit in 64 bits")),
+            lexer.TInt(n) => {
+                self.i += 1
+                Ok(ast.ELit(types.VInt(n), p))
+            },
+            lexer.TFloat(x) => {
+                self.i += 1
+                Ok(ast.ELit(types.VFloat(x), p))
+            },
+            lexer.TStr(s) => {
+                self.i += 1
+                Ok(ast.ELit(types.VStr(s), p))
+            },
+            lexer.TKw("NULL") => {
+                self.i += 1
+                Ok(ast.ELit(types.VNull, p))
+            },
+            lexer.TKw("TRUE") => {
+                self.i += 1
+                Ok(ast.ELit(types.VBool(true), p))
+            },
+            lexer.TKw("FALSE") => {
+                self.i += 1
+                Ok(ast.ELit(types.VBool(false), p))
+            },
+            lexer.TKw("CASE") => self.case_expr(),
+            lexer.TKw("CAST") => {
+                self.i += 1
+                self.want_sym("(")?
+                let e = self.expr()?
+                self.want_kw("AS")?
+                let tp = self.pos()
+                let tname = self.ident("a type name (INT, FLOAT, TEXT, BOOL)")?
+                let ty = match tname.to_upper() {
+                    "INT" => types.TInt,
+                    "INTEGER" => types.TInt,
+                    "FLOAT" => types.TFloat,
+                    "REAL" => types.TFloat,
+                    "DOUBLE" => types.TFloat,
+                    "TEXT" => types.TStr,
+                    "STR" => types.TStr,
+                    "VARCHAR" => types.TStr,
+                    "BOOL" => types.TBool,
+                    "BOOLEAN" => types.TBool,
+                    _ => return Err(lexer.located(self.src, tp, "unknown type `{tname}` (use INT, FLOAT, TEXT or BOOL)")),
+                }
+                self.want_sym(")")?
+                Ok(ast.ECast(e, ty, p))
+            },
+            lexer.TSym("(") => {
+                self.i += 1
+                if self.is_kw("SELECT") {
+                    return Err(self.err_here("subqueries are not supported; expected an expression"))
+                }
+                let e = self.expr()?
+                self.want_sym(")")?
+                Ok(e)
+            },
+            lexer.TIdent(name) => {
+                self.i += 1
+                if self.is_sym("(") {
+                    return self.call(name, p)
+                }
+                if self.eat_sym(".") {
+                    let col = self.ident("a column name after `{name}.`")?
+                    return Ok(ast.ECol(name, col, p))
+                }
+                Ok(ast.ECol("", name, p))
+            },
+            _ => Err(self.err_here("expected an expression")),
+        }
+    }
+
+    fn call(inout self, name: Str, p: Int) -> Result[ast.Expr, Str] {
+        let f = name.to_lower()
+        if !FUNCS.contains(f) {
+            return Err(lexer.located(self.src, p, "unknown function `{name}` (known: {FUNCS.join(", ")})"))
+        }
+        self.i += 1
+        let distinct = self.eat_kw("DISTINCT")
+        var args: [ast.Expr] = []
+        if self.is_sym("*") {
+            let sp = self.pos()
+            self.i += 1
+            args.push(ast.EStar("", sp))
+        } else if !self.is_sym(")") {
+            while true {
+                args.push(self.expr()?)
+                if !self.eat_sym(",") {
+                    break
+                }
+            }
+        }
+        if !self.is_sym(")") {
+            return Err(self.err_here("expected `,` or `)` in the arguments of `{f}`"))
+        }
+        self.i += 1
+        Ok(ast.EFunc(f, args, distinct, p))
+    }
+
+    fn case_expr(inout self) -> Result[ast.Expr, Str] {
+        let p = self.pos()
+        self.i += 1
+        var arms: [(ast.Expr, ast.Expr)] = []
+        while self.eat_kw("WHEN") {
+            let c = self.expr()?
+            self.want_kw("THEN")?
+            let v = self.expr()?
+            arms.push((c, v))
+        }
+        if arms.len() == 0 {
+            return Err(self.err_here("expected `WHEN` after `CASE`"))
+        }
+        var other: Option[ast.Expr] = None
+        if self.eat_kw("ELSE") {
+            other = Some(self.expr()?)
+        }
+        self.want_kw("END")?
+        Ok(ast.ECase(arms, other, p))
+    }
+}
+
+fn show(src: Str) -> Str {
+    ast.show_expr(parse_expr(src).unwrap())
+}
+
+fn perr(src: Str) -> Str {
+    parse(src).err().unwrap()
+}
+
+test "operator precedence" {
+    assert(show("1 + 2 * 3") == "1 + (2 * 3)")
+    assert(show("a OR b AND c") == "a OR (b AND c)")
+    assert(show("NOT a = 1 AND b") == "(NOT a = 1) AND b")
+    assert(show("a || b * 2") == "(a || b) * 2")
+    assert(show("-x - -3") == "-x - -3")
+    assert(show("a - b - c") == "(a - b) - c")
+    assert(show("x NOT BETWEEN 1 AND 2 + 3") == "x NOT BETWEEN 1 AND (2 + 3)")
+    assert(show("s NOT LIKE 'a%' OR t IS NOT NULL") == "(s NOT LIKE 'a%') OR (t IS NOT NULL)")
+    assert(show("k IN (1, 2, 3)") == "k IN (1, 2, 3)")
+    assert(show("CASE WHEN a > 1 THEN 'x' ELSE 'y' END") == "CASE WHEN a > 1 THEN 'x' ELSE 'y' END")
+    assert(show("count(DISTINCT t.a)") == "count(DISTINCT t.a)")
+    assert(show("CAST(x AS integer)") == "CAST(x AS Int)")
+    assert(show("-9223372036854775808") == "-9223372036854775808")
+    assert(parse_expr("- (9223372036854775808)").is_err())
+}
+
+test "a full query" {
+    let q = parse("select distinct a, sum(b) as total from 'data.colq' t join 'o.colq' as o on t.id = o.id where a > 1 group by a having count(*) > 2 order by total desc nulls last, 1 limit 10 offset 5;").unwrap()
+    assert(q.distinct && q.items.len() == 2 && q.items[1].alias == "total")
+    assert(q.from.name == "data.colq" && q.from.quoted && q.from.alias == "t")
+    assert(q.join.unwrap().src.alias == "o")
+    assert(q.group.len() == 1 && q.having.is_some())
+    assert(q.order.len() == 2 && q.order[0].desc && q.order[0].nulls_first == Some(false))
+    assert(q.limit == Some(10) && q.offset == 5)
+    let s = parse("SELECT * FROM t").unwrap()
+    assert(s.items[0].expr == ast.EStar("", 7) && s.from.alias == "t")
+    let s2 = parse("SELECT t.*, x y FROM t").unwrap()
+    assert(s2.items[0].expr == ast.EStar("t", 7) && s2.items[1].alias == "y")
+}
+
+test "malformed queries give located errors" {
+    assert(perr("SELECT FROM t").contains("expected an expression, found `FROM`"))
+    assert(perr("SELECT a b c FROM t").contains("expected `,` or `FROM` after the select list, found identifier `c`"))
+    assert(perr("SELECT a FROM t WHERE").contains("expected an expression, found the end of the query"))
+    assert(perr("SELECT a FROM t WHERE a < b < c").contains("cannot be chained"))
+    assert(perr("SELECT a FROM t ORDER a").contains("expected `BY`"))
+    assert(perr("SELECT a FROM t LIMIT -1").contains("non-negative integer"))
+    assert(perr("SELECT a FROM t LIMIT 5 garbage").contains("expected the end of the query"))
+    assert(perr("SELECT frob(a) FROM t").contains("unknown function `frob`"))
+    assert(perr("SELECT sum(a FROM t").contains("expected `,` or `)` in the arguments of `sum`"))
+    assert(perr("SELECT (a FROM t").contains("expected `)`"))
+    assert(perr("SELECT a FROM (SELECT 1)").contains("expected a table name"))
+    assert(perr("SELECT a FROM t WHERE x IN (SELECT 1)").contains("subqueries are not supported"))
+    assert(perr("SELECT a AS from FROM t").contains("is a keyword"))
+    assert(perr("SELECT CASE END FROM t").contains("expected `WHEN`"))
+    assert(perr("SELECT CAST(a AS blob) FROM t").contains("unknown type `blob`"))
+    assert(perr("SELECT a FROM t ORDER BY a NULLS maybe").contains("`FIRST` or `LAST`"))
+    assert(perr("UPDATE t SET a = 1").contains("expected `SELECT`"))
+    assert(perr("").contains("expected `SELECT`, found the end of the query"))
+    let e = perr("SELECT a,\n  b FROM t\nWHERE a >")
+    assert(e.contains("line 3, column 10"))
+}

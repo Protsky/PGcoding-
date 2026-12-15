@@ -5810,7 +5810,8 @@ impl<'a> Gen<'a> {
                 code: self.materialize(format!("pg_fs_is_dir({})", v(1)), &Ty::Bool),
                 owned: false,
             },
-            FsListDir | TcpRead | TcpReadBytes | TcpConnect | TcpListen | TcpAccept => {
+            FsListDir | FsSys | FsReadLink | FsReadRange | TcpRead | TcpReadBytes | TcpConnect
+            | TcpListen | TcpAccept => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5824,6 +5825,18 @@ impl<'a> Gen<'a> {
                 let okc = self.cty(&ok_t);
                 let call = match op {
                     FsListDir => format!("pg_fs_list_dir({}, &{})", v(1), errv),
+                    FsSys => format!(
+                        "pg_fs_sys({}, {}, {}, {}, &{})",
+                        v(1),
+                        v(2),
+                        v(3),
+                        v(4),
+                        errv
+                    ),
+                    FsReadLink => format!("pg_fs_read_link({}, &{})", v(1), errv),
+                    FsReadRange => {
+                        format!("pg_fs_read_range({}, {}, {}, &{})", v(1), v(2), v(3), errv)
+                    }
                     TcpRead => format!("pg_tcp_read(({}).f_fd, {}, &{})", v(0), v(1), errv),
                     TcpReadBytes => {
                         format!("pg_tcp_read_bytes(({}).f_fd, {}, &{})", v(0), v(1), errv)

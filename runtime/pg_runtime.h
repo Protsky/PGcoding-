@@ -2056,6 +2056,195 @@ static bool pg_fs_is_dir(PgStr *path) {
 static PgStr *pg_fs_remove(PgStr *path) {
     return remove(path->data) == 0 ? NULL : pg_errno_err("cannot remove", path);
 }
+static const PgTypeDesc pg_desc_i64 = {8, NULL, NULL};
+static int64_t pg_stat_mtime_ms(struct stat *st) {
+#if defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_sec * 1000 + st->st_mtimespec.tv_nsec / 1000000;
+#elif defined(PG_WIN)
+    return (int64_t)st->st_mtime * 1000;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000 + st->st_mtim.tv_nsec / 1000000;
+#endif
+}
+static int pg_mkdir1(const char *p, int64_t mode) {
+#ifdef PG_WIN
+    (void)mode;
+    return mkdir(p);
+#else
+    return mkdir(p, (mode_t)mode);
+#endif
+}
+/* `mkdir -p`: every missing directory of `path`; one that exists is fine */
+static int pg_mkdir_all(PgStr *path, int64_t mode) {
+    char *p = pg_strdup(path->data);
+    size_t n = strlen(p);
+    int rc = 0;
+    for (size_t i = 1; i <= n && rc == 0; i++) {
+        if (i < n && p[i] != '/') continue;
+        char c = p[i];
+        p[i] = 0;
+        struct stat st;
+        if (pg_mkdir1(p, mode) != 0 && !(errno == EEXIST && stat(p, &st) == 0 && S_ISDIR(st.st_mode))) {
+            if (errno == EEXIST) errno = ENOTDIR;
+            rc = -1;
+        }
+        p[i] = c;
+    }
+    free(p);
+    return rc;
+}
+/* The file-system calls behind `Fs.create_dir`, `rename`, `stat`, ... (std/prelude.pg):
+ * the numbers they give back, or *err. `stat`/`lstat` give [size, modified_ms, mode, kind]
+ * with kind 1 file, 2 directory, 3 symbolic link, 0 anything else. */
+static PgArr *pg_fs_sys(int64_t op, PgStr *a, PgStr *b, int64_t n, PgStr **err) {
+    int64_t out[4] = {0};
+    int k = 0, rc = 0;
+    const char *what = "cannot";
+    PgStr *subj = a;
+    struct stat st;
+    switch (op) {
+    case 0: what = "cannot create directory"; rc = pg_mkdir1(a->data, n); break;
+    case 1: what = "cannot create directory"; rc = pg_mkdir_all(a, n); break;
+    case 2: what = "cannot remove directory"; rc = rmdir(a->data); break;
+    case 3: what = "cannot rename"; rc = rename(a->data, b->data); break;
+    case 4:
+    case 5:
+        what = "cannot stat";
+#ifdef PG_WIN
+        rc = stat(a->data, &st);
+#else
+        rc = op == 4 ? stat(a->data, &st) : lstat(a->data, &st);
+#endif
+        if (rc == 0) {
+            out[0] = (int64_t)st.st_size;
+            out[1] = pg_stat_mtime_ms(&st);
+            out[2] = (int64_t)(st.st_mode & 07777);
+            out[3] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 :
+#ifdef S_ISLNK
+                     S_ISLNK(st.st_mode) ? 3 :
+#endif
+                     0;
+            k = 4;
+        }
+        break;
+    case 6:
+        what = "cannot create symbolic link";
+        subj = b;
+#ifdef PG_WIN
+        errno = ENOSYS;
+        rc = -1;
+#else
+        rc = symlink(a->data, b->data);
+#endif
+        break;
+    case 7: what = "cannot change the mode of"; rc = chmod(a->data, (mode_t)n); break;
+    case 8: {
+        what = "cannot sync";
+        int fd = open(a->data, O_RDONLY);
+        if (fd < 0) { rc = -1; break; }
+#ifdef PG_WIN
+        rc = _commit(fd);
+#else
+        rc = fsync(fd);
+        /* a directory opened read-only cannot be synced on some systems: nothing to do */
+        if (rc != 0 && (errno == EINVAL || errno == EBADF || errno == EROFS)) {
+            struct stat ds;
+            if (fstat(fd, &ds) == 0 && S_ISDIR(ds.st_mode)) rc = 0;
+        }
+#endif
+        int e = errno;
+        close(fd);
+        errno = e;
+        break;
+    }
+    case 9:
+        what = "cannot truncate";
+        if (n < 0) { errno = EINVAL; rc = -1; break; }
+#ifdef PG_WIN
+        {
+            int fd = open(a->data, O_WRONLY);
+            rc = fd < 0 ? -1 : _chsize_s(fd, n);
+            if (fd >= 0) close(fd);
+        }
+#else
+        rc = truncate(a->data, (off_t)n);
+#endif
+        break;
+    default: errno = EINVAL; rc = -1;
+    }
+    if (rc != 0) {
+        *err = pg_cstr_err(what, subj);
+        return NULL;
+    }
+    PgArr *r = pg_arr_new(&pg_desc_i64, k);
+    for (int i = 0; i < k; i++) pg_arr_push(&r, &out[i]);
+    return r;
+}
+/* `Fs.read_link`: the target a symbolic link points to */
+static PgStr *pg_fs_read_link(PgStr *path, PgStr **err) {
+#ifdef PG_WIN
+    errno = ENOSYS;
+    *err = pg_cstr_err("cannot read link", path);
+    return NULL;
+#else
+    size_t cap = 256;
+    for (;;) {
+        char *buf = pg_alloc(cap);
+        ssize_t n = readlink(path->data, buf, cap);
+        if (n < 0) {
+            free(buf);
+            *err = pg_cstr_err("cannot read link", path);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            PgStr *s = pg_str_text(buf, (int64_t)n);
+            free(buf);
+            return s;
+        }
+        free(buf);
+        cap *= 2;
+    }
+#endif
+}
+/* `Fs.read_range`: up to `len` bytes from byte `offset` (fewer at the end of the file) */
+static PgArr *pg_fs_read_range(PgStr *path, int64_t offset, int64_t len, PgStr **err) {
+    if (offset < 0 || len < 0) {
+        errno = EINVAL;
+        *err = pg_cstr_err("cannot read", path);
+        return NULL;
+    }
+    FILE *f = fopen(path->data, "rb");
+    if (!f) { *err = pg_cstr_err("cannot open", path); return NULL; }
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EISDIR;
+        fclose(f);
+        *err = pg_cstr_err("cannot read", path);
+        return NULL;
+    }
+    if (fseeko(f, (off_t)offset, SEEK_SET) != 0) {
+        *err = pg_cstr_err("cannot seek in", path);
+        fclose(f);
+        return NULL;
+    }
+    int64_t cap = len < (1 << 20) ? len : (1 << 20);
+    PgArr *a = pg_arr_new(&pg_desc_u8, cap > 0 ? cap : 1);
+    while (a->len < len) {
+        if (a->len == a->cap) pg_arr_reserve(a, a->cap * 2 < len ? a->cap * 2 : len);
+        size_t want = (size_t)(a->cap - a->len);
+        size_t got = fread(a->data + a->len, 1, want, f);
+        a->len += (int64_t)got;
+        if (got < want) break;
+    }
+    if (ferror(f)) {
+        *err = pg_cstr_err("cannot read", path);
+        fclose(f);
+        pg_arr_release(a);
+        return NULL;
+    }
+    fclose(f);
+    return a;
+}
 static int pg_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     DIR *d = opendir(path->data);

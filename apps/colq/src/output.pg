@@ -1,0 +1,207 @@
+// output: result rows to text. CSV (RFC 4180 quoting) and TSV stream as rows arrive;
+// `table` collects the rows and aligns the columns. Values are written the same way
+// on every run: integers in decimal, floats as the shortest decimal that reads back to
+// the same double (PG's `Float.to_str`), booleans as true/false, NULL as `null_text`.
+// OFFSET and LIMIT are applied here, and `done()` tells the executor to stop early.
+import types
+
+pub struct Printer {
+    format: Str,
+    null_text: Str,
+    header: Bool,
+    names: [Str],
+    visible: Int,
+    skip: Int,
+    left: Int,
+    sb: StrBuilder,
+    cells: [[Str]],
+    numeric: [Bool],
+    rows_out: Int,
+    capture: Bool,
+    kept: StrBuilder,
+}
+
+pub fn printer(format: Str, null_text: Str, header: Bool, names: [Str], visible: Int, offset: Int, limit: Option[Int], tys: [types.Ty]) -> Printer {
+    var p = Printer {
+        format: format,
+        null_text: null_text,
+        header: header,
+        names: names.slice(0, visible),
+        visible: visible,
+        skip: offset,
+        left: limit.unwrap_or(-1),
+        sb: StrBuilder.new(),
+        cells: [],
+        numeric: tys.slice(0, visible).map(types.is_numeric),
+        rows_out: 0,
+        capture: false,
+        kept: StrBuilder.new(),
+    }
+    if header && format != "table" {
+        let sep = if format == "tsv" { "\t" } else { "," }
+        p.sb.push_line(p.names.map(fn(n) { p.quote(n) }).join(sep))
+    }
+    p
+}
+
+/// A value as text (without quoting).
+pub fn cell_text(c: types.Col, i: Int, null_text: Str) -> Str {
+    if c.ty == types.TNull || c.is_null(i) {
+        return null_text
+    }
+    match c.ty {
+        types.TInt => c.ints[i].to_str(),
+        types.TFloat => c.flts[i].to_str(),
+        types.TBool => if c.ints[i] != 0 { "true" } else { "false" },
+        _ => c.strs[i],
+    }
+}
+
+/// Whether a CSV field must be quoted: separators, quotes, line breaks, and the empty
+/// string (an unquoted empty field means NULL, as colq's reader takes it).
+fn needs_quotes(s: Str) -> Bool {
+    if s.len() == 0 {
+        return true
+    }
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if c == 44 || c == 34 || c == 10 || c == 13 {
+            return true
+        }
+    }
+    false
+}
+
+impl Printer {
+    fn quote(self, s: Str) -> Str {
+        if self.format == "tsv" {
+            return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+        }
+        if self.format == "csv" && needs_quotes(s) {
+            return "\"" + s.replace("\"", "\"\"") + "\""
+        }
+        s
+    }
+
+    /// Sends text to standard output, or keeps it when capturing (for tests).
+    fn emit(inout self, io: Io, s: Str) {
+        if self.capture {
+            self.kept.push(s)
+        } else {
+            io.print(s)
+        }
+    }
+
+    /// Whether LIMIT has been reached.
+    pub fn done(self) -> Bool {
+        self.left == 0
+    }
+
+    /// Writes the visible columns of the rows of `b`, after OFFSET and up to LIMIT.
+    pub fn write(inout self, io: Io, b: types.Batch) {
+        var start = 0
+        if self.skip > 0 {
+            start = self.skip.min(b.n)
+            self.skip -= start
+        }
+        var end = b.n
+        if self.left >= 0 {
+            end = (start + self.left).min(b.n)
+            self.left -= end - start
+        }
+        let sep = if self.format == "tsv" { "\t" } else { "," }
+        for i in start..end {
+            if self.format == "table" {
+                var row: [Str] = []
+                for k in 0..self.visible {
+                    row.push(cell_text(b.cols[k], i, self.null_text))
+                }
+                self.cells.push(row)
+            } else {
+                for k in 0..self.visible {
+                    if k > 0 {
+                        self.sb.push(sep)
+                    }
+                    let c = b.cols[k]
+                    if c.ty == types.TStr && !c.is_null(i) {
+                        self.sb.push(self.quote(c.strs[i]))
+                    } else {
+                        self.sb.push(cell_text(c, i, self.null_text))
+                    }
+                }
+                self.sb.push("\n")
+            }
+        }
+        self.rows_out += end - start
+        if self.sb.len() > 1 << 16 {
+            self.emit(io, self.sb.to_str())
+            self.sb = StrBuilder.new()
+        }
+    }
+
+    /// Writes what is left (and the whole table for `table`).
+    pub fn finish(inout self, io: Io) {
+        if self.format == "table" {
+            self.emit(io, render_table(self.names, self.cells, self.numeric, self.header))
+        }
+        self.emit(io, self.sb.to_str())
+        self.sb = StrBuilder.new()
+    }
+}
+
+/// An aligned text table: numbers right-aligned, the rest left-aligned.
+pub fn render_table(names: [Str], rows: [[Str]], numeric: [Bool], header: Bool) -> Str {
+    var w = names.map(fn(n) { if header { n.char_count() } else { 0 } })
+    for r in rows {
+        for k in 0..r.len() {
+            w[k] = w[k].max(r[k].char_count())
+        }
+    }
+    var sb = StrBuilder.new()
+    let line = fn(cells: [Str], align: Bool) -> Str {
+        var parts: [Str] = []
+        for k in 0..cells.len() {
+            parts.push(if align && numeric[k] { cells[k].pad_left(w[k]) } else { cells[k].pad_right(w[k]) })
+        }
+        parts.join(" | ").trim_end()
+    }
+    if header {
+        sb.push_line(line(names, false))
+        sb.push_line(w.map(fn(x) { "-".repeat(x) }).join("-+-"))
+    }
+    for r in rows {
+        sb.push_line(line(r, true))
+    }
+    sb.push_line("({rows.len()} row{if rows.len() == 1 { "" } else { "s" }})")
+    sb.to_str()
+}
+
+test "values are written deterministically" {
+    var c = types.float_col([0.1, 1e20, 2.0, -0.0])
+    c.push_null()
+    assert(cell_text(c, 0, "") == "0.1" && cell_text(c, 1, "") == "1e+20" && cell_text(c, 2, "") == "2.0")
+    assert(cell_text(c, 4, "NULL") == "NULL")
+    assert(cell_text(types.bool_col([true]), 0, "") == "true")
+}
+
+test "csv quoting and tsv escaping" {
+    let p = printer("csv", "", false, ["a"], 1, 0, None, [types.TStr])
+    assert(p.quote("plain") == "plain" && p.quote("") == "\"\"" && p.quote("a,b") == "\"a,b\"" && p.quote("say \"x\"") == "\"say \"\"x\"\"\"")
+    let t = printer("tsv", "", false, ["a"], 1, 0, None, [types.TStr])
+    assert(t.quote("a\tb\nc") == "a\\tb\\nc")
+}
+
+test "offset and limit across batches" (io: Io) {
+    var p = printer("csv", "", false, ["x"], 1, 3, Some(4), [types.TInt])
+    let b = types.Batch { cols: [types.int_col([1, 2])], n: 2 }
+    p.write(io, b)
+    assert(p.rows_out == 0 && !p.done())
+    p.write(io, types.Batch { cols: [types.int_col([3, 4, 5, 6, 7, 8])], n: 6 })
+    assert(p.rows_out == 4 && p.done())
+    assert(p.sb.to_str() == "4\n5\n6\n7\n")
+}
+
+test "aligned tables" {
+    let s = render_table(["name", "n"], [["ab", "5"], ["c", "123"]], [false, true], true)
+    assert(s == "name | n\n-----+----\nab   |   5\nc    | 123\n(2 rows)\n")
+}

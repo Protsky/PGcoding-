@@ -1,0 +1,476 @@
+// sort: ORDER BY. Below the memory budget the rows are sorted in memory: a stable merge
+// sort of row indices with a multi-key comparator, then one gather per column. Above
+// it, an external merge sort: rows are buffered until their estimated size passes the
+// budget, sorted, and written to a temporary file as a run of pages (row-major,
+// self-describing values); at the end the runs are merged with a binary heap of run
+// cursors (k-way merge), reading one page of each run at a time. More than `FAN_IN`
+// runs are first merged in groups into longer runs, so the number of open files stays
+// bounded.
+import bytes
+import fileio
+import plan
+import types
+
+const PAGE_BYTES: Int = 65536
+const FAN_IN: Int = 64
+const OUT_ROWS: Int = 4096
+
+/// One sort key's column, unpacked for fast comparison: the typed values, the null
+/// flags, and the direction.
+struct KeyCol {
+    kind: Int,
+    ints: [Int],
+    flts: [Float],
+    strs: [Str],
+    nulls: [Bool],
+    desc: Bool,
+    nulls_first: Bool,
+}
+
+/// The key columns of a batch.
+fn key_cols(b: types.Batch, keys: [plan.SortKey]) -> [KeyCol] {
+    keys.map(fn(k) {
+        let c = b.cols[k.col]
+        let kind = match c.ty {
+            types.TFloat => 1,
+            types.TStr => 2,
+            types.TNull => 3,
+            _ => 0,
+        }
+        KeyCol { kind: kind, ints: c.ints, flts: c.flts, strs: c.strs, nulls: if kind == 3 { [true].repeat(c.n) } else { c.nulls }, desc: k.desc, nulls_first: k.nulls_first }
+    })
+}
+
+/// Compares row i of key column `a` with row j of `b` (same key, same type).
+fn key_cmp(a: KeyCol, i: Int, b: KeyCol, j: Int) -> Int {
+    let an = a.nulls.len() > 0 && a.nulls[i]
+    let bn = b.nulls.len() > 0 && b.nulls[j]
+    if an || bn {
+        if an && bn {
+            return 0
+        }
+        // nulls_first is independent of the direction
+        return if an == a.nulls_first { -1 } else { 1 }
+    }
+    let c = if a.kind == 0 {
+        a.ints[i].cmp(b.ints[j])
+    } else if a.kind == 1 {
+        types.float_cmp(a.flts[i], b.flts[j])
+    } else {
+        a.strs[i].cmp(b.strs[j])
+    }
+    if a.desc { 0 - c } else { c }
+}
+
+fn rows_cmp(a: [KeyCol], i: Int, b: [KeyCol], j: Int) -> Int {
+    var k = 0
+    while k < a.len() {
+        let c = key_cmp(a[k], i, b[k], j)
+        if c != 0 {
+            return c
+        }
+        k += 1
+    }
+    0
+}
+
+/// Compares row i of `a` with row j of `b` under the sort keys.
+pub fn row_cmp(a: types.Batch, i: Int, b: types.Batch, j: Int, keys: [plan.SortKey]) -> Int {
+    rows_cmp(key_cols(a, keys), i, key_cols(b, keys), j)
+}
+
+/// The rows of `b` in key order (stable).
+pub fn sort_batch(b: types.Batch, keys: [plan.SortKey]) -> types.Batch {
+    if b.n < 2 || keys.len() == 0 {
+        return b
+    }
+    let kc = key_cols(b, keys)
+    let idx = if kc.len() == 1 {
+        let k0 = kc[0]
+        range(0, b.n).sort_by(fn(x: Int, y: Int) -> Int { key_cmp(k0, x, k0, y) })
+    } else {
+        range(0, b.n).sort_by(fn(x: Int, y: Int) -> Int { rows_cmp(kc, x, kc, y) })
+    }
+    b.gather(idx)
+}
+
+/// One sorted run in a temporary file: its pages, and a cursor for the merge.
+struct Run {
+    f: fileio.File,
+    pages: [(Int, Int)],
+    next_page: Int,
+    cur: types.Batch,
+    kc: [KeyCol],
+    pos: Int,
+}
+
+pub struct Sorter {
+    keys: [plan.SortKey],
+    tys: [types.Ty],
+    budget: Int,
+    tmpdir: Str,
+    buf: types.Batch,
+    buf_bytes: Int,
+    runs: [Run],
+    spilled_rows: Int,
+    spilled_bytes: Int,
+    merge_passes: Int,
+}
+
+pub fn sorter(keys: [plan.SortKey], tys: [types.Ty], budget: Int, tmpdir: Str) -> Sorter {
+    Sorter { keys: keys, tys: tys, budget: budget, tmpdir: tmpdir, buf: types.empty_batch(tys), buf_bytes: 0, runs: [], spilled_rows: 0, spilled_bytes: 0, merge_passes: 0 }
+}
+
+fn encode_row(inout o: bytes.Out, b: types.Batch, i: Int) {
+    for c in b.cols {
+        if c.ty == types.TNull || c.is_null(i) {
+            o.u8(0)
+            continue
+        }
+        o.u8(1)
+        match c.ty {
+            types.TInt => o.svarint(c.ints[i]),
+            types.TFloat => o.f64(c.flts[i]),
+            types.TStr => o.str(c.strs[i]),
+            _ => o.u8(c.ints[i]),
+        }
+    }
+}
+
+fn decode_page(data: [UInt8], tys: [types.Ty]) -> Result[types.Batch, Str] {
+    var r = bytes.reader(data)
+    var b = types.empty_batch(tys)
+    while !r.at_end() {
+        for k in 0..tys.len() {
+            if r.u8() == 0 {
+                b.cols[k].push_null()
+                continue
+            }
+            match tys[k] {
+                types.TInt => b.cols[k].push_int(r.svarint()),
+                types.TFloat => b.cols[k].push_float(r.f64()),
+                types.TStr => b.cols[k].push_str(r.str()),
+                types.TBool => b.cols[k].push_bool(r.u8() != 0),
+                types.TNull => b.cols[k].push_null(),
+            }
+        }
+        if !r.ok() {
+            return Err("a temporary sort run is damaged")
+        }
+        b.n += 1
+    }
+    Ok(b)
+}
+
+/// Writes rows to a new run, page by page.
+struct RunWriter {
+    f: fileio.File,
+    pages: [(Int, Int)],
+    o: bytes.Out,
+    off: Int,
+}
+
+fn run_writer(fs: Fs, dir: Str) -> Result[RunWriter, Str] {
+    Ok(RunWriter { f: fileio.temp(fs, dir)?, pages: [], o: bytes.out(), off: 0 })
+}
+
+impl RunWriter {
+    fn add(inout self, b: types.Batch, i: Int) -> Result[(), Str] {
+        encode_row(&self.o, b, i)
+        if self.o.len() >= PAGE_BYTES {
+            self.flush()?
+        }
+        Ok(())
+    }
+
+    fn flush(inout self) -> Result[(), Str] {
+        let n = self.o.len()
+        if n == 0 {
+            return Ok(())
+        }
+        var data = self.o.b
+        self.f.write(&data, n)?
+        self.pages.push((self.off, n))
+        self.off += n
+        self.o = bytes.out()
+        Ok(())
+    }
+
+    fn done(self) -> Result[Run, Str] {
+        var w = self
+        w.flush()?
+        Ok(Run { f: w.f, pages: w.pages, next_page: 0, cur: types.Batch { cols: [], n: 0 }, kc: [], pos: 0 })
+    }
+}
+
+impl Run {
+    /// Loads the next page; false when the run is exhausted.
+    fn advance_page(inout self, tys: [types.Ty], keys: [plan.SortKey]) -> Result[Bool, Str] {
+        if self.next_page >= self.pages.len() {
+            return Ok(false)
+        }
+        let (off, len) = self.pages[self.next_page]
+        self.next_page += 1
+        self.cur = decode_page(self.f.read_at(off, len)?, tys)?
+        self.kc = key_cols(self.cur, keys)
+        self.pos = 0
+        Ok(self.cur.n > 0)
+    }
+}
+
+impl Sorter {
+    /// Adds rows; spills a sorted run when the buffer passes the budget.
+    pub fn add(inout self, fs: Fs, b: types.Batch) -> Result[(), Str] {
+        self.buf.append(b)
+        self.buf_bytes += b.mem_bytes()
+        if self.buf_bytes > self.budget {
+            self.spill(fs)?
+        }
+        Ok(())
+    }
+
+    fn spill(inout self, fs: Fs) -> Result[(), Str] {
+        let sorted = sort_batch(self.buf, self.keys)
+        self.buf = types.empty_batch(self.tys)
+        self.buf_bytes = 0
+        var w = run_writer(fs, self.tmpdir)?
+        for i in 0..sorted.n {
+            w.add(sorted, i)?
+        }
+        self.spilled_rows += sorted.n
+        self.spilled_bytes += w.off + w.o.len()
+        self.runs.push(w.done()?)
+        Ok(())
+    }
+
+    /// Whether the rows went to disk.
+    pub fn external(self) -> Bool {
+        self.runs.len() > 0
+    }
+
+    /// Finishes: an in-memory result, or a merger over the spilled runs.
+    pub fn finish(inout self, fs: Fs) -> Result[Merger, Str] {
+        if self.runs.len() == 0 {
+            let sorted = sort_batch(self.buf, self.keys)
+            self.buf = types.empty_batch(self.tys)
+            return Ok(Merger { keys: self.keys, tys: self.tys, runs: [], heap: [], mem: Some(sorted), mem_pos: 0 })
+        }
+        if self.buf.n > 0 {
+            self.spill(fs)?
+        }
+        // merge in groups until at most FAN_IN runs remain
+        while self.runs.len() > FAN_IN {
+            let group = self.runs.slice(0, FAN_IN)
+            let rest = self.runs.slice(FAN_IN, self.runs.len())
+            var m = merger(group, self.keys, self.tys)?
+            var w = run_writer(fs, self.tmpdir)?
+            while true {
+                match m.next_batch()? {
+                    Some(b) => for i in 0..b.n {
+                        w.add(b, i)?
+                    },
+                    None => break,
+                }
+            }
+            m.close()
+            self.runs = rest
+            self.runs.push(w.done()?)
+            self.merge_passes += 1
+        }
+        let runs = self.runs
+        self.runs = []
+        merger(runs, self.keys, self.tys)
+    }
+}
+
+/// Produces the sorted rows in batches: from memory, or by merging runs.
+pub struct Merger {
+    keys: [plan.SortKey],
+    tys: [types.Ty],
+    runs: [Run],
+    heap: [Int],
+    mem: Option[types.Batch],
+    mem_pos: Int,
+}
+
+fn merger(runs: [Run], keys: [plan.SortKey], tys: [types.Ty]) -> Result[Merger, Str] {
+    var rs = runs
+    var heap: [Int] = []
+    for i in 0..rs.len() {
+        if rs[i].advance_page(tys, keys)? {
+            heap.push(i)
+        }
+    }
+    var m = Merger { keys: keys, tys: tys, runs: rs, heap: [], mem: None, mem_pos: 0 }
+    for r in heap {
+        m.heap_push(r)
+    }
+    Ok(m)
+}
+
+impl Merger {
+    fn less(self, a: Int, b: Int) -> Bool {
+        let c = rows_cmp(self.runs[a].kc, self.runs[a].pos, self.runs[b].kc, self.runs[b].pos)
+        // equal rows: the earlier run first, which keeps the sort stable
+        c < 0 || (c == 0 && a < b)
+    }
+
+    fn heap_push(inout self, r: Int) {
+        self.heap.push(r)
+        var i = self.heap.len() - 1
+        while i > 0 {
+            let p = (i - 1) / 2
+            if !self.less(self.heap[i], self.heap[p]) {
+                break
+            }
+            self.heap.swap(i, p)
+            i = p
+        }
+    }
+
+    fn sift_down(inout self) {
+        let n = self.heap.len()
+        var i = 0
+        while true {
+            let l = 2 * i + 1
+            if l >= n {
+                break
+            }
+            let r = l + 1
+            let c = if r < n && self.less(self.heap[r], self.heap[l]) { r } else { l }
+            if !self.less(self.heap[c], self.heap[i]) {
+                break
+            }
+            self.heap.swap(i, c)
+            i = c
+        }
+    }
+
+    /// The next batch of sorted rows, or None at the end.
+    pub fn next_batch(inout self) -> Result[Option[types.Batch], Str] {
+        if let Some(b) = self.mem {
+            if self.mem_pos >= b.n {
+                return Ok(None)
+            }
+            let hi = (self.mem_pos + OUT_ROWS * 16).min(b.n)
+            let out = if self.mem_pos == 0 && hi == b.n { b } else { b.slice(self.mem_pos, hi) }
+            self.mem_pos = hi
+            return Ok(Some(out))
+        }
+        if self.heap.len() == 0 {
+            return Ok(None)
+        }
+        var out = types.empty_batch(self.tys)
+        while out.n < OUT_ROWS && self.heap.len() > 0 {
+            let r = self.heap[0]
+            let pos = self.runs[r].pos
+            for k in 0..self.tys.len() {
+                out.cols[k].push_from(self.runs[r].cur.cols[k], pos)
+            }
+            out.n += 1
+            self.runs[r].pos += 1
+            if self.runs[r].pos >= self.runs[r].cur.n {
+                if !self.runs[r].advance_page(self.tys, self.keys)? {
+                    // the run is exhausted: the last heap entry takes its place
+                    let last = self.heap.pop().unwrap()
+                    if self.heap.len() > 0 {
+                        self.heap[0] = last
+                    }
+                }
+            }
+            if self.heap.len() > 0 {
+                self.sift_down()
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Closes (and so removes) the run files. Call once, after the last batch.
+    pub fn close(self) {
+        for r in self.runs {
+            let _ = r.f.close()
+        }
+    }
+}
+
+fn keys1(desc: Bool) -> [plan.SortKey] {
+    [plan.SortKey { col: 0, desc: desc, nulls_first: !desc }]
+}
+
+fn collect(m: Merger) -> types.Batch {
+    var mm = m
+    var all = types.empty_batch(mm.tys)
+    while true {
+        match mm.next_batch().unwrap() {
+            Some(b) => all.append(b),
+            None => break,
+        }
+    }
+    mm.close()
+    all
+}
+
+test "multi-key sort with directions and null placement" {
+    var a = types.int_col([2, 1, 2, 1])
+    a.push_null()
+    var b = types.str_col(["x", "y", "a", "b"])
+    b.push_str("z")
+    let batch = types.Batch { cols: [a, b], n: 5 }
+    let s = sort_batch(batch, [plan.SortKey { col: 0, desc: false, nulls_first: true }, plan.SortKey { col: 1, desc: true, nulls_first: false }])
+    assert(s.cols[1].strs == ["z", "y", "b", "x", "a"])
+    let t = sort_batch(batch, [plan.SortKey { col: 0, desc: true, nulls_first: false }])
+    assert(t.cols[1].strs == ["x", "a", "y", "b", "z"])
+    let u = sort_batch(batch, [plan.SortKey { col: 0, desc: false, nulls_first: false }])
+    assert(u.cols[1].strs == ["y", "b", "x", "a", "z"])
+}
+
+test "external sort spills runs and merges them in order" (io: Io) {
+    let fs = io.fs()
+    var rng = 12345
+    var s = sorter(keys1(false), [types.TInt, types.TStr], 2000, "/tmp")
+    var expect: [Int] = []
+    for _ in 0..20 {
+        var xs: [Int] = []
+        var ss: [Str] = []
+        for _ in 0..50 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            xs.push(rng % 1000)
+            ss.push("v{rng % 1000}")
+        }
+        expect = expect.concat(xs)
+        s.add(fs, types.Batch { cols: [types.int_col(xs), types.str_col(ss)], n: 50 }).unwrap()
+    }
+    assert(s.external() && s.runs.len() > 5)
+    let all = collect(s.finish(fs).unwrap())
+    assert(all.n == 1000)
+    assert(all.cols[0].ints == expect.sorted())
+    for i in 0..all.n {
+        assert(all.cols[1].strs[i] == "v{all.cols[0].ints[i]}")
+    }
+}
+
+test "many runs are merged in several passes, nulls and floats survive" (io: Io) {
+    let fs = io.fs()
+    var s = sorter(keys1(true), [types.TFloat], 100, "/tmp")
+    var n = 0
+    for k in 0..150 {
+        var c = types.float_col([k.to_float() / 2.0, -1.5])
+        c.push_null()
+        s.add(fs, types.Batch { cols: [c], n: 3 }).unwrap()
+        n += 3
+    }
+    var m = s.finish(fs).unwrap()
+    assert(s.merge_passes >= 1)
+    let all = collect(m)
+    assert(all.n == n)
+    assert(all.cols[0].get(0) == types.VFloat(74.5))
+    assert(all.cols[0].get(n - 1) == types.VNull)
+    assert(all.cols[0].get(n - 151) == types.VFloat(-1.5))
+}
+
+test "in-memory sort when under budget" (io: Io) {
+    var s = sorter(keys1(false), [types.TInt], 1000000, "/tmp")
+    s.add(io.fs(), types.Batch { cols: [types.int_col([3, 1, 2])], n: 3 }).unwrap()
+    assert(!s.external())
+    assert(collect(s.finish(io.fs()).unwrap()).cols[0].ints == [1, 2, 3])
+}

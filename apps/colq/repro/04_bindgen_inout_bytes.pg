@@ -1,0 +1,19 @@
+// Finding 4 (tooling bug): `pg bindgen` will not bind a writable byte buffer, although
+// `extern` supports it.
+//
+// Command:   pg bindgen repro/04_bindgen_inout_bytes.h -o /tmp/b.pg && cat /tmp/b.pg
+//
+// SPEC §12 (extern table): `inout [UInt8]` crosses as `uint8_t *` plus an `int64_t`
+// length, "C may change elements". The bindgen paragraph only maps `const T *` + length
+// (to `[T]`), so `int64_t fill(uint8_t *buf, int64_t len)` is skipped.
+//
+// Expected: `pub unsafe extern fn fill(inout buf: [UInt8]) -> Int = "fill"`
+// Actual:   "Not bound: fill: parameter `buf`: C may write to it; only [Int] and [Float]
+//           can be inout". The hand-written declaration below (the one bindgen should
+//           write) type-checks, and the same form is used by colq's fread wrapper.
+// Workaround in colq: src/fileio.pg declares the externs by hand.
+unsafe extern fn fill(inout buf: [UInt8]) -> Int = "fill"
+
+fn main(io: Io) {
+    io.println("hand-written inout [UInt8] extern accepted")
+}

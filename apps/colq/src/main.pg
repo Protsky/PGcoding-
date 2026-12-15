@@ -1,0 +1,303 @@
+// colq: a small columnar query engine for CSV data.
+//
+//   colq ingest DATA.csv OUT.colq [--block-rows N] [--chunk-bytes N]
+//   colq query FILE.colq "SELECT ..." [--format csv|tsv|table] [--null TEXT]
+//              [--no-header] [--mem-budget SIZE] [--tmpdir DIR] [--stats]
+//   colq explain FILE.colq "SELECT ..."
+//   colq info FILE.colq
+//   colq verify FILE.colq
+import std.cli
+import exec
+import fileio
+import ingest
+import types
+
+const USAGE: Str = "usage:
+  colq ingest DATA.csv OUT.colq [--block-rows N] [--chunk-bytes N]
+  colq query FILE.colq SQL [--format csv|tsv|table] [--null TEXT] [--no-header]
+             [--mem-budget SIZE] [--tmpdir DIR] [--stats]
+  colq explain FILE.colq SQL
+  colq info FILE.colq
+  colq verify FILE.colq
+run `colq COMMAND --help` for the options of a command"
+
+/// A size such as 4096, 64K, 16M or 2G.
+pub fn parse_size(s: Str) -> Result[Int, Str] {
+    let t = s.trim().to_upper()
+    var mult = 1
+    var digits = t
+    if t.ends_with("K") || t.ends_with("M") || t.ends_with("G") {
+        mult = if t.ends_with("K") { 1024 } else if t.ends_with("M") { 1024 * 1024 } else { 1024 * 1024 * 1024 }
+        digits = t.slice(0, t.len() - 1)
+    }
+    match digits.parse_int() {
+        Some(n) if n > 0 => match n.checked_mul(mult) {
+            Some(v) => Ok(v),
+            None => Err("size `{s}` is too large"),
+        },
+        _ => Err("invalid size `{s}` (use a positive number, optionally with K, M or G)"),
+    }
+}
+
+fn int_opt(a: cli.Args, name: Str) -> Result[Int, Str] {
+    match a.int(name)? {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err("--{name} must be a positive integer"),
+    }
+}
+
+fn cmd_ingest(io: Io, argv: [Str]) -> Result[(), Str] {
+    let spec = cli.app("colq ingest", "convert a CSV file (with a header line) to a colq file")
+        .option("block-rows", "", "rows per block", Some("65536"))
+        .option("chunk-bytes", "", "bytes read from the CSV at a time", Some("1048576"))
+        .flag("quiet", "q", "print nothing on success")
+        .positional("csv", "the CSV file")
+        .positional("out", "the colq file to write")
+    let a = spec.parse(argv)?
+    if a.flag("help") {
+        io.print(spec.usage())
+        return Ok(())
+    }
+    let opt = ingest.Options { block_rows: int_opt(a, "block-rows")?, chunk_bytes: int_opt(a, "chunk-bytes")? }
+    let clock = io.clock()
+    let t0 = clock.now_ms()
+    let s = ingest.ingest(io.fs(), a.get("csv"), a.get("out"), opt)?
+    let ms = (clock.now_ms() - t0).max(1)
+    if !a.flag("quiet") {
+        let cols = range(0, s.names.len()).map(fn(i) { "{s.names[i]}:{types.ty_name(s.tys[i])}" })
+        io.println("ingested {s.rows} rows, {s.names.len()} columns [{cols.join(", ")}] in {s.blocks} blocks")
+        io.println("{s.csv_bytes} CSV bytes -> {s.out_bytes} bytes ({(s.out_bytes.to_float() * 100.0 / s.csv_bytes.max(1).to_float()).to_fixed(1)}%), {ms} ms, {(s.csv_bytes.to_float() / 1048576.0 / (ms.to_float() / 1000.0)).to_fixed(1)} MB/s")
+    }
+    Ok(())
+}
+
+fn cmd_query(io: Io, argv: [Str], explain: Bool) -> Result[(), Str] {
+    let spec = cli.app(if explain { "colq explain" } else { "colq query" }, "run a SQL query over a colq file")
+        .option("format", "f", "csv, tsv or table", Some("csv"))
+        .option("null", "", "text written for NULL", None)
+        .flag("no-header", "", "do not write the column names")
+        .option("mem-budget", "m", "memory for sorting before spilling to disk (K, M, G suffixes)", Some("256M"))
+        .option("tmpdir", "", "directory for sort runs", Some("/tmp"))
+        .flag("stats", "s", "print execution statistics to standard error")
+        .positional("file", "the colq file")
+        .positional("sql", "the query; FROM names the file (any name), JOIN takes 'other.colq'")
+    let a = spec.parse(argv)?
+    if a.flag("help") {
+        io.print(spec.usage())
+        return Ok(())
+    }
+    let format = a.value("format").unwrap_or("csv")
+    if format != "csv" && format != "tsv" && format != "table" {
+        return Err("--format must be csv, tsv or table, not `{format}`")
+    }
+    let opt = exec.Options {
+        format: format,
+        null_text: a.value("null").unwrap_or(if format == "table" { "NULL" } else { "" }),
+        header: !a.flag("no-header"),
+        mem_budget: parse_size(a.value("mem-budget").unwrap_or("256M"))?,
+        tmpdir: a.value("tmpdir").unwrap_or("/tmp"),
+    }
+    let clock = io.clock()
+    let t0 = clock.now_ms()
+    let st = exec.run_query(io, a.get("sql"), a.get("file"), opt, explain)?
+    if a.flag("stats") {
+        let ms = clock.now_ms() - t0
+        io.eprintln("blocks: {st.blocks} read or skipped, {st.skipped} skipped by min/max; rows scanned: {st.rows_scanned}")
+        if st.build_rows > 0 {
+            io.eprintln("join build side: {st.build_rows} rows")
+        }
+        if st.groups > 0 {
+            io.eprintln("groups: {st.groups}")
+        }
+        if st.sort_external {
+            io.eprintln("sort: external, {st.runs} runs, {st.spilled_bytes} bytes spilled, {st.merge_passes} extra merge passes")
+        }
+        io.eprintln("rows out: {st.rows_out}; time: {ms} ms; peak RSS: {fileio.peak_rss_kb()} KiB")
+    }
+    Ok(())
+}
+
+fn cmd_file(io: Io, argv: [Str], what: Str) -> Result[(), Str] {
+    let spec = cli.app("colq {what}", if what == "info" { "show the schema and storage of a colq file" } else { "read every block and check every checksum" })
+        .positional("file", "the colq file")
+    let a = spec.parse(argv)?
+    if a.flag("help") {
+        io.print(spec.usage())
+        return Ok(())
+    }
+    let text = if what == "info" { exec.info(io.fs(), a.get("file"))? } else { exec.verify(io.fs(), a.get("file"))? }
+    io.print(if text.ends_with("\n") { text } else { text + "\n" })
+    Ok(())
+}
+
+fn run(io: Io, args: [Str]) -> Result[(), Str] {
+    if args.len() == 0 {
+        return Err(USAGE)
+    }
+    let rest = args.slice(1, args.len())
+    match args[0] {
+        "ingest" => cmd_ingest(io, rest),
+        "query" => cmd_query(io, rest, false),
+        "explain" => cmd_query(io, rest, true),
+        "info" => cmd_file(io, rest, "info"),
+        "verify" => cmd_file(io, rest, "verify"),
+        "help" => {
+            io.println(USAGE)
+            Ok(())
+        },
+        "--help" => {
+            io.println(USAGE)
+            Ok(())
+        },
+        c => Err("unknown command `{c}`\n{USAGE}"),
+    }
+}
+
+fn main(io: Io) {
+    match run(io, io.args()) {
+        Ok(()) => {},
+        Err(e) => {
+            io.eprintln("colq: {e}")
+            io.exit(1)
+        },
+    }
+}
+
+test "sizes with suffixes" {
+    assert(parse_size("4096") == Ok(4096))
+    assert(parse_size("64k") == Ok(65536))
+    assert(parse_size("2M") == Ok(2097152))
+    assert(parse_size("1G") == Ok(1073741824))
+    assert(parse_size("0").is_err() && parse_size("-5M").is_err() && parse_size("lots").is_err())
+    assert(parse_size("99999999999G").is_err())
+}
+
+// End-to-end tests of the planner and executor over a small file of three blocks.
+
+const FIXTURE: Str = "id,grp,x,n,b,s
+1,a,1.5,10,true,Hello
+2,b,2.5,,false,world
+3,a,-1.0,3,true,
+4,c,4.25,7,,\"  pad  \"
+5,b,,1,false,\"x,y\"
+6,a,0.5,10,true,Hello
+"
+
+fn fixture(io: Io) -> Str {
+    let fs = io.fs()
+    let tag = io.rand().int(0, 1000000000)
+    let csv = "/tmp/colq-fx-{tag}.csv"
+    let out = "/tmp/colq-fx-{tag}.colq"
+    fs.write_file(csv, FIXTURE).unwrap()
+    ingest.ingest(fs, csv, out, ingest.Options { block_rows: 2, chunk_bytes: 64 }).unwrap()
+    fs.remove_file(csv).unwrap()
+    out
+}
+
+fn opts(budget: Int) -> exec.Options {
+    exec.Options { format: "csv", null_text: "", header: true, mem_budget: budget, tmpdir: "/tmp" }
+}
+
+fn run_q(io: Io, path: Str, sql: Str) -> Str {
+    match exec.query_capture(io, sql, path, opts(1 << 20)) {
+        Ok(r) => r.1,
+        Err(e) => "error: " + e,
+    }
+}
+
+fn q_err(io: Io, path: Str, sql: Str) -> Str {
+    match exec.query_capture(io, sql, path, opts(1 << 20)) {
+        Ok(_) => "no error",
+        Err(e) => e,
+    }
+}
+
+test "projection, filter and ORDER BY" (io: Io) {
+    let f = fixture(io)
+    assert(run_q(io, f, "SELECT id, x * 2 AS y, n + 1 FROM t WHERE n > 1 ORDER BY id DESC") == "id,y,n + 1\n6,1.0,11\n4,8.5,8\n3,-2.0,4\n1,3.0,11\n")
+    assert(run_q(io, f, "SELECT id, n FROM t ORDER BY n DESC NULLS FIRST, id") == "id,n\n2,\n1,10\n6,10\n4,7\n3,3\n5,1\n")
+    assert(run_q(io, f, "SELECT id, n FROM t ORDER BY n, id DESC") == "id,n\n2,\n5,1\n3,3\n4,7\n6,10\n1,10\n")
+    assert(run_q(io, f, "SELECT id FROM t WHERE s LIKE 'H%' OR grp IN ('c') OR id BETWEEN 2 AND 2 OR NOT b ORDER BY id") == "id\n1\n2\n4\n5\n6\n")
+    assert(run_q(io, f, "SELECT DISTINCT grp FROM t ORDER BY grp DESC LIMIT 2 OFFSET 1") == "grp\nb\na\n")
+    assert(run_q(io, f, "SELECT id FROM t LIMIT 2") == "id\n1\n2\n")
+    assert(run_q(io, f, "SELECT id / 0, x / 0 FROM t LIMIT 1") == "id / 0,x / 0\n,\n")
+    io.fs().remove_file(f).unwrap()
+}
+
+test "GROUP BY, HAVING and aggregates" (io: Io) {
+    let f = fixture(io)
+    let g = run_q(io, f, "SELECT grp, count(*), count(n), sum(n), min(x), max(s), avg(x), count(DISTINCT s) FROM t GROUP BY grp HAVING count(*) > 1 ORDER BY grp")
+    assert(g == "grp,count(*),count(n),sum(n),min(x),max(s),avg(x),count(DISTINCT s)\na,3,3,23,-1.0,Hello,0.3333333333333333,1\nb,2,1,1,2.5,\"x,y\",2.5,2\n")
+    let s = run_q(io, f, "SELECT stddev(x), variance(x), total(n), sum(x), count(*) FROM t WHERE b IS NOT NULL")
+    assert(s == "stddev(x),variance(x),total(n),sum(x),count(*)\n1.4930394055974097,2.2291666666666665,24.0,3.5,5\n")
+    assert(run_q(io, f, "SELECT count(*), sum(n) FROM t WHERE id > 100") == "count(*),sum(n)\n0,\n")
+    io.fs().remove_file(f).unwrap()
+}
+
+test "functions, CASE and CAST" (io: Io) {
+    let f = fixture(io)
+    let s = run_q(io, f, "SELECT upper(s), length(s), substr(s, 2, 3), trim(s), replace(s, 'l', 'L'), instr(s, 'l'), coalesce(n, -1), nullif(n, 10), abs(x), round(x, 1) FROM t ORDER BY id")
+    let lines = s.split("\n")
+    assert(lines[1] == "HELLO,5,ell,Hello,HeLLo,3,10,,1.5,1.5")
+    assert(lines[3] == ",,,,,,3,3,1.0,-1.0")
+    assert(lines[4] == "  PAD  ,7, pa,pad,  pad  ,0,7,7,4.25,4.3")
+    let c = run_q(io, f, "SELECT id, CASE WHEN x > 1 THEN 'big' WHEN x IS NULL THEN 'none' ELSE 'small' END AS k, CAST(n AS FLOAT), CAST(x AS INT) FROM t ORDER BY id")
+    assert(c.split("\n")[5] == "5,none,1.0,")
+    assert(c.split("\n")[6] == "6,small,10.0,0")
+    io.fs().remove_file(f).unwrap()
+}
+
+test "hash join of a file with itself" (io: Io) {
+    let f = fixture(io)
+    assert(run_q(io, f, "SELECT a.id, b.grp FROM t a JOIN t b ON a.id = b.n ORDER BY 1") == "id,grp\n1,b\n3,a\n")
+    let g = run_q(io, f, "SELECT a.grp, count(*) FROM t a JOIN '{f}' b ON a.id = b.id AND a.n = b.n WHERE b.x > 0 GROUP BY a.grp ORDER BY 1")
+    assert(g == "grp,count(*)\na,2\nc,1\n")
+    let e = exec.explain_text(io, "SELECT a.grp FROM t a JOIN t b ON a.id = b.n WHERE a.x > 0 AND b.id < 5", f).unwrap()
+    assert(e.contains("build side b, keys: a.id = b.n"))
+    assert(e.contains("skip b blocks by min/max: (id < 5)"))
+    io.fs().remove_file(f).unwrap()
+}
+
+test "blocks are skipped by min/max" (io: Io) {
+    let f = fixture(io)
+    let r = exec.query_capture(io, "SELECT id FROM t WHERE id >= 5", f, opts(1 << 20)).unwrap()
+    assert(r.1 == "id\n5\n6\n")
+    assert(r.0.blocks == 3 && r.0.skipped == 2 && r.0.rows_scanned == 2)
+    let none = exec.query_capture(io, "SELECT id FROM t WHERE grp = 'zzz'", f, opts(1 << 20)).unwrap()
+    assert(none.0.skipped == 3)
+    io.fs().remove_file(f).unwrap()
+}
+
+test "external sort gives the in-memory order" (io: Io) {
+    let f = fixture(io)
+    let sql = "SELECT id, s, x FROM t ORDER BY s DESC, x"
+    let mem = exec.query_capture(io, sql, f, opts(1 << 20)).unwrap()
+    let ext = exec.query_capture(io, sql, f, opts(64)).unwrap()
+    assert(!mem.0.sort_external && ext.0.sort_external && ext.0.runs > 1)
+    assert(mem.1 == ext.1)
+    io.fs().remove_file(f).unwrap()
+}
+
+test "query errors" (io: Io) {
+    let f = fixture(io)
+    assert(q_err(io, f, "SELECT nope FROM t").contains("unknown column `nope`"))
+    assert(q_err(io, f, "SELECT id FROM t WHERE sum(n) > 1").contains("aggregate function `sum` is not allowed in WHERE"))
+    assert(q_err(io, f, "SELECT id, count(*) FROM t GROUP BY grp").contains("column `id` must appear in GROUP BY"))
+    assert(q_err(io, f, "SELECT s + 1 FROM t").contains("`+` needs numbers, found Str and Int"))
+    assert(q_err(io, f, "SELECT upper(id) FROM t").contains("argument 1 of `upper` must be a string, found Int"))
+    assert(q_err(io, f, "SELECT a.id FROM t a JOIN other b ON a.id = b.id").contains("unknown table `other`"))
+    assert(q_err(io, f, "SELECT id FROM t a JOIN t b ON a.id = b.id").contains("ambiguous column `id`"))
+    assert(q_err(io, f, "SELECT 9223372036854775807 + n FROM t") == "integer overflow: 9223372036854775807 + 10 does not fit in 64 bits")
+    assert(q_err(io, f, "SELECT id FROM t WHERE x").contains("needs a boolean condition"))
+    assert(q_err(io, "/nonexistent/x.colq", "SELECT 1 FROM t").contains("/nonexistent/x.colq"))
+    io.fs().remove_file(f).unwrap()
+}
+
+test "info and verify" (io: Io) {
+    let f = fixture(io)
+    assert(exec.verify(io.fs(), f).unwrap().contains("ok (6 rows, 3 blocks, 6 columns"))
+    let i = exec.info(io.fs(), f).unwrap()
+    assert(i.contains("6 rows, 3 blocks of up to 2 rows"))
+    assert(i.contains("n: Int, 1 nulls"))
+    io.fs().remove_file(f).unwrap()
+}

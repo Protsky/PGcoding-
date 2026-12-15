@@ -1,0 +1,6 @@
+// error: E0333
+// help: did you mean `sort_by_key`?
+fn main(io: Io) {
+    let xs = ["bb", "a"]
+    io.println("{xs.sorted_by_key(fn(s) { s.len() })}")
+}

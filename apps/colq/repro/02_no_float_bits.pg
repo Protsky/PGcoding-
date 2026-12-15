@@ -1,0 +1,18 @@
+// Finding 2 (missing API): no way to get the IEEE 754 bits of a Float, or a Float from
+// its bits.
+//
+// Command:   pg check repro/02_no_float_bits.pg
+//
+// A binary file format stores a Float column as 8 bytes per value. `Int` has
+// wrapping_* arithmetic and `[UInt8]` binary I/O, but `Float` has no `to_bits` /
+// `from_bits` (SPEC §8 lists none), and no cast reinterprets the bits.
+//
+// Expected: `x.to_bits() -> Int` and `Float.from_bits(b)` (as Rust's f64::to_bits).
+// Actual:   error: no method `to_bits` on Float (see the compiler output).
+// Workaround in colq: two C functions (colq_f64_bits / colq_f64_from_bits, a memcpy) in
+//           native/fileio.c, called through `unsafe extern`.
+fn main(io: Io) {
+    let x = 1.5
+    let b = x.to_bits()
+    io.println("{b}")
+}

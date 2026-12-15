@@ -1193,6 +1193,20 @@ impl Checker {
             );
         }
         // a free function of the prelude can be called as a method too (`xs.sort_by_key(f)`)
+        cands.extend(
+            self.sigs
+                .iter()
+                .filter(|(fq, sig)| {
+                    fq.strip_prefix("std.")
+                        .is_some_and(|n| !n.contains('.') && !n.starts_with("__"))
+                        && sig
+                            .params
+                            .first()
+                            .is_some_and(|p| receiver_may_fit(&p.1, &rt))
+                })
+                .map(|(fq, _)| fq[4..].to_string()),
+        );
+        cands.sort();
         let has = |m: &str| cands.iter().any(|c| c == m) || self.resolve_fn(m).is_some();
         if matches!(rt, Ty::Str) && matches!(name, "to_string" | "toString" | "to_str" | "str") {
             d = d.help("the receiver is already a `Str`: use it as it is (strings are values, so there is nothing to copy)");
@@ -1350,6 +1364,17 @@ impl Checker {
                 vec![Ty::Str],
                 res_ty(Ty::Array(Box::new(Ty::Str)), Ty::Str),
             ),
+            FsSys => s(
+                false,
+                vec![Ty::Int, Ty::Str, Ty::Str, Ty::Int],
+                res_ty(Ty::Array(Box::new(Ty::Int)), Ty::Str),
+            ),
+            FsReadLink => s(false, vec![Ty::Str], res_ty(Ty::Str, Ty::Str)),
+            FsReadRange => s(
+                false,
+                vec![Ty::Str, Ty::Int, Ty::Int],
+                res_ty(Ty::Array(Box::new(Ty::IntN(IntW::U8))), Ty::Str),
+            ),
             ClockSleep => s(false, vec![Ty::Int], Ty::Unit),
             RandFloat => s(false, vec![], Ty::Float),
             EnvVar => s(false, vec![Ty::Str], opt_ty(Ty::Str)),
@@ -1479,6 +1504,9 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("CPtr", "addr") => CPtrAddr,
             ("Fs", "remove_file") => FsRemove,
             ("Fs", "list_dir") => FsListDir,
+            ("Fs", "__sys") => FsSys,
+            ("Fs", "read_link") => FsReadLink,
+            ("Fs", "read_range") => FsReadRange,
             ("Clock", "now_ms") => ClockMs,
             ("Clock", "now_ns") => ClockNs,
             ("Clock", "unix_ms") => ClockUnixMs,
@@ -1635,6 +1663,18 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
                 "is_dir",
                 "remove_file",
                 "list_dir",
+                "read_link",
+                "read_range",
+                "create_dir",
+                "create_dir_all",
+                "remove_dir",
+                "rename",
+                "stat",
+                "lstat",
+                "symlink",
+                "set_mode",
+                "sync",
+                "truncate",
             ],
             "std.Clock" => &["now_ms", "now_ns", "unix_ms", "sleep_ms"],
             "std.Rand" => &["int", "float"],

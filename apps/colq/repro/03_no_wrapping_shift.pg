@@ -1,0 +1,19 @@
+// Finding 3 (missing API): no wrapping shift-left and no logical (unsigned) shift-right.
+//
+// Command:   pg run repro/03_no_wrapping_shift.pg
+//
+// `<<` panics when bits are lost and `>>` is arithmetic (both as documented). Decoding
+// a little-endian or varint 64-bit value, zigzag coding and CRC/hash code need the
+// two's-complement versions. std itself carries private helpers for this
+// (`lsr` and `shl` in std/random.pg), so every program has to rewrite them.
+//
+// Expected: methods such as `x.wrapping_shl(k)` and `x.lsr(k)` (or `>>>`).
+// Actual:   the second line panics: "integer overflow in `<<`".
+// Workaround in colq: `v.wrapping_mul(256)` instead of `v << 8`, `(x >> 63)` masks for
+//           zigzag, and a special case for the 10th varint byte (src/bytes.pg).
+fn main(io: Io) {
+    let b = 200
+    let v = 0x7f00000000000000
+    io.println("{v.wrapping_mul(256) | b}")
+    io.println("{(v << 8) | b}")
+}

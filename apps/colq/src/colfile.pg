@@ -1,0 +1,783 @@
+// colfile: the colq binary columnar file format.
+//
+//   "COLQ" 01 00 00 00                       magic and version
+//   u32 len, header, u32 crc32(header)       block_rows, column names and types
+//   column chunks                            block 0 col 0, block 0 col 1, ..., block 1 col 0, ...
+//   footer                                   per block: rows; per chunk: offset, length,
+//                                            encoding, null count, min/max, crc32
+//   i64 footer offset, u32 crc32(footer), "CQND"
+//
+// A chunk is: u8 encoding, varint rows, varint nulls, a validity bitmap when nulls > 0,
+// then the non-null values. Integers are zigzag varints, plain or as deltas from the
+// previous value (whichever is smaller); floats are raw IEEE doubles; strings are
+// length-prefixed, or a dictionary plus varint codes when a chunk has few distinct
+// values; booleans are bits. Every structure carries a CRC-32, and decoding never
+// trusts a count or offset without checking it against the bytes it has.
+import std.hash
+import bytes
+import fileio
+import types
+
+pub const ENC_INT_PLAIN: Int = 1
+pub const ENC_INT_DELTA: Int = 2
+pub const ENC_FLOAT: Int = 3
+pub const ENC_STR_PLAIN: Int = 4
+pub const ENC_STR_DICT: Int = 5
+pub const ENC_BOOL: Int = 6
+pub const ENC_ALL_NULL: Int = 7
+
+const VERSION: Int = 1
+const MAX_STAT_STR: Int = 128
+
+/// Min and max of the non-null values of a chunk (`has` is false when unknown).
+pub struct Stats {
+    has: Bool,
+    min: types.Val,
+    max: types.Val,
+}
+
+pub struct Chunk {
+    off: Int,
+    len: Int,
+    enc: Int,
+    nulls: Int,
+    stats: Stats,
+    crc: Int,
+}
+
+pub struct BlockMeta {
+    rows: Int,
+    chunks: [Chunk],
+}
+
+pub fn enc_name(e: Int) -> Str {
+    match e {
+        1 => "int-varint",
+        2 => "int-delta",
+        3 => "float64",
+        4 => "str-plain",
+        5 => "str-dict",
+        6 => "bool-bits",
+        7 => "all-null",
+        _ => "unknown",
+    }
+}
+
+// ---------------------------------------------------------------- encoding
+
+/// Encodes one column chunk: its bytes, encoding and statistics.
+pub fn encode_chunk(c: types.Col) -> (bytes.Out, Int, Stats) {
+    let nulls = c.null_count()
+    var o = bytes.out()
+    let nn = c.n - nulls
+    if nn == 0 || c.ty == types.TNull {
+        o.u8(ENC_ALL_NULL)
+        o.varint(c.n)
+        o.varint(c.n)
+        return (o, ENC_ALL_NULL, Stats { has: false, min: types.VNull, max: types.VNull })
+    }
+    let (enc, payload, stats) = match c.ty {
+        types.TInt => encode_ints(c),
+        types.TFloat => encode_floats(c),
+        types.TStr => encode_strs(c),
+        _ => encode_bools(c),
+    }
+    o.u8(enc)
+    o.varint(c.n)
+    o.varint(nulls)
+    if nulls > 0 {
+        write_bits(&o, c.nulls.map(fn(b) { !b }))
+    }
+    o.bytes(payload.b)
+    (o, enc, stats)
+}
+
+fn write_bits(inout o: bytes.Out, bits: [Bool]) {
+    var acc = 0
+    var k = 0
+    for b in bits {
+        if b {
+            acc = acc | (1 << k)
+        }
+        k += 1
+        if k == 8 {
+            o.u8(acc)
+            acc = 0
+            k = 0
+        }
+    }
+    if k > 0 {
+        o.u8(acc)
+    }
+}
+
+fn read_bits(inout r: bytes.In, n: Int) -> [Bool] {
+    let raw = r.take((n + 7) / 8)
+    if !r.ok() {
+        return []
+    }
+    var out: [Bool] = []
+    for i in 0..n {
+        out.push((raw[i / 8].to_int() >> (i % 8)) & 1 == 1)
+    }
+    out
+}
+
+fn encode_ints(c: types.Col) -> (Int, bytes.Out, Stats) {
+    var plain = bytes.out()
+    var delta = bytes.out()
+    var first = true
+    var prev = 0
+    var lo = 0
+    var hi = 0
+    for i in 0..c.n {
+        if c.is_null(i) {
+            continue
+        }
+        let x = c.ints[i]
+        plain.svarint(x)
+        if first {
+            delta.svarint(x)
+            lo = x
+            hi = x
+            first = false
+        } else {
+            delta.svarint(x.wrapping_sub(prev))
+            lo = lo.min(x)
+            hi = hi.max(x)
+        }
+        prev = x
+    }
+    let st = Stats { has: true, min: types.VInt(lo), max: types.VInt(hi) }
+    if delta.len() < plain.len() {
+        (ENC_INT_DELTA, delta, st)
+    } else {
+        (ENC_INT_PLAIN, plain, st)
+    }
+}
+
+fn encode_floats(c: types.Col) -> (Int, bytes.Out, Stats) {
+    var o = bytes.out()
+    var lo = 0.0
+    var hi = 0.0
+    var first = true
+    var nan = false
+    for i in 0..c.n {
+        if c.is_null(i) {
+            continue
+        }
+        let x = c.flts[i]
+        o.f64(x)
+        if x.is_nan() {
+            nan = true
+        } else if first {
+            lo = x
+            hi = x
+            first = false
+        } else {
+            if x < lo {
+                lo = x
+            }
+            if x > hi {
+                hi = x
+            }
+        }
+    }
+    // a NaN would make every comparison false, so such a chunk keeps no statistics
+    (ENC_FLOAT, o, Stats { has: !nan && !first, min: types.VFloat(lo), max: types.VFloat(hi) })
+}
+
+fn encode_strs(c: types.Col) -> (Int, bytes.Out, Stats) {
+    var dict: HashMap[Str, Int] = HashMap.new()
+    var order: [Str] = []
+    var codes: [Int] = []
+    let limit = (c.n / 2).max(1).min(65536)
+    var use_dict = true
+    var lo = ""
+    var hi = ""
+    var first = true
+    for i in 0..c.n {
+        if c.is_null(i) {
+            continue
+        }
+        let s = c.strs[i]
+        if first {
+            lo = s
+            hi = s
+            first = false
+        } else {
+            if s < lo {
+                lo = s
+            }
+            if s > hi {
+                hi = s
+            }
+        }
+        if use_dict {
+            match dict.get(s) {
+                Some(k) => codes.push(k),
+                None => {
+                    if order.len() >= limit {
+                        use_dict = false
+                    } else {
+                        dict.set(s, order.len())
+                        codes.push(order.len())
+                        order.push(s)
+                    }
+                },
+            }
+        }
+    }
+    let st = Stats { has: lo.len() <= MAX_STAT_STR && hi.len() <= MAX_STAT_STR, min: types.VStr(lo), max: types.VStr(hi) }
+    var o = bytes.out()
+    if use_dict {
+        o.varint(order.len())
+        for s in order {
+            o.str(s)
+        }
+        for k in codes {
+            o.varint(k)
+        }
+        return (ENC_STR_DICT, o, st)
+    }
+    for i in 0..c.n {
+        if !c.is_null(i) {
+            o.str(c.strs[i])
+        }
+    }
+    (ENC_STR_PLAIN, o, st)
+}
+
+fn encode_bools(c: types.Col) -> (Int, bytes.Out, Stats) {
+    var o = bytes.out()
+    var vals: [Bool] = []
+    var any_t = false
+    var any_f = false
+    for i in 0..c.n {
+        if !c.is_null(i) {
+            let b = c.ints[i] != 0
+            vals.push(b)
+            if b {
+                any_t = true
+            } else {
+                any_f = true
+            }
+        }
+    }
+    write_bits(&o, vals)
+    (ENC_BOOL, o, Stats { has: true, min: types.VBool(!any_f), max: types.VBool(any_t) })
+}
+
+// ---------------------------------------------------------------- decoding
+
+/// Decodes a chunk of a column of type `ty` that must hold `rows` rows.
+pub fn decode_chunk(data: [UInt8], ty: types.Ty, rows: Int) -> Result[types.Col, Str] {
+    var r = bytes.reader(data)
+    let enc = r.u8()
+    let n = r.count(rows)
+    let nulls = r.count(n)
+    if !r.ok() || n != rows {
+        return Err("chunk header is damaged")
+    }
+    if !enc_fits(enc, ty) {
+        return Err("chunk encoding {enc} does not fit a {types.ty_name(ty)} column")
+    }
+    if enc == ENC_ALL_NULL {
+        if nulls != n {
+            return Err("all-null chunk with {nulls} nulls for {n} rows")
+        }
+        return Ok(types.null_col(ty, n))
+    }
+    var valid: [Bool] = []
+    if nulls > 0 {
+        valid = read_bits(&r, n)
+        if !r.ok() {
+            return Err("chunk validity bitmap is truncated")
+        }
+        var k = 0
+        for v in valid {
+            if !v {
+                k += 1
+            }
+        }
+        if k != nulls {
+            return Err("chunk validity bitmap disagrees with its null count")
+        }
+    }
+    let nn = n - nulls
+    var c = types.new_col(ty)
+    if enc == ENC_INT_PLAIN || enc == ENC_INT_DELTA {
+        var vals: [Int] = []
+        var prev = 0
+        for j in 0..nn {
+            let z = r.svarint()
+            let x = if enc == ENC_INT_DELTA && j > 0 { prev.wrapping_add(z) } else { z }
+            vals.push(x)
+            prev = x
+        }
+        c.ints = spread(vals, valid, 0)
+    } else if enc == ENC_FLOAT {
+        if r.remaining() < nn * 8 {
+            return Err("float chunk is truncated")
+        }
+        var vals: [Float] = []
+        for _ in 0..nn {
+            vals.push(r.f64())
+        }
+        c.flts = spread(vals, valid, 0.0)
+    } else if enc == ENC_STR_PLAIN {
+        var vals: [Str] = []
+        for _ in 0..nn {
+            vals.push(r.str())
+            if !r.ok() {
+                return Err("string chunk is damaged")
+            }
+        }
+        c.strs = spread(vals, valid, "")
+    } else if enc == ENC_STR_DICT {
+        let size = r.count(r.remaining())
+        var dict: [Str] = []
+        for _ in 0..size {
+            dict.push(r.str())
+            if !r.ok() {
+                return Err("string dictionary is damaged")
+            }
+        }
+        var vals: [Str] = []
+        for _ in 0..nn {
+            let k = r.varint()
+            if k < 0 || k >= dict.len() {
+                return Err("dictionary code {k} out of range (dictionary has {dict.len()} entries)")
+            }
+            vals.push(dict[k])
+        }
+        c.strs = spread(vals, valid, "")
+    } else {
+        let bits = read_bits(&r, nn)
+        c.ints = spread(bits.map(fn(b) { if b { 1 } else { 0 } }), valid, 0)
+    }
+    if !r.ok() {
+        return Err("chunk data is truncated or damaged")
+    }
+    if !r.at_end() {
+        return Err("chunk has {r.remaining()} unexpected trailing bytes")
+    }
+    if nulls > 0 {
+        c.nulls = valid.map(fn(v) { !v })
+    }
+    c.n = n
+    Ok(c)
+}
+
+fn enc_fits(enc: Int, ty: types.Ty) -> Bool {
+    match ty {
+        types.TInt => enc == ENC_INT_PLAIN || enc == ENC_INT_DELTA || enc == ENC_ALL_NULL,
+        types.TFloat => enc == ENC_FLOAT || enc == ENC_ALL_NULL,
+        types.TStr => enc == ENC_STR_PLAIN || enc == ENC_STR_DICT || enc == ENC_ALL_NULL,
+        types.TBool => enc == ENC_BOOL || enc == ENC_ALL_NULL,
+        types.TNull => enc == ENC_ALL_NULL,
+    }
+}
+
+/// Places the non-null values at the valid rows, `fill` at the others.
+fn spread[T](vals: [T], valid: [Bool], fill: T) -> [T] {
+    if valid.len() == 0 {
+        return vals
+    }
+    var out: [T] = []
+    var j = 0
+    for v in valid {
+        if v && j < vals.len() {
+            out.push(vals[j])
+            j += 1
+        } else {
+            out.push(fill)
+        }
+    }
+    out
+}
+
+fn write_stats(inout o: bytes.Out, ty: types.Ty, s: Stats) {
+    if !s.has {
+        o.u8(0)
+        return
+    }
+    o.u8(1)
+    match (s.min, s.max) {
+        (types.VInt(a), types.VInt(b)) => {
+            o.svarint(a)
+            o.svarint(b)
+        },
+        (types.VFloat(a), types.VFloat(b)) => {
+            o.f64(a)
+            o.f64(b)
+        },
+        (types.VStr(a), types.VStr(b)) => {
+            o.str(a)
+            o.str(b)
+        },
+        (types.VBool(a), types.VBool(b)) => {
+            o.u8(if a { 1 } else { 0 })
+            o.u8(if b { 1 } else { 0 })
+        },
+        _ => panic("statistics of type {types.ty_name(ty)} do not match the column"),
+    }
+}
+
+fn read_stats(inout r: bytes.In, ty: types.Ty) -> Stats {
+    let none = Stats { has: false, min: types.VNull, max: types.VNull }
+    if r.u8() == 0 {
+        return none
+    }
+    match ty {
+        types.TInt => Stats { has: true, min: types.VInt(r.svarint()), max: types.VInt(r.svarint()) },
+        types.TFloat => Stats { has: true, min: types.VFloat(r.f64()), max: types.VFloat(r.f64()) },
+        types.TStr => Stats { has: true, min: types.VStr(r.str()), max: types.VStr(r.str()) },
+        types.TBool => Stats { has: true, min: types.VBool(r.u8() == 1), max: types.VBool(r.u8() == 1) },
+        types.TNull => none,
+    }
+}
+
+// ---------------------------------------------------------------- writer
+
+pub struct Writer {
+    f: fileio.File,
+    names: [Str],
+    tys: [types.Ty],
+    blocks: [BlockMeta],
+    off: Int,
+    rows: Int,
+    raw_bytes: Int,
+}
+
+/// Creates `path` and writes the magic and the header.
+pub fn create(fs: Fs, path: Str, names: [Str], tys: [types.Ty], block_rows: Int) -> Result[Writer, Str] {
+    let f = fileio.create(fs, path)?
+    var h = bytes.out()
+    h.varint(block_rows)
+    h.varint(names.len())
+    for i in 0..names.len() {
+        h.str(names[i])
+        h.u8(types.ty_code(tys[i]))
+    }
+    var o = bytes.out()
+    o.bytes("COLQ".bytes())
+    o.u8(VERSION)
+    o.u8(0)
+    o.u8(0)
+    o.u8(0)
+    o.u32(h.len())
+    o.bytes(h.b)
+    o.u32(hash.crc32_bytes(h.b))
+    var buf = o.b
+    f.write(&buf, buf.len())?
+    Ok(Writer { f: f, names: names, tys: tys, blocks: [], off: buf.len(), rows: 0, raw_bytes: 0 })
+}
+
+impl Writer {
+    /// Encodes and writes one block (a batch with one column per schema column).
+    pub fn write_block(inout self, b: types.Batch) -> Result[(), Str] {
+        var chunks: [Chunk] = []
+        for k in 0..b.cols.len() {
+            let (o, enc, st) = encode_chunk(b.cols[k])
+            var data = o.b
+            let crc = hash.crc32_bytes(data)
+            self.f.write(&data, data.len())?
+            chunks.push(Chunk { off: self.off, len: data.len(), enc: enc, nulls: b.cols[k].null_count(), stats: st, crc: crc })
+            self.off += data.len()
+            self.raw_bytes += b.cols[k].mem_bytes()
+        }
+        self.blocks.push(BlockMeta { rows: b.n, chunks: chunks })
+        self.rows += b.n
+        Ok(())
+    }
+
+    /// Writes the footer and the trailer, and closes the file. Returns the file size.
+    pub fn finish(self) -> Result[Int, Str] {
+        var o = bytes.out()
+        o.varint(self.names.len())
+        o.varint(self.blocks.len())
+        o.varint(self.rows)
+        for bm in self.blocks {
+            o.varint(bm.rows)
+            for k in 0..bm.chunks.len() {
+                let c = bm.chunks[k]
+                o.varint(c.off)
+                o.varint(c.len)
+                o.u8(c.enc)
+                o.varint(c.nulls)
+                write_stats(&o, self.tys[k], c.stats)
+                o.u32(c.crc)
+            }
+        }
+        var t = bytes.out()
+        t.i64(self.off)
+        t.u32(hash.crc32_bytes(o.b))
+        t.bytes("CQND".bytes())
+        var all = o.b.concat(t.b)
+        self.f.write(&all, all.len())?
+        self.f.close()?
+        Ok(self.off + all.len())
+    }
+}
+
+// ---------------------------------------------------------------- reader
+
+pub struct Table {
+    f: fileio.File,
+    path: Str,
+    names: [Str],
+    tys: [types.Ty],
+    blocks: [BlockMeta],
+    rows: Int,
+    block_rows: Int,
+    size: Int,
+}
+
+/// Opens a colq file and checks its header, footer and trailer.
+pub fn open(fs: Fs, path: Str) -> Result[Table, Str] {
+    let f = fileio.open_read(fs, path)?
+    match read_meta(f, path) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let _ = f.close()
+            Err("{path}: {e}")
+        },
+    }
+}
+
+fn read_meta(f: fileio.File, path: Str) -> Result[Table, Str] {
+    let size = f.size()?
+    if size < 8 + 4 + 4 + 16 {
+        return Err("not a colq file (too small: {size} bytes)")
+    }
+    let head = f.read_at(0, 12)?
+    if head.slice(0, 4) != "COLQ".bytes() {
+        return Err("not a colq file (bad magic)")
+    }
+    if head[4].to_int() != VERSION {
+        return Err("unsupported colq version {head[4]}")
+    }
+    if head[5].to_int() != 0 || head[6].to_int() != 0 || head[7].to_int() != 0 {
+        return Err("reserved header bytes are not zero (the file is corrupted)")
+    }
+    var hr = bytes.reader(head)
+    hr.pos = 8
+    let hlen = hr.u32()
+    if hlen > size - 32 {
+        return Err("header length {hlen} is larger than the file")
+    }
+    let hbytes = f.read_at(12, hlen + 4)?
+    var hcr = bytes.reader(hbytes)
+    hcr.pos = hlen
+    if hash.crc32_bytes(hbytes.slice(0, hlen)) != hcr.u32() {
+        return Err("header checksum mismatch (the file is corrupted)")
+    }
+    var r = bytes.reader(hbytes.slice(0, hlen))
+    let block_rows = r.varint()
+    let ncols = r.count(hlen)
+    var names: [Str] = []
+    var tys: [types.Ty] = []
+    for _ in 0..ncols {
+        names.push(r.str())
+        match types.ty_from_code(r.u8()) {
+            Some(t) => tys.push(t),
+            None => return Err("unknown column type in header"),
+        }
+    }
+    if !r.ok() || !r.at_end() {
+        return Err("header is damaged")
+    }
+    let data_start = 12 + hlen + 4
+    let tail = f.read_at(size - 16, 16)?
+    var tr = bytes.reader(tail)
+    let foot_off = tr.i64()
+    let foot_crc = tr.u32()
+    if tail.slice(12, 16) != "CQND".bytes() {
+        return Err("trailer is missing or damaged (was the file truncated?)")
+    }
+    if foot_off < data_start || foot_off > size - 16 {
+        return Err("footer offset {foot_off} is out of range")
+    }
+    let fbytes = f.read_at(foot_off, size - 16 - foot_off)?
+    if hash.crc32_bytes(fbytes) != foot_crc {
+        return Err("footer checksum mismatch (the file is corrupted)")
+    }
+    var fr = bytes.reader(fbytes)
+    if fr.varint() != ncols {
+        return Err("footer and header disagree on the number of columns")
+    }
+    let nblocks = fr.count(fbytes.len())
+    let rows = fr.varint()
+    var blocks: [BlockMeta] = []
+    var total = 0
+    for _ in 0..nblocks {
+        let brows = fr.count(Int.MAX)
+        var chunks: [Chunk] = []
+        for k in 0..ncols {
+            let off = fr.varint()
+            let len = fr.varint()
+            let enc = fr.u8()
+            let nulls = fr.varint()
+            let st = read_stats(&fr, tys[k])
+            let crc = fr.u32()
+            if !fr.ok() {
+                return Err("footer is damaged")
+            }
+            if off < data_start || len < 0 || len > foot_off - off {
+                return Err("chunk {k} of block {blocks.len()} lies outside the data area")
+            }
+            chunks.push(Chunk { off: off, len: len, enc: enc, nulls: nulls, stats: st, crc: crc })
+        }
+        total += brows
+        blocks.push(BlockMeta { rows: brows, chunks: chunks })
+    }
+    if !fr.ok() || !fr.at_end() {
+        return Err("footer is damaged")
+    }
+    if total != rows {
+        return Err("block row counts add up to {total}, the footer says {rows}")
+    }
+    Ok(Table { f: f, path: path, names: names, tys: tys, blocks: blocks, rows: rows, block_rows: block_rows, size: size })
+}
+
+impl Table {
+    /// Reads, checks and decodes column `c` of block `b`.
+    pub fn read_chunk(self, b: Int, c: Int) -> Result[types.Col, Str] {
+        let ch = self.blocks[b].chunks[c]
+        let data = self.f.read_at(ch.off, ch.len)?
+        if hash.crc32_bytes(data) != ch.crc {
+            return Err("{self.path}: checksum mismatch in block {b}, column `{self.names[c]}` (the file is corrupted)")
+        }
+        match decode_chunk(data, self.tys[c], self.blocks[b].rows) {
+            Ok(col) => {
+                if col.null_count() != ch.nulls {
+                    return Err("{self.path}: block {b}, column `{self.names[c]}`: null count disagrees with the footer")
+                }
+                Ok(col)
+            },
+            Err(e) => Err("{self.path}: block {b}, column `{self.names[c]}`: {e}"),
+        }
+    }
+
+    /// The column's index, if the table has it.
+    pub fn col_index(self, name: Str) -> Option[Int] {
+        self.names.position(fn(n) { n == name })
+    }
+
+    pub fn close(self) {
+        let _ = self.f.close()
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+fn sample_batch() -> types.Batch {
+    var ids = types.new_col(types.TInt)
+    var xs = types.new_col(types.TFloat)
+    var ss = types.new_col(types.TStr)
+    var bs = types.new_col(types.TBool)
+    for i in 0..300 {
+        ids.push_int(1000 + i)
+        if i % 7 == 0 { xs.push_null() } else { xs.push_float(i.to_float() / 4.0) }
+        if i % 11 == 0 { ss.push_null() } else { ss.push_str(["red", "green", "blue"][i % 3]) }
+        if i % 5 == 0 { bs.push_null() } else { bs.push_bool(i % 2 == 0) }
+    }
+    types.Batch { cols: [ids, xs, ss, bs], n: 300 }
+}
+
+test "chunks round trip with every encoding" {
+    let b = sample_batch()
+    for c in b.cols {
+        let (o, _, _) = encode_chunk(c)
+        let back = decode_chunk(o.b, c.ty, c.n).unwrap()
+        assert(back == c)
+    }
+    let (o2, e2, st) = encode_chunk(b.cols[0])
+    assert(e2 == ENC_INT_DELTA && o2.len() < 320)
+    assert(st.min == types.VInt(1000) && st.max == types.VInt(1299))
+    let (_, e3, _) = encode_chunk(b.cols[2])
+    assert(e3 == ENC_STR_DICT)
+    let uniq = types.str_col(range(0, 50).map(fn(i) { "s{i}" }))
+    let (o4, e4, st4) = encode_chunk(uniq)
+    assert(e4 == ENC_STR_PLAIN && decode_chunk(o4.b, types.TStr, 50).unwrap() == uniq)
+    assert(st4.min == types.VStr("s0") && st4.max == types.VStr("s9"))
+}
+
+test "extreme integers survive delta encoding" {
+    let c = types.int_col([Int.MAX, Int.MIN, 0, Int.MIN, Int.MAX, -1])
+    let (o, _, _) = encode_chunk(c)
+    assert(decode_chunk(o.b, types.TInt, 6).unwrap() == c)
+}
+
+test "all-null and empty chunks" {
+    let c = types.null_col(types.TStr, 4)
+    let (o, e, st) = encode_chunk(c)
+    assert(e == ENC_ALL_NULL && !st.has)
+    assert(decode_chunk(o.b, types.TStr, 4).unwrap().null_count() == 4)
+}
+
+test "damaged chunks are errors, not crashes" {
+    let b = sample_batch()
+    for c in b.cols {
+        let (o, _, _) = encode_chunk(c)
+        let good = o.b
+        assert(decode_chunk(good.slice(0, good.len() - 1), c.ty, c.n).is_err())
+        assert(decode_chunk(good, c.ty, c.n + 1).is_err())
+        var bad = good
+        bad[0] = 99
+        assert(decode_chunk(bad, c.ty, c.n).is_err())
+        // flipping any byte must give an error or a column, never a panic
+        for i in 0..good.len() {
+            var x = good
+            x[i] = (x[i].to_int() ^ 0x5a).to_uint8()
+            let _ = decode_chunk(x, c.ty, c.n)
+        }
+    }
+    assert(decode_chunk([], types.TInt, 0).is_err())
+}
+
+test "file round trip and corruption detection" (io: Io) {
+    let fs = io.fs()
+    let path = "/tmp/colq-unit-{io.rand().int(0, 1000000000)}.colq"
+    var w = create(fs, path, ["id", "x", "s", "b"], [types.TInt, types.TFloat, types.TStr, types.TBool], 300).unwrap()
+    w.write_block(sample_batch()).unwrap()
+    w.write_block(sample_batch()).unwrap()
+    let size = w.finish().unwrap()
+    let t = open(fs, path).unwrap()
+    assert(t.rows == 600 && t.blocks.len() == 2 && t.names == ["id", "x", "s", "b"] && t.size == size)
+    assert(t.read_chunk(1, 2).unwrap() == sample_batch().cols[2])
+    assert(t.blocks[0].chunks[0].stats.max == types.VInt(1299))
+    t.close()
+    let good = fs.read_bytes(path).unwrap()
+    // a flipped byte in a chunk is caught by its checksum
+    var bad = good
+    let off = 40
+    bad[off] = (bad[off].to_int() ^ 1).to_uint8()
+    fs.write_bytes(path, bad).unwrap()
+    let t2 = open(fs, path).unwrap()
+    var failed = false
+    for b in 0..2 {
+        for c in 0..4 {
+            if t2.read_chunk(b, c).is_err() {
+                failed = true
+            }
+        }
+    }
+    assert(failed)
+    t2.close()
+    // truncation, a damaged header and a damaged footer are caught on open
+    fs.write_bytes(path, good.slice(0, good.len() - 5)).unwrap()
+    assert(open(fs, path).err().unwrap().contains("trailer"))
+    var h = good
+    h[14] = (h[14].to_int() ^ 4).to_uint8()
+    fs.write_bytes(path, h).unwrap()
+    assert(open(fs, path).err().unwrap().contains("header checksum"))
+    var ft = good
+    ft[good.len() - 20] = (ft[good.len() - 20].to_int() ^ 4).to_uint8()
+    fs.write_bytes(path, ft).unwrap()
+    assert(open(fs, path).err().unwrap().contains("footer checksum"))
+    fs.write_bytes(path, "not columns at all, just some text".bytes()).unwrap()
+    assert(open(fs, path).err().unwrap().contains("bad magic"))
+    fs.remove_file(path).unwrap()
+}

@@ -1,0 +1,44 @@
+// Finding 1 (missing API): `Fs` can only read or write whole files.
+//
+// Command:   pg run repro/01_fs_whole_file_only.pg
+//
+// A columnar reader needs the 16-byte trailer at the end of a file, then one column
+// chunk at a time; a streaming CSV ingest needs the input a chunk at a time; an external
+// sort needs temporary files that it appends to and reads back page by page. With the
+// documented `Fs` methods (read_file, write_file, append_file, read_bytes, write_bytes,
+// remove_file, exists, is_dir, list_dir) the only way to read the last 16 bytes of a
+// file is to read all of it.
+//
+// Expected: a file handle with partial reads (`read(n)`, `read_at(off, n)`, `seek`,
+//           `size`), byte appends (`append_bytes`) and temporary files, so memory stays
+//           bounded by the chunk size.
+// Actual:   peak memory grows with the file size. Below, reading a 4-byte trailer of a
+//           64 MB file raises the peak RSS by about 64 MB (the program prints VmHWM).
+// Workaround in colq: native/fileio.c (fopen/fread/fseek/fwrite/mkstemp) behind
+//           `unsafe extern` declarations in src/fileio.pg.
+fn hwm_kb(fs: Fs) -> Int {
+    let s = fs.read_file("/proc/self/status").unwrap_or("")
+    for line in s.split("\n") {
+        if line.starts_with("VmHWM:") {
+            return line.slice(6, line.len()).replace("kB", "").trim().parse_int().unwrap_or(-1)
+        }
+    }
+    -1
+}
+
+fn main(io: Io) {
+    let fs = io.fs()
+    let path = "/tmp/pg-repro-01.bin"
+    // 64 MB written as 64 appends of 1 MB, so building it costs little memory
+    let mb = "0123456789abcdef".repeat(65536)
+    fs.write_file(path, "").unwrap()
+    for i in 0..64 {
+        fs.append_file(path, mb).unwrap()
+    }
+    let before = hwm_kb(fs)
+    let all = fs.read_bytes(path).unwrap()
+    let tail = all.slice(all.len() - 4, all.len())
+    io.println("last 4 bytes: {tail}")
+    io.println("peak RSS before the read: {before} kB, after: {hwm_kb(fs)} kB")
+    fs.remove_file(path).unwrap()
+}

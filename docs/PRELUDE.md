@@ -579,12 +579,114 @@ fn maximum[T: Ord](xs: [T]) -> Option[T]
 
 ## struct `Fs`
 
-File system access: `read_file`, `write_file`, `append_file`, `exists`,
-`remove_file`, `list_dir`. Obtained with `io.fs()`.
+File system access: `read_file`, `write_file`, `read_bytes`, `write_bytes`,
+`append_file`, `read_range`, `exists`, `is_dir`, `stat`, `lstat`, `list_dir`,
+`create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `rename`, `symlink`,
+`read_link`, `set_mode`, `sync`, `truncate`. Obtained with `io.fs()`.
 
 ```pg
 struct Fs {
 }
+```
+
+## struct `FileInfo`
+
+What `Fs.stat` and `Fs.lstat` tell about a file: its size in bytes, when it was last
+modified (milliseconds since 1970 UTC), its permission bits (`0o644` is 420) and kind.
+
+```pg
+struct FileInfo {
+    size: Int,
+    modified_ms: Int,
+    mode: Int,
+    is_file: Bool,
+    is_dir: Bool,
+    is_symlink: Bool,
+}
+```
+
+## impl `Fs`
+
+### `Fs.create_dir`
+
+Create the directory `path`; its parent must exist, and `path` must not.
+
+```pg
+fn create_dir(self, path: Str) -> Result[(), Str]
+```
+
+### `Fs.create_dir_all`
+
+Create the directory `path` and any missing parents; one that exists is fine.
+
+```pg
+fn create_dir_all(self, path: Str) -> Result[(), Str]
+```
+
+### `Fs.remove_dir`
+
+Remove the directory `path`, which must be empty.
+
+```pg
+fn remove_dir(self, path: Str) -> Result[(), Str]
+```
+
+### `Fs.rename`
+
+Rename (move) `from` to `to`, replacing a file at `to`: atomic on one file system,
+which makes "write a temporary file, then rename it" a safe way to replace a file.
+
+```pg
+fn rename(self, from: Str, to: Str) -> Result[(), Str]
+```
+
+### `Fs.stat`
+
+Size, modification time, mode and kind of `path`, following symbolic links.
+
+```pg
+fn stat(self, path: Str) -> Result[FileInfo, Str]
+```
+
+### `Fs.lstat`
+
+As `stat`, but of a symbolic link itself rather than what it points to.
+
+```pg
+fn lstat(self, path: Str) -> Result[FileInfo, Str]
+```
+
+### `Fs.symlink`
+
+Create a symbolic link at `path` that points to `target`.
+
+```pg
+fn symlink(self, target: Str, path: Str) -> Result[(), Str]
+```
+
+### `Fs.set_mode`
+
+Set the permission bits of `path`, e.g. `fs.set_mode(p, 0o600)`.
+
+```pg
+fn set_mode(self, path: Str, mode: Int) -> Result[(), Str]
+```
+
+### `Fs.sync`
+
+Make what was written to the file (or directory entry) `path` durable: flush it
+from the operating system's cache to the disk.
+
+```pg
+fn sync(self, path: Str) -> Result[(), Str]
+```
+
+### `Fs.truncate`
+
+Cut the file `path` to `len` bytes (or extend it with zero bytes).
+
+```pg
+fn truncate(self, path: Str, len: Int) -> Result[(), Str]
 ```
 
 ## struct `Proc`

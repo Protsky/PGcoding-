@@ -1,0 +1,350 @@
+// csvin: a streaming CSV reader (RFC 4180). The file is read in chunks of
+// `chunk_bytes`; only the current chunk and the record that straddles its end are held
+// in memory, so a file of any size is read in constant space. Quoted fields may hold
+// commas, doubled quotes and line breaks; records end with LF or CRLF; blank lines are
+// skipped. An unquoted empty field is NULL, a quoted empty field ("") is the empty
+// string. `std.csv` parses a whole string at once, so it cannot be used here
+// (FINDINGS.md #1).
+import fileio
+
+/// Rows read from the file, column by column.
+pub struct Rows {
+    cols: [[Str]],
+    nulls: [[Bool]],
+    n: Int,
+}
+
+pub fn empty_rows(ncols: Int) -> Rows {
+    Rows { cols: [[]].repeat(ncols), nulls: [[]].repeat(ncols), n: 0 }
+}
+
+pub struct Reader {
+    f: fileio.File,
+    path: Str,
+    text: Str,
+    pos: Int,
+    pending: [UInt8],
+    eof: Bool,
+    line: Int,
+    ncols: Int,
+    chunk_bytes: Int,
+    bytes_read: Int,
+}
+
+const GOT: Int = 0
+const MORE: Int = 1
+const END: Int = 2
+
+pub fn open(fs: Fs, path: Str, chunk_bytes: Int) -> Result[Reader, Str] {
+    let f = fileio.open_read(fs, path)?
+    Ok(Reader { f: f, path: path, text: "", pos: 0, pending: [], eof: false, line: 1, ncols: 0, chunk_bytes: chunk_bytes.max(16), bytes_read: 0 })
+}
+
+impl Reader {
+    /// Reads the next chunk and appends the complete lines in it to the text window.
+    fn fill(inout self) -> Result[(), Str] {
+        var buf: [UInt8] = [0].repeat(self.chunk_bytes)
+        let n = self.f.read_into(&buf)?
+        self.bytes_read += n
+        var data = self.pending
+        if n == 0 {
+            self.eof = true
+        } else {
+            data = data.concat(buf.slice(0, n))
+        }
+        // cut after the last line feed: a UTF-8 sequence never contains byte 10, so the
+        // cut is on a character boundary
+        var cut = data.len()
+        if !self.eof {
+            cut = 0
+            var i = data.len() - 1
+            while i >= 0 {
+                if data[i].to_int() == 10 {
+                    cut = i + 1
+                    break
+                }
+                i -= 1
+            }
+        }
+        let piece = match data.slice(0, cut).utf8() {
+            Some(s) => s,
+            None => return Err("{self.path}: invalid UTF-8 after line {self.line}"),
+        }
+        self.pending = data.slice(cut, data.len())
+        self.text = self.text.slice(self.pos, self.text.len()) + piece
+        self.pos = 0
+        Ok(())
+    }
+
+    /// The header record: the column names.
+    pub fn header(inout self) -> Result[[Str], Str] {
+        var rows = empty_rows(0)
+        let names = self.next_record_any(&rows)?
+        if names.len() == 0 {
+            return Err("{self.path}: the file is empty (no header line)")
+        }
+        var out: [Str] = []
+        for (i, raw) in names.enumerate() {
+            var name = if i == 0 && raw.starts_with("\u{feff}") { raw.slice(3, raw.len()) } else { raw }
+            name = name.trim()
+            if name == "" {
+                name = "col{i + 1}"
+            }
+            var unique = name
+            var k = 2
+            while out.contains(unique) {
+                unique = "{name}_{k}"
+                k += 1
+            }
+            out.push(unique)
+        }
+        self.ncols = out.len()
+        Ok(out)
+    }
+
+    fn next_record_any(inout self, inout scratch: Rows) -> Result[[Str], Str] {
+        // the header may have any number of fields: parse it field by field into a
+        // one-column scratch
+        while true {
+            var fields: [Str] = []
+            let st = self.parse(&scratch, &fields, true)?
+            if st == GOT {
+                return Ok(fields)
+            }
+            if st == END {
+                return Ok([])
+            }
+            if self.eof {
+                return Err("{self.path}: unexpected end of file at line {self.line}")
+            }
+            self.fill()?
+        }
+    }
+
+    /// Up to `max` records (fewer at the end of the file; none when it is exhausted).
+    pub fn read_rows(inout self, max: Int) -> Result[Rows, Str] {
+        var rows = empty_rows(self.ncols)
+        var unused: [Str] = []
+        while rows.n < max {
+            let st = self.parse(&rows, &unused, false)?
+            if st == GOT {
+                rows.n += 1
+            } else if st == END {
+                break
+            } else if self.eof {
+                return Err("{self.path}: unexpected end of file at line {self.line}")
+            } else {
+                self.fill()?
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Parses one record at `pos`. With `free`, fields go to `fields` (any count);
+    /// otherwise to the columns of `rows`, which must match `ncols`. Returns GOT, MORE
+    /// (the window ends inside the record: nothing was consumed) or END.
+    fn parse(inout self, inout rows: Rows, inout fields: [Str], free: Bool) -> Result[Int, Str] {
+        let t = self.text
+        let n = t.len()
+        var p = self.pos
+        // skip blank lines
+        while p < n && (t.byte_at(p) == 10 || t.byte_at(p) == 13) {
+            if t.byte_at(p) == 10 {
+                self.line += 1
+            }
+            p += 1
+        }
+        self.pos = p
+        if p >= n {
+            return Ok(if self.eof { END } else { MORE })
+        }
+        let start_line = self.line
+        var lines = 0
+        var k = 0
+        while true {
+            var val = ""
+            var null = false
+            if p < n && t.byte_at(p) == 34 {
+                // quoted field
+                var q = p + 1
+                var escaped = false
+                var closed = false
+                while q < n {
+                    let c = t.byte_at(q)
+                    if c == 34 {
+                        if q + 1 < n && t.byte_at(q + 1) == 34 {
+                            escaped = true
+                            q += 2
+                            continue
+                        }
+                        if q + 1 >= n && !self.eof {
+                            break
+                        }
+                        closed = true
+                        break
+                    }
+                    if c == 10 {
+                        lines += 1
+                    }
+                    q += 1
+                }
+                if !closed {
+                    if self.eof {
+                        return Err("{self.path}: line {start_line}: unterminated quoted field")
+                    }
+                    rollback(&rows, &fields, k, free)
+                    return Ok(MORE)
+                }
+                val = t.slice(p + 1, q)
+                if escaped {
+                    val = val.replace("\"\"", "\"")
+                }
+                p = q + 1
+                if p < n {
+                    let c = t.byte_at(p)
+                    if c != 44 && c != 10 && c != 13 {
+                        return Err("{self.path}: line {start_line + lines}: unexpected character after a closing quote")
+                    }
+                }
+            } else {
+                var q = p
+                while q < n {
+                    let c = t.byte_at(q)
+                    if c == 44 || c == 10 || c == 13 {
+                        break
+                    }
+                    q += 1
+                }
+                if q >= n && !self.eof {
+                    rollback(&rows, &fields, k, free)
+                    return Ok(MORE)
+                }
+                val = t.slice(p, q)
+                null = q == p
+                p = q
+            }
+            if free {
+                fields.push(val)
+            } else {
+                if k >= self.ncols {
+                    return Err("{self.path}: line {start_line}: more than {self.ncols} fields")
+                }
+                rows.cols[k].push(val)
+                rows.nulls[k].push(null)
+            }
+            k += 1
+            // a delimiter, a line end, or the end of the file
+            if p < n && t.byte_at(p) == 44 {
+                p += 1
+                continue
+            }
+            if p < n && t.byte_at(p) == 13 {
+                p += 1
+                if p >= n && !self.eof {
+                    rollback(&rows, &fields, k, free)
+                    return Ok(MORE)
+                }
+            }
+            if p < n && t.byte_at(p) == 10 {
+                p += 1
+                lines += 1
+            }
+            break
+        }
+        if !free && k != self.ncols {
+            rollback(&rows, &fields, k, free)
+            return Err("{self.path}: line {start_line}: expected {self.ncols} fields, found {k}")
+        }
+        self.pos = p
+        self.line = start_line + lines
+        Ok(GOT)
+    }
+
+    pub fn close(self) {
+        let _ = self.f.close()
+    }
+}
+
+fn rollback(inout rows: Rows, inout fields: [Str], k: Int, free: Bool) {
+    if free {
+        fields = []
+        return
+    }
+    for j in 0..k {
+        let _ = rows.cols[j].pop()
+        let _ = rows.nulls[j].pop()
+    }
+}
+
+fn write_tmp(io: Io, text: Str) -> Str {
+    let path = "/tmp/colq-csv-{io.rand().int(0, 1000000000)}.csv"
+    io.fs().write_file(path, text).unwrap()
+    path
+}
+
+/// Reads all of `text` through a temporary file, which is removed on every path.
+fn read_all(io: Io, text: Str, chunk: Int) -> Result[([Str], Rows), Str] {
+    let path = write_tmp(io, text)
+    let res = read_path(io.fs(), path, chunk)
+    io.fs().remove_file(path).unwrap()
+    res
+}
+
+fn read_path(fs: Fs, path: Str, chunk: Int) -> Result[([Str], Rows), Str] {
+    var r = open(fs, path, chunk)?
+    let names = r.header()?
+    var all = empty_rows(names.len())
+    while true {
+        let b = r.read_rows(3)?
+        if b.n == 0 {
+            break
+        }
+        for k in 0..names.len() {
+            all.cols[k] = all.cols[k].concat(b.cols[k])
+            all.nulls[k] = all.nulls[k].concat(b.nulls[k])
+        }
+        all.n += b.n
+    }
+    r.close()
+    Ok((names, all))
+}
+
+test "quoted fields, embedded newlines, CRLF and nulls, at every chunk size" (io: Io) {
+    let text = "id,name,note\r\n1,\"Smith, J\",\"said \"\"hi\"\"\"\r\n2,,\"two\nlines\"\r\n\r\n3,\"\",plain\r\n4,é,last"
+    for chunk in [16, 17, 23, 64, 1000] {
+        let (names, rows) = read_all(io, text, chunk).unwrap()
+        assert(names == ["id", "name", "note"])
+        assert(rows.n == 4)
+        assert(rows.cols[1] == ["Smith, J", "", "", "é"])
+        assert(rows.nulls[1] == [false, true, false, false])
+        assert(rows.cols[2] == ["said \"hi\"", "two\nlines", "plain", "last"])
+    }
+}
+
+test "header names are cleaned and made unique" (io: Io) {
+    let (names, rows) = read_all(io, "\u{feff}a, a ,,b\n1,2,3,4\n", 64).unwrap()
+    assert(names == ["a", "a_2", "col3", "b"])
+    assert(rows.n == 1)
+}
+
+test "malformed CSV is reported with its line" (io: Io) {
+    let e1 = read_all(io, "a,b\n1,2\n3\n", 64).err().unwrap()
+    assert(e1.contains("line 3") && e1.contains("expected 2 fields, found 1"))
+    let e2 = read_all(io, "a,b\n1,\"open\n2,3\n", 64).err().unwrap()
+    assert(e2.contains("line 2") && e2.contains("unterminated"))
+    let e3 = read_all(io, "a,b\n\"x\"y,1\n", 64).err().unwrap()
+    assert(e3.contains("after a closing quote"))
+    let e4 = read_all(io, "a\n1,2\n", 64).err().unwrap()
+    assert(e4.contains("more than 1 fields"))
+    assert(read_all(io, "", 64).err().unwrap().contains("empty"))
+}
+
+test "a header longer than a chunk" (io: Io) {
+    let (names, rows) = read_all(io, "alpha,\"be\ntа\",gamma_gamma_gamma\r\n1,2,3\r\n", 16).unwrap()
+    assert(names == ["alpha", "be\ntа", "gamma_gamma_gamma"] && rows.n == 1)
+}
+
+test "a file without a final newline and a single column" (io: Io) {
+    let (names, rows) = read_all(io, "x\n1\n\n2", 16).unwrap()
+    assert(names == ["x"] && rows.cols[0] == ["1", "2"])
+}

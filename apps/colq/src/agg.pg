@@ -1,0 +1,406 @@
+// agg: hash aggregation. A `Grouper` gives every row a dense group id (a hash map from
+// the key to the id: a typed map for one Int or Str key, an encoded string key for
+// several) and keeps one row of key values per group. Each aggregate is an `Acc`, a
+// struct of arrays indexed by group id, updated one column at a time.
+//
+// Numerics: integer sums are exact. An Int sum that leaves 64 bits continues in a
+// BigInt; if the final value fits in an Int it is returned (so +MAX +MAX -MAX -MAX is
+// right), otherwise the query fails and reports the exact value. Float sums use
+// Neumaier's compensated summation; variance and stddev use Welford's update (sample
+// variance, n - 1). avg of integers divides the exact sum.
+import std.bigint
+import fileio
+import plan
+import types
+
+pub struct Grouper {
+    nkeys: Int,
+    int_map: HashMap[Int, Int],
+    str_map: HashMap[Str, Int],
+    null_gid: Int,
+    keys: [types.Col],
+    ngroups: Int,
+}
+
+pub fn grouper(key_tys: [types.Ty]) -> Grouper {
+    Grouper {
+        nkeys: key_tys.len(),
+        int_map: HashMap.new(),
+        str_map: HashMap.new(),
+        null_gid: -1,
+        keys: key_tys.map(types.new_col),
+        ngroups: if key_tys.len() == 0 { 1 } else { 0 },
+    }
+}
+
+/// A string that identifies the value of `c` at row `i` (type tag, then the value).
+pub fn key_text(c: types.Col, i: Int) -> Str {
+    if c.ty == types.TNull || c.is_null(i) {
+        return "N"
+    }
+    match c.ty {
+        types.TInt => "I{c.ints[i]}",
+        types.TBool => "B{c.ints[i]}",
+        types.TFloat => "F{float_key(c.flts[i])}",
+        _ => "S{c.strs[i].len()}:{c.strs[i]}",
+    }
+}
+
+/// Float keys group by value: 0.0 and -0.0 are one group.
+fn float_key(x: Float) -> Int {
+    if x == 0.0 { 0 } else { fileio.f64_bits(x) }
+}
+
+impl Grouper {
+    fn new_group(inout self, cols: [types.Col], i: Int) -> Int {
+        for k in 0..self.nkeys {
+            self.keys[k].push_from(cols[k], i)
+        }
+        self.ngroups += 1
+        self.ngroups - 1
+    }
+
+    /// The group id of every row of the key columns.
+    pub fn assign(inout self, cols: [types.Col], n: Int) -> [Int] {
+        if self.nkeys == 0 {
+            return [0].repeat(n)
+        }
+        var gids: [Int] = []
+        if self.nkeys == 1 && cols[0].ty != types.TStr && cols[0].ty != types.TNull {
+            let c = cols[0]
+            let isf = c.ty == types.TFloat
+            for i in 0..n {
+                if c.is_null(i) {
+                    if self.null_gid < 0 {
+                        self.null_gid = self.new_group(cols, i)
+                    }
+                    gids.push(self.null_gid)
+                    continue
+                }
+                let k = if isf { float_key(c.flts[i]) } else { c.ints[i] }
+                match self.int_map.get(k) {
+                    Some(g) => gids.push(g),
+                    None => {
+                        let g = self.new_group(cols, i)
+                        self.int_map.set(k, g)
+                        gids.push(g)
+                    },
+                }
+            }
+            return gids
+        }
+        if self.nkeys == 1 && cols[0].ty == types.TStr {
+            let c = cols[0]
+            for i in 0..n {
+                if c.is_null(i) {
+                    if self.null_gid < 0 {
+                        self.null_gid = self.new_group(cols, i)
+                    }
+                    gids.push(self.null_gid)
+                    continue
+                }
+                match self.str_map.get(c.strs[i]) {
+                    Some(g) => gids.push(g),
+                    None => {
+                        let g = self.new_group(cols, i)
+                        self.str_map.set(c.strs[i], g)
+                        gids.push(g)
+                    },
+                }
+            }
+            return gids
+        }
+        for i in 0..n {
+            var sb = StrBuilder.new()
+            for c in cols {
+                sb.push(key_text(c, i))
+                sb.push("\u{1}")
+            }
+            let key = sb.to_str()
+            match self.str_map.get(key) {
+                Some(g) => gids.push(g),
+                None => {
+                    let g = self.new_group(cols, i)
+                    self.str_map.set(key, g)
+                    gids.push(g)
+                },
+            }
+        }
+        gids
+    }
+}
+
+pub struct Acc {
+    spec: plan.AggSpec,
+    arg_ty: types.Ty,
+    cnt: [Int],
+    isum: [Int],
+    big: HashMap[Int, bigint.BigInt],
+    fsum: [Float],
+    comp: [Float],
+    mean: [Float],
+    m2: [Float],
+    best: types.Col,
+    seen: Set[Str],
+}
+
+pub fn acc(spec: plan.AggSpec) -> Acc {
+    let at = match spec.arg {
+        Some(a) => plan.bty(a),
+        None => types.TInt,
+    }
+    Acc {
+        spec: spec,
+        arg_ty: at,
+        cnt: [],
+        isum: [],
+        big: HashMap.new(),
+        fsum: [],
+        comp: [],
+        mean: [],
+        m2: [],
+        best: types.new_col(if at == types.TNull { types.TInt } else { at }),
+        seen: Set.new(),
+    }
+}
+
+/// Neumaier's compensated addition of `x` to the running sum (s, c).
+pub fn neumaier(s: Float, c: Float, x: Float) -> (Float, Float) {
+    let t = s + x
+    let c2 = if s.abs() >= x.abs() { c + ((s - t) + x) } else { c + ((x - t) + s) }
+    (t, c2)
+}
+
+impl Acc {
+    /// Makes room for `n` groups.
+    pub fn grow(inout self, n: Int) {
+        let f = self.spec.func
+        while self.cnt.len() < n {
+            self.cnt.push(0)
+            if f == "sum" || f == "avg" || f == "total" || f == "stddev" || f == "variance" {
+                self.isum.push(0)
+                self.fsum.push(0.0)
+                self.comp.push(0.0)
+                self.mean.push(0.0)
+                self.m2.push(0.0)
+            }
+            if f == "min" || f == "max" {
+                self.best.push_null()
+            }
+        }
+    }
+
+    /// Adds the rows of a batch: `gids[i]` is row i's group, `arg` the argument column
+    /// (ignored by count(*)).
+    pub fn update(inout self, gids: [Int], arg: types.Col) {
+        let f = self.spec.func
+        let n = gids.len()
+        if self.spec.arg.is_none() {
+            for g in gids {
+                self.cnt[g] += 1
+            }
+            return
+        }
+        if arg.ty == types.TNull {
+            return
+        }
+        let nulls = arg.has_nulls()
+        if f == "count" {
+            if self.spec.distinct {
+                for i in 0..n {
+                    if nulls && arg.nulls[i] {
+                        continue
+                    }
+                    if self.seen.insert("{gids[i]}\u{1}{key_text(arg, i)}") {
+                        self.cnt[gids[i]] += 1
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    if !(nulls && arg.nulls[i]) {
+                        self.cnt[gids[i]] += 1
+                    }
+                }
+            }
+            return
+        }
+        if f == "min" || f == "max" {
+            let want = if f == "min" { -1 } else { 1 }
+            for i in 0..n {
+                if nulls && arg.nulls[i] {
+                    continue
+                }
+                let g = gids[i]
+                self.cnt[g] += 1
+                if self.best.is_null(g) || types.cell_cmp(arg, i, self.best, g) * want > 0 {
+                    match arg.ty {
+                        types.TFloat => self.best.flts[g] = arg.flts[i],
+                        types.TStr => self.best.strs[g] = arg.strs[i],
+                        _ => self.best.ints[g] = arg.ints[i],
+                    }
+                    self.best.nulls[g] = false
+                }
+            }
+            return
+        }
+        // sum, total, avg, stddev, variance
+        let welford = f == "stddev" || f == "variance"
+        for i in 0..n {
+            if nulls && arg.nulls[i] {
+                continue
+            }
+            let g = gids[i]
+            self.cnt[g] += 1
+            let x = if arg.ty == types.TFloat { arg.flts[i] } else { arg.ints[i].to_float() }
+            if welford {
+                let d = x - self.mean[g]
+                self.mean[g] = self.mean[g] + d / self.cnt[g].to_float()
+                self.m2[g] = self.m2[g] + d * (x - self.mean[g])
+            } else if arg.ty == types.TFloat {
+                let (s, c) = neumaier(self.fsum[g], self.comp[g], x)
+                self.fsum[g] = s
+                self.comp[g] = c
+            } else {
+                let v = arg.ints[i]
+                match self.isum[g].checked_add(v) {
+                    Some(s) => self.isum[g] = s,
+                    None => {
+                        // move the partial sum into the exact accumulator
+                        let prev = self.big.get_or(g, bigint.zero())
+                        self.big.set(g, prev.add(bigint.from_int(self.isum[g])))
+                        self.isum[g] = v
+                    },
+                }
+            }
+        }
+    }
+
+    fn exact(self, g: Int) -> bigint.BigInt {
+        self.big.get_or(g, bigint.zero()).add(bigint.from_int(self.isum[g]))
+    }
+
+    fn int_total_float(self, g: Int) -> Float {
+        if self.big.contains(g) {
+            self.exact(g).to_str().parse_float().unwrap_or(0.0)
+        } else {
+            self.isum[g].to_float()
+        }
+    }
+
+    /// The aggregate's value for each of the `n` groups.
+    pub fn finish(self, n: Int) -> Result[types.Col, Str] {
+        var a = self
+        a.grow(n)
+        let f = a.spec.func
+        let ty = a.spec.ty
+        if f == "count" {
+            return Ok(types.int_col(a.cnt.slice(0, n)))
+        }
+        if f == "min" || f == "max" {
+            return Ok(eval_coerce(a.best, ty))
+        }
+        var out = types.new_col(ty)
+        let int_arg = a.arg_ty != types.TFloat
+        for g in 0..n {
+            let c = a.cnt[g]
+            if f == "total" {
+                out.push_float(if int_arg { a.int_total_float(g) } else { a.fsum[g] + a.comp[g] })
+                continue
+            }
+            if c == 0 {
+                out.push_null()
+                continue
+            }
+            match f {
+                "sum" => if int_arg {
+                    if a.big.contains(g) {
+                        let e = a.exact(g)
+                        match e.to_int() {
+                            Some(v) => out.push_int(v),
+                            None => return Err("integer overflow in sum(): the exact sum is {e} (use total() for a Float result)"),
+                        }
+                    } else {
+                        out.push_int(a.isum[g])
+                    }
+                } else {
+                    out.push_float(a.fsum[g] + a.comp[g])
+                },
+                "avg" => {
+                    let s = if int_arg { a.int_total_float(g) } else { a.fsum[g] + a.comp[g] }
+                    out.push_float(s / c.to_float())
+                },
+                "variance" => if c < 2 { out.push_null() } else { out.push_float(a.m2[g] / (c - 1).to_float()) },
+                _ => if c < 2 { out.push_null() } else { out.push_float((a.m2[g] / (c - 1).to_float()).sqrt()) },
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn eval_coerce(c: types.Col, ty: types.Ty) -> types.Col {
+    if c.ty == ty { c } else { types.Col { ty: ty, ..c } }
+}
+
+fn spec(f: Str, ty: types.Ty, distinct: Bool) -> plan.AggSpec {
+    plan.AggSpec { func: f, arg: Some(plan.BCol(0, ty)), distinct: distinct, ty: if f == "count" { types.TInt } else if f == "sum" || f == "min" || f == "max" { ty } else { types.TFloat } }
+}
+
+fn run(f: Str, c: types.Col, gids: [Int], n: Int, distinct: Bool) -> Result[types.Col, Str] {
+    var a = acc(spec(f, c.ty, distinct))
+    a.grow(n)
+    a.update(gids, c)
+    a.finish(n)
+}
+
+test "group ids for int, string, null and composite keys" {
+    var g = grouper([types.TInt])
+    var c = types.int_col([5, 7, 5])
+    c.push_null()
+    assert(g.assign([c], 4) == [0, 1, 0, 2])
+    assert(g.assign([types.int_col([7, 8])], 2) == [1, 3])
+    assert(g.ngroups == 4 && g.keys[0].get(2) == types.VNull)
+    var s = grouper([types.TStr])
+    assert(s.assign([types.str_col(["a", "b", "a"])], 3) == [0, 1, 0])
+    var m = grouper([types.TStr, types.TInt])
+    assert(m.assign([types.str_col(["a", "a", "a1"]), types.int_col([11, 1, 1])], 3) == [0, 1, 2])
+    var f = grouper([types.TFloat])
+    assert(f.assign([types.float_col([0.0, -0.0, 1.5])], 3) == [0, 0, 1])
+    var z = grouper([])
+    assert(z.assign([], 3) == [0, 0, 0] && z.ngroups == 1)
+}
+
+test "aggregates per group, with nulls" {
+    var c = types.int_col([1, 2, 3, 4])
+    c.push_null()
+    let gids = [0, 1, 0, 1, 1]
+    assert(run("count", c, gids, 2, false).unwrap().ints == [2, 2])
+    assert(run("sum", c, gids, 2, false).unwrap().ints == [4, 6])
+    assert(run("min", c, gids, 2, false).unwrap().get(1) == types.VInt(2))
+    assert(run("max", c, gids, 2, false).unwrap().get(0) == types.VInt(3))
+    assert(run("avg", c, gids, 2, false).unwrap().flts == [2.0, 3.0])
+    assert(run("sum", types.null_col(types.TInt, 2), [0, 0], 1, false).unwrap().get(0) == types.VNull)
+    assert(run("total", types.null_col(types.TInt, 2), [0, 0], 1, false).unwrap().get(0) == types.VFloat(0.0))
+    assert(run("count", types.str_col(["x", "y", "x", "x"]), [0, 0, 0, 1], 2, true).unwrap().ints == [2, 1])
+    assert(run("max", types.str_col(["b", "c", "a"]), [0, 0, 0], 1, false).unwrap().get(0) == types.VStr("c"))
+}
+
+test "integer sums are exact past 64 bits" {
+    let c = types.int_col([Int.MAX, Int.MAX, 0 - Int.MAX, 0 - Int.MAX, 5])
+    assert(run("sum", c, [0, 0, 0, 0, 0], 1, false).unwrap().ints == [5])
+    let e = run("sum", types.int_col([Int.MAX, Int.MAX]), [0, 0], 1, false).err().unwrap()
+    assert(e.contains("18446744073709551614"))
+    assert(run("avg", types.int_col([Int.MAX, Int.MAX]), [0, 0], 1, false).unwrap().flts == [9223372036854775807.0])
+}
+
+test "float sums are compensated, stddev is sample stddev" {
+    var xs: [Float] = [1e16]
+    for _ in 0..1000 {
+        xs.push(1.0)
+    }
+    xs.push(-1e16)
+    let s = run("sum", types.float_col(xs), [0].repeat(xs.len()), 1, false).unwrap()
+    assert(s.flts == [1000.0])
+    let sd = run("stddev", types.float_col([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]), [0].repeat(8), 1, false).unwrap()
+    assert((sd.flts[0] - 2.138089935299395).abs() < 1e-12)
+    assert(run("variance", types.int_col([3]), [0], 1, false).unwrap().get(0) == types.VNull)
+}

@@ -1,0 +1,34 @@
+// Finding 8 (performance): `Float.to_str` takes about 1 µs for a double that needs 16
+// or 17 significant digits.
+//
+// Command:   pg build --release repro/08_float_to_str_slow.pg -o /tmp/ff && /tmp/ff
+//
+// Measured on this machine (gcc -O2 runtime, 1M values like 177665.5383129183):
+//   PG Float.to_str             ~975 ms   (this program)
+//   Rust format!("{:?}", f64)   ~100 ms   (shortest round trip, with a String allocation)
+//   C snprintf("%.17g")         ~265 ms   (not shortest)
+// Expected: within a small factor of a shortest-round-trip algorithm (Ryu, Grisu,
+//           Schubfach), i.e. around 100-150 ns per value.
+// Actual:   ~975 ns per value. runtime/pg_runtime.h `pg_show_Float` has a fast path for
+//           integers and values with at most six decimals; otherwise it calls
+//           snprintf("%.15g") + strtod, snprintf("%.16g") + strtod, then snprintf again:
+//           three printf and two strtod calls per value.
+// Effect in colq: 22% of a 2M-row GROUP BY over 100,000 groups (output of the avg
+//           column), per `pg run --profile`.
+// Workaround in colq: none (the shortest round-trip text is what the tests and the
+//           SQLite comparison expect).
+fn main(io: Io) {
+    var xs: [Float] = []
+    var s = 12345
+    for i in 0..1000000 {
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push(s.to_float() / 7919.0 + 0.1)
+    }
+    let clk = io.clock()
+    let t0 = clk.now_ms()
+    var total = 0
+    for x in xs {
+        total += x.to_str().len()
+    }
+    io.println("Float.to_str: {clk.now_ms() - t0} ms for 1M values ({total} chars)")
+}

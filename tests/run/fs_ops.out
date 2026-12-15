@@ -1,0 +1,11 @@
+Ok(()) true
+Ok(()) Ok(())
+11 true false true
+Ok(()) 384
+Some("world") 0
+Ok(()) false
+Ok(()) Ok("f2.txt") true true
+Ok(()) Ok(()) Ok(()) Ok("hello")
+true Err("cannot stat '/tmp/pg_run_fs_ops/nope': No such file or directory")
+Err("cannot create directory '/tmp/pg_run_fs_ops/a/b/f2.txt/x': Not a directory")
+Ok(()) Ok(()) Ok(()) false

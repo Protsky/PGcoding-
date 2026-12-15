@@ -1,0 +1,182 @@
+// ast: the syntax tree of a query, as the parser builds it. Every node keeps the byte
+// offset of its first token for error messages.
+import types
+
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+pub fn op_text(op: BinOp) -> Str {
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Mod => "%",
+        Concat => "||",
+        Eq => "=",
+        Ne => "!=",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        And => "AND",
+        Or => "OR",
+    }
+}
+
+pub enum Expr {
+    /// a literal and its position
+    ELit(types.Val, Int),
+    /// a column: qualifier ("" if none), name, position
+    ECol(Str, Str, Int),
+    /// `*` or `t.*` (qualifier), only in a select list or `count(*)`
+    EStar(Str, Int),
+    ENeg(Expr, Int),
+    ENot(Expr, Int),
+    EBin(BinOp, Expr, Expr, Int),
+    /// `e IS NULL`, or `IS NOT NULL` when the flag is set
+    EIsNull(Expr, Bool, Int),
+    /// `e [NOT] BETWEEN lo AND hi`
+    EBetween(Expr, Expr, Expr, Bool, Int),
+    /// `e [NOT] IN (a, b, ...)`
+    EIn(Expr, [Expr], Bool, Int),
+    /// `e [NOT] LIKE pattern`
+    ELike(Expr, Expr, Bool, Int),
+    /// a function call: lower-case name, arguments, DISTINCT
+    EFunc(Str, [Expr], Bool, Int),
+    /// CASE WHEN c THEN v ... [ELSE e] END
+    ECase([(Expr, Expr)], Option[Expr], Int),
+    ECast(Expr, types.Ty, Int),
+}
+
+pub fn pos_of(e: Expr) -> Int {
+    match e {
+        ELit(_, p) => p,
+        ECol(_, _, p) => p,
+        EStar(_, p) => p,
+        ENeg(_, p) => p,
+        ENot(_, p) => p,
+        EBin(_, _, _, p) => p,
+        EIsNull(_, _, p) => p,
+        EBetween(_, _, _, _, p) => p,
+        EIn(_, _, _, p) => p,
+        ELike(_, _, _, p) => p,
+        EFunc(_, _, _, p) => p,
+        ECase(_, _, p) => p,
+        ECast(_, _, p) => p,
+    }
+}
+
+pub struct SelItem {
+    expr: Expr,
+    /// "" when the query gave none
+    alias: Str,
+}
+
+/// A table: a path (or a name standing for the file given on the command line) and an
+/// alias.
+pub struct Source {
+    name: Str,
+    alias: Str,
+    quoted: Bool,
+    pos: Int,
+}
+
+pub struct JoinClause {
+    src: Source,
+    on: Expr,
+}
+
+pub struct OrderItem {
+    expr: Expr,
+    desc: Bool,
+    /// None: SQLite's default (nulls are the smallest value)
+    nulls_first: Option[Bool],
+}
+
+pub struct Query {
+    distinct: Bool,
+    items: [SelItem],
+    from: Source,
+    join: Option[JoinClause],
+    filter: Option[Expr],
+    group: [Expr],
+    having: Option[Expr],
+    order: [OrderItem],
+    limit: Option[Int],
+    offset: Int,
+}
+
+/// SQL text of an expression (used for column headings and messages).
+pub fn show_expr(e: Expr) -> Str {
+    match e {
+        ELit(v, _) => match v {
+            types.VNull => "NULL",
+            types.VInt(x) => "{x}",
+            types.VFloat(x) => "{x}",
+            types.VStr(s) => "'{s.replace("'", "''")}'",
+            types.VBool(b) => if b { "TRUE" } else { "FALSE" },
+        },
+        ECol(q, n, _) => if q == "" { n } else { "{q}.{n}" },
+        EStar(q, _) => if q == "" { "*" } else { "{q}.*" },
+        ENeg(x, _) => "-{show_expr(x)}",
+        ENot(x, _) => "NOT {show_expr(x)}",
+        EBin(op, a, b, _) => "{show_operand(a)} {op_text(op)} {show_operand(b)}",
+        EIsNull(x, neg, _) => "{show_operand(x)} IS {if neg { "NOT " } else { "" }}NULL",
+        EBetween(x, lo, hi, neg, _) => "{show_operand(x)} {if neg { "NOT " } else { "" }}BETWEEN {show_operand(lo)} AND {show_operand(hi)}",
+        EIn(x, xs, neg, _) => "{show_operand(x)} {if neg { "NOT " } else { "" }}IN ({xs.map(show_expr).join(", ")})",
+        ELike(x, p, neg, _) => "{show_operand(x)} {if neg { "NOT " } else { "" }}LIKE {show_operand(p)}",
+        EFunc(name, args, distinct, _) => "{name}({if distinct { "DISTINCT " } else { "" }}{args.map(show_expr).join(", ")})",
+        ECase(arms, other, _) => {
+            var s = "CASE"
+            for (c, v) in arms {
+                s = s + " WHEN {show_expr(c)} THEN {show_expr(v)}"
+            }
+            if let Some(o) = other {
+                s = s + " ELSE {show_expr(o)}"
+            }
+            s + " END"
+        },
+        ECast(x, t, _) => "CAST({show_expr(x)} AS {types.ty_name(t)})",
+    }
+}
+
+fn show_operand(e: Expr) -> Str {
+    match e {
+        EBin(_, _, _, _) => "({show_expr(e)})",
+        EBetween(_, _, _, _, _) => "({show_expr(e)})",
+        EIsNull(_, _, _) => "({show_expr(e)})",
+        ELike(_, _, _, _) => "({show_expr(e)})",
+        EIn(_, _, _, _) => "({show_expr(e)})",
+        ENot(_, _) => "({show_expr(e)})",
+        _ => show_expr(e),
+    }
+}
+
+/// Structural equality that ignores positions (to match GROUP BY expressions).
+pub fn same(a: Expr, b: Expr) -> Bool {
+    show_expr(a) == show_expr(b)
+}
+
+test "expressions print as SQL" {
+    let e = EBin(Mul, EBin(Add, ECol("", "a", 0), ELit(types.VInt(1), 0), 0), ECol("t", "b", 0), 0)
+    assert(show_expr(e) == "(a + 1) * t.b")
+    assert(show_expr(EFunc("count", [EStar("", 0)], false, 0)) == "count(*)")
+    assert(show_expr(ELit(types.VStr("it's"), 0)) == "'it''s'")
+    assert(same(ECol("", "x", 3), ECol("", "x", 9)))
+    assert(!same(ECol("", "x", 3), ECol("t", "x", 3)))
+}

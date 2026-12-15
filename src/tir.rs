@@ -356,6 +356,10 @@ pub enum Builtin {
     CPtrAddr,
     FsRemove,
     FsListDir,
+    /// `fs.__sys(op, a, b, n)`: the calls behind the prelude's `Fs.create_dir`, `stat`, ...
+    FsSys,
+    FsReadLink,
+    FsReadRange,
     ClockSleep,
     RandFloat,
     EnvVar,

@@ -1,0 +1,160 @@
+// fileio: binary files read and written in pieces, through a small C shim
+// (native/fileio.c). PG's `Fs` capability reads and writes whole files only, so a
+// streaming ingest, a block-at-a-time scan and spilled sort runs need this
+// (FINDINGS.md #1). Every function that opens a file takes `Fs`, so the capability
+// still shows in the signatures of the code that touches files.
+
+unsafe extern fn colq_open(path: Str, mode: Int) -> CPtr = "colq_open"
+unsafe extern fn colq_last_error() -> Str = "colq_last_error"
+unsafe extern fn colq_read(f: CPtr, inout buf: [UInt8], want: Int) -> Int = "colq_read"
+unsafe extern fn colq_write(f: CPtr, inout buf: [UInt8], count: Int) -> Int = "colq_write"
+unsafe extern fn colq_seek(f: CPtr, off: Int) -> Int = "colq_seek"
+unsafe extern fn colq_size(f: CPtr) -> Int = "colq_size"
+unsafe extern fn colq_close(f: CPtr) -> Int = "colq_close"
+unsafe extern fn colq_tmpfile(dir: Str) -> CPtr = "colq_tmpfile"
+unsafe extern fn colq_f64_bits(x: Float) -> Int = "colq_f64_bits"
+unsafe extern fn colq_f64_from_bits(b: Int) -> Float = "colq_f64_from_bits"
+unsafe extern fn colq_peak_rss_kb() -> Int = "colq_peak_rss_kb"
+
+/// An open file. `h` is the C `FILE *`.
+pub struct File {
+    h: CPtr,
+    path: Str,
+}
+
+/// Opens `path` for reading.
+pub fn open_read(fs: Fs, path: Str) -> Result[File, Str] {
+    if fs.is_dir(path) {
+        return Err("{path}: is a directory")
+    }
+    let h = colq_open(path, 0)
+    if h.is_null() {
+        return Err("{path}: {colq_last_error()}")
+    }
+    Ok(File { h: h, path: path })
+}
+
+/// Creates (or truncates) `path` for writing.
+pub fn create(fs: Fs, path: Str) -> Result[File, Str] {
+    if fs.is_dir(path) {
+        return Err("{path}: is a directory")
+    }
+    let h = colq_open(path, 1)
+    if h.is_null() {
+        return Err("{path}: {colq_last_error()}")
+    }
+    Ok(File { h: h, path: path })
+}
+
+/// A temporary file in `dir`, open for writing and reading back, removed when closed.
+pub fn temp(fs: Fs, dir: Str) -> Result[File, Str] {
+    if !fs.is_dir(dir) {
+        return Err("temporary directory {dir} does not exist")
+    }
+    let h = colq_tmpfile(dir)
+    if h.is_null() {
+        return Err("cannot create a temporary file in {dir}: {colq_last_error()}")
+    }
+    Ok(File { h: h, path: "{dir}/(temporary)" })
+}
+
+impl File {
+    /// Reads up to `buf.len()` bytes into `buf`; the count, 0 at the end of the file.
+    pub fn read_into(self, inout buf: [UInt8]) -> Result[Int, Str] {
+        let n = colq_read(self.h, &buf, buf.len())
+        if n < 0 {
+            return Err("{self.path}: read error: {colq_last_error()}")
+        }
+        Ok(n)
+    }
+
+    /// Reads exactly `n` bytes starting at byte `off`.
+    pub fn read_at(self, off: Int, n: Int) -> Result[[UInt8], Str] {
+        if off < 0 || n < 0 {
+            return Err("{self.path}: bad read at {off}")
+        }
+        if colq_seek(self.h, off) != 0 {
+            return Err("{self.path}: cannot seek to {off}")
+        }
+        var buf: [UInt8] = [0].repeat(n)
+        let got = colq_read(self.h, &buf, n)
+        if got != n {
+            return Err("{self.path}: file is truncated (wanted {n} bytes at offset {off}, got {got.max(0)})")
+        }
+        Ok(buf)
+    }
+
+    /// Writes the first `n` bytes of `buf`.
+    pub fn write(self, inout buf: [UInt8], n: Int) -> Result[(), Str] {
+        if colq_write(self.h, &buf, n) != 0 {
+            return Err("{self.path}: write error: {colq_last_error()}")
+        }
+        Ok(())
+    }
+
+    /// Moves the read/write position to byte `off`.
+    pub fn seek(self, off: Int) -> Result[(), Str] {
+        if colq_seek(self.h, off) != 0 {
+            return Err("{self.path}: cannot seek to {off}")
+        }
+        Ok(())
+    }
+
+    /// The size of the file in bytes.
+    pub fn size(self) -> Result[Int, Str] {
+        let n = colq_size(self.h)
+        if n < 0 {
+            return Err("{self.path}: cannot get the file size")
+        }
+        Ok(n)
+    }
+
+    /// Flushes and closes the file.
+    pub fn close(self) -> Result[(), Str] {
+        if colq_close(self.h) != 0 {
+            return Err("{self.path}: close failed: {colq_last_error()}")
+        }
+        Ok(())
+    }
+}
+
+/// The IEEE 754 bit pattern of `x` (FINDINGS.md #2: `Float` has no `to_bits`).
+pub fn f64_bits(x: Float) -> Int {
+    colq_f64_bits(x)
+}
+
+/// The `Float` with bit pattern `b`.
+pub fn f64_from_bits(b: Int) -> Float {
+    colq_f64_from_bits(b)
+}
+
+/// Peak resident set size of this process in KiB, or -1.
+pub fn peak_rss_kb() -> Int {
+    colq_peak_rss_kb()
+}
+
+test "float bits round trip" {
+    for x in [0.0, -0.0, 1.5, -2.25e300, 1.0 / 0.0, 5e-324] {
+        assert(f64_from_bits(f64_bits(x)) == x)
+    }
+    assert(f64_bits(1.0) == 4607182418800017408)
+    assert(f64_from_bits(f64_bits(0.0 / 0.0)).is_nan())
+}
+
+test "write then read back" (io: Io) {
+    let fs = io.fs()
+    let f = temp(fs, "/tmp").unwrap()
+    var data: [UInt8] = "hello, columns".bytes()
+    f.write(&data, data.len()).unwrap()
+    assert(f.size().unwrap() == 14)
+    assert(f.read_at(7, 7).unwrap().utf8() == Some("columns"))
+    assert(f.read_at(10, 10).is_err())
+    f.close().unwrap()
+}
+
+test "open errors name the file" (io: Io) {
+    let e = open_read(io.fs(), "/nonexistent/colq/file").err().unwrap()
+    assert(e.contains("/nonexistent/colq/file"))
+    assert(open_read(io.fs(), "/tmp").is_err())
+    assert(temp(io.fs(), "/nonexistent-dir").is_err())
+}

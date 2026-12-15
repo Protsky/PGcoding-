@@ -1,0 +1,5 @@
+[package]
+name = "colq"
+version = "0.1.0"
+entry = "src/main.pg"
+link = ["native/fileio.c"]
