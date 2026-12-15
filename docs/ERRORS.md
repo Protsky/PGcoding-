@@ -674,8 +674,8 @@ fn main() {
 
 ## E0318: function cannot be a value
 
-`extern` functions and functions with `inout` parameters cannot be stored in variables or
-passed as arguments.
+Functions with `inout` parameters cannot be stored in variables or passed as arguments
+(other functions, `unsafe extern` ones included, can).
 
 ```pg
 fn bump(inout x: Int) {

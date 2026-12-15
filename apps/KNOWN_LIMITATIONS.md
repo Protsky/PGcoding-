@@ -16,6 +16,5 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 ## Language and library limitations
 - Enum variants are module-global: two enums in one module cannot share a variant name (E0205).
 - `{` always starts interpolation in a string literal; write `{{` for a brace.
-- `extern` functions cannot be used as function values (E0318): wrap them in a `fn`.
 - A package function can shadow a prelude method of the same name.
 - The verifier proves no Float contracts; Float contracts are checked at run time.

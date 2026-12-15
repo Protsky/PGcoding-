@@ -21,3 +21,5 @@ diagnostic with a workaround; **low** = friction.
 | 9 | packages | low | tooling | tests cannot use files or the clock | fixed 82afba9: `test "x" (io: Io)` |
 | 10 | (fuzz) | high | verifier | a random 60-function program took 11 min to verify | fixed with #1 |
 | 11 | web package | medium | std | `std.http` answered HEAD with the body and the client expected one | fixed: head only, client reads no body for HEAD/1xx/204/304; `tests/run/stdlib.pg`, `std/http.pg` test "bodiless responses" |
+| 12 | coordinator (while fixing #13) | high | codegen | `unsafe extern fn c_abs(x: Int) -> Int = "llabs"` (the SPEC §11 example) is a C compile error with GCC: the prototype conflicts with `<stdlib.h>` | fixed: externs declared as `pgx_NAME` with `__asm__` label (`PG_SYMBOL`), `tests/run/extern_values.pg` |
+| 13 | packages | medium | checker | `unsafe extern` functions cannot be function values (E0318) | fixed: eta-expanded to a closure, `tests/run/extern_values.pg` |

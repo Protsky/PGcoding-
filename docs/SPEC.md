@@ -1231,7 +1231,11 @@ unsafe extern fn apply_n(f: fn(Int) -> Int, n: Int, x: Int) -> Int = "apply_n"
 // int64_t apply_n(int64_t (*f)(void *, int64_t), void *ctx, int64_t n, int64_t x)
 ```
 
-An `inout` array is made unique before the call (copy on write), so values that shared
+An `unsafe extern` function is declared to C under a name of PG's own bound to the C
+symbol, so it may be a function the C library's headers also declare (`llabs` above,
+whose header type `long long` differs from `int64_t` in spelling). Without `inout`
+parameters it can be used as a function value, `[-3, 4].map(c_abs)`, which wraps it in
+a closure. An `inout` array is made unique before the call (copy on write), so values that shared
 it keep their old elements. A callback may be any closure; a panic inside it unwinds
 through the C frames without running C cleanup.
 

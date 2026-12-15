@@ -4032,37 +4032,7 @@ impl Checker {
             if !info.variants[idx].1.is_empty() {
                 // a constructor used as a function value: `xs.map(Some)`
                 let n = info.variants[idx].1.len();
-                let params: Vec<Param> = (0..n)
-                    .map(|i| Param {
-                        name: format!("$a{}", i),
-                        ty: None,
-                        inout: false,
-                        span,
-                    })
-                    .collect();
-                let args: Vec<Arg> = (0..n)
-                    .map(|i| Arg {
-                        expr: Expr {
-                            span,
-                            kind: ExprKind::Ident(format!("$a{}", i)),
-                        },
-                        inout: false,
-                    })
-                    .collect();
-                let body = Block {
-                    stmts: vec![Stmt::Expr(Expr {
-                        span,
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                span,
-                                kind: ExprKind::Ident(name.to_string()),
-                            }),
-                            args,
-                        },
-                    })],
-                    span,
-                };
-                return self.check_lambda(&params, &None, &body, span, expected);
+                return self.eta_expand(name, n, span, expected);
             }
             let targs: Vec<Ty> = info.type_params.iter().map(|_| self.fresh()).collect();
             let ty = Ty::Adt(eq, targs);
@@ -4080,13 +4050,6 @@ impl Checker {
         }
         if let Some(fq) = self.resolve_fn(name) {
             let sig = self.sigs[&fq].clone();
-            if let SigKind::Extern(_) = sig.kind {
-                return Err(err(
-                    span,
-                    "E0318",
-                    "extern functions cannot be used as values",
-                ));
-            }
             if !self.visible(&fq, sig.public, &sig.module) {
                 return Err(err(
                     span,
@@ -4100,6 +4063,10 @@ impl Checker {
                     "E0318",
                     "functions with `inout` parameters cannot be used as values",
                 ));
+            }
+            if let SigKind::Extern(_) = sig.kind {
+                // a C function has no PG closure of its own: wrap it, `fn(a) { f(a) }`
+                return self.eta_expand(name, sig.params.len(), span, expected);
             }
             let sub: HashMap<String, Ty> = sig
                 .type_params
@@ -4449,6 +4416,47 @@ impl Checker {
             ty: ty.clone(),
         };
         Ok(self.mk(TExprKind::Block(block), ty, span))
+    }
+
+    /// `name` as a function value of `n` parameters: `fn($a0, ..) { name($a0, ..) }`
+    fn eta_expand(
+        &mut self,
+        name: &str,
+        n: usize,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Result<TExpr> {
+        let params: Vec<Param> = (0..n)
+            .map(|i| Param {
+                name: format!("$a{}", i),
+                ty: None,
+                inout: false,
+                span,
+            })
+            .collect();
+        let args: Vec<Arg> = (0..n)
+            .map(|i| Arg {
+                expr: Expr {
+                    span,
+                    kind: ExprKind::Ident(format!("$a{}", i)),
+                },
+                inout: false,
+            })
+            .collect();
+        let body = Block {
+            stmts: vec![Stmt::Expr(Expr {
+                span,
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        span,
+                        kind: ExprKind::Ident(name.to_string()),
+                    }),
+                    args,
+                },
+            })],
+            span,
+        };
+        self.check_lambda(&params, &None, &body, span, expected)
     }
 
     fn check_lambda(

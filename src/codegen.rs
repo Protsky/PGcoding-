@@ -4386,30 +4386,40 @@ impl<'a> Gen<'a> {
             } else {
                 self.cty(&ext.ret.clone())
             };
+            // declared under a name of our own bound to the C symbol with an asm label:
+            // the C library's headers (included by the runtime) may declare the same
+            // function with other spellings of the same types (`long long` for `int64_t`)
+            let cname: String = format!(
+                "pgx_{}",
+                func.chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>()
+            );
             let decl = format!(
-                "extern {} {}({});\n",
+                "extern {} {}({}) __asm__(PG_SYMBOL(\"{}\"));\n",
                 if ext.ret == Ty::Unit {
                     "void".into()
                 } else {
                     rc
                 },
-                ext.symbol,
+                cname,
                 if pcs.is_empty() {
                     "void".into()
                 } else {
                     pcs.join(", ")
-                }
+                },
+                ext.symbol
             );
             if !self.fn_protos.contains(&decl) {
                 self.fn_protos.push_str(&decl);
             }
             if ext.ret == Ty::Unit {
-                self.emit(format!("{}({});", ext.symbol, codes.join(", ")));
+                self.emit(format!("{}({});", cname, codes.join(", ")));
                 "0".to_string()
             } else if ret_str {
-                format!("pg_str_from_c({}({}))", ext.symbol, codes.join(", "))
+                format!("pg_str_from_c({}({}))", cname, codes.join(", "))
             } else {
-                format!("{}({})", ext.symbol, codes.join(", "))
+                format!("{}({})", cname, codes.join(", "))
             }
         } else if self.p.trait_methods.contains(func) {
             self.trait_call(func, targs, &codes)

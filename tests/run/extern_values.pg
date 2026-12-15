@@ -1,0 +1,14 @@
+// libc functions declared with PG types (int64_t is `long`, the header says `long long`), and
+// externs used as function values
+unsafe extern fn c_abs(x: Int) -> Int = "llabs"
+unsafe extern fn c_hypot(x: Float, y: Float) -> Float = "hypot"
+
+fn apply2(f: fn(Float, Float) -> Float, a: Float, b: Float) -> Float {
+    f(a, b)
+}
+
+fn main(io: Io) {
+    let xs = [-3, 4, -5].map(c_abs)
+    let f = c_abs
+    io.println("{xs} {f(-9)} {apply2(c_hypot, 3.0, 4.0)}")
+}

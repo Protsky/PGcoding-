@@ -197,6 +197,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- An `unsafe extern` declaration of a function the C headers also declare (`llabs`,
+  the SPEC's own example) failed to compile with GCC (`int64_t` vs `long long`):
+  externs are now declared under PG's own name bound to the symbol with an asm label.
+- `unsafe extern` functions can be used as function values (wrapped in a closure).
 - `std.http`: a HEAD request is answered with the head a GET would get (its
   `Content-Length`) and no body; the client reads no body for HEAD, 1xx, 204 and 304.
 - `pg fmt` and `pg fmt --check` report a file that does not parse (with the parse

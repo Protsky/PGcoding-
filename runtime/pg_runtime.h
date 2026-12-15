@@ -8,6 +8,14 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include <stdint.h>
+/* `unsafe extern` functions are declared under PG's own names, bound to the C symbol:
+ * PG_SYMBOL("f") is the assembler name of the C function `f` on this platform */
+#ifndef __USER_LABEL_PREFIX__
+#define __USER_LABEL_PREFIX__
+#endif
+#define PG_SYMSTR_(x) #x
+#define PG_SYMXSTR_(x) PG_SYMSTR_(x)
+#define PG_SYMBOL(name) PG_SYMXSTR_(__USER_LABEL_PREFIX__) name
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
