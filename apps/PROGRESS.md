@@ -296,3 +296,16 @@ which flattered PG): the worst row is fannkuch at 1.11x of C, the geometric mean
 for a tag that has one. Gates on this commit: `cargo test --release` (10 suites ok),
 doctest (275 blocks), website e2e. The tag `v0.6.0-beta.1` publishes the pre-release
 and the website; it waits for the owner's approval.
+
+**CI has not run since 14 December, about 01:00 UTC.** GitHub refuses to start the jobs
+("recent account payments have failed or your spending limit needs to be increased"),
+so every later commit was checked only here, on Linux x86-64. The last run that started
+failed one Windows test (`mcp_server`: an absolute `C:/...` path where `main.pg` was
+expected); commit `b22db72`, an hour later, addresses it, but no Windows machine has run
+it. Checks done here instead: `tools/crossplat/crossplat.py` (debug and release) built
+and ran all 151 test programs on aarch64 under qemu and built them as Windows
+executables, with 0 failures. The compiler cross-builds for `x86_64-pc-windows-gnu`, and
+`cargo check` passes for `aarch64-apple-darwin`, with no warnings; Wine does not start
+in this container, so the Windows compiler was not run. `release.yml` and `pages.yml`
+need Actions too: the beta cannot be published until billing is fixed or the
+repository is public (public repositories get Actions minutes and Pages free).
