@@ -24,6 +24,8 @@ uint8_t geo_checksum(const uint8_t *bytes, size_t len);
 int64_t geo_sum(const int64_t *xs, int64_t n);
 void geo_scale(double *xs, size_t n, double k);
 void geo_bump(int64_t *counter);
+size_t geo_fill(uint8_t *buf, size_t len, uint8_t start);
+void geo_negate(int32_t *xs, int64_t n);
 const char *geo_describe(const char *name, bool loud);
 int64_t geo_apply(int64_t (*f)(void *ctx, int64_t v), void *ctx, int64_t v);
 extern long geo_ticks(void) __attribute__((nothrow));

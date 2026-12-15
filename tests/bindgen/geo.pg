@@ -42,6 +42,12 @@ pub unsafe extern fn geo_scale(inout xs: [Float], k: Float) = "geo_scale"
 /// `void geo_bump(int64_t *counter)`
 pub unsafe extern fn geo_bump(inout counter: Int) = "geo_bump"
 
+/// `size_t geo_fill(uint8_t *buf, size_t len, uint8_t start)`
+pub unsafe extern fn geo_fill(inout buf: [UInt8], start: UInt8) -> Int = "geo_fill"
+
+/// `void geo_negate(int32_t *xs, int64_t n)`
+pub unsafe extern fn geo_negate(inout xs: [Int32]) = "geo_negate"
+
 /// `const char *geo_describe(const char *name, _Bool loud)`
 pub unsafe extern fn geo_describe(name: Str, loud: Bool) -> Str = "geo_describe"
 

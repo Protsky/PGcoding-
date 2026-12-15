@@ -1299,7 +1299,8 @@ through the C preprocessor, and the functions, plain structs, enum values and nu
 `size_t` are `Int` (PG has no unsigned 64-bit type), `double` is `Float`,
 `const char *` is `Str`, `const T *` followed by a length is `[T]` (the length may be
 32 bits on 64-bit targets; pass `--wasm` when binding for WebAssembly, where it must
-be 64), `T *` alone is `inout T` for `Int`/`Float`/`Bool`, `T **` is `inout CPtr`, other
+be 64), `T *` followed by a length is `inout [T]` (C fills the buffer: `uint8_t *buf,
+size_t len` is `inout buf: [UInt8]`), `T *` alone is `inout T` for `Int`/`Float`/`Bool`, `T **` is `inout CPtr`, other
 pointers are `CPtr`, and a function pointer followed by a `void *` is a callback.
 What cannot be bound (variadic functions, `float`, unions, bit-fields, inline
 functions, globals) is listed at the end with the reason. Functions declared in headers

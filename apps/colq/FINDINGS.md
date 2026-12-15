@@ -13,7 +13,7 @@ when an empty column was appended) were mistakes in colq, not in PG, and are fix
 | 1 | missing API | medium | `Fs` reads and writes whole files only: no handles, partial reads, seek, byte appends or temporary files, so streaming I/O needs C | `repro/01_fs_whole_file_only.pg` |
 | 2 | missing API | low | `Float` has no `to_bits` / `from_bits`, so a binary format cannot store doubles without C | `repro/02_no_float_bits.pg` |
 | 3 | missing API | low | no wrapping shift-left or logical shift-right; `<<` panics on lost bits, and std keeps private `lsr`/`shl` helpers | `repro/03_no_wrapping_shift.pg` |
-| 4 | tooling bug | low | `pg bindgen` refuses `uint8_t *buf, int64_t len` ("only [Int] and [Float] can be inout"), although `extern` supports `inout [UInt8]` | `repro/04_bindgen_inout_bytes.pg` (+ `.h`) |
+| 4 | tooling bug | low | FIXED: `pg bindgen` refused `uint8_t *buf, int64_t len` ("only [Int] and [Float] can be inout"), although `extern` supports `inout [UInt8]` | `repro/04_bindgen_inout_bytes.pg` (+ `.h`) |
 | 5 | missing API | low | `collections.Heap` needs `T: Ord`; there is no heap with a run-time comparator, as `sort_by` has for arrays | `repro/05_heap_no_comparator.pg` |
 | 6 | runtime bug | low | every PG executable fails `valgrind --leak-check=full --error-exitcode=N`: 288 bytes of the entry thread's TLS are "possibly lost"; without the undocumented `PG_NO_SLAB=1` every node slab is reported too | `repro/06_valgrind_possibly_lost.pg` |
 | 7 | diagnostics | low | `import m.{A}` gives "expected module name, found `{`" with no hint that names must be qualified | `repro/07_selective_import_message.pg` |
@@ -77,6 +77,12 @@ and rejects `uint8_t *` + length with "C may write to it; only [Int] and [Float]
 inout". The message contradicts the SPEC's own table.
 
 **Workaround:** the declarations in `src/fileio.pg` are written by hand.
+
+Fixed upstream: bindgen binds `T *` + length as `inout [T]` for every fixed-width
+element type (`uint8_t *buf, size_t len` is `inout buf: [UInt8]`); the e2e `bindgen`
+test binds and calls a C function that fills a byte buffer and one that changes an
+`int32_t` array. colq keeps its hand-written externs: `colq_read` takes the count
+separately from the buffer, which bindgen does not pair.
 
 ## 5. `Heap` has no comparator variant (missing API, low)
 

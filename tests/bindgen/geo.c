@@ -23,3 +23,5 @@ int64_t geo_handle_id(const geo_handle *h) { return h ? h->id : -1; }
 void geo_close(geo_handle *h) { free(h); }
 int geo_printf(const char *fmt, ...) { (void)fmt; return 0; }
 float geo_ratio(void) { return 0.5f; }
+size_t geo_fill(uint8_t *buf, size_t len, uint8_t start) { for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(start + i); return len; }
+void geo_negate(int32_t *xs, int64_t n) { for (int64_t i = 0; i < n; i++) xs[i] = -xs[i]; }

@@ -269,6 +269,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg bindgen` binds `T *` followed by a length as `inout [T]` for every fixed-width
+  element type (a `uint8_t *` buffer C fills); it used to skip all but `[Int]` and
+  `[Float]`.
 - Coverage counted the last line of a function's last branch (an `else` that never ran)
   as run, because the function's return carried its line; the code after an `if`,
   `match` or loop now belongs to that statement's line.

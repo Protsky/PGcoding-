@@ -36,6 +36,5 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   `io.watch_stop()` only `net.poll` is woken by a signal (sleeps, reads and accepts are
   not); on Windows a blocked poll sees Ctrl-C within 100 ms instead of at once.
 - Files: file names that are not UTF-8 are replaced with U+FFFD and cannot be opened.
-- Tooling: `pg bindgen` refuses `uint8_t *` + length although externs allow `inout [UInt8]`.
 - `io.exit` inside a task of `concurrently`/`race`: `--sanitize` reports the values of
   the frames outside the task as leaks (an exit elsewhere reports none).

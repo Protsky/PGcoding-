@@ -1085,11 +1085,13 @@ impl Emit<'_> {
                     let e = self.scalar(&to)?;
                     if to_const {
                         out.push(format!("{}: [{}]", pname, e));
-                    } else if e == "Int" || e == "Float" {
+                    } else if e == "Float" || e.starts_with("Int") || e.starts_with("UInt") {
+                        // Int, Float and the fixed-width integers (`uint8_t *buf` + length:
+                        // a byte buffer C fills)
                         out.push(format!("inout {}: [{}]", pname, e));
                     } else {
                         return Err(format!(
-                            "parameter `{}`: C may write to it; only [Int] and [Float] can be inout",
+                            "parameter `{}`: C may write to it; only arrays of Int, Float or a fixed-width integer type can be inout",
                             pname
                         ));
                     }

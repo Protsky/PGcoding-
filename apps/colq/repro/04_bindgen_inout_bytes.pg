@@ -12,6 +12,7 @@
 //           can be inout". The hand-written declaration below (the one bindgen should
 //           write) type-checks, and the same form is used by colq's fread wrapper.
 // Workaround in colq: src/fileio.pg declares the externs by hand.
+// FIXED: bindgen now writes the expected declaration for both functions.
 unsafe extern fn fill(inout buf: [UInt8]) -> Int = "fill"
 
 fn main(io: Io) {

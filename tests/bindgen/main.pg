@@ -13,6 +13,12 @@ fn main(io: Io) {
     var n = 41
     geo.geo_bump(&n)
     io.println("{xs} {n}")
+    // C writes into byte and Int32 buffers
+    var bytes = [0.to_uint8(), 0.to_uint8(), 0.to_uint8()]
+    let filled = geo.geo_fill(&bytes, 250.to_uint8())
+    var ws = [1.to_int32(), -2.to_int32()]
+    geo.geo_negate(&ws)
+    io.println("{filled} {bytes} {ws}")
     io.println(geo.geo_describe("geo", true))
     let k = 10
     io.println("{geo.geo_apply(fn(x: Int) -> Int { x + k }, 1)} {geo.geo_ticks()}")

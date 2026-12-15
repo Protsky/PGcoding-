@@ -2769,7 +2769,7 @@ fn bindgen() {
     );
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
-        "1.5 2.5\narea 6.0\nsides 4 version 3\nchecksum 96 sum 6\n[3.0, 6.0] 42\ngeo!\n21 42\n4 0 2 false -1\n"
+        "1.5 2.5\narea 6.0\nsides 4 version 3\nchecksum 96 sum 6\n[3.0, 6.0] 42\n3 [250, 251, 252] [-1, 2]\ngeo!\n21 42\n4 0 2 false -1\n"
     );
 }
 
