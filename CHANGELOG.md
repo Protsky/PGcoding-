@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- Constants may hold struct literals of non-generic structs and read their fields
+  (`const ORIGIN: Point = Point { x: 0, y: 0 }`, `const W: Int = BOX.hi.x`).
 - `bench "name" { ... }` blocks and `pg bench`: calibrated, optimized micro-benchmarks
   reporting the median time per iteration; `black_box(x)` keeps the optimizer from
   removing or folding the measured work.

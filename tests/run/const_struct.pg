@@ -1,0 +1,9 @@
+struct C { r: Int, g: Int }
+struct Box2 { lo: C, hi: C }
+const ZERO: C = C { r: 0, g: 1 + 2 }
+const B: Box2 = Box2 { lo: ZERO, hi: C { r: 9, g: ZERO.g * 2 } }
+const N: Int = B.hi.g + 1
+const CS: [C] = [ZERO, C { r: 5, g: 5 }]
+fn main(io: Io) {
+    io.console().println("{ZERO.r} {ZERO.g} {B.hi.r} {N} {CS.len()} {CS[1].g}")
+}

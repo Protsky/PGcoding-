@@ -10,6 +10,8 @@ pub(super) enum CVal {
     Str(String),
     Array(Vec<CVal>),
     Tuple(Vec<CVal>),
+    /// a struct literal: the struct's name as written, and its fields
+    Struct(String, Vec<(String, CVal)>),
 }
 
 #[derive(Clone)]
@@ -33,7 +35,7 @@ enum Stop {
 fn fail(span: Span, msg: impl Into<String>) -> Stop {
     Stop::Fail(
         err(span, "E0370", msg).help(
-            "a constant may use literals, operators, arrays, tuples, `if`, `.len()`, indexing and other constants",
+            "a constant may use literals, operators, arrays, tuples, struct literals, `if`, `.len()`, indexing, fields and other constants",
         ),
     )
 }
@@ -121,7 +123,11 @@ impl Checker {
         }
         let (lit, ty) = k.value.expect("constants are evaluated before bodies");
         let lit = Expr { span, ..lit };
-        let e = self.check_expr(&lit, Some(&ty))?;
+        // struct names in the value are those of the constant's module
+        let here = std::mem::replace(&mut self.cur_mod, k.module);
+        let e = self.check_expr(&lit, Some(&ty));
+        self.cur_mod = here;
+        let e = e?;
         self.expect_ty(&ty, &e.ty, span, "constant")?;
         Ok(e)
     }
@@ -157,8 +163,25 @@ impl Checker {
                 ExprKind::Ident(m) if self.m().imports.contains_key(m) => {
                     self.const_ref(&format!("{}.{}", m, name), sp)?
                 }
-                _ => return Err(fail(sp, "field access is not a constant expression")),
+                _ => match self.const_eval(base)? {
+                    CVal::Struct(_, fs) => match fs.iter().find(|(f, _)| f == name) {
+                        Some((_, v)) => v.clone(),
+                        None => return Err(fail(sp, format!("no field `{}` in this constant", name))),
+                    },
+                    _ => return Err(fail(sp, "field access is not a constant expression")),
+                },
             },
+            ExprKind::StructLit {
+                name,
+                fields,
+                base: None,
+            } => CVal::Struct(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(f, x, _)| Ok((f.clone(), self.const_eval(x)?)))
+                    .collect::<std::result::Result<_, Stop>>()?,
+            ),
             ExprKind::Array(xs) => CVal::Array(
                 xs.iter()
                     .map(|x| self.const_eval(x))
@@ -285,6 +308,35 @@ impl Checker {
                 }
                 true
             }
+            (CVal::Struct(name, fs), Ty::Adt(q, targs)) if targs.is_empty() => {
+                let Some(s) = self.structs.get(q) else {
+                    return Err(err(sp, "E0300", format!("`{}` is not a struct", t)));
+                };
+                if self.resolve_type_name(name, sp).ok().as_deref() != Some(q.as_str()) {
+                    return Err(err(
+                        sp,
+                        "E0300",
+                        format!("constant value is a `{}`, not a `{}`", name, t),
+                    ));
+                }
+                for (f, fty) in &s.fields {
+                    match fs.iter().filter(|(g, _)| g == f).count() {
+                        1 => {}
+                        0 => {
+                            return Err(err(sp, "E0310", format!("missing field `{}` in `{}`", f, name)))
+                        }
+                        _ => {
+                            return Err(err(sp, "E0310", format!("field `{}` given twice", f)))
+                        }
+                    }
+                    let v = &fs.iter().find(|(g, _)| g == f).unwrap().1;
+                    self.const_fits(v, fty, sp)?;
+                }
+                if let Some((g, _)) = fs.iter().find(|(g, _)| !s.fields.iter().any(|(f, _)| f == g)) {
+                    return Err(err(sp, "E0310", format!("`{}` has no field `{}`", name, g)));
+                }
+                true
+            }
             _ => false,
         };
         if ok {
@@ -378,6 +430,14 @@ fn to_expr(v: &CVal, span: Span) -> Expr {
         CVal::Str(s) => ExprKind::Str(vec![StrPart::Lit(s.clone())]),
         CVal::Array(xs) => ExprKind::Array(xs.iter().map(|x| to_expr(x, span)).collect()),
         CVal::Tuple(xs) => ExprKind::Tuple(xs.iter().map(|x| to_expr(x, span)).collect()),
+        CVal::Struct(name, fs) => ExprKind::StructLit {
+            name: name.clone(),
+            fields: fs
+                .iter()
+                .map(|(f, v)| (f.clone(), to_expr(v, span), span))
+                .collect(),
+            base: None,
+        },
     };
     Expr { kind, span }
 }

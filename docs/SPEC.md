@@ -189,7 +189,9 @@ A `const` item is evaluated by the compiler and its value is inlined wherever it
 so a constant costs nothing at run time and can be used anywhere a literal can. The type
 is required. The initializer may use literals, other constants (in any order, also from
 imported modules as `time.MS_PER_DAY`), arithmetic, comparison and logical operators,
-string interpolation, arrays, tuples, indexing, `.len()` and `if`/`else`. Overflow,
+string interpolation, arrays, tuples, struct literals of non-generic structs
+(`const ORIGIN: Point = Point { x: 0, y: 0 }`), field access, indexing, `.len()` and
+`if`/`else`. Overflow,
 division by zero, an out-of-range index, a call to a function, or a constant that depends
 on itself are E0370; a value outside its numeric type (`const X: UInt8 = 300`) is E0300.
 Constants are private to their module unless declared `pub`.
