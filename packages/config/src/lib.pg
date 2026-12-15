@@ -1,0 +1,769 @@
+// config: `.env` files and INI files parsed into maps, with the line number in every
+// error. Pure PG, no grants needed: read the file with your own `Fs` capability and
+// hand the text over.
+//
+//     [dependencies]
+//     config = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/config" }
+//
+//     import config
+//     let env = config.parse_env(io.fs().read_file(".env")?)?
+//     let db = env.get_or("DATABASE_URL", "sqlite://local.db")
+//
+//     let ini = config.parse_ini(io.fs().read_file("app.ini")?)?
+//     let port = ini.get_int_or("server", "port", 8080)?   // Err("line 4: ...") if not a number
+//
+// `.env` syntax: `KEY=value` lines, `export KEY=value`, `#` comments (also after an
+// unquoted value, following a space), 'single-quoted' values taken literally,
+// "double-quoted" values with `\n \t \r \" \\ \$` escapes, quoted values spanning
+// lines, and `$NAME`, `${NAME}`, `${NAME:-default}`, `${NAME-default}` expanded in
+// unquoted and double-quoted values from the keys above and a map you pass. A key
+// given twice takes its last value.
+//
+// INI syntax: `[section]` headers, `key = value` or `key: value` lines, `;` and `#`
+// comments (also after an unquoted value, following a space), quoted values (double
+// quotes with the escapes above, single quotes literal). Keys before the first header
+// are in the section `""`. A key given twice in one section is an error; a header given
+// twice continues its section. Names are case-sensitive.
+
+// --- .env ---
+
+/// One `KEY=value` assignment of a `.env` file, with the line it starts on.
+///
+/// ```
+/// config.env_entries("A=1", config.no_env()).unwrap()[0]   // EnvEntry { key: "A", value: "1", line: 1 }
+/// ```
+pub struct EnvEntry {
+    key: Str,
+    value: Str,
+    line: Int,
+}
+
+/// An empty variable map, for `parse_env_with` and `env_entries` when expansion should
+/// see only the file's own keys.
+///
+/// ```
+/// config.no_env().len()   // 0
+/// ```
+pub fn no_env() -> Map[Str, Str] {
+    Map[Str, Str].new()
+}
+
+/// The variables of a `.env` file; `$NAME` references see the keys defined above them.
+///
+/// ```
+/// let env = config.parse_env("HOST=localhost\nURL=http://$\{HOST}:80  # dev\n").unwrap()
+/// env.get("URL")   // Some("http://localhost:80")
+/// ```
+pub fn parse_env(text: Str) -> Result[Map[Str, Str], Str] {
+    parse_env_with(text, no_env())
+}
+
+/// `parse_env` where references to names the file has not defined yet are looked up in
+/// `env` (the process environment, say); the file's own keys come first.
+///
+/// ```
+/// var env = Map[Str, Str].new()
+/// env.set("HOME", "/home/ada")
+/// config.parse_env_with("CACHE=$HOME/.cache", env).unwrap().get("CACHE")   // Some("/home/ada/.cache")
+/// ```
+pub fn parse_env_with(text: Str, env: Map[Str, Str]) -> Result[Map[Str, Str], Str] {
+    var out = Map[Str, Str].new()
+    for e in env_entries(text, env)? {
+        out.set(e.key, e.value)
+    }
+    Ok(out)
+}
+
+/// The assignments of a `.env` file in file order, repeated keys included, values
+/// expanded as by `parse_env_with`.
+///
+/// ```
+/// config.env_entries("B=2\n\nA=1", config.no_env()).unwrap().map(fn(e) { e.line })   // [1, 3]
+/// ```
+pub fn env_entries(text: Str, env: Map[Str, Str]) -> Result[[EnvEntry], Str] {
+    let lines = split_lines(text)
+    var out: [EnvEntry] = []
+    var vars = Map[Str, Str].new()
+    var i = 0
+    while i < lines.len() {
+        let n = i + 1
+        var t = trim_start(lines[i])
+        i += 1
+        if t.trim() == "" || t.starts_with("#") {
+            continue
+        }
+        if t.starts_with("export ") || t.starts_with("export\t") {
+            t = trim_start(t.slice(7, t.len()))
+        }
+        let eq = match t.find("=") {
+            Some(k) => k,
+            None => return Err("line {n}: expected `KEY=value`, found `{t.trim()}`"),
+        }
+        let key = t.slice(0, eq).trim()
+        if !valid_env_key(key) {
+            return Err("line {n}: invalid key `{key}` (letters, digits, `_`, `.` and `-`, starting with a letter or `_`)")
+        }
+        let rest = trim_start(t.slice(eq + 1, t.len()))
+        var value = ""
+        if rest.starts_with("\"") || rest.starts_with("'") {
+            let q = rest.byte_at(0)
+            var body = rest.slice(1, rest.len())
+            var close = closing(body, q)
+            while close < 0 {
+                if i >= lines.len() {
+                    return Err("line {n}: the value of `{key}` has no closing {rest.slice(0, 1)}")
+                }
+                body = body + "\n" + lines[i]
+                i += 1
+                close = closing(body, q)
+            }
+            let after = body.slice(close + 1, body.len()).trim()
+            if after != "" && !after.starts_with("#") {
+                return Err("line {i}: unexpected `{after}` after the closing quote of `{key}`")
+            }
+            let raw = body.slice(0, close)
+            value = if q == 39 { raw } else { expand(raw, true, vars, env, n)? }
+        } else {
+            value = expand(cut_comment(rest, "#").trim(), false, vars, env, n)?
+        }
+        vars.set(key, value)
+        out.push(EnvEntry { key: key, value: value, line: n })
+    }
+    Ok(out)
+}
+
+fn valid_env_key(key: Str) -> Bool {
+    if key == "" || !name_start(key.byte_at(0)) {
+        return false
+    }
+    for i in 0..key.len() {
+        if !key_byte(key.byte_at(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn key_byte(c: Int) -> Bool {
+    let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    letter || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45
+}
+
+// The index of the quote `q` closing a value that started just before `s`, or -1; a
+// backslash escapes the next byte in double quotes.
+fn closing(s: Str, q: Int) -> Int {
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == q {
+            return i
+        }
+        i += if c == 92 && q == 34 { 2 } else { 1 }
+    }
+    -1
+}
+
+/// `raw` with escapes and variable references replaced, as in a double-quoted (`quoted`)
+/// or unquoted `.env` value: `$NAME` and `${NAME}` are the value of `NAME` in `vars`,
+/// else in `env`, else empty; `${NAME:-x}` is `x` when `NAME` is unset or empty,
+/// `${NAME-x}` when it is unset. Errors name `line`.
+///
+/// ```
+/// config.expand("$\{A:-none}/\\$B", false, config.no_env(), config.no_env(), 1)   // Ok("none/$B")
+/// ```
+pub fn expand(raw: Str, quoted: Bool, vars: Map[Str, Str], env: Map[Str, Str], line: Int) -> Result[Str, Str] {
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i < raw.len() {
+        let c = raw.byte_at(i)
+        if c == 92 && i + 1 < raw.len() {
+            match unescape(raw.byte_at(i + 1), quoted) {
+                Some(r) => {
+                    b.push(raw.slice(start, i))
+                    b.push(r)
+                    i += 2
+                    start = i
+                }
+                None => {
+                    i += 2
+                }
+            }
+        } else if c == 36 && i + 1 < raw.len() {
+            let end = reference_end(raw, i, line)?
+            if end > i + 1 {
+                b.push(raw.slice(start, i))
+                b.push(resolve(raw.slice(i + 1, end), quoted, vars, env, line)?)
+                start = end
+            }
+            i = max(end, i + 1)
+        } else {
+            i += 1
+        }
+    }
+    b.push(raw.slice(start, raw.len()))
+    Ok(b.to_str())
+}
+
+fn unescape(c: Int, quoted: Bool) -> Option[Str] {
+    if c == 36 {
+        return Some("$")
+    }
+    if !quoted {
+        return None
+    }
+    if c == 110 {
+        Some("\n")
+    } else if c == 116 {
+        Some("\t")
+    } else if c == 114 {
+        Some("\r")
+    } else if c == 34 || c == 92 {
+        Some(chr(c))
+    } else {
+        None
+    }
+}
+
+fn name_start(c: Int) -> Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn name_byte(c: Int) -> Bool {
+    name_start(c) || (c >= 48 && c <= 57)
+}
+
+// The end of the reference starting with `$` at `i`: after the name of `$NAME`, after
+// the `}` of `${...}` (braces nest), or `i + 1` when `$` starts none.
+fn reference_end(s: Str, i: Int, line: Int) -> Result[Int, Str] {
+    if s.byte_at(i + 1) == 123 {
+        var depth = 0
+        var j = i + 2
+        while j < s.len() {
+            let c = s.byte_at(j)
+            if c == 92 {
+                j += 1
+            } else if c == 123 {
+                depth += 1
+            } else if c == 125 {
+                if depth == 0 {
+                    return Ok(j + 1)
+                }
+                depth -= 1
+            }
+            j += 1
+        }
+        return Err("line {line}: unclosed `$\{` in `{s}`")
+    }
+    var j = i + 1
+    if !name_start(s.byte_at(j)) {
+        return Ok(i + 1)
+    }
+    while j < s.len() && name_byte(s.byte_at(j)) {
+        j += 1
+    }
+    Ok(j)
+}
+
+// The value of a reference without its `$`: `NAME` or `{NAME...}`.
+fn resolve(r: Str, quoted: Bool, vars: Map[Str, Str], env: Map[Str, Str], line: Int) -> Result[Str, Str] {
+    let found = fn(name: Str) -> Option[Str] {
+        match vars.get(name) {
+            Some(v) => Some(v),
+            None => env.get(name),
+        }
+    }
+    if !r.starts_with("\{") {
+        return Ok(found(r).unwrap_or(""))
+    }
+    let inner = r.slice(1, r.len() - 1)
+    var k = 0
+    while k < inner.len() && name_byte(inner.byte_at(k)) {
+        k += 1
+    }
+    let name = inner.slice(0, k)
+    let rest = inner.slice(k, inner.len())
+    if name == "" || !name_start(name.byte_at(0)) {
+        return Err("line {line}: bad variable reference `$\{{inner}}`")
+    }
+    if rest == "" {
+        return Ok(found(name).unwrap_or(""))
+    }
+    let colon = rest.starts_with(":-")
+    if !colon && !rest.starts_with("-") {
+        return Err("line {line}: bad variable reference `$\{{inner}}` (expected `$\{{name}}`, `$\{{name}:-default}` or `$\{{name}-default}`)")
+    }
+    let fallback = rest.slice(if colon { 2 } else { 1 }, rest.len())
+    match found(name) {
+        Some(v) => {
+            if v != "" || !colon {
+                return Ok(v)
+            }
+        }
+        None => {}
+    }
+    expand(fallback, quoted, vars, env, line)
+}
+
+// --- INI ---
+
+/// One `key = value` line of an INI file.
+///
+/// ```
+/// config.parse_ini("[db]\nhost = x").unwrap().entries()[0]   // IniEntry { section: "db", key: "host", value: "x", line: 2 }
+/// ```
+pub struct IniEntry {
+    section: Str,
+    key: Str,
+    value: Str,
+    line: Int,
+}
+
+/// A parsed INI file: its entries, the sections in file order, and an index by section
+/// and key.
+///
+/// ```
+/// config.parse_ini("a = 1\n[s]\nb = 2").unwrap().sections()   // ["", "s"]
+/// ```
+pub struct Ini {
+    entries: [IniEntry],
+    order: [Str],
+    index: Map[Str, Map[Str, Int]],
+}
+
+/// The sections and keys of an INI file, or the first error with its line number.
+///
+/// ```
+/// let ini = config.parse_ini("; app\n[server]\nhost = example.org\nport: 8080\n").unwrap()
+/// ini.get("server", "port")   // Some("8080")
+/// config.parse_ini("[server\nport = 1")   // Err("line 1: missing `]` after the section name")
+/// ```
+pub fn parse_ini(text: Str) -> Result[Ini, Str] {
+    var ini = Ini { entries: [], order: [], index: Map[Str, Map[Str, Int]].new() }
+    var section = ""
+    for (k, raw) in split_lines(text).enumerate() {
+        let n = k + 1
+        let t = raw.trim()
+        if t == "" || t.starts_with(";") || t.starts_with("#") {
+            continue
+        }
+        if t.starts_with("[") {
+            let close = match t.find("]") {
+                Some(c) => c,
+                None => return Err("line {n}: missing `]` after the section name"),
+            }
+            let after = t.slice(close + 1, t.len()).trim()
+            if after != "" && !after.starts_with(";") && !after.starts_with("#") {
+                return Err("line {n}: unexpected `{after}` after the section header")
+            }
+            section = t.slice(1, close).trim()
+            if section == "" {
+                return Err("line {n}: empty section name")
+            }
+            if !ini.index.contains(section) {
+                ini.order.push(section)
+                ini.index.set(section, Map[Str, Int].new())
+            }
+            continue
+        }
+        let sep = separator(t)
+        if sep < 0 {
+            return Err("line {n}: expected `key = value`, found `{t}`")
+        }
+        let key = t.slice(0, sep).trim()
+        if key == "" {
+            return Err("line {n}: missing key before `{t.slice(sep, sep + 1)}`")
+        }
+        let value = ini_value(t.slice(sep + 1, t.len()).trim(), n)?
+        if !ini.index.contains(section) {
+            ini.order.push(section)
+            ini.index.set(section, Map[Str, Int].new())
+        }
+        var keys = ini.index.get_or(section, Map[Str, Int].new())
+        match keys.get(key) {
+            Some(first) => return Err("line {n}: duplicate key `{key}`{place(section)} (first on line {ini.entries[first].line})"),
+            None => {}
+        }
+        keys.set(key, ini.entries.len())
+        ini.index.set(section, keys)
+        ini.entries.push(IniEntry { section: section, key: key, value: value, line: n })
+    }
+    Ok(ini)
+}
+
+// The index of the first `=` or `:`, or -1.
+fn separator(t: Str) -> Int {
+    for i in 0..t.len() {
+        let c = t.byte_at(i)
+        if c == 61 || c == 58 {
+            return i
+        }
+    }
+    -1
+}
+
+fn ini_value(v: Str, n: Int) -> Result[Str, Str] {
+    if !v.starts_with("\"") && !v.starts_with("'") {
+        return Ok(cut_comment(cut_comment(v, ";"), "#").trim())
+    }
+    let q = v.byte_at(0)
+    let body = v.slice(1, v.len())
+    let close = closing(body, q)
+    if close < 0 {
+        return Err("line {n}: the value has no closing {v.slice(0, 1)}")
+    }
+    let after = body.slice(close + 1, body.len()).trim()
+    if after != "" && !after.starts_with(";") && !after.starts_with("#") {
+        return Err("line {n}: unexpected `{after}` after the closing quote")
+    }
+    let raw = body.slice(0, close)
+    if q == 39 {
+        return Ok(raw)
+    }
+    Ok(unescape_quoted(raw))
+}
+
+// A double-quoted INI value with `\n \t \r \" \\` replaced (and other backslashes kept).
+fn unescape_quoted(raw: Str) -> Str {
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i + 1 < raw.len() {
+        if raw.byte_at(i) == 92 {
+            let c = raw.byte_at(i + 1)
+            match unescape(c, true) {
+                Some(r) => {
+                    if c != 36 {
+                        b.push(raw.slice(start, i))
+                        b.push(r)
+                        start = i + 2
+                    }
+                }
+                None => {}
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    b.push(raw.slice(start, raw.len()))
+    b.to_str()
+}
+
+fn place(section: Str) -> Str {
+    if section == "" { "" } else { " in [{section}]" }
+}
+
+impl Ini {
+    /// The value of `key` in `section` (`""` for keys before the first header).
+    ///
+    /// ```
+    /// config.parse_ini("[a]\nx = 1").unwrap().get("a", "x")   // Some("1")
+    /// ```
+    pub fn get(self, section: Str, key: Str) -> Option[Str] {
+        Some(self.entries[self.find(section, key)?].value)
+    }
+
+    /// The value of `key` in `section`, or `default` when there is none.
+    ///
+    /// ```
+    /// config.parse_ini("").unwrap().get_or("a", "x", "none")   // "none"
+    /// ```
+    pub fn get_or(self, section: Str, key: Str, default: Str) -> Str {
+        self.get(section, key).unwrap_or(default)
+    }
+
+    /// The value of `key` in `section` as an integer: an error naming the line if it is
+    /// not one, or naming the key if it is missing.
+    ///
+    /// ```
+    /// let ini = config.parse_ini("[s]\nport = 80\nbad = 8o").unwrap()
+    /// (ini.get_int("s", "port"), ini.get_int("s", "bad"))   // (Ok(80), Err("line 3: `bad` in [s] is not an integer: `8o`"))
+    /// ```
+    pub fn get_int(self, section: Str, key: Str) -> Result[Int, Str] {
+        let e = self.required(section, key)?
+        e.value.parse_int().ok_or(bad(e, "an integer"))
+    }
+
+    /// `get_int`, or `default` when the key is missing (a bad value is still an error).
+    ///
+    /// ```
+    /// config.parse_ini("").unwrap().get_int_or("s", "port", 8080)   // Ok(8080)
+    /// ```
+    pub fn get_int_or(self, section: Str, key: Str, default: Int) -> Result[Int, Str] {
+        if self.find(section, key).is_none() {
+            return Ok(default)
+        }
+        self.get_int(section, key)
+    }
+
+    /// The value of `key` in `section` as a number (`1.5`, `2`, `1e3`).
+    ///
+    /// ```
+    /// config.parse_ini("ratio = 0.25").unwrap().get_float("", "ratio")   // Ok(0.25)
+    /// ```
+    pub fn get_float(self, section: Str, key: Str) -> Result[Float, Str] {
+        let e = self.required(section, key)?
+        e.value.parse_float().ok_or(bad(e, "a number"))
+    }
+
+    /// The value of `key` in `section` as a boolean: `true yes on 1` or `false no off 0`
+    /// in any letter case.
+    ///
+    /// ```
+    /// config.parse_ini("[f]\ndebug = Yes").unwrap().get_bool("f", "debug")   // Ok(true)
+    /// ```
+    pub fn get_bool(self, section: Str, key: Str) -> Result[Bool, Str] {
+        let e = self.required(section, key)?
+        let v = e.value.to_lower()
+        if v == "true" || v == "yes" || v == "on" || v == "1" {
+            return Ok(true)
+        }
+        if v == "false" || v == "no" || v == "off" || v == "0" {
+            return Ok(false)
+        }
+        Err(bad(e, "true or false"))
+    }
+
+    /// `get_bool`, or `default` when the key is missing.
+    ///
+    /// ```
+    /// config.parse_ini("").unwrap().get_bool_or("f", "debug", false)   // Ok(false)
+    /// ```
+    pub fn get_bool_or(self, section: Str, key: Str, default: Bool) -> Result[Bool, Str] {
+        if self.find(section, key).is_none() {
+            return Ok(default)
+        }
+        self.get_bool(section, key)
+    }
+
+    /// The line `key` of `section` is on.
+    ///
+    /// ```
+    /// config.parse_ini("\n[a]\nx = 1").unwrap().line("a", "x")   // Some(3)
+    /// ```
+    pub fn line(self, section: Str, key: Str) -> Option[Int] {
+        Some(self.entries[self.find(section, key)?].line)
+    }
+
+    /// Whether the file has `section` (a header for it, or for `""` a key before any).
+    ///
+    /// ```
+    /// config.parse_ini("[empty]").unwrap().has_section("empty")   // true
+    /// ```
+    pub fn has_section(self, section: Str) -> Bool {
+        self.index.contains(section)
+    }
+
+    /// The sections in the order they first appear.
+    ///
+    /// ```
+    /// config.parse_ini("[b]\n[a]\n[b]").unwrap().sections()   // ["b", "a"]
+    /// ```
+    pub fn sections(self) -> [Str] {
+        self.order
+    }
+
+    /// The keys of `section` in file order (none for a missing section).
+    ///
+    /// ```
+    /// config.parse_ini("[s]\nz = 1\na = 2").unwrap().keys("s")   // ["z", "a"]
+    /// ```
+    pub fn keys(self, section: Str) -> [Str] {
+        var out: [Str] = []
+        for e in self.entries {
+            if e.section == section {
+                out.push(e.key)
+            }
+        }
+        out
+    }
+
+    /// The keys and values of `section` as a map.
+    ///
+    /// ```
+    /// config.parse_ini("[s]\nx = 1").unwrap().section("s").get("x")   // Some("1")
+    /// ```
+    pub fn section(self, section: Str) -> Map[Str, Str] {
+        var out = Map[Str, Str].new()
+        for e in self.entries {
+            if e.section == section {
+                out.set(e.key, e.value)
+            }
+        }
+        out
+    }
+
+    /// Every `key = value` line in file order.
+    ///
+    /// ```
+    /// config.parse_ini("a = 1\nb = 2").unwrap().entries().len()   // 2
+    /// ```
+    pub fn entries(self) -> [IniEntry] {
+        self.entries
+    }
+
+    fn find(self, section: Str, key: Str) -> Option[Int] {
+        self.index.get(section)?.get(key)
+    }
+
+    fn required(self, section: Str, key: Str) -> Result[IniEntry, Str] {
+        match self.find(section, key) {
+            Some(i) => Ok(self.entries[i]),
+            None => Err("missing `{key}`{place(section)}"),
+        }
+    }
+}
+
+fn bad(e: IniEntry, what: Str) -> Str {
+    "line {e.line}: `{e.key}`{place(e.section)} is not {what}: `{e.value}`"
+}
+
+// --- shared ---
+
+// The lines of `text`, without their `\n` or `\r\n`.
+fn split_lines(text: Str) -> [Str] {
+    text.split("\n").map(fn(l) { if l.ends_with("\r") { l.slice(0, l.len() - 1) } else { l } })
+}
+
+fn trim_start(s: Str) -> Str {
+    var i = 0
+    while i < s.len() && (s.byte_at(i) == 32 || s.byte_at(i) == 9) {
+        i += 1
+    }
+    s.slice(i, s.len())
+}
+
+// `s` up to a comment: `mark` at the start or after a space or tab.
+fn cut_comment(s: Str, mark: Str) -> Str {
+    let m = mark.byte_at(0)
+    for i in 0..s.len() {
+        if s.byte_at(i) == m && (i == 0 || s.byte_at(i - 1) == 32 || s.byte_at(i - 1) == 9) {
+            return s.slice(0, i)
+        }
+    }
+    s
+}
+
+fn env1(text: Str) -> Map[Str, Str] {
+    parse_env(text).unwrap()
+}
+
+test "env basics" {
+    let e = env1("# comment\n\nA=1\nexport B = two words \nC=\nD=x#not-a-comment # comment\r\nE.F-g=ok\n")
+    assert(e.get("A") == Some("1") && e.get("B") == Some("two words") && e.get("C") == Some(""))
+    assert(e.get("D") == Some("x#not-a-comment") && e.get("E.F-g") == Some("ok") && e.len() == 5)
+    assert(env1("A=1\nA=2").get("A") == Some("2"))
+    assert(env1("URL=postgres://u:p@h/db?x=1").get("URL") == Some("postgres://u:p@h/db?x=1"))
+    assert(env1("").len() == 0 && env1("\n\n# only\n").len() == 0)
+    assert(env1("exported=1").get("exported") == Some("1"))
+}
+
+test "env quotes" {
+    let e = env1("S='a $B \\n # x'\nD=\"a\\tb\\n\\\"q\\\" \\\\ \\$B\"  # comment\nM=\"line1\nline2\"\nN='x\n\ny'\nAFTER=1")
+    assert(e.get("S") == Some("a $B \\n # x"))
+    assert(e.get("D") == Some("a\tb\n\"q\" \\ $B"))
+    assert(e.get("M") == Some("line1\nline2") && e.get("N") == Some("x\n\ny") && e.get("AFTER") == Some("1"))
+    assert(env1("Q=\"  padded  \"").get("Q") == Some("  padded  "))
+    assert(env1("Q=\"\"").get("Q") == Some("") && env1("Q=''").get("Q") == Some(""))
+    assert(env1("W=\"x\\qy\"").get("W") == Some("x\\qy"))
+    let lines = env_entries("A=\"1\n2\n3\"\nB=4", no_env()).unwrap()
+    assert(lines.map(fn(x) { x.line }) == [1, 4])
+}
+
+test "env expansion" {
+    let e = env1("H=host\nP=80\nU=http://$H:$\{P}/x\nQ=\"$H-$\{P}\"\nL='$H'\nM=$MISSING.\nD=$\{MISSING:-def}\nE=$\{EMPTY:-def}\nEMPTY=\nF=$\{EMPTY:-d}|$\{EMPTY-d}\nG=$\{NOPE:-$\{H}}\nCOST=\\$5 $ 9$")
+    assert(e.get("U") == Some("http://host:80/x") && e.get("Q") == Some("host-80") && e.get("L") == Some("$H"))
+    assert(e.get("M") == Some(".") && e.get("D") == Some("def") && e.get("E") == Some("def"))
+    assert(e.get("F") == Some("d|") && e.get("G") == Some("host"))
+    assert(e.get("COST") == Some("$5 $ 9$"))
+    var env = Map[Str, Str].new()
+    env.set("HOME", "/home/ada")
+    env.set("H", "from-env")
+    let w = parse_env_with("A=$HOME/x\nH=file\nB=$H", env).unwrap()
+    assert(w.get("A") == Some("/home/ada/x") && w.get("B") == Some("file") && w.get("HOME") == None)
+    // a reference sees only keys above it
+    assert(env1("A=$B\nB=1").get("A") == Some(""))
+}
+
+test "env errors" {
+    assert(parse_env("A=1\njust text") == Err("line 2: expected `KEY=value`, found `just text`"))
+    assert(parse_env("1A=x") == Err("line 1: invalid key `1A` (letters, digits, `_`, `.` and `-`, starting with a letter or `_`)"))
+    assert(parse_env("=x").is_err() && parse_env("A B=x").is_err())
+    assert(parse_env("A=1\nB=\"open\nstill open") == Err("line 2: the value of `B` has no closing \""))
+    assert(parse_env("A='x' y") == Err("line 1: unexpected `y` after the closing quote of `A`"))
+    assert(parse_env("A=\"x\ny\" z") == Err("line 2: unexpected `z` after the closing quote of `A`"))
+    assert(parse_env("\nA=$\{B") == Err("line 2: unclosed `$\{` in `$\{B`"))
+    assert(parse_env("A=$\{B:x}") == Err("line 1: bad variable reference `$\{B:x}` (expected `$\{B}`, `$\{B:-default}` or `$\{B-default}`)"))
+    assert(parse_env("A=$\{}").is_err() && parse_env("A=$\{1}").is_err())
+}
+
+test "ini basics" {
+    let text = "; settings\ntop = level\n\n[server]\nhost = example.org  ; inline\nport: 8080\npath = /a;b#c\n# comment\n[ db ]\nurl = \"postgres://x ; y\"  # after\nraw = 'a\\nb'\nesc = \"a\\tb\"\nempty =\n[server]\ndebug = on\n"
+    let ini = parse_ini(text).unwrap()
+    assert(ini.sections() == ["", "server", "db"])
+    assert(ini.get("", "top") == Some("level") && ini.get("server", "host") == Some("example.org"))
+    assert(ini.get("server", "port") == Some("8080") && ini.get("server", "path") == Some("/a;b#c"))
+    assert(ini.get("db", "url") == Some("postgres://x ; y") && ini.get("db", "raw") == Some("a\\nb"))
+    assert(ini.get("db", "esc") == Some("a\tb") && ini.get("db", "empty") == Some(""))
+    assert(ini.keys("server") == ["host", "port", "path", "debug"] && ini.get_bool("server", "debug") == Ok(true))
+    assert(ini.get("db", "nope") == None && ini.get("nope", "x") == None && ini.get_or("db", "nope", "d") == "d")
+    assert(ini.line("db", "url") == Some(10) && ini.section("db").len() == 4)
+    assert(ini.has_section("db") && !ini.has_section("x") && !parse_ini("[a]").unwrap().has_section(""))
+    assert(parse_ini("").unwrap().sections() == [] && parse_ini("[a]\r\nk = v\r\n").unwrap().get("a", "k") == Some("v"))
+    assert(parse_ini("a=b=c\nx:y=z").unwrap().get("", "a") == Some("b=c"))
+    assert(parse_ini("x:y=z").unwrap().get("", "x") == Some("y=z"))
+}
+
+test "ini typed values" {
+    let ini = parse_ini("[s]\nport = 80\nneg = -3\nbad = 8o\nf = 1.5e1\nb1 = OFF\nb2 = maybe").unwrap()
+    assert(ini.get_int("s", "port") == Ok(80) && ini.get_int("s", "neg") == Ok(-3))
+    assert(ini.get_int("s", "bad") == Err("line 4: `bad` in [s] is not an integer: `8o`"))
+    assert(ini.get_int("s", "nope") == Err("missing `nope` in [s]"))
+    assert(ini.get_int_or("s", "nope", 7) == Ok(7) && ini.get_int_or("s", "bad", 7).is_err())
+    assert(ini.get_float("s", "f") == Ok(15.0) && ini.get_float("s", "port") == Ok(80.0))
+    assert(ini.get_bool("s", "b1") == Ok(false) && ini.get_bool("s", "b2") == Err("line 7: `b2` in [s] is not true or false: `maybe`"))
+    assert(ini.get_bool_or("s", "missing", true) == Ok(true))
+    assert(parse_ini("n = x").unwrap().get_int("", "n") == Err("line 1: `n` is not an integer: `x`"))
+}
+
+test "ini errors" {
+    assert(parse_ini("[server\nport = 1") == Err("line 1: missing `]` after the section name"))
+    assert(parse_ini("[]") == Err("line 1: empty section name"))
+    assert(parse_ini("[a] x") == Err("line 1: unexpected `x` after the section header"))
+    assert(parse_ini("[a] ; ok").is_ok())
+    assert(parse_ini("[a]\njust words") == Err("line 2: expected `key = value`, found `just words`"))
+    assert(parse_ini("= 1") == Err("line 1: missing key before `=`"))
+    assert(parse_ini("[a]\nk = 1\n[b]\nk = 1\n[a]\nk = 2") == Err("line 6: duplicate key `k` in [a] (first on line 2)"))
+    assert(parse_ini("k = 1\nk = 2") == Err("line 2: duplicate key `k` (first on line 1)"))
+    assert(parse_ini("k = \"open") == Err("line 1: the value has no closing \""))
+    assert(parse_ini("k = 'x' y") == Err("line 1: unexpected `y` after the closing quote"))
+}
+
+test "documented examples" {
+    assert(env_entries("A=1", no_env()).unwrap()[0] == EnvEntry { key: "A", value: "1", line: 1 })
+    assert(no_env().len() == 0)
+    assert(parse_env("HOST=localhost\nURL=http://$\{HOST}:80  # dev\n").unwrap().get("URL") == Some("http://localhost:80"))
+    var env = Map[Str, Str].new()
+    env.set("HOME", "/home/ada")
+    assert(parse_env_with("CACHE=$HOME/.cache", env).unwrap().get("CACHE") == Some("/home/ada/.cache"))
+    assert(env_entries("B=2\n\nA=1", no_env()).unwrap().map(fn(e) { e.line }) == [1, 3])
+    assert(expand("$\{A:-none}/\\$B", false, no_env(), no_env(), 1) == Ok("none/$B"))
+    assert(parse_ini("[db]\nhost = x").unwrap().entries()[0] == IniEntry { section: "db", key: "host", value: "x", line: 2 })
+    assert(parse_ini("a = 1\n[s]\nb = 2").unwrap().sections() == ["", "s"])
+    assert(parse_ini("; app\n[server]\nhost = example.org\nport: 8080\n").unwrap().get("server", "port") == Some("8080"))
+    assert(parse_ini("[a]\nx = 1").unwrap().get("a", "x") == Some("1"))
+    assert(parse_ini("").unwrap().get_or("a", "x", "none") == "none")
+    let ini = parse_ini("[s]\nport = 80\nbad = 8o").unwrap()
+    assert((ini.get_int("s", "port"), ini.get_int("s", "bad")) == (Ok(80), Err("line 3: `bad` in [s] is not an integer: `8o`")))
+    assert(parse_ini("").unwrap().get_int_or("s", "port", 8080) == Ok(8080))
+    assert(parse_ini("ratio = 0.25").unwrap().get_float("", "ratio") == Ok(0.25))
+    assert(parse_ini("[f]\ndebug = Yes").unwrap().get_bool("f", "debug") == Ok(true))
+    assert(parse_ini("").unwrap().get_bool_or("f", "debug", false) == Ok(false))
+    assert(parse_ini("\n[a]\nx = 1").unwrap().line("a", "x") == Some(3))
+    assert(parse_ini("[empty]").unwrap().has_section("empty"))
+    assert(parse_ini("[b]\n[a]\n[b]").unwrap().sections() == ["b", "a"])
+    assert(parse_ini("[s]\nz = 1\na = 2").unwrap().keys("s") == ["z", "a"])
+    assert(parse_ini("[s]\nx = 1").unwrap().section("s").get("x") == Some("1"))
+    assert(parse_ini("a = 1\nb = 2").unwrap().entries().len() == 2)
+}

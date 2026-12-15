@@ -1,0 +1,431 @@
+// markdown: Markdown to HTML, following CommonMark (headings, paragraphs, emphasis,
+// code, block quotes, lists, links, images, autolinks, raw HTML, line breaks, thematic
+// breaks, link reference definitions) with the GitHub extensions most documents use:
+// tables, strikethrough and bare `www.`/`https://` links. Pure PG, no grants needed:
+//
+//     [dependencies]
+//     markdown = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/markdown" }
+//
+//     import markdown
+//     markdown.to_html("# Hi\n\nSome *text*.")   // "<h1>Hi</h1>\n<p>Some <em>text</em>.</p>\n"
+//
+// The output matches the reference implementation (cmark-gfm) for the common cases.
+// Known differences: only the most common named entities (`&copy;`, `&mdash;`, ...) are
+// recognized (numeric ones always work), Unicode punctuation and spaces count as letters
+// when deciding emphasis, and an autolink inside a link's text becomes plain text.
+
+import util
+import inline
+import block
+
+/// What `render` accepts and produces.
+///
+/// - `html`: raw HTML (blocks and inline tags) is passed through; when `false` it is
+///   shown as text.
+/// - `safe_urls`: links and images to `javascript:`, `vbscript:`, `file:` and non-image
+///   `data:` URLs get an empty destination.
+/// - `tables`, `strikethrough` (`~~x~~`), `autolinks` (bare `www.x.org` and
+///   `https://...`): the GitHub extensions.
+///
+/// ```
+/// let opts = markdown.Options { tables: false, ..markdown.default_options() }
+/// markdown.render("a | b\n--|--", opts)   // "<p>a | b\n--|--</p>\n"
+/// ```
+pub struct Options {
+    html: Bool,
+    safe_urls: Bool,
+    tables: Bool,
+    strikethrough: Bool,
+    autolinks: Bool,
+}
+
+/// CommonMark with the GitHub extensions; raw HTML is kept, as CommonMark requires. Use
+/// it for trusted text.
+///
+/// ```
+/// markdown.render("<b>x</b> ~~y~~", markdown.default_options())   // "<p><b>x</b> <del>y</del></p>\n"
+/// ```
+pub fn default_options() -> Options {
+    Options { html: true, safe_urls: false, tables: true, strikethrough: true, autolinks: true }
+}
+
+/// Options for text from untrusted users: raw HTML is escaped and script URLs are
+/// dropped, so the output cannot run code in a browser.
+///
+/// ```
+/// markdown.render("<script>x</script>", markdown.safe_options())
+/// // "<p>&lt;script&gt;x&lt;/script&gt;</p>\n"
+/// ```
+pub fn safe_options() -> Options {
+    Options { html: false, safe_urls: true, tables: true, strikethrough: true, autolinks: true }
+}
+
+/// Plain CommonMark: raw HTML kept, no GitHub extensions.
+///
+/// ```
+/// markdown.render("~~a~~", markdown.commonmark_options())   // "<p>~~a~~</p>\n"
+/// ```
+pub fn commonmark_options() -> Options {
+    Options { html: true, safe_urls: false, tables: false, strikethrough: false, autolinks: false }
+}
+
+/// `src` rendered to HTML with `default_options()`.
+///
+/// ```
+/// markdown.to_html("- a\n- b")   // "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"
+/// ```
+pub fn to_html(src: Str) -> Str {
+    render(src, default_options())
+}
+
+/// `src` rendered to HTML with `safe_options()`, for untrusted input.
+///
+/// ```
+/// markdown.to_html_safe("[x](javascript:alert(1))")   // "<p><a href=\"\">x</a></p>\n"
+/// ```
+pub fn to_html_safe(src: Str) -> Str {
+    render(src, safe_options())
+}
+
+/// `src` rendered to HTML with the given options.
+///
+/// ```
+/// markdown.render("*hi*", markdown.commonmark_options())   // "<p><em>hi</em></p>\n"
+/// ```
+pub fn render(src: Str, opts: Options) -> Str {
+    var refs: Map[Str, (Str, Str)] = Map.new()
+    let blocks = block.parse(src, block.Opts { html: opts.html, tables: opts.tables }, &refs)
+    var r = Renderer { out: StrBuilder.new(), at_line_start: true, refs: refs, flags: flags(opts) }
+    r.blocks(blocks, false)
+    r.out.to_str()
+}
+
+/// One line of inline Markdown rendered without a surrounding `<p>`, for titles,
+/// table cells and similar short texts.
+///
+/// ```
+/// markdown.render_inline("**bold** and `code`")   // "<strong>bold</strong> and <code>code</code>"
+/// ```
+pub fn render_inline(src: Str) -> Str {
+    inline.render(src.trim(), Map.new(), flags(default_options()))
+}
+
+/// The text of `s` with `&`, `<`, `>` and `"` escaped, as used everywhere in the output.
+///
+/// ```
+/// markdown.escape("a < b")   // "a &lt; b"
+/// ```
+pub fn escape(s: Str) -> Str {
+    util.escape_html(s)
+}
+
+/// The headings of `src` in order, as `(level, text)` pairs with the inline markup
+/// removed: the outline for a table of contents.
+///
+/// ```
+/// markdown.headings("# A\ntext\n## *B*")   // [(1, "A"), (2, "B")]
+/// ```
+pub fn headings(src: Str) -> [(Int, Str)] {
+    var refs: Map[Str, (Str, Str)] = Map.new()
+    let opts = default_options()
+    let blocks = block.parse(src, block.Opts { html: opts.html, tables: opts.tables }, &refs)
+    var out: [(Int, Str)] = []
+    collect_headings(blocks, refs, flags(opts), &out)
+    out
+}
+
+fn collect_headings(blocks: [block.Block], refs: Map[Str, (Str, Str)], f: inline.Flags, inout out: [(Int, Str)]) {
+    for b in blocks {
+        match b {
+            block.Heading(level, text) => out.push((level, util.strip_tags(inline.render(text, refs, f)))),
+            block.Quote(bs) => collect_headings(bs, refs, f, &out),
+            block.List(_, items) => {
+                for item in items {
+                    collect_headings(item, refs, f, &out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flags(opts: Options) -> inline.Flags {
+    inline.Flags {
+        html: opts.html,
+        safe_urls: opts.safe_urls,
+        strike: opts.strikethrough,
+        autolinks: opts.autolinks,
+    }
+}
+
+struct Renderer {
+    out: StrBuilder,
+    at_line_start: Bool,
+    refs: Map[Str, (Str, Str)],
+    flags: inline.Flags,
+}
+
+impl Renderer {
+    fn put(inout self, s: Str) {
+        if s != "" {
+            self.out.push(s)
+            self.at_line_start = s.ends_with("\n")
+        }
+    }
+
+    // Starts a new line unless the output is at the start of one.
+    fn cr(inout self) {
+        if !self.at_line_start {
+            self.put("\n")
+        }
+    }
+
+    fn inline(self, text: Str) -> Str {
+        inline.render(text, self.refs, self.flags)
+    }
+
+    fn blocks(inout self, bs: [block.Block], tight: Bool) {
+        for b in bs {
+            self.block(b, tight)
+        }
+    }
+
+    fn block(inout self, b: block.Block, tight: Bool) {
+        match b {
+            block.Para(text) => {
+                if tight {
+                    self.put(self.inline(text))
+                } else {
+                    self.cr()
+                    self.put("<p>" + self.inline(text) + "</p>\n")
+                }
+            }
+            block.Heading(level, text) => {
+                self.cr()
+                self.put("<h{level}>" + self.inline(text) + "</h{level}>\n")
+            }
+            block.Code(lang, text) => {
+                self.cr()
+                let class = if lang == "" { "" } else { " class=\"language-" + util.escape_html(lang) + "\"" }
+                self.put("<pre><code{class}>" + util.escape_html(text) + "</code></pre>\n")
+            }
+            block.Html(text) => {
+                self.cr()
+                self.put(text)
+            }
+            block.Rule => {
+                self.cr()
+                self.put("<hr />\n")
+            }
+            block.Quote(bs) => {
+                self.cr()
+                self.put("<blockquote>\n")
+                self.blocks(bs, false)
+                self.cr()
+                self.put("</blockquote>\n")
+            }
+            block.List(kind, items) => self.list(kind, items),
+            block.Table(aligns, head, rows) => self.table(aligns, head, rows),
+        }
+    }
+
+    fn list(inout self, kind: block.ListKind, items: [[block.Block]]) {
+        let tag = if kind.ordered { "ol" } else { "ul" }
+        self.cr()
+        if kind.ordered && kind.start != 1 {
+            self.put("<ol start=\"{kind.start}\">\n")
+        } else {
+            self.put("<{tag}>\n")
+        }
+        for item in items {
+            self.cr()
+            self.put("<li>")
+            self.blocks(item, kind.tight)
+            self.put("</li>\n")
+        }
+        self.cr()
+        self.put("</{tag}>\n")
+    }
+
+    fn table(inout self, aligns: [Int], head: [Str], rows: [[Str]]) {
+        self.cr()
+        self.put("<table>\n<thead>\n")
+        self.row("th", aligns, head)
+        self.put("</thead>\n")
+        if rows.len() > 0 {
+            self.put("<tbody>\n")
+            for r in rows {
+                self.row("td", aligns, r)
+            }
+            self.put("</tbody>\n")
+        }
+        self.put("</table>\n")
+    }
+
+    fn row(inout self, tag: Str, aligns: [Int], cells: [Str]) {
+        self.put("<tr>\n")
+        for (i, c) in cells.enumerate() {
+            let a = if i < aligns.len() { align_attr(aligns[i]) } else { "" }
+            self.put("<{tag}{a}>" + self.inline(c) + "</{tag}>\n")
+        }
+        self.put("</tr>\n")
+    }
+}
+
+fn align_attr(a: Int) -> Str {
+    if a == 1 {
+        " align=\"left\""
+    } else if a == 2 {
+        " align=\"center\""
+    } else if a == 3 {
+        " align=\"right\""
+    } else {
+        ""
+    }
+}
+
+fn cm(src: Str) -> Str {
+    render(src, commonmark_options())
+}
+
+test "paragraphs and headings" {
+    assert(to_html("") == "")
+    assert(to_html("hello") == "<p>hello</p>\n")
+    assert(to_html("a\nb\n\nc") == "<p>a\nb</p>\n<p>c</p>\n")
+    assert(to_html("  lead and trail  ") == "<p>lead and trail</p>\n")
+    assert(to_html("# One\n###### Six\n####### Seven") == "<h1>One</h1>\n<h6>Six</h6>\n<p>####### Seven</p>\n")
+    assert(to_html("#5 bolt") == "<p>#5 bolt</p>\n")
+    assert(to_html("## a ##  \n# b \\#") == "<h2>a</h2>\n<h1>b #</h1>\n")
+    assert(to_html("#") == "<h1></h1>\n")
+    assert(to_html("Title\n=====\nSub\n---") == "<h1>Title</h1>\n<h2>Sub</h2>\n")
+    assert(to_html("a\r\nb\r\n") == "<p>a\nb</p>\n")
+}
+
+test "thematic breaks" {
+    assert(to_html("---\n***\n___") == "<hr />\n<hr />\n<hr />\n")
+    assert(to_html(" - - -") == "<hr />\n")
+    assert(to_html("--") == "<p>--</p>\n")
+    assert(to_html("a\n***\nb") == "<p>a</p>\n<hr />\n<p>b</p>\n")
+}
+
+test "code blocks" {
+    assert(to_html("    a < b\n    c") == "<pre><code>a &lt; b\nc\n</code></pre>\n")
+    assert(to_html("```py\nx = 1\n```") == "<pre><code class=\"language-py\">x = 1\n</code></pre>\n")
+    assert(to_html("```\n\n  \n```") == "<pre><code>\n  \n</code></pre>\n")
+    assert(to_html("````\n```\n````") == "<pre><code>```\n</code></pre>\n")
+    assert(to_html("``` a\"b\nx\n```") == "<pre><code class=\"language-a&quot;b\">x\n</code></pre>\n")
+    assert(to_html("a\n```\nb\n```") == "<p>a</p>\n<pre><code>b\n</code></pre>\n")
+    assert(to_html("\tcode\twith tab") == "<pre><code>code\twith tab\n</code></pre>\n")
+}
+
+test "block quotes" {
+    assert(to_html("> # h\n> text") == "<blockquote>\n<h1>h</h1>\n<p>text</p>\n</blockquote>\n")
+    assert(to_html("> a\nlazy") == "<blockquote>\n<p>a\nlazy</p>\n</blockquote>\n")
+    assert(to_html("> > nested") == "<blockquote>\n<blockquote>\n<p>nested</p>\n</blockquote>\n</blockquote>\n")
+    assert(to_html(">") == "<blockquote>\n</blockquote>\n")
+    assert(to_html("> a\n---") == "<blockquote>\n<p>a</p>\n</blockquote>\n<hr />\n")
+    assert(to_html("> ```\n> x\ny") == "<blockquote>\n<pre><code>x\n</code></pre>\n</blockquote>\n<p>y</p>\n")
+}
+
+test "lists" {
+    assert(to_html("- a\n- b") == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n")
+    assert(to_html("- a\n\n- b") == "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n")
+    assert(to_html("3. a\n4. b") == "<ol start=\"3\">\n<li>a</li>\n<li>b</li>\n</ol>\n")
+    assert(to_html("1) a") == "<ol>\n<li>a</li>\n</ol>\n")
+    assert(to_html("- a\n  - b\n    - c") ==
+        "<ul>\n<li>a\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n")
+    assert(to_html("- a\n\n  b") == "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n")
+    assert(to_html("- a\n  ```\n  x\n  ```") == "<ul>\n<li>a\n<pre><code>x\n</code></pre>\n</li>\n</ul>\n")
+    assert(to_html("-\n- b") == "<ul>\n<li></li>\n<li>b</li>\n</ul>\n")
+    assert(to_html("- a\n* b") == "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n")
+    assert(to_html("1. a\n- b") == "<ol>\n<li>a</li>\n</ol>\n<ul>\n<li>b</li>\n</ul>\n")
+    assert(to_html("text\n- item") == "<p>text</p>\n<ul>\n<li>item</li>\n</ul>\n")
+    assert(to_html("text\n14. not a list") == "<p>text\n14. not a list</p>\n")
+    assert(to_html("- a\n- b\n\n\nafter") == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>after</p>\n")
+    assert(to_html("-     code\n\n  x") == "<ul>\n<li>\n<pre><code>code\n</code></pre>\n<p>x</p>\n</li>\n</ul>\n")
+    assert(to_html("-    four\n\n x") == "<ul>\n<li>four</li>\n</ul>\n<p>x</p>\n")
+    assert(to_html("- > q\n  > r") == "<ul>\n<li>\n<blockquote>\n<p>q\nr</p>\n</blockquote>\n</li>\n</ul>\n")
+    assert(to_html("1.\tA\n2.\tB") == "<ol>\n<li>A</li>\n<li>B</li>\n</ol>\n")
+    assert(to_html("- a\n - b\n  - c\n   - d") == "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n<li>d</li>\n</ul>\n")
+}
+
+test "inline content" {
+    assert(to_html("*a* **b** `c` ~~d~~") == "<p><em>a</em> <strong>b</strong> <code>c</code> <del>d</del></p>\n")
+    assert(to_html("a  \nb\\\nc") == "<p>a<br />\nb<br />\nc</p>\n")
+    assert(to_html("5 < 6 & \"q\"") == "<p>5 &lt; 6 &amp; &quot;q&quot;</p>\n")
+    assert(to_html("[a](/b) ![c](/d.png)") == "<p><a href=\"/b\">a</a> <img src=\"/d.png\" alt=\"c\" /></p>\n")
+    assert(to_html("<https://x.y>") == "<p><a href=\"https://x.y\">https://x.y</a></p>\n")
+    assert(cm("see https://x.y") == "<p>see https://x.y</p>\n")
+}
+
+test "reference links" {
+    let src = "[a][r] and [r] and ![img][R]\n\n[r]: /dest \"Title\"\n[R]: /other"
+    assert(to_html(src) ==
+        "<p><a href=\"/dest\" title=\"Title\">a</a> and <a href=\"/dest\" title=\"Title\">r</a> and <img src=\"/dest\" alt=\"img\" title=\"Title\" /></p>\n")
+    assert(to_html("> [x]: /in-quote\n\n[x]") == "<blockquote>\n</blockquote>\n<p><a href=\"/in-quote\">x</a></p>\n")
+    assert(to_html("[x]: /u\n===") == "<p>===</p>\n")
+}
+
+test "html" {
+    assert(to_html("<div class=\"x\">\n*raw*\n</div>") == "<div class=\"x\">\n*raw*\n</div>\n")
+    assert(to_html("<div>\n\n*md*\n\n</div>") == "<div>\n<p><em>md</em></p>\n</div>\n")
+    assert(to_html("<!-- c -->\nafter") == "<!-- c -->\n<p>after</p>\n")
+    assert(to_html("<pre>\n\n  x\n</pre>") == "<pre>\n\n  x\n</pre>\n")
+    assert(to_html("<custom-tag>\n\nx") == "<custom-tag>\n<p>x</p>\n")
+    assert(to_html("a <i>b</i>") == "<p>a <i>b</i></p>\n")
+}
+
+test "safe mode" {
+    assert(to_html_safe("<div>x</div>") == "<p>&lt;div&gt;x&lt;/div&gt;</p>\n")
+    assert(to_html_safe("a <img src=x onerror=alert(1)>") == "<p>a &lt;img src=x onerror=alert(1)&gt;</p>\n")
+    assert(to_html_safe("[a](javascript:alert(1)) ![b](data:text/html,x)") ==
+        "<p><a href=\"\">a</a> <img src=\"\" alt=\"b\" /></p>\n")
+    assert(to_html_safe("<javascript:alert(1)>") == "<p><a href=\"\">javascript:alert(1)</a></p>\n")
+    assert(to_html_safe("[ok](https://x.y)") == "<p><a href=\"https://x.y\">ok</a></p>\n")
+    assert(to_html_safe("[a](\"onmouseover=x)") == "<p><a href=\"%22onmouseover=x\">a</a></p>\n")
+}
+
+test "tables" {
+    let src = "| Name | Qty |\n|:-----|----:|\n| *a* | 1 |\n| b | 2 |\n\nafter"
+    assert(to_html(src) ==
+        "<table>\n<thead>\n<tr>\n<th align=\"left\">Name</th>\n<th align=\"right\">Qty</th>\n</tr>\n</thead>\n<tbody>\n" +
+        "<tr>\n<td align=\"left\"><em>a</em></td>\n<td align=\"right\">1</td>\n</tr>\n" +
+        "<tr>\n<td align=\"left\">b</td>\n<td align=\"right\">2</td>\n</tr>\n</tbody>\n</table>\n<p>after</p>\n")
+    assert(to_html("a | b\n:-:|-") ==
+        "<table>\n<thead>\n<tr>\n<th align=\"center\">a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n")
+    assert(to_html("intro\n| a |\n| - |\n| `x\\|y` |") ==
+        "<p>intro</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>x|y</code></td>\n</tr>\n</tbody>\n</table>\n")
+    assert(cm("| a |\n| - |") == "<p>| a |\n| - |</p>\n")
+}
+
+test "helpers" {
+    assert(render_inline(" *x* ") == "<em>x</em>")
+    assert(escape("<&>") == "&lt;&amp;&gt;")
+    assert(headings("# A\n\n> ## B *c*\n\n- ### D\n\nSetext\n===") == [(2 - 1, "A"), (2, "B c"), (3, "D"), (1, "Setext")])
+}
+
+test "pathological input stays fast and safe" {
+    let deep = ">".repeat(5000) + " x"
+    assert(to_html(deep).contains("x"))
+    let stars = "*a ".repeat(2000)
+    assert(to_html(stars).len() > 0)
+    let brackets = "[".repeat(3000) + "a" + "]".repeat(3000)
+    assert(to_html(brackets).contains("a"))
+    let nested = "- a\n".repeat(1) + "  - b\n".repeat(1) + "    - c\n"
+    assert(to_html(nested).contains("<li>c</li>"))
+}
+
+test "documented examples" {
+    let opts = Options { tables: false, ..default_options() }
+    assert(render("a | b\n--|--", opts) == "<p>a | b\n--|--</p>\n")
+    assert(render("<b>x</b> ~~y~~", default_options()) == "<p><b>x</b> <del>y</del></p>\n")
+    assert(render("<script>x</script>", safe_options()) == "<p>&lt;script&gt;x&lt;/script&gt;</p>\n")
+    assert(render("~~a~~", commonmark_options()) == "<p>~~a~~</p>\n")
+    assert(to_html("- a\n- b") == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n")
+    assert(to_html_safe("[x](javascript:alert(1))") == "<p><a href=\"\">x</a></p>\n")
+    assert(render("*hi*", commonmark_options()) == "<p><em>hi</em></p>\n")
+    assert(render_inline("**bold** and `code`") == "<strong>bold</strong> and <code>code</code>")
+    assert(escape("a < b") == "a &lt; b")
+    assert(headings("# A\ntext\n## *B*") == [(1, "A"), (2, "B")])
+    assert(to_html("# Hi\n\nSome *text*.") == "<h1>Hi</h1>\n<p>Some <em>text</em>.</p>\n")
+}

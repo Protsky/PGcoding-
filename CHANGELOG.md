@@ -28,11 +28,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
-- Thirteen more first-party packages in `packages/`, all in the index (`pg add NAME`):
+- A test may take the program's `Io`: `test "name" (io: Io) { ... }`.
+- A struct literal may name a type alias of the struct (`type Q = P; Q { x: 1 }`).
+- A closure whose body ends in a statement returns `()` (`fn(x: Int) { let _ = f(x) }`).
+- Twenty more first-party packages in `packages/`, all in the index (`pg add NAME`):
   bindings `compress` (xz, bzip2), `crypto` (OpenSSL: SHA-2, HMAC, AES-256-GCM, PBKDF2),
   `tls` (HTTPS client), `png`, `xml` (expat) and `yaml` (libyaml); and in PG `web`
-  (router and middleware on `std.http`), `uuid`, `datetime`, `stats`, `matrix`, `graph`
-  and `diff`.
+  (router and middleware on `std.http`), `uuid`, `datetime`, `stats`, `matrix`, `graph`,
+  `diff`, `markdown` (CommonMark), `template` (Mustache), `semver`, `log`, `term`, `glob`
+  and `config` (.env, INI).
 - Tuple patterns nest in `let`, `var` and `for`: `for (i, (k, v)) in pairs.enumerate()`.
 - `Str.is_empty`, `Result.unwrap_err` and `Result.err`.
 - An array literal receiver takes the expected element type: `let k: [UInt8] = [11].repeat(3)`.
@@ -175,6 +179,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg audit` lists functions that take a `TcpListener` or `TcpConn` (network use), also
+  inside arrays, tuples and generic types.
 - `pg test` runs only the program's tests, not those of the std modules it imports.
 - `pg fmt` no longer indents the closing `}` of a block argument in the middle of a call
   deeper than the line that opened it.

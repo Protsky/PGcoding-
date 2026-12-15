@@ -1,0 +1,638 @@
+// glob: shell-style patterns matched against `/`-separated paths. `*` matches any run
+// of characters inside one path component, `?` one character, `[a-z]`/`[!a-z]` (or
+// `[^a-z]`) one character of a class, `**` as a whole component any number of
+// components (zero included), `{a,b}` either alternative (nested braces too), and `\`
+// escapes the next character. As in shells, wildcards do not match a leading `.`
+// (hidden files) unless the pattern spells it or the `dot` option is on. Characters are
+// compared as code points. Pure PG, no grants needed:
+//
+//     [dependencies]
+//     glob = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/glob" }
+//
+//     import glob
+//     let p = glob.compile("src/**/*.\{pg,toml}")?
+//     p.matches("src/a/b/lib.pg")    // true
+//
+// Listing the files that match needs the file system, in the `glob.walk` module, whose
+// dependency must be granted `fs` (`allow = ["fs"]`):
+//
+//     import glob.walk
+//     walk.walk(io.fs(), "project", "**/*.pg")?   // ["src/lib.pg", "src/util/x.pg"]
+
+/// How a pattern matches: `dot` lets wildcards match a leading `.`; `ignore_case`
+/// compares ASCII letters without regard to case.
+///
+/// ```
+/// let opts = glob.Options { dot: true, ignore_case: true }
+/// glob.compile_with("*.MD", opts).unwrap().matches(".readme.md")   // true
+/// ```
+pub struct Options {
+    dot: Bool,
+    ignore_case: Bool,
+}
+
+/// A compiled pattern: the alternatives its braces expand to, each a list of path
+/// segments.
+///
+/// ```
+/// glob.compile("\{a,b}/*").unwrap().matches("b/x")   // true
+/// ```
+pub struct Pattern {
+    alts: [[Seg]],
+    opts: Options,
+    text: Str,
+}
+
+// A path segment: `**`, or the matchers of one component.
+enum Seg {
+    Globstar,
+    Part([Tok]),
+}
+
+// One element of a component pattern: `*`, `?`, a literal code point, or a class of
+// code point ranges (negated or not).
+enum Tok {
+    Star,
+    AnyChar,
+    Char(Int),
+    Class([(Int, Int)], Bool),
+}
+
+const MAX_ALTERNATIVES: Int = 4096
+
+/// The default options: hidden files are not matched by wildcards, case matters.
+///
+/// ```
+/// glob.default_options().dot   // false
+/// ```
+pub fn default_options() -> Options {
+    Options { dot: false, ignore_case: false }
+}
+
+/// `pattern` compiled with the default options, or an error for an unclosed `[` or
+/// `{`, a trailing `\`, or braces expanding to more than 4096 alternatives.
+///
+/// ```
+/// glob.compile("a[b")   // Err("invalid pattern `a[b`: unclosed `[`")
+/// ```
+pub fn compile(pattern: Str) -> Result[Pattern, Str] {
+    compile_with(pattern, default_options())
+}
+
+/// `pattern` compiled with `opts`.
+///
+/// ```
+/// glob.compile_with("*", glob.Options { dot: true, ignore_case: false }).unwrap().matches(".env")   // true
+/// ```
+pub fn compile_with(pattern: Str, opts: Options) -> Result[Pattern, Str] {
+    let alts = expand_braces(pattern).map_err(fn(e) { "invalid pattern `{pattern}`: {e}" })?
+    var compiled: [[Seg]] = []
+    for a in alts {
+        compiled.push(segments(a).map_err(fn(e) { "invalid pattern `{pattern}`: {e}" })?)
+    }
+    Ok(Pattern { alts: compiled, opts: opts, text: pattern })
+}
+
+/// Whether `path` matches `pattern` (compiled with the default options).
+///
+/// ```
+/// glob.matches("*.txt", "notes.txt")   // Ok(true)
+/// glob.matches("*.txt", "dir/notes.txt")   // Ok(false)
+/// ```
+pub fn matches(pattern: Str, path: Str) -> Result[Bool, Str] {
+    Ok(compile(pattern)?.matches(path))
+}
+
+/// The paths of `paths` that match `pattern`, in their order.
+///
+/// ```
+/// glob.filter(["a.pg", "b.md", "c.pg"], "*.pg")   // Ok(["a.pg", "c.pg"])
+/// ```
+pub fn filter(paths: [Str], pattern: Str) -> Result[[Str], Str] {
+    let p = compile(pattern)?
+    var out: [Str] = []
+    for x in paths {
+        if p.matches(x) {
+            out.push(x)
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `s` contains any of the characters that make a pattern (`*?[{\`); a string
+/// without them matches only itself.
+///
+/// ```
+/// (glob.is_glob("src/*.pg"), glob.is_glob("src/main.pg"))   // (true, false)
+/// ```
+pub fn is_glob(s: Str) -> Bool {
+    for i in 0..s.len() {
+        if special(s.byte_at(i)) {
+            return true
+        }
+    }
+    false
+}
+
+fn special(c: Int) -> Bool {
+    c == 42 || c == 63 || c == 91 || c == 93 || c == 123 || c == 125 || c == 92 || c == 44
+}
+
+/// `s` with every pattern character escaped, so that it matches only itself.
+///
+/// ```
+/// glob.escape("a*b[1].txt")   // "a\\*b\\[1\\].txt"
+/// ```
+pub fn escape(s: Str) -> Str {
+    var b = StrBuilder.new()
+    var start = 0
+    for i in 0..s.len() {
+        if special(s.byte_at(i)) {
+            b.push(s.slice(start, i))
+            b.push("\\")
+            start = i
+        }
+    }
+    b.push(s.slice(start, s.len()))
+    b.to_str()
+}
+
+impl Pattern {
+    /// Whether `path` matches. Empty components and `.` components of the path are
+    /// ignored (`./a//b` is `a/b`); a leading `/` must match a leading `/`.
+    ///
+    /// ```
+    /// glob.compile("**/test_*.pg").unwrap().matches("./tests/unit/test_x.pg")   // true
+    /// ```
+    pub fn matches(self, path: Str) -> Bool {
+        self.matches_components(components(path))
+    }
+
+    /// Whether the path made of these components matches.
+    ///
+    /// ```
+    /// glob.compile("a/*").unwrap().matches_components(["a", "b"])   // true
+    /// ```
+    pub fn matches_components(self, comps: [Str]) -> Bool {
+        let cps = comps.map(code_points)
+        self.alts.any(fn(segs) { states(segs, cps, self.opts)[segs.len()] })
+    }
+
+    /// Whether a path below the directory with these components could match, so that
+    /// a directory walk needs to enter it.
+    ///
+    /// ```
+    /// let p = glob.compile("src/**/*.pg").unwrap()
+    /// (p.could_contain(["src", "a"]), p.could_contain(["docs"]))   // (true, false)
+    /// ```
+    pub fn could_contain(self, comps: [Str]) -> Bool {
+        let cps = comps.map(code_points)
+        self.alts.any(fn(segs) {
+            let st = states(segs, cps, self.opts)
+            range(0, segs.len()).any(fn(s) { st[s] })
+        })
+    }
+
+    /// The pattern's text.
+    ///
+    /// ```
+    /// glob.compile("*.pg").unwrap().text()   // "*.pg"
+    /// ```
+    pub fn text(self) -> Str {
+        self.text
+    }
+}
+
+// --- paths ---
+
+/// The components of `path`: split at `/`, without empty and `.` components, keeping
+/// an empty first component for an absolute path.
+///
+/// ```
+/// glob.components("/a//./b/")   // ["", "a", "b"]
+/// ```
+pub fn components(path: Str) -> [Str] {
+    var out: [Str] = []
+    if path.starts_with("/") {
+        out.push("")
+    }
+    for c in path.split("/") {
+        if c != "" && c != "." {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn code_points(s: Str) -> [Int] {
+    var out: [Int] = []
+    var i = 0
+    while i < s.len() {
+        let (cp, n) = decode(s, i)
+        out.push(cp)
+        i += n
+    }
+    out
+}
+
+fn decode(s: Str, i: Int) -> (Int, Int) {
+    let c = s.byte_at(i)
+    if c < 128 {
+        return (c, 1)
+    }
+    let n = if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    let len = min(n, s.len() - i)
+    var cp = if n == 2 { c % 32 } else if n == 3 { c % 16 } else { c % 8 }
+    for k in 1..len {
+        cp = cp * 64 + s.byte_at(i + k) % 64
+    }
+    (cp, len)
+}
+
+// --- compiling ---
+
+// The patterns `{...}` expands to, outermost first: `a{b,c{d,e}}` gives `ab`, `acd`,
+// `ace`. Braces without a top-level comma are literal (`{x}` is `{x}`).
+fn expand_braces(p: Str) -> Result[[Str], Str] {
+    let open = find_brace(p)?
+    if open < 0 {
+        return Ok([p])
+    }
+    let (close, commas) = brace_parts(p, open)?
+    if commas.len() == 0 {
+        // a literal `{...}`: keep it, expand what follows
+        let rest = expand_braces(p.slice(close + 1, p.len()))?
+        let head = escape_braces(p.slice(0, close + 1))
+        return Ok(rest.map(fn(r) { head + r }))
+    }
+    var out: [Str] = []
+    var starts = [open + 1] + commas.map(fn(c) { c + 1 })
+    var ends = commas + [close]
+    for k in 0..starts.len() {
+        let alt = p.slice(0, open) + p.slice(starts[k], ends[k]) + p.slice(close + 1, p.len())
+        out = out + expand_braces(alt)?
+        if out.len() > MAX_ALTERNATIVES {
+            return Err("braces expand to more than {MAX_ALTERNATIVES} patterns")
+        }
+    }
+    Ok(out)
+}
+
+fn escape_braces(s: Str) -> Str {
+    s.replace("\{", "\\\{").replace("}", "\\}").replace(",", "\\,")
+}
+
+// The index of the first unescaped `{` outside a class, or -1.
+fn find_brace(p: Str) -> Result[Int, Str] {
+    var i = 0
+    while i < p.len() {
+        let c = p.byte_at(i)
+        if c == 92 {
+            i += 2
+        } else if c == 91 {
+            i = class_end(p, i)?
+        } else if c == 123 {
+            return Ok(i)
+        } else {
+            i += 1
+        }
+    }
+    Ok(-1)
+}
+
+// The `}` closing the `{` at `open`, and the top-level commas between them.
+fn brace_parts(p: Str, open: Int) -> Result[(Int, [Int]), Str] {
+    var depth = 0
+    var commas: [Int] = []
+    var i = open + 1
+    while i < p.len() {
+        let c = p.byte_at(i)
+        if c == 92 {
+            i += 2
+            continue
+        }
+        if c == 91 {
+            i = class_end(p, i)?
+            continue
+        }
+        if c == 123 {
+            depth += 1
+        } else if c == 125 {
+            if depth == 0 {
+                return Ok((i, commas))
+            }
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            commas.push(i)
+        }
+        i += 1
+    }
+    Err("unclosed `\{`")
+}
+
+// The index after the class `[...]` starting at `i`.
+fn class_end(p: Str, i: Int) -> Result[Int, Str] {
+    var j = i + 1
+    if j < p.len() && (p.byte_at(j) == 33 || p.byte_at(j) == 94) {
+        j += 1
+    }
+    if j < p.len() && p.byte_at(j) == 93 {
+        j += 1
+    }
+    while j < p.len() {
+        let c = p.byte_at(j)
+        if c == 92 {
+            j += 2
+        } else if c == 93 {
+            return Ok(j + 1)
+        } else {
+            j += 1
+        }
+    }
+    Err("unclosed `[`")
+}
+
+fn segments(p: Str) -> Result[[Seg], Str] {
+    var out: [Seg] = []
+    for (k, c) in components(p).enumerate() {
+        if c == "**" {
+            // `**/**` is the same as `**`
+            if out.last() != Some(Globstar) {
+                out.push(Globstar)
+            }
+        } else if c == "" && k == 0 {
+            out.push(Part([]))
+        } else {
+            out.push(Part(tokens(c)?))
+        }
+    }
+    Ok(out)
+}
+
+fn tokens(c: Str) -> Result[[Tok], Str] {
+    let cps = code_points(c)
+    var out: [Tok] = []
+    var i = 0
+    while i < cps.len() {
+        let x = cps[i]
+        if x == 92 {
+            if i + 1 >= cps.len() {
+                return Err("`\\` at the end")
+            }
+            out.push(Char(cps[i + 1]))
+            i += 2
+        } else if x == 42 {
+            if out.last() != Some(Star) {
+                out.push(Star)
+            }
+            i += 1
+        } else if x == 63 {
+            out.push(AnyChar)
+            i += 1
+        } else if x == 91 {
+            let (tok, next) = class(cps, i)?
+            out.push(tok)
+            i = next
+        } else {
+            out.push(Char(x))
+            i += 1
+        }
+    }
+    Ok(out)
+}
+
+// The class starting at `cps[i] == '['` and the index after its `]`.
+fn class(cps: [Int], i: Int) -> Result[(Tok, Int), Str] {
+    var j = i + 1
+    let negated = j < cps.len() && (cps[j] == 33 || cps[j] == 94)
+    if negated {
+        j += 1
+    }
+    var ranges: [(Int, Int)] = []
+    var first = true
+    while j < cps.len() {
+        var lo = cps[j]
+        if lo == 93 && !first {
+            return Ok((Class(ranges, negated), j + 1))
+        }
+        first = false
+        if lo == 92 && j + 1 < cps.len() {
+            j += 1
+            lo = cps[j]
+        }
+        j += 1
+        var hi = lo
+        if j + 1 < cps.len() && cps[j] == 45 && cps[j + 1] != 93 {
+            hi = cps[j + 1]
+            if hi == 92 && j + 2 < cps.len() {
+                hi = cps[j + 2]
+                j += 1
+            }
+            j += 2
+        }
+        ranges.push((lo, hi))
+    }
+    Err("unclosed `[`")
+}
+
+// --- matching ---
+
+fn lower(c: Int) -> Int {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn same(a: Int, b: Int, opts: Options) -> Bool {
+    a == b || (opts.ignore_case && lower(a) == lower(b))
+}
+
+fn single(t: Tok, c: Int, opts: Options) -> Bool {
+    match t {
+        AnyChar => c != 47,
+        Char(x) => same(x, c, opts),
+        Class(ranges, negated) => {
+            let hit = ranges.any(fn(r) { (c >= r.0 && c <= r.1) || (opts.ignore_case && lower(c) >= lower(r.0) && lower(c) <= lower(r.1)) })
+            c != 47 && hit != negated
+        }
+        Star => false,
+    }
+}
+
+fn hidden(comp: [Int]) -> Bool {
+    comp.len() > 0 && comp[0] == 46
+}
+
+// Whether the component `s` matches the tokens: `*` by backtracking to the last star.
+fn match_part(toks: [Tok], s: [Int], opts: Options) -> Bool {
+    if hidden(s) && !opts.dot && !(toks.len() > 0 && toks[0] == Char(46)) {
+        return false
+    }
+    var ti = 0
+    var si = 0
+    var star = -1
+    var mark = 0
+    while si < s.len() {
+        if ti < toks.len() && toks[ti] == Star {
+            star = ti
+            mark = si
+            ti += 1
+        } else if ti < toks.len() && single(toks[ti], s[si], opts) {
+            ti += 1
+            si += 1
+        } else if star >= 0 {
+            ti = star + 1
+            mark += 1
+            si = mark
+        } else {
+            return false
+        }
+    }
+    while ti < toks.len() && toks[ti] == Star {
+        ti += 1
+    }
+    ti == toks.len()
+}
+
+// Which segments can come next after the components: `st[s]` is true when the
+// components can be matched by the segments before `s`. A `**` takes any components
+// except hidden ones (unless `dot`) and `..`.
+fn states(segs: [Seg], comps: [[Int]], opts: Options) -> [Bool] {
+    var reach = closure(segs, [true] + [false].repeat(segs.len()))
+    for comp in comps {
+        var next = [false].repeat(segs.len() + 1)
+        for s in 0..segs.len() {
+            if reach[s] {
+                match segs[s] {
+                    Globstar => {
+                        if (opts.dot || !hidden(comp)) && comp != [46, 46] {
+                            next[s] = true
+                        }
+                    }
+                    Part(toks) => {
+                        if match_part(toks, comp, opts) {
+                            next[s + 1] = true
+                        }
+                    }
+                }
+            }
+        }
+        reach = closure(segs, next)
+    }
+    reach
+}
+
+// A `**` may also match no component: reaching it reaches the segment after it.
+fn closure(segs: [Seg], reach: [Bool]) -> [Bool] {
+    var r = reach
+    for s in 0..segs.len() {
+        if r[s] && segs[s] == Globstar {
+            r[s + 1] = true
+        }
+    }
+    r
+}
+
+fn m(p: Str, path: Str) -> Bool {
+    matches(p, path).unwrap()
+}
+
+test "wildcards" {
+    assert(m("*.txt", "a.txt") && m("*.txt", ".txt.txt") == false && !m("*.txt", "a.txt.bak"))
+    assert(m("*", "anything") && !m("*", "a/b") && m("*", "") == false)
+    assert(m("a?c", "abc") && !m("a?c", "ac") && !m("a?c", "a/c"))
+    assert(m("*a*b*", "xxaYYbZZ") && !m("*a*b*", "xxbYYa"))
+    assert(m("a*", "a") && m("**a", "xa"))
+    assert(m("ü*", "über") && m("?ber", "über"))
+    assert(m("a\\*b", "a*b") && !m("a\\*b", "axb"))
+    assert(m("dir/*.pg", "dir/x.pg") && !m("dir/*.pg", "dir/sub/x.pg"))
+}
+
+test "classes" {
+    assert(m("[abc].pg", "b.pg") && !m("[abc].pg", "d.pg"))
+    assert(m("x[0-9][0-9]", "x42") && !m("x[0-9]", "xa"))
+    assert(m("[!a-c]*", "dog") && !m("[!a-c]*", "cat") && m("[^a]", "b"))
+    assert(m("[]]", "]") && m("[!]]", "a") && m("[a-]", "-"))
+    assert(m("[\\]x]", "]") && m("[α-ω]", "λ"))
+    // a class never spans a `/`: `[` is closed before it or not at all
+    assert(compile("a[/]b").is_err() && !m("a[!x]b", "a/b"))
+}
+
+test "globstar" {
+    assert(m("**", "a") && m("**", "a/b/c"))
+    assert(m("**/*.pg", "x.pg") && m("**/*.pg", "a/b/x.pg") && !m("**/*.pg", "a/b/x.md"))
+    assert(m("src/**/lib.pg", "src/lib.pg") && m("src/**/lib.pg", "src/a/b/lib.pg") && !m("src/**/lib.pg", "lib.pg"))
+    assert(m("a/**/b/**/c", "a/x/b/y/z/c") && m("a/**/**/c", "a/c"))
+    assert(m("src/**", "src/a/b") && m("src/**", "src") == true)
+    assert(!m("**/*.pg", ".hidden/x.pg") && !m("**", "a/.git/config"))
+    assert(m("**/.git/*", "a/.git/config"))
+    assert(!m("**/x", "../x"))
+}
+
+test "braces" {
+    assert(m("*.\{pg,toml}", "a.pg") && m("*.\{pg,toml}", "pg.toml") && !m("*.\{pg,toml}", "a.md"))
+    assert(m("\{src,tests}/**/*.pg", "tests/t.pg") && !m("\{src,tests}/**/*.pg", "docs/t.pg"))
+    assert(m("a\{b,c\{d,e}}f", "acef") && m("a\{b,c\{d,e}}f", "abf") && !m("a\{b,c\{d,e}}f", "acf"))
+    assert(m("\{a,}x", "x") && m("\{a,}x", "ax"))
+    assert(m("\{x}", "\{x}") && m("a\{x}\{b,c}", "a\{x}c"))
+    assert(m("\{a/b,c}/d", "a/b/d") && m("\{a/b,c}/d", "c/d"))
+    assert(m("[\{]", "\{") && m("\\\{a,b}", "\{a,b}"))
+}
+
+test "hidden files and options" {
+    assert(!m("*", ".env") && m(".*", ".env") && !m("?env", ".env") && !m("[.]env", ".env"))
+    let dot = Options { dot: true, ignore_case: false }
+    assert(compile_with("*", dot).unwrap().matches(".env"))
+    assert(compile_with("**/*.pg", dot).unwrap().matches(".config/x.pg"))
+    let ci = Options { dot: false, ignore_case: true }
+    assert(compile_with("*.PG", ci).unwrap().matches("a.pg") && compile_with("[A-C]x", ci).unwrap().matches("bX"))
+    assert(!m("*.PG", "a.pg"))
+}
+
+test "paths" {
+    assert(components("/a//./b/") == ["", "a", "b"])
+    assert(components("./x") == ["x"] && components("") == [])
+    assert(m("/usr/*", "/usr/bin") && !m("/usr/*", "usr/bin") && !m("usr/*", "/usr/bin"))
+    assert(m("./src/*.pg", "src/a.pg") && m("src//*.pg", "./src/a.pg"))
+    let p = compile("src/**/*.pg").unwrap()
+    assert(p.could_contain([]) && p.could_contain(["src"]) && p.could_contain(["src", "a", "b"]))
+    assert(!p.could_contain(["docs"]) && !p.could_contain(["src", ".git"]))
+    assert(!compile("src/*.pg").unwrap().could_contain(["src", "a"]))
+}
+
+test "errors" {
+    assert(compile("a[b") == Err("invalid pattern `a[b`: unclosed `[`"))
+    assert(compile("\{a,b") == Err("invalid pattern `\{a,b`: unclosed `\{`"))
+    assert(compile("a\\") == Err("invalid pattern `a\\`: `\\` at the end"))
+    assert(compile("\{a,b}\{c,d}\{e,f}\{g,h}\{i,j}\{k,l}\{m,n}\{o,p}\{q,r}\{s,t}\{u,v}\{w,x}\{y,z}").is_err())
+    assert(compile("\{a,b}\{c,d}\{e,f}").unwrap().alts.len() == 8)
+}
+
+test "helpers" {
+    assert(is_glob("src/*.pg") && !is_glob("src/main.pg") && is_glob("a\{b,c}"))
+    assert(escape("a*b[1].txt") == "a\\*b\\[1\\].txt")
+    for s in ["a*b", "x?[y]\{z,w}", "plain", "back\\slash"] {
+        assert(m(escape(s), s))
+    }
+    assert(filter(["a.pg", "b.md", "c.pg"], "*.pg") == Ok(["a.pg", "c.pg"]))
+    assert(compile("*.pg").unwrap().text() == "*.pg")
+}
+
+test "long inputs stay fast" {
+    let name = "a".repeat(2000)
+    assert(!m("*a*a*a*a*a*a*a*b", name))
+    let deep = "x/".repeat(300) + "y.pg"
+    assert(m("**/**/**/y.pg", deep) && !m("**/z/**/y.pg", deep))
+}
+
+test "documented examples" {
+    assert(compile_with("*.MD", Options { dot: true, ignore_case: true }).unwrap().matches(".readme.md"))
+    assert(compile("\{a,b}/*").unwrap().matches("b/x"))
+    assert(!default_options().dot)
+    assert(compile_with("*", Options { dot: true, ignore_case: false }).unwrap().matches(".env"))
+    assert(matches("*.txt", "notes.txt") == Ok(true) && matches("*.txt", "dir/notes.txt") == Ok(false))
+    assert((is_glob("src/*.pg"), is_glob("src/main.pg")) == (true, false))
+    assert(compile("**/test_*.pg").unwrap().matches("./tests/unit/test_x.pg"))
+    assert(compile("a/*").unwrap().matches_components(["a", "b"]))
+    let p = compile("src/**/*.pg").unwrap()
+    assert((p.could_contain(["src", "a"]), p.could_contain(["docs"])) == (true, false))
+    assert(compile("src/**/*.\{pg,toml}").unwrap().matches("src/a/b/lib.pg"))
+}

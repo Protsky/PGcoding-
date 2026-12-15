@@ -1,0 +1,264 @@
+// glob.walk: the files and directories under a root that match a glob pattern. This
+// module reads directories, so the dependency must be granted the file system:
+//
+//     [dependencies]
+//     glob = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/glob", allow = ["fs"] }
+//
+//     import glob.walk
+//
+//     fn main(io: Io) -> Result[(), Str] {
+//         for path in walk.walk(io.fs(), "project", "src/**/*.pg")? {
+//             io.println(path)   // "src/lib.pg", "src/util/x.pg", ...
+//         }
+//         Ok(())
+//     }
+//
+// The plain matching functions (module `glob`) need no grant. The walk only enters
+// directories that a match could be under, so `src/*.pg` lists the root and `src`
+// alone; hidden directories are entered only when the pattern can match them.
+// `Walker` does the walk step by step without touching the file system, for a caller
+// that lists directories some other way (or a test that fakes them).
+
+import lib
+
+/// The deepest a walk goes below its root (it stops symbolic-link loops under `**`).
+///
+/// ```
+/// walk.MAX_DEPTH   // 64
+/// ```
+pub const MAX_DEPTH: Int = 64
+
+/// The paths under `root` that match `pattern`, relative to `root`, sorted; files and
+/// directories alike. An error if the pattern is invalid or `root` cannot be listed;
+/// directories below it that cannot be listed are skipped.
+///
+/// ```
+/// walk.walk(io.fs(), ".", "**/*.toml")   // Ok(["pg.toml", "examples/demo/pg.toml"])
+/// ```
+pub fn walk(fs: Fs, root: Str, pattern: Str) -> Result[[Str], Str] {
+    walk_pattern(fs, root, lib.compile(pattern)?, MAX_DEPTH)
+}
+
+/// `walk` with a compiled pattern (for its options) and a depth limit: `max_depth`
+/// components below `root` at most.
+///
+/// ```
+/// let p = glob.compile_with("*", glob.Options { dot: true, ignore_case: false })?
+/// walk.walk_pattern(io.fs(), "/etc", p, 1)   // Ok([".pwd.lock", "hosts", ...])
+/// ```
+pub fn walk_pattern(fs: Fs, root: Str, pattern: lib.Pattern, max_depth: Int) -> Result[[Str], Str] {
+    var w = walker(root, pattern, max_depth)
+    while true {
+        match w.next_dir() {
+            Some(dir) => w.feed(fs.list_dir(dir))?,
+            None => return Ok(w.results()),
+        }
+    }
+}
+
+/// A walk in progress: ask it which directory to list next, give it the entries.
+///
+/// ```
+/// var w = walk.walker("root", glob.compile("*.pg").unwrap(), 8)
+/// w.next_dir()   // Some("root")
+/// ```
+pub struct Walker {
+    root: Str,
+    pattern: lib.Pattern,
+    max_depth: Int,
+    pending: [[Str]],
+    current: [Str],
+    listing: Bool,
+    found: [Str],
+}
+
+/// A walk of `root` for `pattern`, `max_depth` components deep at most.
+///
+/// ```
+/// walk.walker(".", glob.compile("**").unwrap(), 3).results()   // []
+/// ```
+pub fn walker(root: Str, pattern: lib.Pattern, max_depth: Int) -> Walker {
+    Walker { root: root, pattern: pattern, max_depth: max_depth, pending: [[]], current: [], listing: false, found: [] }
+}
+
+impl Walker {
+    /// The next directory to list (`root` joined with its relative path), or `None`
+    /// when the walk is done. Each one must be answered with `feed`.
+    ///
+    /// ```
+    /// var w = walk.walker("r", glob.compile("a/*").unwrap(), 8)
+    /// w.next_dir()   // Some("r")
+    /// ```
+    pub fn next_dir(inout self) -> Option[Str] {
+        if self.listing {
+            panic("Walker.next_dir called again before feed")
+        }
+        match self.pending.pop() {
+            Some(dir) => {
+                self.current = dir
+                self.listing = true
+                Some(join(self.root, dir))
+            }
+            None => None,
+        }
+    }
+
+    /// Gives the walk the entry names of the directory `next_dir` returned (as
+    /// `Fs.list_dir` does). An error for the root only: a directory below it that
+    /// cannot be listed (most often a file) is skipped.
+    ///
+    /// ```
+    /// var w = walk.walker("r", glob.compile("*.pg").unwrap(), 8)
+    /// let _ = w.next_dir()
+    /// w.feed(Ok(["b.pg", "a.pg", "c.md"]))
+    /// w.results()   // ["a.pg", "b.pg"]
+    /// ```
+    pub fn feed(inout self, entries: Result[[Str], Str]) -> Result[(), Str] {
+        if !self.listing {
+            panic("Walker.feed called without next_dir")
+        }
+        self.listing = false
+        let names = match entries {
+            Ok(xs) => xs,
+            Err(e) => {
+                if self.current.len() == 0 {
+                    return Err("cannot list `{self.root}`: {e}")
+                }
+                return Ok(())
+            }
+        }
+        // sorted backwards so that the stack pops directories in order
+        for name in names.sorted().reversed() {
+            if name != "" && name != "." && name != ".." && !name.contains("/") {
+                let child = self.current + [name]
+                if self.pattern.matches_components(child) {
+                    self.found.push(child.join("/"))
+                }
+                if child.len() < self.max_depth && self.pattern.could_contain(child) {
+                    self.pending.push(child)
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The matching paths found so far, relative to the root, sorted.
+    ///
+    /// ```
+    /// walk.walker(".", glob.compile("*").unwrap(), 1).results()   // []
+    /// ```
+    pub fn results(self) -> [Str] {
+        self.found.sorted()
+    }
+}
+
+fn join(root: Str, rel: [Str]) -> Str {
+    if rel.len() == 0 {
+        return root
+    }
+    let tail = rel.join("/")
+    if root == "" || root == "." {
+        return tail
+    }
+    if root.ends_with("/") {
+        return root + tail
+    }
+    root + "/" + tail
+}
+
+// A walk over a fake tree: `tree` maps each directory path (as the walker names it)
+// to its entries; also returns the directories listed.
+fn fake(root: Str, pattern: Str, tree: Map[Str, [Str]]) -> ([Str], [Str]) {
+    var w = walker(root, lib.compile(pattern).unwrap(), MAX_DEPTH)
+    var listed: [Str] = []
+    while true {
+        match w.next_dir() {
+            Some(dir) => {
+                listed.push(dir)
+                let entries = match tree.get(dir) {
+                    Some(xs) => Ok(xs),
+                    None => Err("not a directory"),
+                }
+                w.feed(entries).unwrap()
+            }
+            None => return (w.results(), listed),
+        }
+    }
+}
+
+fn sample() -> Map[Str, [Str]] {
+    var t = Map[Str, [Str]].new()
+    t.set("p", ["pg.toml", "src", "docs", ".git", "README.md"])
+    t.set("p/src", ["lib.pg", "util", "notes.md"])
+    t.set("p/src/util", ["x.pg", "deep"])
+    t.set("p/src/util/deep", ["y.pg"])
+    t.set("p/docs", ["guide.md"])
+    t.set("p/.git", ["config", "HEAD"])
+    t
+}
+
+test "walks only where matches can be" {
+    let (found, listed) = fake("p", "src/**/*.pg", sample())
+    assert(found == ["src/lib.pg", "src/util/deep/y.pg", "src/util/x.pg"])
+    // `docs` and `.git` are never listed; files under `src` are tried and skipped
+    assert(!listed.contains("p/docs") && !listed.contains("p/.git"))
+    assert(listed.contains("p/src/util/deep"))
+}
+
+test "patterns" {
+    let t = sample()
+    assert(fake("p", "*", t).0 == ["README.md", "docs", "pg.toml", "src"])
+    assert(fake("p", "*.md", t).0 == ["README.md"])
+    assert(fake("p", "**/*.md", t).0 == ["README.md", "docs/guide.md", "src/notes.md"])
+    assert(fake("p", ".*/*", t).0 == [".git/HEAD", ".git/config"])
+    assert(fake("p", "src/*", t).0 == ["src/lib.pg", "src/notes.md", "src/util"])
+    assert(fake("p", "\{docs,src/util}/*", t).0 == ["docs/guide.md", "src/util/deep", "src/util/x.pg"])
+    assert(fake("p", "nothing/**", t).0 == [])
+    let (_, listed) = fake("p", "src/*.pg", t)
+    assert(listed == ["p", "p/src"])
+}
+
+test "roots" {
+    var t = Map[Str, [Str]].new()
+    t.set(".", ["a.pg"])
+    t.set("/", ["etc"])
+    t.set("/etc", ["hosts"])
+    assert(fake(".", "*.pg", t).0 == ["a.pg"])
+    assert(fake("/", "*/*", t).0 == ["etc/hosts"])
+    var w = walker("missing", lib.compile("*").unwrap(), 8)
+    assert(w.next_dir() == Some("missing"))
+    assert(w.feed(Err("no such directory")) == Err("cannot list `missing`: no such directory"))
+    assert(w.next_dir() == None)
+}
+
+test "depth limit and odd names" {
+    var t = Map[Str, [Str]].new()
+    t.set("r", ["loop", "..", ".", "a/b"])
+    t.set("r/loop", ["loop"])
+    t.set("r/loop/loop", ["loop"])
+    t.set("r/loop/loop/loop", ["loop"])
+    var w = walker("r", lib.compile("**").unwrap(), 2)
+    var n = 0
+    while true {
+        match w.next_dir() {
+            Some(dir) => {
+                n += 1
+                w.feed(match t.get(dir) {
+                    Some(xs) => Ok(xs),
+                    None => Err("no"),
+                }).unwrap()
+            }
+            None => break,
+        }
+    }
+    assert(w.results() == ["loop", "loop/loop"] && n == 2)
+}
+
+test "documented examples" {
+    var w = walker("r", lib.compile("*.pg").unwrap(), 8)
+    assert(w.next_dir() == Some("r"))
+    assert(w.feed(Ok(["b.pg", "a.pg", "c.md"])) == Ok(()))
+    assert(w.results() == ["a.pg", "b.pg"] && w.next_dir() == None)
+    assert(walker(".", lib.compile("**").unwrap(), 3).results() == [])
+    assert(MAX_DEPTH == 64)
+}

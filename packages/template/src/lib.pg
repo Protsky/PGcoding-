@@ -1,0 +1,725 @@
+// template: Mustache templates over `std.json` values, so the data can come straight
+// from JSON. Variables (`{{name}}` escaped, `{{{name}}}` and `{{& name}}` raw), dotted
+// names (`{{user.name}}`, `{{items.0}}`), the implicit iterator `{{.}}`, sections
+// (`{{#items}}...{{/items}}`, repeated for each element of a list), inverted sections
+// (`{{^items}}none{{/items}}`), comments (`{{! note }}`), partials (`{{> name}}`, passed
+// as a map) and delimiter changes (`{{=<% %>=}}`) all follow the Mustache specification,
+// standalone lines included. Compile once, render many times. Pure PG, no grants needed:
+//
+//     [dependencies]
+//     template = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/template" }
+//
+//     import template
+//     import std.json
+//     let t = template.compile("Hello \{\{name}}!\{\{#admin}} (admin)\{\{/admin}}")?
+//     t.render(json.parse("\{\"name\": \"Ada\", \"admin\": true}")?)   // "Hello Ada! (admin)"
+//
+// Falsy values (a section is skipped, an inverted section shown) are `null`, `false`,
+// `""`, `[]` and a missing name; everything else, `0` included, is truthy. Lambdas are
+// not supported (JSON has no functions).
+
+import std.json
+
+/// A compiled template: parse it once with `compile`, then `render` it with any data.
+///
+/// ```
+/// let t = template.compile("\{\{#xs}}<\{\{.}}>\{\{/xs}}").unwrap()
+/// t.render(json.parse("\{\"xs\": [1, 2]}").unwrap())   // "<1><2>"
+/// ```
+pub struct Template {
+    nodes: [Node],
+    source: Str,
+}
+
+// Paths are the dotted name split at `.`; `.` alone is the empty path.
+enum Node {
+    Text(Str),
+    Var([Str], Bool, Int),
+    Section([Str], Bool, [Node], Int),
+    Partial(Str, Str, Int),
+}
+
+const VAR: Int = 0
+const RAW: Int = 1
+const SECTION: Int = 2
+const INVERTED: Int = 3
+const CLOSE: Int = 4
+const COMMENT: Int = 5
+const PARTIAL: Int = 6
+const DELIMS: Int = 7
+
+// A tag (`kind`, its name, its line) or a piece of text holding at most one line break,
+// at its end (`kind == -1`). `indent` is the white space before a standalone partial.
+struct Piece {
+    kind: Int,
+    text: Str,
+    line: Int,
+    indent: Str,
+}
+
+/// `src` compiled, or an error naming the line: an unclosed tag or section, a closing
+/// tag that does not match, an empty tag or bad delimiters.
+///
+/// ```
+/// template.compile("\{\{#a}}x")   // Err("line 1: section `a` is never closed")
+/// ```
+pub fn compile(src: Str) -> Result[Template, Str] {
+    let pieces = scan(src)?
+    var pos = 0
+    let nodes = build(pieces, &pos, "", 0)?
+    Ok(Template { nodes: nodes, source: src })
+}
+
+/// Every template of `sources` (name to source text) compiled, for use as partials;
+/// an error names the template and the line.
+///
+/// ```
+/// var srcs: Map[Str, Str] = Map.new()
+/// srcs.set("item", "<li>{{.}}</li>")
+/// let partials = template.compile_all(srcs).unwrap()
+/// template.compile("\{\{#xs}}\{\{> item}}\{\{/xs}}").unwrap()
+///     .render_with(json.parse("\{\"xs\": [\"a\"]}").unwrap(), partials)   // "<li>a</li>"
+/// ```
+pub fn compile_all(sources: Map[Str, Str]) -> Result[Map[Str, Template], Str] {
+    var out: Map[Str, Template] = Map.new()
+    for (name, src) in sources {
+        match compile(src) {
+            Ok(t) => out.set(name, t),
+            Err(e) => return Err("template `{name}`: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+/// `src` compiled and rendered with `data` in one step.
+///
+/// ```
+/// template.render("\{\{a.b}}", json.parse("\{\"a\": \{\"b\": \"<x>\"}}").unwrap())   // Ok("&lt;x&gt;")
+/// ```
+pub fn render(src: Str, data: json.Json) -> Result[Str, Str] {
+    Ok(compile(src)?.render(data))
+}
+
+/// `src` rendered with data given as JSON text; errors come from the template or the
+/// JSON.
+///
+/// ```
+/// template.render_json("\{\{^xs}}empty\{\{/xs}}", "\{\"xs\": []}")   // Ok("empty")
+/// ```
+pub fn render_json(src: Str, data: Str) -> Result[Str, Str] {
+    let t = compile(src)?
+    Ok(t.render(json.parse(data)?))
+}
+
+/// `s` with `&`, `<`, `>`, `"` and `'` replaced by HTML entities, as `{{name}}` does.
+///
+/// ```
+/// template.escape_html("a < 'b'")   // "a &lt; &#39;b&#39;"
+/// ```
+pub fn escape_html(s: Str) -> Str {
+    var b = StrBuilder.new()
+    var start = 0
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        let e = if c == 38 {
+            "&amp;"
+        } else if c == 60 {
+            "&lt;"
+        } else if c == 62 {
+            "&gt;"
+        } else if c == 34 {
+            "&quot;"
+        } else if c == 39 {
+            "&#39;"
+        } else {
+            ""
+        }
+        if e != "" {
+            b.push(s.slice(start, i))
+            b.push(e)
+            start = i + 1
+        }
+    }
+    if start == 0 {
+        return s
+    }
+    b.push(s.slice(start, s.len()))
+    b.to_str()
+}
+
+/// How a value is written by `{{name}}` (before escaping): strings as they are, numbers
+/// in decimal (a float without a fraction as an integer), `true`/`false`, `null` as
+/// nothing, arrays and objects as compact JSON.
+///
+/// ```
+/// template.show(json.Number(2.0))   // "2"
+/// ```
+pub fn show(v: json.Json) -> Str {
+    match v {
+        json.Null => "",
+        json.Boolean(b) => if b { "true" } else { "false" },
+        json.Integer(n) => n.to_str(),
+        json.Number(f) => if f.is_finite() && f.floor() == f && f.abs() < 1000000000000000.0 {
+            f.to_int().to_str()
+        } else {
+            f.to_str()
+        },
+        json.Text(s) => s,
+        _ => v.stringify(),
+    }
+}
+
+/// Whether a section shows for `v`: not for `null`, `false`, `""` or `[]`.
+///
+/// ```
+/// template.truthy(json.Integer(0))   // true
+/// ```
+pub fn truthy(v: json.Json) -> Bool {
+    match v {
+        json.Null => false,
+        json.Boolean(b) => b,
+        json.Text(s) => s != "",
+        json.Array(xs) => xs.len() > 0,
+        _ => true,
+    }
+}
+
+impl Template {
+    /// The template rendered with `data`; a missing name renders as nothing and a
+    /// partial tag renders nothing (there are no partials).
+    ///
+    /// ```
+    /// template.compile("Hi \{\{who}}\{\{missing}}!").unwrap().render(json.parse("\{\"who\": \"you\"}").unwrap())
+    /// // "Hi you!"
+    /// ```
+    pub fn render(self, data: json.Json) -> Str {
+        self.render_with(data, Map.new())
+    }
+
+    /// The template rendered with `data`, taking `{{> name}}` from `partials`; a
+    /// missing partial renders as nothing.
+    ///
+    /// ```
+    /// var ps: Map[Str, template.Template] = Map.new()
+    /// ps.set("b", template.compile("[\{\{x}}]").unwrap())
+    /// template.compile("a\{\{>b}}").unwrap().render_with(json.parse("\{\"x\": 1}").unwrap(), ps)   // "a[1]"
+    /// ```
+    pub fn render_with(self, data: json.Json, partials: Map[Str, Template]) -> Str {
+        var st = State { partials: partials, strict: false, escape: true, error: "", place: "", depth: 0 }
+        var out = StrBuilder.new()
+        render_nodes(self.nodes, [data], &out, &st)
+        out.to_str()
+    }
+
+    /// Like `render_with`, but a variable whose name resolves to nothing, or a partial
+    /// that is not in `partials`, is an error naming its line.
+    ///
+    /// ```
+    /// template.compile("a\n\{\{b}}").unwrap().render_strict(json.parse("\{}").unwrap(), Map.new())
+    /// // Err("line 2: no value for `b`")
+    /// ```
+    pub fn render_strict(self, data: json.Json, partials: Map[Str, Template]) -> Result[Str, Str] {
+        var st = State { partials: partials, strict: true, escape: true, error: "", place: "", depth: 0 }
+        var out = StrBuilder.new()
+        render_nodes(self.nodes, [data], &out, &st)
+        if st.error != "" { Err(st.error) } else { Ok(out.to_str()) }
+    }
+
+    /// Like `render_with`, but `{{name}}` is not HTML-escaped: for output that is not
+    /// HTML, such as plain-text mail or generated code.
+    ///
+    /// ```
+    /// template.compile("if a \{\{op}} b").unwrap().render_text(json.parse("\{\"op\": \"<\"}").unwrap(), Map.new())
+    /// // "if a < b"
+    /// ```
+    pub fn render_text(self, data: json.Json, partials: Map[Str, Template]) -> Str {
+        var st = State { partials: partials, strict: false, escape: false, error: "", place: "", depth: 0 }
+        var out = StrBuilder.new()
+        render_nodes(self.nodes, [data], &out, &st)
+        out.to_str()
+    }
+
+    /// The names of the partials the template uses, in order of first use.
+    ///
+    /// ```
+    /// template.compile("\{\{>a}}\{\{#x}}\{\{>b}}\{\{>a}}\{\{/x}}").unwrap().partial_names()   // ["a", "b"]
+    /// ```
+    pub fn partial_names(self) -> [Str] {
+        var out: [Str] = []
+        collect_partials(self.nodes, &out)
+        out
+    }
+
+    /// The source text the template was compiled from.
+    ///
+    /// ```
+    /// template.compile("\{\{x}}").unwrap().source()   // "\{\{x}}"
+    /// ```
+    pub fn source(self) -> Str {
+        self.source
+    }
+}
+
+fn collect_partials(nodes: [Node], inout out: [Str]) {
+    for n in nodes {
+        match n {
+            Partial(name, _, _) => {
+                if !out.contains(name) {
+                    out.push(name)
+                }
+            }
+            Section(_, _, inner, _) => collect_partials(inner, &out),
+            _ => {}
+        }
+    }
+}
+
+// --- scanning ---
+
+fn find_from(s: Str, needle: Str, from: Int) -> Int {
+    match s.slice(from, s.len()).find(needle) {
+        Some(k) => from + k,
+        None => -1,
+    }
+}
+
+fn count_lines(s: Str) -> Int {
+    var n = 0
+    for i in 0..s.len() {
+        if s.byte_at(i) == 10 {
+            n += 1
+        }
+    }
+    n
+}
+
+// The pieces of `src`, with standalone tags' lines reduced to the tag.
+fn scan(src: Str) -> Result[[Piece], Str] {
+    var pieces: [Piece] = []
+    var line_start = 0
+    var open = "\{\{"
+    var close = "}}"
+    var line = 1
+    var i = 0
+    while i < src.len() {
+        let k = find_from(src, open, i)
+        let text_end = if k < 0 { src.len() } else { k }
+        // text, cut after each line break; a finished line may be standalone
+        var t = i
+        while t < text_end {
+            let nl = find_from(src, "\n", t)
+            let end = if nl < 0 || nl >= text_end { text_end } else { nl + 1 }
+            pieces.push(Piece { kind: -1, text: src.slice(t, end), line: line, indent: "" })
+            t = end
+            if src.byte_at(end - 1) == 10 {
+                standalone(&pieces, line_start)
+                line_start = pieces.len()
+                line += 1
+            }
+        }
+        if k < 0 {
+            break
+        }
+        let (piece, next, delims) = tag_at(src, k, open, close, line)?
+        line += count_lines(src.slice(k, next))
+        if piece.kind == DELIMS {
+            open = delims.0
+            close = delims.1
+        }
+        pieces.push(piece)
+        i = next
+    }
+    standalone(&pieces, line_start)
+    Ok(pieces)
+}
+
+// The tag starting at `k`: its piece, the index after it and, for a delimiter change,
+// the new delimiters.
+fn tag_at(src: Str, k: Int, open: Str, close: Str, line: Int) -> Result[(Piece, Int, (Str, Str)), Str] {
+    var j = k + open.len()
+    let first = if j < src.len() { src.slice(j, j + 1) } else { "" }
+    let triple = first == "\{" && open == "\{\{"
+    let closing = if triple { "}" + close } else if first == "=" { "=" + close } else { close }
+    if triple || first == "=" {
+        j += 1
+    }
+    let e = find_from(src, closing, j)
+    if e < 0 {
+        return Err("line {line}: unclosed tag `{open}`")
+    }
+    let body = src.slice(j, e).trim()
+    let next = e + closing.len()
+    if triple {
+        return Ok((tag(RAW, body, line), next, ("", "")))
+    }
+    if first == "=" {
+        let ds = body.words()
+        if ds.len() != 2 || ds[0].contains("=") || ds[1].contains("=") {
+            return Err("line {line}: invalid delimiters `{body}`")
+        }
+        return Ok((tag(DELIMS, "", line), next, (ds[0], ds[1])))
+    }
+    let c = if body == "" { "" } else { body.slice(0, 1) }
+    let kind = match c {
+        "#" => SECTION,
+        "^" => INVERTED,
+        "/" => CLOSE,
+        "!" => COMMENT,
+        ">" => PARTIAL,
+        "&" => RAW,
+        _ => VAR,
+    }
+    let name = if kind == VAR { body } else { body.slice(1, body.len()).trim() }
+    if name == "" && kind != COMMENT {
+        return Err("line {line}: empty tag")
+    }
+    if kind != COMMENT && kind != PARTIAL && !valid_name(name) {
+        return Err("line {line}: invalid name `{name}`")
+    }
+    Ok((tag(kind, name, line), next, ("", "")))
+}
+
+fn tag(kind: Int, name: Str, line: Int) -> Piece {
+    Piece { kind: kind, text: name, line: line, indent: "" }
+}
+
+fn valid_name(name: Str) -> Bool {
+    if name == "." {
+        return true
+    }
+    !name.contains(" ") && !name.split(".").any(fn(p) { p == "" })
+}
+
+// If the pieces from `from` on (one line) are a single section, inverted, closing,
+// comment, partial or delimiter tag with only white space around it, drops that white
+// space and the line break, remembering a partial's indentation.
+fn standalone(inout pieces: [Piece], from: Int) {
+    var tag_at = -1
+    for k in from..pieces.len() {
+        let p = pieces[k]
+        if p.kind >= 0 {
+            if tag_at >= 0 || p.kind == VAR || p.kind == RAW {
+                return
+            }
+            tag_at = k
+        } else if p.text.trim() != "" {
+            return
+        }
+    }
+    if tag_at < 0 {
+        return
+    }
+    var t = pieces[tag_at]
+    if t.kind == PARTIAL {
+        t.indent = pieces.slice(from, tag_at).map(fn(p) { p.text }).join("")
+    }
+    while pieces.len() > from {
+        let _ = pieces.pop()
+    }
+    pieces.push(t)
+}
+
+// The nodes from `pos` up to the closing tag of `open` (opened on `open_line`), or to the
+// end when `open` is empty.
+fn build(pieces: [Piece], inout pos: Int, open: Str, open_line: Int) -> Result[[Node], Str] {
+    var out: [Node] = []
+    while pos < pieces.len() {
+        let p = pieces[pos]
+        pos += 1
+        if p.kind == -1 {
+            push_text(&out, p.text)
+        } else if p.kind == VAR || p.kind == RAW {
+            out.push(Var(path_of(p.text), p.kind == VAR, p.line))
+        } else if p.kind == SECTION || p.kind == INVERTED {
+            let inner = build(pieces, &pos, p.text, p.line)?
+            out.push(Section(path_of(p.text), p.kind == INVERTED, inner, p.line))
+        } else if p.kind == PARTIAL {
+            out.push(Partial(p.text, p.indent, p.line))
+        } else if p.kind == CLOSE {
+            if open == "" {
+                return Err("line {p.line}: closing tag `{p.text}` has no opening tag")
+            }
+            if p.text != open {
+                return Err("line {p.line}: closing tag `{p.text}` does not match `{open}` opened on line {open_line}")
+            }
+            return Ok(out)
+        }
+    }
+    if open != "" {
+        return Err("line {open_line}: section `{open}` is never closed")
+    }
+    Ok(out)
+}
+
+fn push_text(inout out: [Node], t: Str) {
+    if let Some(Text(prev)) = out.last() {
+        let _ = out.pop()
+        out.push(Text(prev + t))
+    } else {
+        out.push(Text(t))
+    }
+}
+
+fn path_of(name: Str) -> [Str] {
+    if name == "." { [] } else { name.split(".") }
+}
+
+// --- rendering ---
+
+struct State {
+    partials: Map[Str, Template],
+    strict: Bool,
+    escape: Bool,
+    error: Str,
+    place: Str,
+    depth: Int,
+}
+
+const MAX_PARTIAL_DEPTH: Int = 64
+
+// The value `path` names: the first context (innermost first) that has the first part,
+// then the other parts inside it. Numeric parts index arrays.
+fn lookup(stack: [json.Json], path: [Str]) -> Option[json.Json] {
+    if path.len() == 0 {
+        return stack.last()
+    }
+    var k = stack.len() - 1
+    while k >= 0 {
+        if let Some(v) = member(stack[k], path[0]) {
+            var cur = v
+            for i in 1..path.len() {
+                cur = member(cur, path[i])?
+            }
+            return Some(cur)
+        }
+        k -= 1
+    }
+    None
+}
+
+fn member(v: json.Json, key: Str) -> Option[json.Json] {
+    match v {
+        json.Object(_) => v.get(key),
+        json.Array(_) => v.at(key.parse_int()?),
+        _ => None,
+    }
+}
+
+fn fail(inout st: State, line: Int, msg: Str) {
+    if st.error == "" {
+        st.error = "{st.place}line {line}: {msg}"
+    }
+}
+
+fn render_nodes(nodes: [Node], stack: [json.Json], inout out: StrBuilder, inout st: State) {
+    for n in nodes {
+        match n {
+            Text(t) => out.push(t),
+            Var(path, escape, line) => {
+                match lookup(stack, path) {
+                    Some(v) => out.push(if escape && st.escape { escape_html(show(v)) } else { show(v) }),
+                    None => {
+                        if st.strict {
+                            fail(&st, line, "no value for `{path.join(".")}`")
+                        }
+                    }
+                }
+            }
+            Section(path, inverted, inner, _) => render_section(path, inverted, inner, stack, &out, &st),
+            Partial(name, indent, line) => render_partial(name, indent, line, stack, &out, &st),
+        }
+    }
+}
+
+fn render_section(path: [Str], inverted: Bool, inner: [Node], stack: [json.Json], inout out: StrBuilder, inout st: State) {
+    let v = lookup(stack, path).unwrap_or(json.Null)
+    if inverted {
+        if !truthy(v) {
+            render_nodes(inner, stack, &out, &st)
+        }
+        return
+    }
+    match v {
+        json.Array(xs) => {
+            for x in xs {
+                render_nodes(inner, stack + [x], &out, &st)
+            }
+        }
+        _ => {
+            if truthy(v) {
+                render_nodes(inner, stack + [v], &out, &st)
+            }
+        }
+    }
+}
+
+fn render_partial(name: Str, indent: Str, line: Int, stack: [json.Json], inout out: StrBuilder, inout st: State) {
+    let t = match st.partials.get(name) {
+        Some(t) => t,
+        None => {
+            if st.strict {
+                fail(&st, line, "no partial named `{name}`")
+            }
+            return
+        }
+    }
+    if st.depth >= MAX_PARTIAL_DEPTH {
+        fail(&st, line, "partials nested more than {MAX_PARTIAL_DEPTH} deep")
+        return
+    }
+    // a standalone partial is indented like its tag, line by line of its source
+    let body = if indent == "" { t } else { compile(indent_lines(t.source, indent)).unwrap_or(t) }
+    let saved = st.place
+    st.place = "partial `{name}`, "
+    st.depth += 1
+    render_nodes(body.nodes, stack, &out, &st)
+    st.depth -= 1
+    st.place = saved
+}
+
+fn indent_lines(src: Str, indent: Str) -> Str {
+    let lines = src.split("\n")
+    var b = StrBuilder.new()
+    for (i, l) in lines.enumerate() {
+        if i > 0 {
+            b.push("\n")
+        }
+        if !(i == lines.len() - 1 && l == "") {
+            b.push(indent)
+        }
+        b.push(l)
+    }
+    b.to_str()
+}
+
+fn data(s: Str) -> json.Json {
+    json.parse(s).unwrap()
+}
+
+fn r(src: Str, d: Str) -> Str {
+    compile(src).unwrap().render(data(d))
+}
+
+test "variables" {
+    assert(r("Hello, \{\{name}}!", "\{\"name\": \"World\"}") == "Hello, World!")
+    assert(r("\{\{x}}|\{\{\{x}}}|\{\{& x}}", "\{\"x\": \"<a href='q'>&\\\"</a>\"}") ==
+        "&lt;a href=&#39;q&#39;&gt;&amp;&quot;&lt;/a&gt;|<a href='q'>&\"</a>|<a href='q'>&\"</a>")
+    assert(r("\{\{ n }} \{\{f}} \{\{g}} \{\{t}} \{\{z}}", "\{\"n\": 85, \"f\": 1.5, \"g\": 3.0, \"t\": true, \"z\": null}") ==
+        "85 1.5 3 true ")
+    assert(r("[\{\{missing}}]", "\{}") == "[]")
+    assert(r("\{\{a.b.c}} \{\{a.x.c}}", "\{\"a\": \{\"b\": \{\"c\": \"deep\"}}}") == "deep ")
+    assert(r("\{\{xs.1}} \{\{\{xs}}}", "\{\"xs\": [\"a\", \"b\"]}") == "b [\"a\",\"b\"]")
+    assert(r("\{\{.}}", "\"top\"") == "top")
+    assert(r("no tags", "null") == "no tags")
+}
+
+test "sections" {
+    assert(r("\{\{#b}}yes\{\{/b}}\{\{^b}}no\{\{/b}}", "\{\"b\": true}") == "yes")
+    assert(r("\{\{#b}}yes\{\{/b}}\{\{^b}}no\{\{/b}}", "\{\"b\": false}") == "no")
+    assert(r("\{\{#xs}}\{\{n}},\{\{/xs}}", "\{\"xs\": [\{\"n\": 1}, \{\"n\": 2}]}") == "1,2,")
+    assert(r("\{\{#xs}}(\{\{.}})\{\{/xs}}", "\{\"xs\": [1, \"two\", 3.5]}") == "(1)(two)(3.5)")
+    assert(r("\{\{#o}}\{\{a}}-\{\{b}}\{\{/o}}", "\{\"o\": \{\"a\": 1}, \"b\": \"outer\"}") == "1-outer")
+    assert(r("\{\{#e}}x\{\{/e}}\{\{^e}}empty\{\{/e}}", "\{\"e\": []}") == "empty")
+    assert(r("\{\{#s}}x\{\{/s}}\{\{#z}}zero\{\{/z}}", "\{\"s\": \"\", \"z\": 0}") == "zero")
+    assert(r("\{\{^missing}}none\{\{/missing}}", "\{}") == "none")
+    assert(r("\{\{#a.b}}\{\{c}}\{\{/a.b}}", "\{\"a\": \{\"b\": \{\"c\": \"x\"}}}") == "x")
+    assert(r("\{\{#xs}}\{\{#ys}}\{\{.}}\{\{/ys}};\{\{/xs}}", "\{\"xs\": [\{\"ys\": [1, 2]}, \{\"ys\": [3]}]}") == "12;3;")
+}
+
+test "standalone lines" {
+    assert(r("a\n\{\{#b}}\nin\n\{\{/b}}\nz\n", "\{\"b\": true}") == "a\nin\nz\n")
+    assert(r("  \{\{! note }}  \nx", "\{}") == "x")
+    assert(r("a \{\{#b}}x\{\{/b}} c", "\{\"b\": true}") == "a x c")
+    assert(r("\{\{#b}}\r\nx\r\n\{\{/b}}\r\n", "\{\"b\": true}") == "x\r\n")
+    assert(r("\{\{x}}\n", "\{\"x\": 1}") == "1\n")
+    assert(r("a\n\{\{!\nmulti\nline\n}}\nb", "\{}") == "a\nb")
+}
+
+test "delimiters" {
+    assert(r("\{\{=<% %>=}}<% x %> \{\{x}}", "\{\"x\": 1}") == "1 \{\{x}}")
+    assert(r("\{\{=| |=}}|#b|[|x|]|/b||=\{\{ }}=|\{\{x}}", "\{\"b\": true, \"x\": 2}") == "[2]2")
+}
+
+test "partials" {
+    var ps: Map[Str, Template] = Map.new()
+    ps.set("item", compile("<\{\{name}}>").unwrap())
+    ps.set("list", compile("|\n\{\{\{content}}}\n|\n").unwrap())
+    ps.set("node", compile("\{\{v}}\{\{#kids}}(\{\{> node}})\{\{/kids}}").unwrap())
+    let t = compile("\{\{#xs}}\{\{> item}}\{\{/xs}}").unwrap()
+    assert(t.render_with(data("\{\"xs\": [\{\"name\": \"a\"}, \{\"name\": \"b\"}]}"), ps) == "<a><b>")
+    let ind = compile("\\\n \{\{>list}}\n/\n").unwrap()
+    assert(ind.render_with(data("\{\"content\": \"<\\n->\"}"), ps) == "\\\n |\n <\n->\n |\n/\n")
+    let tree = compile("\{\{> node}}").unwrap()
+    assert(tree.render_with(data("\{\"v\": 1, \"kids\": [\{\"v\": 2, \"kids\": [\{\"v\": 3, \"kids\": []}]}]}"), ps) == "1(2(3))")
+    assert(compile("[\{\{> nope}}]").unwrap().render_with(data("\{}"), ps) == "[]")
+    assert(t.partial_names() == ["item"])
+}
+
+test "recursion is bounded" {
+    var ps: Map[Str, Template] = Map.new()
+    ps.set("loop", compile("x\{\{> loop}}").unwrap())
+    let out = compile("\{\{> loop}}").unwrap().render_strict(data("\{}"), ps)
+    assert(out.is_err())
+    assert(out.unwrap_or("").len() == 0)
+    assert(compile("\{\{> loop}}").unwrap().render_with(data("\{}"), ps) == "x".repeat(64))
+}
+
+test "compile errors name the line" {
+    assert(compile("\{\{#a}}x") == Err("line 1: section `a` is never closed"))
+    assert(compile("a\n\{\{#a}}\n\{\{/b}}") == Err("line 3: closing tag `b` does not match `a` opened on line 2"))
+    assert(compile("\{\{/a}}") == Err("line 1: closing tag `a` has no opening tag"))
+    assert(compile("x\ny \{\{name") == Err("line 2: unclosed tag `\{\{`"))
+    assert(compile("\{\{}}") == Err("line 1: empty tag"))
+    assert(compile("\{\{#}}") == Err("line 1: empty tag"))
+    assert(compile("\{\{a b}}") == Err("line 1: invalid name `a b`"))
+    assert(compile("\{\{a..b}}") == Err("line 1: invalid name `a..b`"))
+    assert(compile("\{\{=<%=}}") == Err("line 1: invalid delimiters `<%`"))
+    assert(compile("\{\{! a\nb }}\n\n\{\{/x}}") == Err("line 4: closing tag `x` has no opening tag"))
+    var srcs: Map[Str, Str] = Map.new()
+    srcs.set("bad", "\{\{#x}}")
+    assert(compile_all(srcs) == Err("template `bad`: line 1: section `x` is never closed"))
+}
+
+test "strict rendering" {
+    let t = compile("a\n\{\{#xs}}\{\{n}}\{\{/xs}}\n\{\{> p}}").unwrap()
+    assert(t.render_strict(data("\{\"xs\": [\{\"n\": 1}]}"), Map.new()) == Err("line 3: no partial named `p`"))
+    assert(t.render_strict(data("\{\"xs\": [\{}]}"), Map.new()) == Err("line 2: no value for `n`"))
+    var ps: Map[Str, Template] = Map.new()
+    ps.set("p", compile("\n\{\{q}}").unwrap())
+    assert(t.render_strict(data("\{\"xs\": []}"), ps) == Err("partial `p`, line 2: no value for `q`"))
+    assert(t.render_strict(data("\{\"xs\": [], \"q\": 7}"), ps) == Ok("a\n\n\n7"))
+}
+
+test "compile once, render many" {
+    let t = compile("\{\{#items}}\{\{name}}: \{\{price}}\n\{\{/items}}").unwrap()
+    for n in 0..20 {
+        let d = json.object([("items", json.Array([json.object([("name", json.Text("x{n}")), ("price", json.int(n))])]))])
+        assert(t.render(d) == "x{n}: {n}\n")
+    }
+}
+
+test "documented examples" {
+    let t = compile("Hello \{\{name}}!\{\{#admin}} (admin)\{\{/admin}}").unwrap()
+    assert(t.render(data("\{\"name\": \"Ada\", \"admin\": true}")) == "Hello Ada! (admin)")
+    assert(compile("\{\{#xs}}<\{\{.}}>\{\{/xs}}").unwrap().render(data("\{\"xs\": [1, 2]}")) == "<1><2>")
+    var srcs: Map[Str, Str] = Map.new()
+    srcs.set("item", "<li>\{\{.}}</li>")
+    let partials = compile_all(srcs).unwrap()
+    assert(compile("\{\{#xs}}\{\{> item}}\{\{/xs}}").unwrap().render_with(data("\{\"xs\": [\"a\"]}"), partials) == "<li>a</li>")
+    assert(render("\{\{a.b}}", data("\{\"a\": \{\"b\": \"<x>\"}}")) == Ok("&lt;x&gt;"))
+    assert(render_json("\{\{^xs}}empty\{\{/xs}}", "\{\"xs\": []}") == Ok("empty"))
+    assert(render_json("\{\{x}}", "\{bad").is_err())
+    assert(escape_html("a < 'b'") == "a &lt; &#39;b&#39;")
+    assert(show(json.Number(2.0)) == "2")
+    assert(truthy(json.Integer(0)))
+    assert(compile("Hi \{\{who}}\{\{missing}}!").unwrap().render(data("\{\"who\": \"you\"}")) == "Hi you!")
+    var ps: Map[Str, Template] = Map.new()
+    ps.set("b", compile("[\{\{x}}]").unwrap())
+    assert(compile("a\{\{>b}}").unwrap().render_with(data("\{\"x\": 1}"), ps) == "a[1]")
+    assert(compile("a\n\{\{b}}").unwrap().render_strict(data("\{}"), Map.new()) == Err("line 2: no value for `b`"))
+    assert(compile("\{\{>a}}\{\{#x}}\{\{>b}}\{\{>a}}\{\{/x}}").unwrap().partial_names() == ["a", "b"])
+    assert(compile("\{\{x}}").unwrap().source() == "\{\{x}}")
+    let code = compile("if a \{\{op}} b").unwrap()
+    assert(code.render_text(data("\{\"op\": \"<\"}"), Map.new()) == "if a < b")
+    assert(code.render(data("\{\"op\": \"<\"}")) == "if a &lt; b")
+}

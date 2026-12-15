@@ -1,0 +1,602 @@
+// log: leveled, structured logging. A `Logger` holds a minimum level, an output format
+// (logfmt, JSON lines or aligned text) and fixed fields such as the service name; each
+// call adds a message and its own typed key/value fields. Lines go to the `Console`
+// capability (standard error by default), or are returned as text for tests and custom
+// sinks. The package writes to the console, so it needs that grant:
+//
+//     [dependencies]
+//     log = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/log", allow = ["console"] }
+//
+//     import log
+//     let lg = log.logger(log.Info).with([log.str("svc", "api")])
+//     lg.info(io.console(), "listening", [log.int("port", 8080)])
+//     // level=info msg=listening svc=api port=8080
+//     lg.json().at(clock.unix_ms()).warn(io.console(), "slow", [log.float("ms", 812.5)])
+//     // {"time":"2026-12-15T10:04:05.123Z","level":"warn","msg":"slow","svc":"api","ms":812.5}
+
+import std.json
+import std.time
+
+/// How severe a message is, from `Trace` (most detail) to `Error`; levels compare in
+/// that order.
+///
+/// ```
+/// log.Debug < log.Warn   // true
+/// ```
+@derive(Ord)
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// The value of a field: text, an integer, a float or a flag.
+///
+/// ```
+/// log.int("n", 3).value   // Integer(3)
+/// ```
+pub enum Value {
+    Text(Str),
+    Integer(Int),
+    Number(Float),
+    Flag(Bool),
+}
+
+/// A key and its value, attached to a log line.
+///
+/// ```
+/// log.str("user", "ada")   // Field { key: "user", value: Text("ada") }
+/// ```
+pub struct Field {
+    key: Str,
+    value: Value,
+}
+
+/// How lines are written: `Logfmt` (`level=info msg=hi k=v`), `Json` (one object per
+/// line) or `Pretty` (`INFO  hi  k=v`, aligned for people).
+///
+/// ```
+/// log.logger(log.Info).pretty().format   // Pretty
+/// ```
+pub enum Format {
+    Logfmt,
+    Json,
+    Pretty,
+}
+
+/// A logger: messages below `min` are dropped; `fields` are added to every line after
+/// the message; `time`, when set, is the moment (milliseconds since 1970 UTC) written
+/// at the start of the line; `stdout` sends lines to standard output instead of
+/// standard error. Loggers are values: the builder methods return changed copies.
+///
+/// ```
+/// let lg = log.logger(log.Warn).json().with([log.str("svc", "db")])
+/// lg.format_line(log.Error, "down", [])   // Some("\{\"level\":\"error\",\"msg\":\"down\",\"svc\":\"db\"}")
+/// ```
+pub struct Logger {
+    min: Level,
+    format: Format,
+    fields: [Field],
+    time: Option[Int],
+    stdout: Bool,
+}
+
+/// A text field.
+///
+/// ```
+/// log.str("path", "/a b").value   // Text("/a b")
+/// ```
+pub fn str(key: Str, value: Str) -> Field {
+    Field { key: key, value: Text(value) }
+}
+
+/// An integer field.
+///
+/// ```
+/// log.int("status", 200).value   // Integer(200)
+/// ```
+pub fn int(key: Str, value: Int) -> Field {
+    Field { key: key, value: Integer(value) }
+}
+
+/// A float field.
+///
+/// ```
+/// log.float("ratio", 0.5).value   // Number(0.5)
+/// ```
+pub fn float(key: Str, value: Float) -> Field {
+    Field { key: key, value: Number(value) }
+}
+
+/// A flag field.
+///
+/// ```
+/// log.bool("cached", true).value   // Flag(true)
+/// ```
+pub fn bool(key: Str, value: Bool) -> Field {
+    Field { key: key, value: Flag(value) }
+}
+
+/// An `error` field holding `message`, the conventional key for a failure.
+///
+/// ```
+/// log.err("disk full").key   // "error"
+/// ```
+pub fn err(message: Str) -> Field {
+    str("error", message)
+}
+
+/// A logger that writes logfmt lines of level `min` and above to standard error.
+///
+/// ```
+/// log.logger(log.Info).enabled(log.Debug)   // false
+/// ```
+pub fn logger(min: Level) -> Logger {
+    Logger { min: min, format: Logfmt, fields: [], time: None, stdout: false }
+}
+
+/// The level named `s`: `trace`, `debug`, `info`, `warn` (or `warning`), `error`, in any
+/// letter case, for reading the level from configuration.
+///
+/// ```
+/// log.parse_level("WARNING")   // Ok(Warn)
+/// log.parse_level("loud")      // Err("unknown log level `loud` (expected trace, debug, info, warn or error)")
+/// ```
+pub fn parse_level(s: Str) -> Result[Level, Str] {
+    match s.trim().to_lower() {
+        "trace" => Ok(Trace),
+        "debug" => Ok(Debug),
+        "info" => Ok(Info),
+        "warn" | "warning" => Ok(Warn),
+        "error" => Ok(Error),
+        _ => Err("unknown log level `{s}` (expected trace, debug, info, warn or error)"),
+    }
+}
+
+/// The lower-case name of a level, as written in logfmt and JSON lines.
+///
+/// ```
+/// log.level_name(log.Warn)   // "warn"
+/// ```
+pub fn level_name(l: Level) -> Str {
+    match l {
+        Trace => "trace",
+        Debug => "debug",
+        Info => "info",
+        Warn => "warn",
+        Error => "error",
+    }
+}
+
+impl Logger {
+    /// This logger writing logfmt lines (the default).
+    ///
+    /// ```
+    /// log.logger(log.Info).json().logfmt().format   // Logfmt
+    /// ```
+    pub fn logfmt(self) -> Logger {
+        Logger { format: Logfmt, ..self }
+    }
+
+    /// This logger writing one JSON object per line.
+    ///
+    /// ```
+    /// log.logger(log.Info).json().format_line(log.Info, "hi", [])   // Some("\{\"level\":\"info\",\"msg\":\"hi\"}")
+    /// ```
+    pub fn json(self) -> Logger {
+        Logger { format: Json, ..self }
+    }
+
+    /// This logger writing aligned text for people: `INFO  message  k=v`.
+    ///
+    /// ```
+    /// log.logger(log.Info).pretty().format_line(log.Warn, "hot", [log.int("c", 90)])   // Some("WARN  hot  c=90")
+    /// ```
+    pub fn pretty(self) -> Logger {
+        Logger { format: Pretty, ..self }
+    }
+
+    /// This logger with another minimum level.
+    ///
+    /// ```
+    /// log.logger(log.Info).level(log.Trace).enabled(log.Trace)   // true
+    /// ```
+    pub fn level(self, min: Level) -> Logger {
+        Logger { min: min, ..self }
+    }
+
+    /// A logger that adds `fields` to every line, after those this one adds: a child
+    /// logger for a request or a component. A field whose key is already present
+    /// replaces the earlier value.
+    ///
+    /// ```
+    /// log.logger(log.Info).with([log.str("req", "7")]).format_line(log.Info, "ok", [])
+    /// // Some("level=info msg=ok req=7")
+    /// ```
+    pub fn with(self, fields: [Field]) -> Logger {
+        Logger { fields: merge(self.fields, fields), ..self }
+    }
+
+    /// This logger stamping its lines with the moment `unix_ms` (milliseconds since
+    /// 1970 UTC, as `clock.unix_ms()` gives), written first as an ISO 8601 time.
+    ///
+    /// ```
+    /// log.logger(log.Info).at(0).format_line(log.Info, "boot", [])
+    /// // Some("time=1970-01-01T00:00:00.000Z level=info msg=boot")
+    /// ```
+    pub fn at(self, unix_ms: Int) -> Logger {
+        Logger { time: Some(unix_ms), ..self }
+    }
+
+    /// This logger writing to standard output instead of standard error.
+    ///
+    /// ```
+    /// log.logger(log.Info).to_stdout().stdout   // true
+    /// ```
+    pub fn to_stdout(self) -> Logger {
+        Logger { stdout: true, ..self }
+    }
+
+    /// Whether a message of `level` would be written.
+    ///
+    /// ```
+    /// log.logger(log.Warn).enabled(log.Error)   // true
+    /// ```
+    pub fn enabled(self, level: Level) -> Bool {
+        level >= self.min
+    }
+
+    /// The line a message would produce, without the line break, or `None` if `level`
+    /// is below the minimum.
+    ///
+    /// ```
+    /// log.logger(log.Info).format_line(log.Info, "a \"q\"", [log.bool("ok", true)])
+    /// // Some("level=info msg=\"a \\\"q\\\"\" ok=true")
+    /// ```
+    pub fn format_line(self, level: Level, msg: Str, fields: [Field]) -> Option[Str] {
+        if !self.enabled(level) {
+            return None
+        }
+        let all = merge(self.fields, fields)
+        Some(match self.format {
+            Logfmt => logfmt_line(self.time, level, msg, all),
+            Json => json_line(self.time, level, msg, all),
+            Pretty => pretty_line(self.time, level, msg, all),
+        })
+    }
+
+    /// Writes the line for a message to the console, unless `level` is below the
+    /// minimum.
+    ///
+    /// ```
+    /// log.logger(log.Info).log(io.console(), log.Info, "started", [log.int("port", 80)])
+    /// ```
+    pub fn log(self, con: Console, level: Level, msg: Str, fields: [Field]) {
+        if let Some(line) = self.format_line(level, msg, fields) {
+            if self.stdout {
+                con.println(line)
+            } else {
+                con.eprintln(line)
+            }
+        }
+    }
+
+    /// Appends the line for a message to `lines` (unless `level` is below the
+    /// minimum): a sink for tests, buffering or another destination.
+    ///
+    /// ```
+    /// var lines: [Str] = []
+    /// log.logger(log.Info).record(&lines, log.Error, "boom", [])   // lines == ["level=error msg=boom"]
+    /// ```
+    pub fn record(self, inout lines: [Str], level: Level, msg: Str, fields: [Field]) {
+        if let Some(line) = self.format_line(level, msg, fields) {
+            lines.push(line)
+        }
+    }
+
+    /// `log` at level `Trace`.
+    ///
+    /// ```
+    /// lg.trace(io.console(), "step", [log.int("i", 3)])
+    /// ```
+    pub fn trace(self, con: Console, msg: Str, fields: [Field]) {
+        self.log(con, Trace, msg, fields)
+    }
+
+    /// `log` at level `Debug`.
+    ///
+    /// ```
+    /// lg.debug(io.console(), "cache miss", [log.str("key", k)])
+    /// ```
+    pub fn debug(self, con: Console, msg: Str, fields: [Field]) {
+        self.log(con, Debug, msg, fields)
+    }
+
+    /// `log` at level `Info`.
+    ///
+    /// ```
+    /// lg.info(io.console(), "listening", [log.int("port", 8080)])
+    /// ```
+    pub fn info(self, con: Console, msg: Str, fields: [Field]) {
+        self.log(con, Info, msg, fields)
+    }
+
+    /// `log` at level `Warn`.
+    ///
+    /// ```
+    /// lg.warn(io.console(), "retrying", [log.int("attempt", 2)])
+    /// ```
+    pub fn warn(self, con: Console, msg: Str, fields: [Field]) {
+        self.log(con, Warn, msg, fields)
+    }
+
+    /// `log` at level `Error`.
+    ///
+    /// ```
+    /// lg.error(io.console(), "request failed", [log.err(e)])
+    /// ```
+    pub fn error(self, con: Console, msg: Str, fields: [Field]) {
+        self.log(con, Error, msg, fields)
+    }
+}
+
+// `base` followed by `more`; a key of `more` already in `base` replaces its value there.
+fn merge(base: [Field], more: [Field]) -> [Field] {
+    var out = base
+    for f in more {
+        match out.position(fn(g) { g.key == f.key }) {
+            Some(i) => out[i] = f,
+            None => out.push(f),
+        }
+    }
+    out
+}
+
+/// The time `unix_ms` as written in log lines: `2026-12-15T10:04:05.123Z`.
+///
+/// ```
+/// log.timestamp(1000)   // "1970-01-01T00:00:01.000Z"
+/// ```
+pub fn timestamp(unix_ms: Int) -> Str {
+    time.from_unix_ms(unix_ms).format("YYYY-MM-DDThh:mm:ss.SSSZ")
+}
+
+/// A value as logfmt writes it: bare when it is a plain word, otherwise quoted with
+/// `\"`, `\\`, `\n`, `\r` and `\t` escapes (the empty string is `""`).
+///
+/// ```
+/// log.logfmt_value("two words")   // "\"two words\""
+/// ```
+pub fn logfmt_value(s: Str) -> Str {
+    if s != "" && !needs_quotes(s) {
+        return s
+    }
+    var b = StrBuilder.new()
+    b.push("\"")
+    var start = 0
+    for i in 0..s.len() {
+        let e = quoted_escape(s.byte_at(i))
+        if e != "" {
+            b.push(s.slice(start, i))
+            b.push(e)
+            start = i + 1
+        }
+    }
+    b.push(s.slice(start, s.len()))
+    b.push("\"")
+    b.to_str()
+}
+
+// The escape for byte `c` inside a quoted value, or "" if it stands for itself.
+fn quoted_escape(c: Int) -> Str {
+    if c == 34 {
+        "\\\""
+    } else if c == 92 {
+        "\\\\"
+    } else if c == 10 {
+        "\\n"
+    } else if c == 13 {
+        "\\r"
+    } else if c == 9 {
+        "\\t"
+    } else if c < 32 || c == 127 {
+        "\\u00" + hex2(c)
+    } else {
+        ""
+    }
+}
+
+fn bad_key_byte(c: Int) -> Bool {
+    c <= 32 || c == 34 || c == 61 || c == 92 || c == 127
+}
+
+fn needs_quotes(s: Str) -> Bool {
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        if bad_key_byte(c) {
+            return true
+        }
+    }
+    false
+}
+
+fn hex2(c: Int) -> Str {
+    let d = "0123456789abcdef"
+    d.slice(c / 16, c / 16 + 1) + d.slice(c % 16, c % 16 + 1)
+}
+
+// A key usable in logfmt: characters that would end it (space, `=`, `"`, control
+// characters) become `_`, and an empty key is `_`.
+fn logfmt_key(k: Str) -> Str {
+    if k == "" {
+        return "_"
+    }
+    if !needs_quotes(k) {
+        return k
+    }
+    var b = StrBuilder.new()
+    var start = 0
+    for i in 0..k.len() {
+        if bad_key_byte(k.byte_at(i)) {
+            b.push(k.slice(start, i))
+            b.push("_")
+            start = i + 1
+        }
+    }
+    b.push(k.slice(start, k.len()))
+    b.to_str()
+}
+
+fn value_text(v: Value) -> Str {
+    match v {
+        Text(s) => s,
+        Integer(n) => n.to_str(),
+        Number(f) => f.to_str(),
+        Flag(b) => if b { "true" } else { "false" },
+    }
+}
+
+fn logfmt_line(t: Option[Int], level: Level, msg: Str, fields: [Field]) -> Str {
+    var b = StrBuilder.new()
+    if let Some(ms) = t {
+        b.push("time=" + timestamp(ms) + " ")
+    }
+    b.push("level=" + level_name(level) + " msg=" + logfmt_value(msg))
+    for f in fields {
+        b.push(" " + logfmt_key(f.key) + "=" + logfmt_value(value_text(f.value)))
+    }
+    b.to_str()
+}
+
+fn json_value(v: Value) -> json.Json {
+    match v {
+        Text(s) => json.Text(s),
+        Integer(n) => json.Integer(n),
+        Number(f) => if f.is_finite() { json.Number(f) } else { json.Text(f.to_str()) },
+        Flag(b) => json.Boolean(b),
+    }
+}
+
+fn json_line(t: Option[Int], level: Level, msg: Str, fields: [Field]) -> Str {
+    var members: [(Str, json.Json)] = []
+    if let Some(ms) = t {
+        members.push(("time", json.Text(timestamp(ms))))
+    }
+    members.push(("level", json.Text(level_name(level))))
+    members.push(("msg", json.Text(msg)))
+    for f in fields {
+        members.push((f.key, json_value(f.value)))
+    }
+    json.Object(members).stringify()
+}
+
+fn pretty_line(t: Option[Int], level: Level, msg: Str, fields: [Field]) -> Str {
+    var b = StrBuilder.new()
+    if let Some(ms) = t {
+        b.push(timestamp(ms) + " ")
+    }
+    b.push(level_name(level).to_upper().pad_right(5) + " " + msg.replace("\n", "\\n"))
+    if fields.len() > 0 {
+        b.push(" ")
+        for f in fields {
+            b.push(" " + logfmt_key(f.key) + "=" + logfmt_value(value_text(f.value)))
+        }
+    }
+    b.to_str()
+}
+
+fn line(lg: Logger, level: Level, msg: Str, fields: [Field]) -> Str {
+    lg.format_line(level, msg, fields).unwrap_or("<dropped>")
+}
+
+test "levels" {
+    assert(Trace < Debug && Debug < Info && Info < Warn && Warn < Error)
+    let lg = logger(Info)
+    assert(!lg.enabled(Debug) && lg.enabled(Info) && lg.enabled(Error))
+    assert(lg.format_line(Debug, "x", []) == None)
+    assert(parse_level(" Info ") == Ok(Info) && parse_level("warning") == Ok(Warn))
+    assert(parse_level("loud").is_err())
+    for l in [Trace, Debug, Info, Warn, Error] {
+        assert(parse_level(level_name(l)) == Ok(l))
+    }
+}
+
+test "logfmt" {
+    let lg = logger(Trace)
+    assert(line(lg, Info, "hello", []) == "level=info msg=hello")
+    assert(line(lg, Warn, "two words", [str("path", "/a b"), int("n", -3), float("f", 0.25), bool("ok", false)]) ==
+        "level=warn msg=\"two words\" path=\"/a b\" n=-3 f=0.25 ok=false")
+    assert(line(lg, Error, "q", [str("s", "say \"hi\"\n\\"), str("e", "")]) ==
+        "level=error msg=q s=\"say \\\"hi\\\"\\n\\\\\" e=\"\"")
+    assert(line(lg, Info, "k", [str("bad key=", "v"), str("", "x"), str("u", "caf\u{e9}=1")]) ==
+        "level=info msg=k bad_key_=v _=x u=\"caf\u{e9}=1\"")
+    assert(line(lg, Info, "c", [str("ctl", "a\u{1}b")]) == "level=info msg=c ctl=\"a\\u0001b\"")
+    assert(line(lg, Info, "u", [str("name", "Zo\u{eb}")]) == "level=info msg=u name=Zo\u{eb}")
+}
+
+test "json lines" {
+    let lg = logger(Info).json()
+    assert(line(lg, Info, "hi", []) == "\{\"level\":\"info\",\"msg\":\"hi\"}")
+    assert(line(lg, Error, "a\"b\n", [int("n", 1), float("f", 2.0), bool("b", true), str("s", "<x>")]) ==
+        "\{\"level\":\"error\",\"msg\":\"a\\\"b\\n\",\"n\":1,\"f\":2.0,\"b\":true,\"s\":\"<x>\"}")
+    assert(line(lg, Info, "nan", [float("x", 0.0 / 0.0), float("y", 1.0 / 0.0)]) ==
+        "\{\"level\":\"info\",\"msg\":\"nan\",\"x\":\"NaN\",\"y\":\"inf\"}")
+    let parsed = json.parse(line(lg.at(86400000), Warn, "m", [str("k", "v")])).unwrap()
+    assert(parsed.get("time") == Some(json.Text("1970-01-02T00:00:00.000Z")))
+    assert(parsed.get("k") == Some(json.Text("v")))
+}
+
+test "pretty format" {
+    let lg = logger(Info).pretty()
+    assert(line(lg, Info, "ready", []) == "INFO  ready")
+    assert(line(lg, Error, "two\nlines", [int("code", 2)]) == "ERROR two\\nlines  code=2")
+    assert(line(lg.at(1500), Warn, "w", []) == "1970-01-01T00:00:01.500Z WARN  w")
+}
+
+test "fixed fields and child loggers" {
+    let base = logger(Info).with([str("svc", "api"), str("env", "prod")])
+    let child = base.with([str("req", "42"), str("env", "dev")])
+    assert(line(base, Info, "a", []) == "level=info msg=a svc=api env=prod")
+    assert(line(child, Info, "b", [int("ms", 5)]) == "level=info msg=b svc=api env=dev req=42 ms=5")
+    assert(line(child, Info, "c", [str("svc", "other")]) == "level=info msg=c svc=other env=dev req=42")
+    assert(line(base.level(Error), Warn, "d", []) == "<dropped>")
+    assert(line(base.json(), Info, "e", []) == "\{\"level\":\"info\",\"msg\":\"e\",\"svc\":\"api\",\"env\":\"prod\"}")
+}
+
+test "timestamps" {
+    assert(timestamp(0) == "1970-01-01T00:00:00.000Z")
+    assert(timestamp(1765793045123) == "2025-12-15T10:04:05.123Z")
+    assert(line(logger(Info).at(0), Info, "boot", []) == "time=1970-01-01T00:00:00.000Z level=info msg=boot")
+}
+
+test "record sink" {
+    var lines: [Str] = []
+    let lg = logger(Warn)
+    lg.record(&lines, Info, "dropped", [])
+    lg.record(&lines, Error, "boom", [err("disk full")])
+    lg.record(&lines, Warn, "careful", [])
+    assert(lines == ["level=error msg=boom error=\"disk full\"", "level=warn msg=careful"])
+}
+
+test "documented examples" {
+    assert(int("n", 3).value == Integer(3))
+    assert(str("user", "ada") == Field { key: "user", value: Text("ada") })
+    assert(logger(Info).pretty().format == Pretty)
+    let lg = logger(Warn).json().with([str("svc", "db")])
+    assert(lg.format_line(Error, "down", []) == Some("\{\"level\":\"error\",\"msg\":\"down\",\"svc\":\"db\"}"))
+    assert(float("ratio", 0.5).value == Number(0.5) && bool("cached", true).value == Flag(true))
+    assert(err("disk full").key == "error")
+    assert(level_name(Warn) == "warn")
+    assert(logger(Info).json().logfmt().format == Logfmt)
+    assert(logger(Info).json().format_line(Info, "hi", []) == Some("\{\"level\":\"info\",\"msg\":\"hi\"}"))
+    assert(logger(Info).pretty().format_line(Warn, "hot", [int("c", 90)]) == Some("WARN  hot  c=90"))
+    assert(logger(Info).level(Trace).enabled(Trace))
+    assert(logger(Info).with([str("req", "7")]).format_line(Info, "ok", []) == Some("level=info msg=ok req=7"))
+    assert(logger(Info).to_stdout().stdout)
+    assert(logger(Info).format_line(Info, "a \"q\"", [bool("ok", true)]) == Some("level=info msg=\"a \\\"q\\\"\" ok=true"))
+    assert(timestamp(1000) == "1970-01-01T00:00:01.000Z")
+    assert(logfmt_value("two words") == "\"two words\"")
+    assert(parse_level("loud") == Err("unknown log level `loud` (expected trace, debug, info, warn or error)"))
+}

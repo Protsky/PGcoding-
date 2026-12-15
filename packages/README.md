@@ -29,6 +29,13 @@ must be installed on the system.
 | [`matrix`](matrix/src/lib.pg) | dense `Float` matrices: products, LU solve, determinant, inverse, QR least squares, Cholesky | none |
 | [`graph`](graph/src/lib.pg) | BFS, DFS, topological sort, Dijkstra, components, Tarjan SCC, Kruskal, union-find | none |
 | [`diff`](diff/src/lib.pg) | Myers diff on any hashable arrays, unified diffs, applying and reversing patches | none |
+| [`markdown`](markdown/src/lib.pg) | Markdown to HTML: CommonMark (651 of the 652 spec examples) plus GitHub tables, strikethrough and autolinks; unsafe URLs dropped | none |
+| [`template`](template/src/lib.pg) | Mustache templates over `std.json` values (passes the official spec): sections, partials, delimiters | none |
+| [`semver`](semver/src/lib.pg) | semantic versions and requirements (`^`, `~`, ranges, `\|\|`), checked against node-semver | none |
+| [`log`](log/src/lib.pg) | structured logging: levels, fields, logfmt or JSON lines | `console` |
+| [`term`](term/src/lib.pg) | colors and styles with a no-color switch, tables, progress bars, spinners | none |
+| [`glob`](glob/src/lib.pg) | glob patterns (`*`, `**`, `?`, `[a-z]`, `{a,b}`); `glob.walk` matches files in a directory tree | `fs` (only for `glob.walk`) |
+| [`config`](config/src/lib.pg) | `.env` files (quotes, `${VAR}` expansion) and INI files with typed getters; errors name the line | none |
 
 They are listed in [`index.toml`](index.toml), which the compiler carries: `pg search`
 lists them, and

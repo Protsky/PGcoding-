@@ -1,0 +1,1157 @@
+// term: text for terminals. ANSI colors and styles (16 colors, the 256-color palette and
+// 24-bit RGB; bold, dim, italic, underline, inverse, strikethrough) with a switch that
+// turns them off (`NO_COLOR`, pipes), tables with left/right/centered columns and ASCII
+// or Unicode box borders, progress bars and spinners rendered to strings, and
+// `strip_ansi`. Widths are measured in terminal columns: each code point counts one,
+// except that East Asian wide characters and emoji count two, combining marks and
+// zero-width characters count zero, and ANSI escape sequences count nothing. Pure PG, no
+// grants needed:
+//
+//     [dependencies]
+//     term = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/term" }
+//
+//     import term
+//     io.println(term.red("error:") + " " + term.bold("disk full"))
+//     io.println(term.table(["Name", "Qty"]).row(["apples", "3"]).align(1, term.Right).render())
+//     io.print(term.clear_line() + term.bar(30).render(42, 100))
+
+/// A terminal color: the 8 standard colors, their bright forms, an index into the
+/// 256-color palette, or a 24-bit RGB color.
+///
+/// ```
+/// term.style().fg(term.Rgb(255, 128, 0)).codes()   // "38;2;255;128;0"
+/// ```
+pub enum Color {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Palette(Int),
+    Rgb(Int, Int, Int),
+}
+
+/// A text style: foreground and background colors and attributes. Build one with
+/// `style()` and the builder methods; `paint` applies it.
+///
+/// ```
+/// term.style().fg(term.Green).bold().paint("ok")   // "\u{1b}[1;32mok\u{1b}[0m"
+/// ```
+pub struct Style {
+    fg: Option[Color],
+    bg: Option[Color],
+    bold: Bool,
+    dim: Bool,
+    italic: Bool,
+    underline: Bool,
+    inverse: Bool,
+    strike: Bool,
+}
+
+/// The empty style (plain text).
+///
+/// ```
+/// term.style().paint("x")   // "x"
+/// ```
+pub fn style() -> Style {
+    Style { fg: None, bg: None, bold: false, dim: false, italic: false, underline: false, inverse: false, strike: false }
+}
+
+const ESC: Str = "\u{1b}["
+const RESET: Str = "\u{1b}[0m"
+
+fn color_code(c: Color, background: Bool) -> Str {
+    let base = if background { 40 } else { 30 }
+    let ext = if background { "48" } else { "38" }
+    match c {
+        Black => "{base}",
+        Red => "{base + 1}",
+        Green => "{base + 2}",
+        Yellow => "{base + 3}",
+        Blue => "{base + 4}",
+        Magenta => "{base + 5}",
+        Cyan => "{base + 6}",
+        White => "{base + 7}",
+        BrightBlack => "{base + 60}",
+        BrightRed => "{base + 61}",
+        BrightGreen => "{base + 62}",
+        BrightYellow => "{base + 63}",
+        BrightBlue => "{base + 64}",
+        BrightMagenta => "{base + 65}",
+        BrightCyan => "{base + 66}",
+        BrightWhite => "{base + 67}",
+        Palette(n) => "{ext};5;{clamp(n, 0, 255)}",
+        Rgb(r, g, b) => "{ext};2;{clamp(r, 0, 255)};{clamp(g, 0, 255)};{clamp(b, 0, 255)}",
+    }
+}
+
+impl Style {
+    /// This style with foreground color `c`.
+    ///
+    /// ```
+    /// term.style().fg(term.Palette(208)).codes()   // "38;5;208"
+    /// ```
+    pub fn fg(self, c: Color) -> Style {
+        Style { fg: Some(c), ..self }
+    }
+
+    /// This style with background color `c`.
+    ///
+    /// ```
+    /// term.style().bg(term.Blue).codes()   // "44"
+    /// ```
+    pub fn bg(self, c: Color) -> Style {
+        Style { bg: Some(c), ..self }
+    }
+
+    /// This style in bold.
+    ///
+    /// ```
+    /// term.style().bold().codes()   // "1"
+    /// ```
+    pub fn bold(self) -> Style {
+        Style { bold: true, ..self }
+    }
+
+    /// This style dimmed.
+    ///
+    /// ```
+    /// term.style().dim().codes()   // "2"
+    /// ```
+    pub fn dim(self) -> Style {
+        Style { dim: true, ..self }
+    }
+
+    /// This style in italics.
+    ///
+    /// ```
+    /// term.style().italic().codes()   // "3"
+    /// ```
+    pub fn italic(self) -> Style {
+        Style { italic: true, ..self }
+    }
+
+    /// This style underlined.
+    ///
+    /// ```
+    /// term.style().underline().codes()   // "4"
+    /// ```
+    pub fn underline(self) -> Style {
+        Style { underline: true, ..self }
+    }
+
+    /// This style with foreground and background swapped.
+    ///
+    /// ```
+    /// term.style().inverse().codes()   // "7"
+    /// ```
+    pub fn inverse(self) -> Style {
+        Style { inverse: true, ..self }
+    }
+
+    /// This style struck through.
+    ///
+    /// ```
+    /// term.style().strike().codes()   // "9"
+    /// ```
+    pub fn strike(self) -> Style {
+        Style { strike: true, ..self }
+    }
+
+    /// The SGR parameters of the style, separated by `;` (empty for the plain style).
+    ///
+    /// ```
+    /// term.style().bold().underline().fg(term.Red).bg(term.BrightWhite).codes()   // "1;4;31;107"
+    /// ```
+    pub fn codes(self) -> Str {
+        var cs: [Str] = []
+        for (on, code) in [(self.bold, "1"), (self.dim, "2"), (self.italic, "3"), (self.underline, "4"), (self.inverse, "7"), (self.strike, "9")] {
+            if on {
+                cs.push(code)
+            }
+        }
+        if let Some(c) = self.fg {
+            cs.push(color_code(c, false))
+        }
+        if let Some(c) = self.bg {
+            cs.push(color_code(c, true))
+        }
+        cs.join(";")
+    }
+
+    /// `s` in this style: the escape sequence, `s`, and a reset. A reset inside `s`
+    /// (from text painted earlier) is followed by this style again, so styles nest.
+    ///
+    /// ```
+    /// term.style().fg(term.Red).paint("a " + term.bold("b") + " c")
+    /// // "\u{1b}[31ma \u{1b}[1mb\u{1b}[0m\u{1b}[31m c\u{1b}[0m"
+    /// ```
+    pub fn paint(self, s: Str) -> Str {
+        let codes = self.codes()
+        if codes == "" || s == "" {
+            return s
+        }
+        let open = ESC + codes + "m"
+        open + s.replace(RESET, RESET + open) + RESET
+    }
+}
+
+/// Whether to use colors, from the environment: `NO_COLOR` set to anything non-empty
+/// turns them off, as does `TERM=dumb`; `FORCE_COLOR` (non-empty, not `0`) turns them
+/// on whatever else is set. Pass the variables' values (from `env.get(...)`) and
+/// whether the output is a terminal.
+///
+/// ```
+/// term.color_enabled(Some("1"), Some("xterm"), None, true)   // false
+/// ```
+pub fn color_enabled(no_color: Option[Str], term_var: Option[Str], force_color: Option[Str], is_terminal: Bool) -> Bool {
+    if let Some(f) = force_color {
+        if f != "" && f != "0" {
+            return true
+        }
+    }
+    if no_color.unwrap_or("") != "" || term_var == Some("dumb") {
+        return false
+    }
+    is_terminal
+}
+
+/// A switch for colors: a `Painter` that is off returns text unchanged, so one code
+/// path serves terminals, pipes and `NO_COLOR`.
+///
+/// ```
+/// let p = term.painter(false)
+/// p.paint(term.style().fg(term.Red), "plain")   // "plain"
+/// ```
+pub struct Painter {
+    color: Bool,
+}
+
+/// A painter that colors when `color` is true.
+///
+/// ```
+/// term.painter(true).fg(term.Green, "ok")   // "\u{1b}[32mok\u{1b}[0m"
+/// ```
+pub fn painter(color: Bool) -> Painter {
+    Painter { color: color }
+}
+
+impl Painter {
+    /// `s` in style `st`, or `s` unchanged when colors are off.
+    ///
+    /// ```
+    /// term.painter(true).paint(term.style().underline(), "u")   // "\u{1b}[4mu\u{1b}[0m"
+    /// ```
+    pub fn paint(self, st: Style, s: Str) -> Str {
+        if self.color { st.paint(s) } else { s }
+    }
+
+    /// `s` in foreground color `c`, or unchanged when colors are off.
+    ///
+    /// ```
+    /// term.painter(false).fg(term.Red, "x")   // "x"
+    /// ```
+    pub fn fg(self, c: Color, s: Str) -> Str {
+        self.paint(style().fg(c), s)
+    }
+
+    /// `s` in bold, or unchanged when colors are off.
+    ///
+    /// ```
+    /// term.painter(true).bold("b")   // "\u{1b}[1mb\u{1b}[0m"
+    /// ```
+    pub fn bold(self, s: Str) -> Str {
+        self.paint(style().bold(), s)
+    }
+
+    /// `s` dimmed, or unchanged when colors are off.
+    ///
+    /// ```
+    /// term.painter(true).dim("d")   // "\u{1b}[2md\u{1b}[0m"
+    /// ```
+    pub fn dim(self, s: Str) -> Str {
+        self.paint(style().dim(), s)
+    }
+}
+
+/// `s` in red.
+///
+/// ```
+/// term.red("x")   // "\u{1b}[31mx\u{1b}[0m"
+/// ```
+pub fn red(s: Str) -> Str {
+    style().fg(Red).paint(s)
+}
+
+/// `s` in green.
+///
+/// ```
+/// term.green("x")   // "\u{1b}[32mx\u{1b}[0m"
+/// ```
+pub fn green(s: Str) -> Str {
+    style().fg(Green).paint(s)
+}
+
+/// `s` in yellow.
+///
+/// ```
+/// term.yellow("x")   // "\u{1b}[33mx\u{1b}[0m"
+/// ```
+pub fn yellow(s: Str) -> Str {
+    style().fg(Yellow).paint(s)
+}
+
+/// `s` in blue.
+///
+/// ```
+/// term.blue("x")   // "\u{1b}[34mx\u{1b}[0m"
+/// ```
+pub fn blue(s: Str) -> Str {
+    style().fg(Blue).paint(s)
+}
+
+/// `s` in magenta.
+///
+/// ```
+/// term.magenta("x")   // "\u{1b}[35mx\u{1b}[0m"
+/// ```
+pub fn magenta(s: Str) -> Str {
+    style().fg(Magenta).paint(s)
+}
+
+/// `s` in cyan.
+///
+/// ```
+/// term.cyan("x")   // "\u{1b}[36mx\u{1b}[0m"
+/// ```
+pub fn cyan(s: Str) -> Str {
+    style().fg(Cyan).paint(s)
+}
+
+/// `s` in gray (bright black).
+///
+/// ```
+/// term.gray("x")   // "\u{1b}[90mx\u{1b}[0m"
+/// ```
+pub fn gray(s: Str) -> Str {
+    style().fg(BrightBlack).paint(s)
+}
+
+/// `s` in bold.
+///
+/// ```
+/// term.bold("x")   // "\u{1b}[1mx\u{1b}[0m"
+/// ```
+pub fn bold(s: Str) -> Str {
+    style().bold().paint(s)
+}
+
+/// `s` dimmed.
+///
+/// ```
+/// term.dim("x")   // "\u{1b}[2mx\u{1b}[0m"
+/// ```
+pub fn dim(s: Str) -> Str {
+    style().dim().paint(s)
+}
+
+/// `s` underlined.
+///
+/// ```
+/// term.underline("x")   // "\u{1b}[4mx\u{1b}[0m"
+/// ```
+pub fn underline(s: Str) -> Str {
+    style().underline().paint(s)
+}
+
+/// `s` without ANSI escape sequences: CSI sequences (colors, cursor movement), OSC
+/// sequences (titles, hyperlinks, ended by BEL or `ESC \`) and two-byte escapes.
+///
+/// ```
+/// term.strip_ansi(term.red("a") + "\u{1b}]8;;https://x.y\u{7}b\u{1b}]8;;\u{7}")   // "ab"
+/// ```
+pub fn strip_ansi(s: Str) -> Str {
+    if !s.contains("\u{1b}") {
+        return s
+    }
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        if s.byte_at(i) == 27 {
+            b.push(s.slice(start, i))
+            i = escape_end(s, i)
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    b.push(s.slice(start, s.len()))
+    b.to_str()
+}
+
+// The index after the escape sequence starting at `s[i] == ESC`.
+fn escape_end(s: Str, i: Int) -> Int {
+    if i + 1 >= s.len() {
+        return i + 1
+    }
+    let kind = s.byte_at(i + 1)
+    if kind == 91 {
+        // CSI: parameter and intermediate bytes, then a final byte in 0x40..0x7e
+        var j = i + 2
+        while j < s.len() && (s.byte_at(j) < 64 || s.byte_at(j) > 126) {
+            j += 1
+        }
+        return min(j + 1, s.len())
+    }
+    if kind == 93 {
+        // OSC: up to BEL or ESC backslash
+        var j = i + 2
+        while j < s.len() {
+            if s.byte_at(j) == 7 {
+                return j + 1
+            }
+            if s.byte_at(j) == 27 && j + 1 < s.len() && s.byte_at(j + 1) == 92 {
+                return j + 2
+            }
+            j += 1
+        }
+        return s.len()
+    }
+    // a two-byte escape; a following multi-byte character is left alone
+    if kind >= 128 { i + 1 } else { i + 2 }
+}
+
+// The code point of the UTF-8 character starting at byte `i`, and its length in bytes.
+fn decode(s: Str, i: Int) -> (Int, Int) {
+    let c = s.byte_at(i)
+    if c < 128 {
+        return (c, 1)
+    }
+    let n = if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    let len = min(n, s.len() - i)
+    var cp = if n == 2 { c % 32 } else if n == 3 { c % 16 } else { c % 8 }
+    for k in 1..len {
+        cp = cp * 64 + s.byte_at(i + k) % 64
+    }
+    (cp, len)
+}
+
+/// The number of terminal columns code point `c` takes: 0 for control characters,
+/// combining marks and zero-width characters, 2 for East Asian wide characters and
+/// emoji, 1 otherwise.
+///
+/// ```
+/// (term.char_width(97), term.char_width(0x4e2d), term.char_width(0x301))   // (1, 2, 0)
+/// ```
+pub fn char_width(c: Int) -> Int {
+    if c < 32 || (c >= 127 && c < 160) {
+        return 0
+    }
+    if c < 768 {
+        return 1
+    }
+    if zero_width(c) {
+        return 0
+    }
+    if wide(c) { 2 } else { 1 }
+}
+
+fn zero_width(c: Int) -> Bool {
+    let ranges = [
+        (768, 879),
+        (1155, 1161),
+        (1425, 1469),
+        (1552, 1562),
+        (1611, 1631),
+        (6832, 6911),
+        (7616, 7679),
+        (8203, 8207),
+        (8288, 8292),
+        (8400, 8447),
+        (65024, 65039),
+        (65056, 65071),
+        (65279, 65279),
+        (917760, 917999),
+    ]
+    ranges.any(fn(r) { c >= r.0 && c <= r.1 })
+}
+
+fn wide(c: Int) -> Bool {
+    let ranges = [
+        (4352, 4447),
+        (8986, 8987),
+        (9193, 9196),
+        (9725, 9726),
+        (9748, 9749),
+        (9800, 9811),
+        (9889, 9889),
+        (9898, 9899),
+        (9917, 9918),
+        (9924, 9925),
+        (9934, 9934),
+        (9940, 9940),
+        (9962, 9962),
+        (9970, 9971),
+        (9973, 9973),
+        (9978, 9978),
+        (9981, 9981),
+        (9989, 9989),
+        (9994, 9995),
+        (10024, 10024),
+        (10060, 10060),
+        (10062, 10062),
+        (10067, 10069),
+        (10071, 10071),
+        (10133, 10135),
+        (10160, 10160),
+        (10175, 10175),
+        (11035, 11036),
+        (11088, 11088),
+        (11093, 11093),
+        (11904, 12350),
+        (12353, 42191),
+        (43360, 43391),
+        (44032, 55203),
+        (63744, 64255),
+        (65040, 65049),
+        (65072, 65135),
+        (65280, 65376),
+        (65504, 65510),
+        (94176, 101775),
+        (110592, 111359),
+        (126980, 126980),
+        (127183, 127183),
+        (127374, 127374),
+        (127377, 127386),
+        (127488, 127569),
+        (127744, 128591),
+        (128640, 128767),
+        (128992, 129003),
+        (129280, 129791),
+        (131072, 262141),
+    ]
+    ranges.any(fn(r) { c >= r.0 && c <= r.1 })
+}
+
+/// The number of terminal columns `s` takes: `char_width` of each code point, ANSI
+/// escape sequences ignored. For text with several lines, the widest line.
+///
+/// ```
+/// term.width(term.bold("héllo") + " 世界")   // 10
+/// ```
+pub fn width(s: Str) -> Int {
+    if s.contains("\n") {
+        return s.split("\n").fold(0, fn(w, l) { max(w, width(l)) })
+    }
+    let t = strip_ansi(s)
+    var w = 0
+    var i = 0
+    while i < t.len() {
+        let (cp, n) = decode(t, i)
+        w += char_width(cp)
+        i += n
+    }
+    w
+}
+
+/// `s` cut to at most `max_width` columns, ending in `…` when something was cut. ANSI
+/// sequences are removed from text that is cut.
+///
+/// ```
+/// term.truncate("hello world", 8)   // "hello w…"
+/// ```
+pub fn truncate(s: Str, max_width: Int) -> Str
+    requires max_width >= 0
+{
+    if width(s) <= max_width {
+        return s
+    }
+    if max_width == 0 {
+        return ""
+    }
+    let t = strip_ansi(s).replace("\n", " ")
+    var w = 0
+    var i = 0
+    while i < t.len() {
+        let (cp, n) = decode(t, i)
+        let cw = char_width(cp)
+        if w + cw > max_width - 1 {
+            break
+        }
+        w += cw
+        i += n
+    }
+    t.slice(0, i) + "…"
+}
+
+/// How a column's cells are aligned.
+///
+/// ```
+/// term.pad("ab", 6, term.Center)   // "  ab  "
+/// ```
+pub enum Align {
+    Left,
+    Right,
+    Center,
+}
+
+/// `s` padded with spaces to `w` columns (unchanged if it is already wider).
+///
+/// ```
+/// term.pad("7", 3, term.Right)   // "  7"
+/// ```
+pub fn pad(s: Str, w: Int, align: Align) -> Str {
+    let gap = w - width(s)
+    if gap <= 0 {
+        return s
+    }
+    match align {
+        Left => s + " ".repeat(gap),
+        Right => " ".repeat(gap) + s,
+        Center => " ".repeat(gap / 2) + s + " ".repeat(gap - gap / 2),
+    }
+}
+
+/// The lines drawn around and between table cells.
+///
+/// ```
+/// term.table(["a"]).border(term.Ascii).render()   // "+---+\n| a |\n+---+"
+/// ```
+pub enum Border {
+    NoBorder,
+    Ascii,
+    Single,
+    Rounded,
+    Double,
+    Heavy,
+    Markdown,
+}
+
+// The characters of a border: horizontal, vertical, then the corners and joints from
+// top-left to bottom-right (top row, middle row, bottom row).
+struct BoxChars {
+    h: Str,
+    v: Str,
+    tl: Str,
+    tm: Str,
+    tr: Str,
+    ml: Str,
+    mm: Str,
+    mr: Str,
+    bl: Str,
+    bm: Str,
+    br: Str,
+}
+
+fn box_chars(b: Border) -> BoxChars {
+    let s = match b {
+        Ascii => "-|+++++++++",
+        Single => "─│┌┬┐├┼┤└┴┘",
+        Rounded => "─│╭┬╮├┼┤╰┴╯",
+        Double => "═║╔╦╗╠╬╣╚╩╝",
+        Heavy => "━┃┏┳┓┣╋┫┗┻┛",
+        Markdown => "-||||||||||",
+        NoBorder => "           ",
+    }
+    let c = s.chars()
+    BoxChars { h: c[0], v: c[1], tl: c[2], tm: c[3], tr: c[4], ml: c[5], mm: c[6], mr: c[7], bl: c[8], bm: c[9], br: c[10] }
+}
+
+/// A text table: a header row, data rows, a border style, per-column alignment,
+/// padding and an optional maximum column width. Cells may hold ANSI colors (they do
+/// not count towards the width) and line breaks (the row grows taller).
+///
+/// ```
+/// term.table(["Name", "Qty"]).row(["pear", "12"]).align(1, term.Right).render()
+/// // "┌──────┬─────┐\n│ Name │ Qty │\n├──────┼─────┤\n│ pear │  12 │\n└──────┴─────┘"
+/// ```
+pub struct Table {
+    headers: [Str],
+    rows: [[Str]],
+    aligns: [Align],
+    border: Border,
+    padding: Int,
+    max_width: Int,
+}
+
+/// An empty table with these column headers (no header row if `headers` is empty),
+/// single-line Unicode borders and one space of padding.
+///
+/// ```
+/// term.table([]).row(["x", "y"]).border(term.NoBorder).render()   // "x  y"
+/// ```
+pub fn table(headers: [Str]) -> Table {
+    Table { headers: headers, rows: [], aligns: [], border: Single, padding: 1, max_width: 0 }
+}
+
+impl Table {
+    /// The table with another row. Rows may have fewer cells than the widest row; the
+    /// missing cells are empty.
+    ///
+    /// ```
+    /// term.table(["a", "b"]).row(["1"]).rows.len()   // 1
+    /// ```
+    pub fn row(self, cells: [Str]) -> Table {
+        var rows = self.rows
+        rows.push(cells)
+        Table { rows: rows, ..self }
+    }
+
+    /// The table with several more rows.
+    ///
+    /// ```
+    /// term.table(["n"]).rows([["1"], ["2"]]).rows.len()   // 2
+    /// ```
+    pub fn rows(self, more: [[Str]]) -> Table {
+        Table { rows: self.rows + more, ..self }
+    }
+
+    /// The table with column `col` (from 0) aligned as `a`; columns are left-aligned by
+    /// default.
+    ///
+    /// ```
+    /// term.table(["n"]).row(["7"]).align(0, term.Right).border(term.NoBorder).render()   // "n\n7"
+    /// ```
+    pub fn align(self, col: Int, a: Align) -> Table
+        requires col >= 0
+    {
+        var aligns = self.aligns
+        while aligns.len() <= col {
+            aligns.push(Left)
+        }
+        aligns[col] = a
+        Table { aligns: aligns, ..self }
+    }
+
+    /// The table with these border lines.
+    ///
+    /// ```
+    /// term.table(["a"]).border(term.Rounded).render()   // "╭───╮\n│ a │\n╰───╯"
+    /// ```
+    pub fn border(self, b: Border) -> Table {
+        Table { border: b, ..self }
+    }
+
+    /// The table with `n` spaces on each side of every cell (between columns for
+    /// `NoBorder`, where at least one space separates them).
+    ///
+    /// ```
+    /// term.table(["a"]).padding(0).render()   // "┌─┐\n│a│\n└─┘"
+    /// ```
+    pub fn padding(self, n: Int) -> Table
+        requires n >= 0
+    {
+        Table { padding: n, ..self }
+    }
+
+    /// The table with cells wider than `n` columns cut to `n` (ending in `…`); 0 means
+    /// no limit.
+    ///
+    /// ```
+    /// term.table(["description"]).max_width(5).border(term.NoBorder).render()   // "desc…"
+    /// ```
+    pub fn max_width(self, n: Int) -> Table
+        requires n >= 0
+    {
+        Table { max_width: n, ..self }
+    }
+
+    /// The table as text: lines separated by `\n`, without a final line break.
+    ///
+    /// ```
+    /// term.table(["a", "b"]).row(["1", "22"]).border(term.Markdown).render()
+    /// // "| a | b  |\n|---|----|\n| 1 | 22 |"
+    /// ```
+    pub fn render(self) -> Str {
+        let all = if self.headers.len() > 0 { [self.headers] + self.rows } else { self.rows }
+        let ncols = all.fold(0, fn(n, r) { max(n, r.len()) })
+        if ncols == 0 {
+            return ""
+        }
+        let cells = all.map(fn(r) { self.fit_row(r, ncols) })
+        var widths = [0].repeat(ncols)
+        for r in cells {
+            for c in 0..ncols {
+                widths[c] = max(widths[c], width(r[c]))
+            }
+        }
+        let bc = box_chars(self.border)
+        var out: [Str] = []
+        let boxed = self.border != NoBorder && self.border != Markdown
+        if boxed {
+            out.push(self.rule(widths, bc.tl, bc.tm, bc.tr, bc.h))
+        }
+        for (i, r) in cells.enumerate() {
+            out = out + self.row_lines(r, widths, bc)
+            // the header's separator (Markdown needs it even without rows)
+            let more = cells.len() > 1 || self.border == Markdown
+            if i == 0 && self.headers.len() > 0 && self.border != NoBorder && more {
+                let sep = if self.border == Markdown { self.markdown_rule(widths) } else { self.rule(widths, bc.ml, bc.mm, bc.mr, bc.h) }
+                out.push(sep)
+            }
+        }
+        if boxed {
+            out.push(self.rule(widths, bc.bl, bc.bm, bc.br, bc.h))
+        }
+        out.join("\n")
+    }
+
+    fn fit_row(self, r: [Str], ncols: Int) -> [Str] {
+        var cells = r
+        while cells.len() < ncols {
+            cells.push("")
+        }
+        if self.max_width > 0 {
+            cells = cells.map(fn(c) { c.split("\n").map(fn(l) { truncate(l, self.max_width) }).join("\n") })
+        }
+        cells
+    }
+
+    fn align_of(self, c: Int) -> Align {
+        if c < self.aligns.len() { self.aligns[c] } else { Left }
+    }
+
+    fn rule(self, widths: [Int], left: Str, mid: Str, right: Str, h: Str) -> Str {
+        let segs = widths.map(fn(w) { h.repeat(w + 2 * self.padding) })
+        left + segs.join(mid) + right
+    }
+
+    fn markdown_rule(self, widths: [Int]) -> Str {
+        var segs: [Str] = []
+        for (c, w) in widths.enumerate() {
+            let n = max(w + 2 * self.padding, 3)
+            segs.push(match self.align_of(c) {
+                Left => "-".repeat(n),
+                Right => "-".repeat(n - 1) + ":",
+                Center => ":" + "-".repeat(n - 2) + ":",
+            })
+        }
+        "|" + segs.join("|") + "|"
+    }
+
+    fn row_lines(self, r: [Str], widths: [Int], bc: BoxChars) -> [Str] {
+        let parts = r.map(fn(c) { c.split("\n") })
+        let height = parts.fold(1, fn(h, p) { max(h, p.len()) })
+        let space = " ".repeat(self.padding)
+        var lines: [Str] = []
+        for k in 0..height {
+            var segs: [Str] = []
+            for (c, p) in parts.enumerate() {
+                let text = if k < p.len() { p[k] } else { "" }
+                let w = if self.border == Markdown { max(widths[c], 3 - 2 * self.padding) } else { widths[c] }
+                segs.push(pad(text, w, self.align_of(c)))
+            }
+            if self.border == NoBorder {
+                let gap = " ".repeat(max(2 * self.padding, 1))
+                lines.push(trim_end(segs.join(gap)))
+            } else {
+                lines.push(bc.v + space + segs.join(space + bc.v + space) + space + bc.v)
+            }
+        }
+        lines
+    }
+}
+
+fn trim_end(s: Str) -> Str {
+    var e = s.len()
+    while e > 0 && s.byte_at(e - 1) == 32 {
+        e -= 1
+    }
+    s.slice(0, e)
+}
+
+/// A progress bar of `size` columns between `left` and `right`, drawn with `fill`
+/// and `empty`, or with eighth blocks (`▏▎▍▌▋▊▉█`) when `smooth`; `percent` adds the
+/// percentage and `counts` the `done/total` numbers after it.
+///
+/// ```
+/// term.bar(10).ascii().render(3, 10)   // "[###.......]  30%"
+/// ```
+pub struct Bar {
+    size: Int,
+    left: Str,
+    right: Str,
+    fill: Str,
+    empty: Str,
+    smooth: Bool,
+    percent: Bool,
+    counts: Bool,
+}
+
+/// A smooth Unicode progress bar `size` columns wide (inside its brackets), followed
+/// by the percentage.
+///
+/// ```
+/// term.bar(8).render(9, 16)   // "▕████▌   ▏  56%"
+/// ```
+pub fn bar(size: Int) -> Bar
+    requires size >= 1
+{
+    Bar { size: size, left: "▕", right: "▏", fill: "█", empty: " ", smooth: true, percent: true, counts: false }
+}
+
+impl Bar {
+    /// This bar drawn with ASCII: `[###.....]`.
+    ///
+    /// ```
+    /// term.bar(4).ascii().render(1, 2)   // "[##..]  50%"
+    /// ```
+    pub fn ascii(self) -> Bar {
+        Bar { left: "[", right: "]", fill: "#", empty: ".", smooth: false, ..self }
+    }
+
+    /// This bar drawn with the given characters (each one column wide), filling
+    /// whole cells only.
+    ///
+    /// ```
+    /// term.bar(5).chars("<", ">", "=", " ").percent(false).render(2, 5)   // "<==   >"
+    /// ```
+    pub fn chars(self, left: Str, right: Str, fill: Str, empty: Str) -> Bar {
+        Bar { left: left, right: right, fill: fill, empty: empty, smooth: false, ..self }
+    }
+
+    /// This bar with or without the percentage after it.
+    ///
+    /// ```
+    /// term.bar(2).ascii().percent(false).render(2, 2)   // "[##]"
+    /// ```
+    pub fn percent(self, on: Bool) -> Bar {
+        Bar { percent: on, ..self }
+    }
+
+    /// This bar with or without `done/total` after it.
+    ///
+    /// ```
+    /// term.bar(4).ascii().counts(true).render(1, 4)   // "[#...]  25% 1/4"
+    /// ```
+    pub fn counts(self, on: Bool) -> Bar {
+        Bar { counts: on, ..self }
+    }
+
+    /// The bar for `done` of `total` steps. `done` is clamped to `0..=total`; a total of
+    /// 0 or less counts as finished.
+    ///
+    /// ```
+    /// term.bar(10).ascii().render(150, 100)   // "[##########] 100%"
+    /// ```
+    pub fn render(self, done: Int, total: Int) -> Str {
+        let t = if total <= 0 { 1 } else { total }
+        let d = if total <= 0 { 1 } else { clamp(done, 0, total) }
+        let body = if self.smooth { self.smooth_body(d, t) } else { self.plain_body(d, t) }
+        var s = self.left + body + self.right
+        if self.percent {
+            s = s + " " + "{scaled(d, t, 100)}%".pad_left(4)
+        }
+        if self.counts {
+            s = s + " {clamp(done, 0, max(total, 0))}/{max(total, 0)}"
+        }
+        s
+    }
+
+    fn plain_body(self, d: Int, t: Int) -> Str {
+        let full = scaled(d, t, self.size)
+        self.fill.repeat(full) + self.empty.repeat(self.size - full)
+    }
+
+    fn smooth_body(self, d: Int, t: Int) -> Str {
+        let eighths = scaled(d, t, self.size * 8)
+        let full = eighths / 8
+        let part = eighths % 8
+        let partial = if part > 0 { " ▏▎▍▌▋▊▉".chars()[part] } else { "" }
+        let used = full + (if part > 0 { 1 } else { 0 })
+        self.fill.repeat(full) + partial + self.empty.repeat(self.size - used)
+    }
+}
+
+// `d * n / t` rounded down, exactly and without overflow for any counts: by long
+// division over the bits of `n`, keeping `q = d * m / t` and `r = d * m % t` for the
+// leading bits `m` of `n`.
+fn scaled(d: Int, t: Int, n: Int) -> Int
+    requires t > 0 && d >= 0 && d <= t && n >= 0
+{
+    if t <= 1000000000 && n <= 1000000000 {
+        return d * n / t
+    }
+    var bit = 1
+    while bit <= n / 2 {
+        bit = bit * 2
+    }
+    var qr = (0, 0)
+    while bit > 0 {
+        qr = add_mod(qr.0 * 2, qr.1, qr.1, t)
+        if n / bit % 2 == 1 {
+            qr = add_mod(qr.0, qr.1, d, t)
+        }
+        bit = bit / 2
+    }
+    qr.0
+}
+
+// `(q, r)` after adding `x` to the remainder `r` (both below `t`), carrying into `q`.
+fn add_mod(q: Int, r: Int, x: Int, t: Int) -> (Int, Int) {
+    if r >= t - x { (q + 1, r - (t - x)) } else { (q, r + x) }
+}
+
+/// Frame `i` of a spinner (Braille dots, ten frames, repeating).
+///
+/// ```
+/// term.spinner(0) + term.spinner(11)   // "⠋⠙"
+/// ```
+pub fn spinner(i: Int) -> Str {
+    let frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars()
+    frames[((i % 10) + 10) % 10]
+}
+
+/// A carriage return and the sequence that clears the line, to redraw a progress bar
+/// in place.
+///
+/// ```
+/// term.clear_line()   // "\r\u{1b}[2K"
+/// ```
+pub fn clear_line() -> Str {
+    "\r" + ESC + "2K"
+}
+
+/// The sequence that moves the cursor up `n` lines.
+///
+/// ```
+/// term.cursor_up(2)   // "\u{1b}[2A"
+/// ```
+pub fn cursor_up(n: Int) -> Str {
+    if n <= 0 { "" } else { ESC + "{n}A" }
+}
+
+test "styles" {
+    assert(style().paint("x") == "x")
+    assert(red("x") == "\u{1b}[31mx\u{1b}[0m")
+    assert(style().fg(Green).bold().paint("ok") == "\u{1b}[1;32mok\u{1b}[0m")
+    assert(style().fg(BrightBlue).bg(Black).codes() == "94;40")
+    assert(style().bg(BrightWhite).codes() == "107")
+    assert(style().fg(Palette(300)).codes() == "38;5;255")
+    assert(style().bg(Rgb(1, 2, 3)).codes() == "48;2;1;2;3")
+    assert(style().bold().dim().italic().underline().inverse().strike().codes() == "1;2;3;4;7;9")
+    assert(style().fg(Red).paint("") == "")
+    let nested = style().fg(Red).paint("a " + bold("b") + " c")
+    assert(nested == "\u{1b}[31ma \u{1b}[1mb\u{1b}[0m\u{1b}[31m c\u{1b}[0m")
+    assert(strip_ansi(nested) == "a b c")
+}
+
+test "no-color switch" {
+    assert(painter(false).paint(style().fg(Red).bold(), "plain") == "plain")
+    assert(painter(true).fg(Green, "ok") == "\u{1b}[32mok\u{1b}[0m")
+    assert(painter(false).bold("b") == "b" && painter(false).dim("d") == "d")
+    assert(!color_enabled(Some("1"), Some("xterm"), None, true))
+    assert(color_enabled(Some(""), Some("xterm"), None, true))
+    assert(!color_enabled(None, Some("dumb"), None, true))
+    assert(!color_enabled(None, None, None, false))
+    assert(color_enabled(Some("1"), None, Some("1"), false))
+    assert(!color_enabled(None, None, Some("0"), false))
+}
+
+test "strip_ansi" {
+    assert(strip_ansi("plain") == "plain")
+    assert(strip_ansi("\u{1b}[1;31mred\u{1b}[0m \u{1b}[2K\u{1b}[10;20H") == "red ")
+    assert(strip_ansi("\u{1b}]0;title\u{1b}\\x") == "x")
+    assert(strip_ansi("\u{1b}]8;;http://a\u{7}link\u{1b}]8;;\u{7}") == "link")
+    assert(strip_ansi("a\u{1b}cb\u{1b}") == "ab")
+    assert(strip_ansi("\u{1b}[31") == "")
+    assert(strip_ansi("é\u{1b}[0mü") == "éü")
+}
+
+test "widths" {
+    assert(width("") == 0 && width("abc") == 3)
+    assert(width("héllo") == 5)
+    assert(width("世界") == 4)
+    assert(width("e\u{301}") == 1)
+    assert(width("👍") == 2)
+    assert(width(red("ab")) == 2)
+    assert(width("ab\nabcd\nc") == 4)
+    assert(char_width(9) == 0 && char_width(0x200b) == 0)
+    assert(truncate("hello world", 8) == "hello w…")
+    assert(truncate("hello", 5) == "hello")
+    assert(truncate("世界世界", 5) == "世界…")
+    assert(truncate(red("abcdef"), 3) == "ab…")
+    assert(truncate("abc", 0) == "")
+    assert(pad("ab", 6, Center) == "  ab  " && pad("ab", 5, Center) == " ab  ")
+    assert(pad("é", 3, Right) == "  é" && pad("toolong", 3, Left) == "toolong")
+}
+
+test "tables" {
+    let t = table(["Name", "Qty"]).row(["pear", "12"]).row(["fig", "3"]).align(1, Right)
+    assert(t.render() ==
+        "┌──────┬─────┐\n│ Name │ Qty │\n├──────┼─────┤\n│ pear │  12 │\n│ fig  │   3 │\n└──────┴─────┘")
+    assert(t.border(Ascii).render() == "+------+-----+\n| Name | Qty |\n+------+-----+\n| pear |  12 |\n| fig  |   3 |\n+------+-----+")
+    assert(t.border(Double).render().starts_with("╔══════╦═════╗\n║ Name ║ Qty ║\n╠"))
+    assert(t.border(Heavy).render().ends_with("┗━━━━━━┻━━━━━┛"))
+    assert(t.border(NoBorder).render() == "Name  Qty\npear   12\nfig     3")
+    assert(t.border(Markdown).render() == "| Name | Qty |\n|------|----:|\n| pear |  12 |\n| fig  |   3 |")
+    assert(table(["x"]).align(0, Center).border(Markdown).render() == "| x |\n|:-:|")
+}
+
+test "table cells" {
+    let wide = table(["k", "v"]).row(["世界", red("ok")]).row(["e\u{301}", "two\nlines"])
+    assert(strip_ansi(wide.render()) ==
+        "┌──────┬───────┐\n│ k    │ v     │\n├──────┼───────┤\n│ 世界 │ ok    │\n│ e\u{301}    │ two   │\n│      │ lines │\n└──────┴───────┘")
+    assert(table(["a", "b", "c"]).row(["1"]).border(NoBorder).render() == "a  b  c\n1")
+    assert(table([]).render() == "")
+    assert(table([]).row(["x", "y"]).border(NoBorder).render() == "x  y")
+    assert(table(["description"]).max_width(5).border(NoBorder).render() == "desc…")
+    assert(table(["a"]).padding(0).render() == "┌─┐\n│a│\n└─┘")
+    assert(table(["a", "b"]).padding(0).border(NoBorder).row(["xx", "y"]).render() == "a  b\nxx y")
+}
+
+test "progress bars" {
+    assert(bar(10).ascii().render(3, 10) == "[###.......]  30%")
+    assert(bar(10).ascii().render(0, 10) == "[..........]   0%")
+    assert(bar(10).ascii().render(150, 100) == "[##########] 100%")
+    assert(bar(10).ascii().render(-5, 100) == "[..........]   0%")
+    assert(bar(10).ascii().render(0, 0) == "[##########] 100%")
+    assert(bar(8).render(9, 16) == "▕████▌   ▏  56%")
+    assert(bar(8).render(1, 64) == "▕▏       ▏   1%")
+    assert(bar(2).render(1, 3) == "▕▋ ▏  33%")
+    assert(bar(4).ascii().counts(true).render(1, 4) == "[#...]  25% 1/4")
+    assert(bar(5).chars("<", ">", "=", " ").percent(false).render(2, 5) == "<==   >")
+    assert(bar(10).ascii().render(4611686018427387903, 9223372036854775807) == "[####......]  49%")
+    assert(bar(10).ascii().render(4611686018427387904, 9223372036854775807) == "[#####.....]  50%")
+    assert(scaled(3, 7, 2000000000) == 857142857 && scaled(9223372036854775806, 9223372036854775807, 100) == 99)
+    for d in 0..=40 {
+        assert(width(bar(7).render(d, 40)) == 7 + 2 + 5)
+    }
+    assert(spinner(0) + spinner(11) == "⠋⠙" && spinner(-1) == "⠏")
+    assert(clear_line() == "\r\u{1b}[2K" && cursor_up(2) == "\u{1b}[2A" && cursor_up(0) == "")
+}
+
+test "documented examples" {
+    assert(style().fg(Rgb(255, 128, 0)).codes() == "38;2;255;128;0")
+    assert(style().fg(Palette(208)).codes() == "38;5;208")
+    assert(style().bold().underline().fg(Red).bg(BrightWhite).codes() == "1;4;31;107")
+    assert(painter(true).paint(style().underline(), "u") == "\u{1b}[4mu\u{1b}[0m")
+    assert(green("x") == "\u{1b}[32mx\u{1b}[0m" && yellow("x") == "\u{1b}[33mx\u{1b}[0m")
+    assert(blue("x") == "\u{1b}[34mx\u{1b}[0m" && magenta("x") == "\u{1b}[35mx\u{1b}[0m")
+    assert(cyan("x") == "\u{1b}[36mx\u{1b}[0m" && gray("x") == "\u{1b}[90mx\u{1b}[0m")
+    assert(dim("x") == "\u{1b}[2mx\u{1b}[0m" && underline("x") == "\u{1b}[4mx\u{1b}[0m")
+    assert(strip_ansi(red("a") + "\u{1b}]8;;https://x.y\u{7}b\u{1b}]8;;\u{7}") == "ab")
+    assert((char_width(97), char_width(0x4e2d), char_width(0x301)) == (1, 2, 0))
+    assert(width(bold("héllo") + " 世界") == 10)
+    assert(pad("7", 3, Right) == "  7")
+    assert(table(["a"]).border(Ascii).render() == "+---+\n| a |\n+---+")
+    assert(table(["a"]).border(Rounded).render() == "╭───╮\n│ a │\n╰───╯")
+    assert(table(["a", "b"]).row(["1"]).rows.len() == 1)
+    assert(table(["n"]).rows([["1"], ["2"]]).rows.len() == 2)
+    assert(table(["n"]).row(["7"]).align(0, Right).border(NoBorder).render() == "n\n7")
+    assert(table(["a", "b"]).row(["1", "22"]).border(Markdown).render() == "| a | b  |\n|---|----|\n| 1 | 22 |")
+    assert(bar(4).ascii().render(1, 2) == "[##..]  50%")
+    assert(bar(2).ascii().percent(false).render(2, 2) == "[##]")
+}

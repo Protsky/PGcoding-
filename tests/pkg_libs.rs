@@ -554,3 +554,124 @@ fn every_package_is_in_the_index() {
         assert!(tests.contains(&format!("fn {}_package()", name)), "packages/{} has no test here", name);
     }
 }
+
+/// A pure-PG package: its own tests pass and `main` prints what is expected.
+fn check_pg_package(name: &str, allow: &str, main: &str, expect: &[&str]) {
+    let (ok, out) = package_tests(name);
+    assert!(ok, "{}", out);
+    let (ok, out) = use_package(name, allow, main);
+    assert!(ok, "{}", out);
+    for e in expect {
+        assert!(out.contains(e), "`{}` not in the output of the {} program:\n{}", e, name, out);
+    }
+}
+
+#[test]
+fn markdown_package() {
+    check_pg_package(
+        "markdown",
+        "",
+        "import markdown\n\nfn main(io: Io) {\n    io.print(markdown.to_html(\"# Hi\\n\\nSome *text* and `code`.\"))\n}\n",
+        &["<h1>Hi</h1>\n<p>Some <em>text</em> and <code>code</code>.</p>"],
+    );
+}
+
+#[test]
+fn template_package() {
+    check_pg_package(
+        "template",
+        "",
+        r#"import template
+import std.json
+
+fn main(io: Io) {
+    let t = template.compile("Hello \{\{name}}!\{\{#admin}} (admin)\{\{/admin}}").unwrap()
+    io.println(t.render(json.parse("\{\"name\": \"Ada\", \"admin\": true}").unwrap()))
+}
+"#,
+        &["Hello Ada! (admin)"],
+    );
+}
+
+#[test]
+fn semver_package() {
+    check_pg_package(
+        "semver",
+        "",
+        r#"import semver
+
+fn main(io: Io) {
+    let req = semver.parse_req("^1.2").unwrap()
+    let a = req.matches(semver.parse("1.9.0").unwrap())
+    let b = req.matches(semver.parse("2.0.0").unwrap())
+    io.println("{a} {b}")
+}
+"#,
+        &["true false"],
+    );
+}
+
+#[test]
+fn log_package() {
+    check_pg_package(
+        "log",
+        "\"console\"",
+        r#"import log
+
+fn main(io: Io) {
+    let lg = log.logger(log.Info).with([log.str("svc", "api")])
+    lg.info(io.console(), "listening", [log.int("port", 8080)])
+    lg.debug(io.console(), "hidden", [])
+}
+"#,
+        &["level=info msg=listening svc=api port=8080"],
+    );
+}
+
+#[test]
+fn term_package() {
+    check_pg_package(
+        "term",
+        "",
+        r#"import term
+
+fn main(io: Io) {
+    io.println(term.strip_ansi(term.red("error:")) + " " + term.table(["Name", "Qty"]).row(["apples", "3"]).render())
+}
+"#,
+        &["error:", "apples"],
+    );
+}
+
+#[test]
+fn glob_package() {
+    check_pg_package(
+        "glob",
+        "",
+        r#"import glob
+
+fn main(io: Io) {
+    let p = glob.compile("src/**/*.\{pg,toml}").unwrap()
+    io.println("{p.matches("src/a/b/lib.pg")} {p.matches("src/x.rs")}")
+}
+"#,
+        &["true false"],
+    );
+}
+
+#[test]
+fn config_package() {
+    check_pg_package(
+        "config",
+        "",
+        r#"import config
+
+fn main(io: Io) {
+    let env = config.parse_env("HOST=db\nURL=\"postgres://$\{HOST}/app\"\n").unwrap()
+    let ini = config.parse_ini("[server]\nport = 9000\n").unwrap()
+    io.println("{env.get_or("URL", "")} {ini.get_int_or("server", "port", 8080).unwrap()}")
+}
+"#,
+        &["postgres://db/app 9000"],
+    );
+}

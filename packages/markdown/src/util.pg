@@ -1,0 +1,777 @@
+// Character classes, HTML escaping, entities and the link syntax (destinations, titles,
+// labels) shared by the block and the inline parser.
+
+/// Whether byte `c` is ASCII punctuation.
+/// `util.is_punct(42) == true`
+pub fn is_punct(c: Int) -> Bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+/// Whether byte `c` is ASCII white space (or the start or end of the text, `-1`).
+/// `util.is_ws(-1) == true`
+pub fn is_ws(c: Int) -> Bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 || c < 0
+}
+
+/// `util.is_alpha_byte(97) == true`
+pub fn is_alpha_byte(c: Int) -> Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/// `util.is_digit_byte(48) == true`
+pub fn is_digit_byte(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+/// `util.is_alnum_byte(95) == false`
+pub fn is_alnum_byte(c: Int) -> Bool {
+    is_alpha_byte(c) || is_digit_byte(c)
+}
+
+fn is_hex_byte(c: Int) -> Bool {
+    is_digit_byte(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+/// The byte at `i`, or `-1` outside the string.
+/// `util.at("ab", 5) == -1`
+pub fn at(s: Str, i: Int) -> Int {
+    if i >= 0 && i < s.len() { s.byte_at(i) } else { -1 }
+}
+
+/// `s` with `&`, `<`, `>` and `"` written as entities.
+/// `util.escape_html("<a & b>") == "&lt;a &amp; b&gt;"`
+pub fn escape_html(s: Str) -> Str {
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let e = escape_of(s.byte_at(i))
+        if e != "" {
+            b.push(s.slice(start, i))
+            b.push(e)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start == 0 {
+        return s
+    }
+    b.push(s.slice(start, s.len()))
+    b.to_str()
+}
+
+fn escape_of(c: Int) -> Str {
+    if c == 38 {
+        "&amp;"
+    } else if c == 60 {
+        "&lt;"
+    } else if c == 62 {
+        "&gt;"
+    } else if c == 34 {
+        "&quot;"
+    } else {
+        ""
+    }
+}
+
+/// `s` with every HTML tag (`<...>`) removed; used for image `alt` text, which is
+/// rendered first and so contains no literal `<`.
+/// `util.strip_tags("<em>a</em>b") == "ab"`
+pub fn strip_tags(s: Str) -> Str {
+    var b = StrBuilder.new()
+    var in_tag = false
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if !in_tag && c == 60 {
+            b.push(s.slice(start, i))
+            in_tag = true
+        } else if in_tag && c == 62 {
+            in_tag = false
+            start = i + 1
+        }
+        i += 1
+    }
+    if !in_tag {
+        b.push(s.slice(start, s.len()))
+    }
+    b.to_str()
+}
+
+/// The character named by an entity, or `""` if the name is unknown. Covers the
+/// Latin-1, Greek, punctuation, arrow and math entities of HTML 4 plus `&apos;`; any
+/// character can also be written numerically.
+fn named_entity(name: Str) -> Str {
+    match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{a0}",
+        "iexcl" => "\u{a1}",
+        "cent" => "\u{a2}",
+        "pound" => "\u{a3}",
+        "curren" => "\u{a4}",
+        "yen" => "\u{a5}",
+        "brvbar" => "\u{a6}",
+        "sect" => "\u{a7}",
+        "uml" => "\u{a8}",
+        "copy" => "\u{a9}",
+        "ordf" => "\u{aa}",
+        "laquo" => "\u{ab}",
+        "not" => "\u{ac}",
+        "shy" => "\u{ad}",
+        "reg" => "\u{ae}",
+        "macr" => "\u{af}",
+        "deg" => "\u{b0}",
+        "plusmn" => "\u{b1}",
+        "sup2" => "\u{b2}",
+        "sup3" => "\u{b3}",
+        "acute" => "\u{b4}",
+        "micro" => "\u{b5}",
+        "para" => "\u{b6}",
+        "middot" => "\u{b7}",
+        "cedil" => "\u{b8}",
+        "sup1" => "\u{b9}",
+        "ordm" => "\u{ba}",
+        "raquo" => "\u{bb}",
+        "frac14" => "\u{bc}",
+        "frac12" => "\u{bd}",
+        "frac34" => "\u{be}",
+        "iquest" => "\u{bf}",
+        "Agrave" => "\u{c0}",
+        "Aacute" => "\u{c1}",
+        "Acirc" => "\u{c2}",
+        "Atilde" => "\u{c3}",
+        "Auml" => "\u{c4}",
+        "Aring" => "\u{c5}",
+        "AElig" => "\u{c6}",
+        "Ccedil" => "\u{c7}",
+        "Egrave" => "\u{c8}",
+        "Eacute" => "\u{c9}",
+        "Ecirc" => "\u{ca}",
+        "Euml" => "\u{cb}",
+        "Igrave" => "\u{cc}",
+        "Iacute" => "\u{cd}",
+        "Icirc" => "\u{ce}",
+        "Iuml" => "\u{cf}",
+        "ETH" => "\u{d0}",
+        "Ntilde" => "\u{d1}",
+        "Ograve" => "\u{d2}",
+        "Oacute" => "\u{d3}",
+        "Ocirc" => "\u{d4}",
+        "Otilde" => "\u{d5}",
+        "Ouml" => "\u{d6}",
+        "times" => "\u{d7}",
+        "Oslash" => "\u{d8}",
+        "Ugrave" => "\u{d9}",
+        "Uacute" => "\u{da}",
+        "Ucirc" => "\u{db}",
+        "Uuml" => "\u{dc}",
+        "Yacute" => "\u{dd}",
+        "THORN" => "\u{de}",
+        "szlig" => "\u{df}",
+        "agrave" => "\u{e0}",
+        "aacute" => "\u{e1}",
+        "acirc" => "\u{e2}",
+        "atilde" => "\u{e3}",
+        "auml" => "\u{e4}",
+        "aring" => "\u{e5}",
+        "aelig" => "\u{e6}",
+        "ccedil" => "\u{e7}",
+        "egrave" => "\u{e8}",
+        "eacute" => "\u{e9}",
+        "ecirc" => "\u{ea}",
+        "euml" => "\u{eb}",
+        "igrave" => "\u{ec}",
+        "iacute" => "\u{ed}",
+        "icirc" => "\u{ee}",
+        "iuml" => "\u{ef}",
+        "eth" => "\u{f0}",
+        "ntilde" => "\u{f1}",
+        "ograve" => "\u{f2}",
+        "oacute" => "\u{f3}",
+        "ocirc" => "\u{f4}",
+        "otilde" => "\u{f5}",
+        "ouml" => "\u{f6}",
+        "divide" => "\u{f7}",
+        "oslash" => "\u{f8}",
+        "ugrave" => "\u{f9}",
+        "uacute" => "\u{fa}",
+        "ucirc" => "\u{fb}",
+        "uuml" => "\u{fc}",
+        "yacute" => "\u{fd}",
+        "thorn" => "\u{fe}",
+        "yuml" => "\u{ff}",
+        "OElig" => "\u{152}",
+        "oelig" => "\u{153}",
+        "Scaron" => "\u{160}",
+        "scaron" => "\u{161}",
+        "Yuml" => "\u{178}",
+        "fnof" => "\u{192}",
+        "circ" => "\u{2c6}",
+        "tilde" => "\u{2dc}",
+        "Alpha" => "\u{391}",
+        "Beta" => "\u{392}",
+        "Gamma" => "\u{393}",
+        "Delta" => "\u{394}",
+        "Epsilon" => "\u{395}",
+        "Zeta" => "\u{396}",
+        "Eta" => "\u{397}",
+        "Theta" => "\u{398}",
+        "Iota" => "\u{399}",
+        "Kappa" => "\u{39a}",
+        "Lambda" => "\u{39b}",
+        "Mu" => "\u{39c}",
+        "Nu" => "\u{39d}",
+        "Xi" => "\u{39e}",
+        "Omicron" => "\u{39f}",
+        "Pi" => "\u{3a0}",
+        "Rho" => "\u{3a1}",
+        "Sigma" => "\u{3a3}",
+        "Tau" => "\u{3a4}",
+        "Upsilon" => "\u{3a5}",
+        "Phi" => "\u{3a6}",
+        "Chi" => "\u{3a7}",
+        "Psi" => "\u{3a8}",
+        "Omega" => "\u{3a9}",
+        "alpha" => "\u{3b1}",
+        "beta" => "\u{3b2}",
+        "gamma" => "\u{3b3}",
+        "delta" => "\u{3b4}",
+        "epsilon" => "\u{3b5}",
+        "zeta" => "\u{3b6}",
+        "eta" => "\u{3b7}",
+        "theta" => "\u{3b8}",
+        "iota" => "\u{3b9}",
+        "kappa" => "\u{3ba}",
+        "lambda" => "\u{3bb}",
+        "mu" => "\u{3bc}",
+        "nu" => "\u{3bd}",
+        "xi" => "\u{3be}",
+        "omicron" => "\u{3bf}",
+        "pi" => "\u{3c0}",
+        "rho" => "\u{3c1}",
+        "sigmaf" => "\u{3c2}",
+        "sigma" => "\u{3c3}",
+        "tau" => "\u{3c4}",
+        "upsilon" => "\u{3c5}",
+        "phi" => "\u{3c6}",
+        "chi" => "\u{3c7}",
+        "psi" => "\u{3c8}",
+        "omega" => "\u{3c9}",
+        "ndash" => "\u{2013}",
+        "mdash" => "\u{2014}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "sbquo" => "\u{201a}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "bdquo" => "\u{201e}",
+        "dagger" => "\u{2020}",
+        "Dagger" => "\u{2021}",
+        "bull" => "\u{2022}",
+        "hellip" => "\u{2026}",
+        "permil" => "\u{2030}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "lsaquo" => "\u{2039}",
+        "rsaquo" => "\u{203a}",
+        "oline" => "\u{203e}",
+        "frasl" => "\u{2044}",
+        "euro" => "\u{20ac}",
+        "image" => "\u{2111}",
+        "weierp" => "\u{2118}",
+        "real" => "\u{211c}",
+        "trade" => "\u{2122}",
+        "alefsym" => "\u{2135}",
+        "larr" => "\u{2190}",
+        "uarr" => "\u{2191}",
+        "rarr" => "\u{2192}",
+        "darr" => "\u{2193}",
+        "harr" => "\u{2194}",
+        "crarr" => "\u{21b5}",
+        "lArr" => "\u{21d0}",
+        "uArr" => "\u{21d1}",
+        "rArr" => "\u{21d2}",
+        "dArr" => "\u{21d3}",
+        "hArr" => "\u{21d4}",
+        "forall" => "\u{2200}",
+        "part" => "\u{2202}",
+        "exist" => "\u{2203}",
+        "empty" => "\u{2205}",
+        "nabla" => "\u{2207}",
+        "isin" => "\u{2208}",
+        "notin" => "\u{2209}",
+        "ni" => "\u{220b}",
+        "prod" => "\u{220f}",
+        "sum" => "\u{2211}",
+        "minus" => "\u{2212}",
+        "lowast" => "\u{2217}",
+        "radic" => "\u{221a}",
+        "prop" => "\u{221d}",
+        "infin" => "\u{221e}",
+        "ang" => "\u{2220}",
+        "and" => "\u{2227}",
+        "or" => "\u{2228}",
+        "cap" => "\u{2229}",
+        "cup" => "\u{222a}",
+        "int" => "\u{222b}",
+        "there4" => "\u{2234}",
+        "sim" => "\u{223c}",
+        "cong" => "\u{2245}",
+        "asymp" => "\u{2248}",
+        "ne" => "\u{2260}",
+        "equiv" => "\u{2261}",
+        "le" => "\u{2264}",
+        "ge" => "\u{2265}",
+        _ => "",
+    }
+}
+
+/// The character with code point `n`, or U+FFFD if `n` is not a valid scalar value
+/// (or is 0).
+fn char_of(n: Int) -> Str {
+    if n <= 0 || n > 1114111 || (n >= 55296 && n <= 57343) { "\u{fffd}" } else { chr(n) }
+}
+
+/// The entity starting at `s[i] == '&'`: its text and the index after its `;`.
+/// `util.scan_entity("&amp;x", 0) == Some(("&", 5))`
+pub fn scan_entity(s: Str, i: Int) -> Option[(Str, Int)] {
+    if at(s, i + 1) == 35 {
+        return scan_numeric_entity(s, i + 2)
+    }
+    var j = i + 1
+    while j < s.len() && j - i <= 32 && is_alnum_byte(s.byte_at(j)) {
+        j += 1
+    }
+    if j == i + 1 || at(s, j) != 59 {
+        return None
+    }
+    let text = named_entity(s.slice(i + 1, j))
+    if text == "" { None } else { Some((text, j + 1)) }
+}
+
+// `&#` was at i - 2: decimal (1 to 7 digits) or `x` and hex (1 to 6 digits), then `;`.
+fn scan_numeric_entity(s: Str, i: Int) -> Option[(Str, Int)] {
+    let hex = at(s, i) == 120 || at(s, i) == 88
+    var j = if hex { i + 1 } else { i }
+    let start = j
+    var n = 0
+    while j < s.len() && j - start < 8 && digit_value(s.byte_at(j), hex) >= 0 {
+        n = n * (if hex { 16 } else { 10 }) + digit_value(s.byte_at(j), hex)
+        j += 1
+    }
+    let count = j - start
+    if count == 0 || count > (if hex { 6 } else { 7 }) || at(s, j) != 59 {
+        return None
+    }
+    Some((char_of(n), j + 1))
+}
+
+fn digit_value(c: Int, hex: Bool) -> Int {
+    if is_digit_byte(c) {
+        c - 48
+    } else if hex && c >= 97 && c <= 102 {
+        c - 87
+    } else if hex && c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+/// `s` with backslash escapes and entities replaced by the characters they stand for.
+/// `util.unescape("\\*a&lt;") == "*a<"`
+pub fn unescape(s: Str) -> Str {
+    if !s.contains("\\") && !s.contains("&") {
+        return s
+    }
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == 92 && is_punct(at(s, i + 1)) {
+            b.push(s.slice(start, i))
+            start = i + 1
+            i += 2
+        } else if c == 38 {
+            match scan_entity(s, i) {
+                Some((text, end)) => {
+                    b.push(s.slice(start, i))
+                    b.push(text)
+                    start = end
+                    i = end
+                }
+                None => i += 1,
+            }
+        } else {
+            i += 1
+        }
+    }
+    b.push(s.slice(start, s.len()))
+    b.to_str()
+}
+
+/// `url` with characters that are not safe in a URL percent-encoded (existing `%XX`
+/// escapes are kept), ready to be HTML-escaped into an attribute.
+/// `util.normalize_url("a b") == "a%20b"`
+pub fn normalize_url(url: Str) -> Str {
+    var b = StrBuilder.new()
+    var start = 0
+    var i = 0
+    while i < url.len() {
+        let c = url.byte_at(i)
+        let keep = url_safe(c) || (c == 37 && is_hex_byte(at(url, i + 1)) && is_hex_byte(at(url, i + 2)))
+        if keep {
+            i += 1
+        } else {
+            b.push(url.slice(start, i))
+            // a character of several bytes is encoded whole
+            let n = min(utf8_len(c), url.len() - i)
+            for k in 0..n {
+                b.push(percent(url.byte_at(i + k)))
+            }
+            i += n
+            start = i
+        }
+    }
+    b.push(url.slice(start, url.len()))
+    b.to_str()
+}
+
+/// The number of bytes of the UTF-8 character whose first byte is `c`.
+fn utf8_len(c: Int) -> Int {
+    if c < 192 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+}
+
+fn url_safe(c: Int) -> Bool {
+    if is_alnum_byte(c) || (c >= 35 && c <= 59 && c != 37) {
+        return true
+    }
+    c == 33 || c == 61 || c == 63 || c == 64 || c == 95 || c == 126
+}
+
+fn percent(c: Int) -> Str {
+    let d = "0123456789ABCDEF"
+    "%" + d.slice(c / 16, c / 16 + 1) + d.slice(c % 16, c % 16 + 1)
+}
+
+/// Whether `url` uses a scheme that runs code or reads local files (`javascript:`,
+/// `vbscript:`, `file:`, and `data:` except for common image types).
+/// `util.is_unsafe_url("javascript:x") == true`
+pub fn is_unsafe_url(url: Str) -> Bool {
+    let u = url.trim().to_lower()
+    if u.starts_with("javascript:") || u.starts_with("vbscript:") || u.starts_with("file:") {
+        return true
+    }
+    if u.starts_with("data:") {
+        return !(u.starts_with("data:image/png") || u.starts_with("data:image/gif") ||
+            u.starts_with("data:image/jpeg") || u.starts_with("data:image/webp"))
+    }
+    false
+}
+
+/// A link label made comparable: trimmed, inner white space collapsed, lower case.
+/// `util.normalize_label(" Foo  Bar ") == "foo bar"`
+pub fn normalize_label(s: Str) -> Str {
+    fold_case(s.words().join(" "))
+}
+
+/// The code point of the UTF-8 character starting at byte `i` of `s` (-1 outside `s`).
+/// `util.code_point_at("é", 0) == 233`
+pub fn code_point_at(s: Str, i: Int) -> Int {
+    let c = at(s, i)
+    if c < 128 {
+        return c
+    }
+    let n = min(utf8_len(c), s.len() - i)
+    var cp = if n == 2 { c % 32 } else if n == 3 { c % 16 } else { c % 8 }
+    for k in 1..n {
+        cp = cp * 64 + s.byte_at(i + k) % 64
+    }
+    cp
+}
+
+/// The code point of the character that ends just before byte `i` (-1 at the start).
+/// `util.code_point_before("aé", 3) == 233`
+pub fn code_point_before(s: Str, i: Int) -> Int {
+    var j = i - 1
+    while j > 0 && at(s, j) >= 128 && at(s, j) < 192 {
+        j -= 1
+    }
+    if j < 0 { -1 } else { code_point_at(s, j) }
+}
+
+/// Whether code point `c` is white space (Unicode `Zs`, tab, line breaks), or -1.
+/// `util.is_space_cp(160) == true`
+pub fn is_space_cp(c: Int) -> Bool {
+    if c < 128 {
+        return is_ws(c)
+    }
+    c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8239 || c == 8287 || c == 12288
+}
+
+/// Whether code point `c` is punctuation or a symbol (ASCII punctuation, and the
+/// common Unicode punctuation and symbol blocks).
+/// `util.is_punct_cp(8364) == true`
+pub fn is_punct_cp(c: Int) -> Bool {
+    if c < 128 {
+        return is_punct(c)
+    }
+    if c < 256 {
+        // Latin-1: the symbols and punctuation, not the letters and digits among them
+        let letter = c == 170 || c == 178 || c == 179 || c == 181 || c == 185 || c == 186
+        return (c >= 161 && c <= 191 && !letter && (c < 188 || c > 190)) || c == 215 || c == 247
+    }
+    let ranges = [
+        (8208, 8231),
+        (8240, 8286),
+        (8352, 8399),
+        (8592, 9215),
+        (9632, 10239),
+        (10624, 11263),
+        (12289, 12319),
+        (65281, 65295),
+        (65306, 65312),
+        (65339, 65344),
+        (65371, 65381),
+    ]
+    ranges.any(fn(r) { c >= r.0 && c <= r.1 })
+}
+
+/// `s` in lower case for comparing labels: ASCII, Latin-1, Latin Extended-A, Greek and
+/// Cyrillic letters are folded, and `ß`/`ẞ` become `ss`.
+fn fold_case(s: Str) -> Str {
+    var only_ascii = true
+    for k in 0..s.len() {
+        if s.byte_at(k) >= 128 {
+            only_ascii = false
+        }
+    }
+    if only_ascii {
+        return s.to_lower()
+    }
+    var b = StrBuilder.new()
+    var i = 0
+    while i < s.len() {
+        let n = utf8_len(s.byte_at(i))
+        b.push(fold_cp(code_point_at(s, i), s.slice(i, min(s.len(), i + n))))
+        i += n
+    }
+    b.to_str()
+}
+
+fn fold_cp(c: Int, ch: Str) -> Str {
+    if c < 128 {
+        ch.to_lower()
+    } else if c == 223 || c == 7838 {
+        "ss"
+    } else if (c >= 192 && c <= 222 && c != 215) || (c >= 913 && c <= 939 && c != 930) || (c >= 1040 && c <= 1071) {
+        chr(c + 32)
+    } else if c >= 1024 && c <= 1039 {
+        chr(c + 80)
+    } else if c >= 256 && c <= 383 && c % 2 == 0 && c != 304 && c != 312 {
+        chr(c + 1)
+    } else if c == 962 {
+        "\u{3c3}"
+    } else {
+        ch
+    }
+}
+
+/// The index after the white space at `i` (spaces, tabs and at most one line break).
+/// `util.skip_space_nl("a  \n b", 1) == 5`
+pub fn skip_space_nl(s: Str, i: Int) -> Int {
+    var j = i
+    var lines = 0
+    while j < s.len() {
+        let c = s.byte_at(j)
+        if c == 10 {
+            if lines == 1 {
+                return j
+            }
+            lines += 1
+        } else if c != 32 && c != 9 {
+            return j
+        }
+        j += 1
+    }
+    j
+}
+
+/// A link destination at `i`: `<...>` or a run without spaces or control characters
+/// whose parentheses balance. Gives the raw text (escapes not yet processed) and the
+/// index after it.
+/// `util.scan_dest("/u)", 0) == Some(("/u", 2))`
+pub fn scan_dest(s: Str, i: Int) -> Option[(Str, Int)] {
+    if at(s, i) == 60 {
+        var j = i + 1
+        while j < s.len() {
+            let c = s.byte_at(j)
+            if c == 62 {
+                return Some((s.slice(i + 1, j), j + 1))
+            }
+            if c == 10 || c == 60 {
+                return None
+            }
+            j += if c == 92 && j + 1 < s.len() { 2 } else { 1 }
+        }
+        return None
+    }
+    var j = i
+    var depth = 0
+    while j < s.len() {
+        let c = s.byte_at(j)
+        if c == 92 && is_punct(at(s, j + 1)) {
+            j += 2
+        } else if c == 40 {
+            depth += 1
+            if depth > 32 {
+                return None
+            }
+            j += 1
+        } else if c == 41 {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            j += 1
+        } else if c <= 32 || c == 127 {
+            break
+        } else {
+            j += 1
+        }
+    }
+    if j == i || depth != 0 { None } else { Some((s.slice(i, j), j)) }
+}
+
+/// A link title at `i`: `"..."`, `'...'` or `(...)`. Gives the raw text and the index
+/// after the closing delimiter.
+/// `util.scan_title("\"t\" x", 0) == Some(("t", 3))`
+pub fn scan_title(s: Str, i: Int) -> Option[(Str, Int)] {
+    let open = at(s, i)
+    let close = if open == 34 || open == 39 { open } else if open == 40 { 41 } else { -1 }
+    if close < 0 {
+        return None
+    }
+    var j = i + 1
+    while j < s.len() {
+        let c = s.byte_at(j)
+        if c == 92 && j + 1 < s.len() {
+            j += 2
+        } else if c == close {
+            return Some((s.slice(i + 1, j), j + 1))
+        } else if open == 40 && c == 40 {
+            return None
+        } else {
+            j += 1
+        }
+    }
+    None
+}
+
+/// A link label at `i` (`s[i] == '['`): the text inside the brackets and the index after
+/// `]`. Labels hold at most 999 characters, no unescaped brackets, and not only spaces.
+/// `util.scan_label("[a]: x", 0) == Some(("a", 3))`
+pub fn scan_label(s: Str, i: Int) -> Option[(Str, Int)] {
+    if at(s, i) != 91 {
+        return None
+    }
+    var j = i + 1
+    while j < s.len() && j - i <= 1000 {
+        let c = s.byte_at(j)
+        if c == 92 && j + 1 < s.len() {
+            j += 2
+        } else if c == 91 {
+            return None
+        } else if c == 93 {
+            let label = s.slice(i + 1, j)
+            return if label.trim() == "" { None } else { Some((label, j + 1)) }
+        } else {
+            j += 1
+        }
+    }
+    None
+}
+
+test "code points" {
+    let s = "a\u{a0}€x"
+    assert(code_point_at(s, 1) == 160)
+    assert(code_point_before(s, 3) == 160)
+    assert(code_point_before(s, 6) == 8364)
+    assert(code_point_before(s, 0) == -1)
+    assert(code_point_at(s, 9) == -1)
+    assert(is_space_cp(160) && !is_space_cp(8364) && is_punct_cp(8364) && is_punct_cp(163))
+    assert(!is_punct_cp(233) && is_space_cp(-1))
+}
+
+test "escaping" {
+    assert(escape_html("a < b & \"c\" > d") == "a &lt; b &amp; &quot;c&quot; &gt; d")
+    assert(escape_html("plain") == "plain")
+    assert(strip_tags("<em>a</em> &amp; <b>b</b>") == "a &amp; b")
+}
+
+test "entities" {
+    assert(scan_entity("&amp;", 0) == Some(("&", 5)))
+    assert(scan_entity("&#35;", 0) == Some(("#", 5)))
+    assert(scan_entity("&#x22;", 0) == Some(("\"", 6)))
+    assert(scan_entity("&#0;", 0) == Some(("\u{fffd}", 4)))
+    assert(scan_entity("&#xD800;", 0) == Some(("\u{fffd}", 8)))
+    assert(scan_entity("&nope;", 0).is_none())
+    assert(scan_entity("&amp", 0).is_none())
+    assert(scan_entity("&#12345678;", 0).is_none())
+    assert(unescape("\\*a\\* &copy; \\q") == "*a* \u{a9} \\q")
+}
+
+test "urls" {
+    assert(normalize_url("a b/ä?x=1&y=%20") == "a%20b/%C3%A4?x=1&y=%20")
+    assert(normalize_url("100%") == "100%25")
+    assert(is_unsafe_url(" JavaScript:alert(1)"))
+    assert(is_unsafe_url("data:text/html,x"))
+    assert(!is_unsafe_url("data:image/png;base64,AA"))
+    assert(!is_unsafe_url("https://example.com"))
+    assert(normalize_label("  Foo \n  BAR ") == "foo bar")
+    assert(normalize_label("ΑΓΩ Ärger ẞ Жук") == "αγω ärger ss жук")
+    assert(normalize_label("Straße") == "strasse")
+}
+
+test "link syntax" {
+    assert(scan_dest("<a b>x", 0) == Some(("a b", 5)))
+    assert(scan_dest("a(b)c) d", 0) == Some(("a(b)c", 5)))
+    assert(scan_dest("a(b", 0).is_none())
+    assert(scan_dest("<a\nb>", 0).is_none())
+    assert(scan_title("\"t \\\" x\" ", 0) == Some(("t \\\" x", 8)))
+    assert(scan_title("(t)", 0) == Some(("t", 3)))
+    assert(scan_title("'open", 0).is_none())
+    assert(scan_label("[a\\]b]c", 0) == Some(("a\\]b", 6)))
+    assert(scan_label("[ ]", 0).is_none())
+    assert(scan_label("[a[b]", 0).is_none())
+}
+
+test "documented examples" {
+    assert(is_punct(42) == true)
+    assert(is_ws(-1) == true)
+    assert(is_alpha_byte(97) == true)
+    assert(is_digit_byte(48) == true)
+    assert(is_alnum_byte(95) == false)
+    assert(at("ab", 5) == -1)
+    assert(escape_html("<a & b>") == "&lt;a &amp; b&gt;")
+    assert(strip_tags("<em>a</em>b") == "ab")
+    assert(scan_entity("&amp;x", 0) == Some(("&", 5)))
+    assert(unescape("\\*a&lt;") == "*a<")
+    assert(normalize_url("a b") == "a%20b")
+    assert(is_unsafe_url("javascript:x") == true)
+    assert(normalize_label(" Foo  Bar ") == "foo bar")
+    assert(code_point_at("é", 0) == 233)
+    assert(code_point_before("aé", 3) == 233)
+    assert(is_space_cp(160) == true)
+    assert(is_punct_cp(8364) == true)
+    assert(skip_space_nl("a  \n b", 1) == 5)
+    assert(scan_dest("/u)", 0) == Some(("/u", 2)))
+    assert(scan_title("\"t\" x", 0) == Some(("t", 3)))
+    assert(scan_label("[a]: x", 0) == Some(("a", 3)))
+}

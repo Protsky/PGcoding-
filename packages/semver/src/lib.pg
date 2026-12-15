@@ -1,0 +1,794 @@
+// semver: Semantic Versioning 2.0.0 versions and version requirements. Versions parse
+// strictly (`1.2.3-beta.2+build.5`) or loosely (`v1.2`), compare by SemVer precedence
+// (pre-releases sort before their release, build metadata is ignored), and match
+// requirements in the syntax of Cargo and npm: `^1.2`, `~1.2.3`, `>=1, <2`, `*`, `1.x`,
+// `=1.2.3`, `1.2.3 - 2.0` and alternatives with `||`. Pure PG, no grants needed:
+//
+//     [dependencies]
+//     semver = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/semver" }
+//
+//     import semver
+//     let req = semver.parse_req("^1.2")?
+//     req.matches(semver.parse("1.9.0")?)        // true
+//     semver.max_satisfying(versions, req)        // the newest match, if any
+//
+// A bare version (`1.2.3`) in a requirement means `^1.2.3`, as in Cargo and in PG
+// manifests. As in Cargo and npm, a pre-release version only matches a requirement that
+// names a pre-release of the same `major.minor.patch` (`>=1.2.3-rc.1` matches
+// `1.2.3-rc.2`, not `1.3.0-rc.1`).
+
+/// A version: `major.minor.patch`, pre-release identifiers and build metadata. `==`
+/// and `<` follow SemVer precedence, so versions differing only in build metadata are
+/// equal.
+///
+/// ```
+/// let v = semver.parse("1.2.3-rc.1+exp.sha").unwrap()
+/// (v.major, v.pre, v.build)   // (1, ["rc", "1"], ["exp", "sha"])
+/// ```
+pub struct Version {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    pre: [Str],
+    build: [Str],
+}
+
+/// A version requirement: alternatives (separated by `||`), each a set of comparators
+/// that must all hold.
+///
+/// ```
+/// let r = semver.parse_req(">=1.2, <1.5 || ^2").unwrap()
+/// r.matches(semver.parse("2.4.0").unwrap())   // true
+/// ```
+pub struct Req {
+    alternatives: [[Comparator]],
+    text: Str,
+}
+
+/// One bound of a requirement: `op` is one of `"="`, `">"`, `">="`, `"<"`, `"<="`.
+///
+/// ```
+/// semver.parse_req("~1.2").unwrap().alternatives[0][1]
+/// // Comparator { op: "<", version: 1.3.0 }
+/// ```
+pub struct Comparator {
+    op: Str,
+    version: Version,
+}
+
+impl Ord for Version {
+    fn cmp(self, other: Version) -> Int {
+        compare(self, other)
+    }
+}
+
+impl Hash for Version {
+    fn hash(self) -> Int {
+        (self.major, self.minor, self.patch, self.pre).hash()
+    }
+}
+
+impl Show for Version {
+    fn show(self) -> Str {
+        var s = "{self.major}.{self.minor}.{self.patch}"
+        if self.pre.len() > 0 {
+            s = s + "-" + self.pre.join(".")
+        }
+        if self.build.len() > 0 {
+            s = s + "+" + self.build.join(".")
+        }
+        s
+    }
+}
+
+impl Show for Comparator {
+    fn show(self) -> Str {
+        "Comparator \{ op: \"{self.op}\", version: {self.version} }"
+    }
+}
+
+impl Show for Req {
+    fn show(self) -> Str {
+        self.text
+    }
+}
+
+/// The version `major.minor.patch`.
+///
+/// ```
+/// semver.version(1, 0, 2).to_str()   // "1.0.2"
+/// ```
+pub fn version(major: Int, minor: Int, patch: Int) -> Version
+    requires major >= 0 && minor >= 0 && patch >= 0
+{
+    Version { major: major, minor: minor, patch: patch, pre: [], build: [] }
+}
+
+/// `s` as a version, exactly as SemVer 2.0.0 writes them: three numbers without leading
+/// zeros, then optionally `-` and dot-separated pre-release identifiers, then optionally
+/// `+` and build identifiers.
+///
+/// ```
+/// semver.parse("1.2.3-alpha.1")   // Ok(1.2.3-alpha.1)
+/// semver.parse("1.2")             // Err("invalid version `1.2`: expected major.minor.patch")
+/// ```
+pub fn parse(s: Str) -> Result[Version, Str] {
+    parse_version(s).map_err(fn(e) { "invalid version `{s}`: {e}" })
+}
+
+/// `s` as a version, accepting what people write: surrounding spaces, a leading `v` or
+/// `=`, and a missing minor or patch number (taken as 0).
+///
+/// ```
+/// semver.parse_loose(" v2.1 ")   // Ok(2.1.0)
+/// ```
+pub fn parse_loose(s: Str) -> Result[Version, Str] {
+    var t = s.trim()
+    if t.starts_with("v") || t.starts_with("V") || t.starts_with("=") {
+        t = t.slice(1, t.len()).trim()
+    }
+    let core_end = first_of(t, "-+")
+    let dots = t.slice(0, core_end).split(".").len()
+    let padded = if dots == 1 {
+        t.slice(0, core_end) + ".0.0" + t.slice(core_end, t.len())
+    } else if dots == 2 {
+        t.slice(0, core_end) + ".0" + t.slice(core_end, t.len())
+    } else {
+        t
+    }
+    parse_version(padded).map_err(fn(e) { "invalid version `{s}`: {e}" })
+}
+
+// The index of the first byte of `t` that is in `chars`, or `t.len()`.
+fn first_of(t: Str, chars: Str) -> Int {
+    for i in 0..t.len() {
+        if chars.contains(t.slice(i, i + 1)) {
+            return i
+        }
+    }
+    t.len()
+}
+
+fn parse_version(s: Str) -> Result[Version, Str] {
+    var rest = s
+    var build: [Str] = []
+    if let Some(k) = rest.find("+") {
+        build = idents(rest.slice(k + 1, rest.len()), "build metadata", false)?
+        rest = rest.slice(0, k)
+    }
+    var pre: [Str] = []
+    if let Some(k) = rest.find("-") {
+        pre = idents(rest.slice(k + 1, rest.len()), "pre-release", true)?
+        rest = rest.slice(0, k)
+    }
+    let nums = rest.split(".")
+    if nums.len() != 3 {
+        return Err("expected major.minor.patch")
+    }
+    let major = number(nums[0], "major")?
+    let minor = number(nums[1], "minor")?
+    let patch = number(nums[2], "patch")?
+    Ok(Version { major: major, minor: minor, patch: patch, pre: pre, build: build })
+}
+
+fn all_digits(s: Str) -> Bool {
+    s.len() > 0 && s.is_digit()
+}
+
+fn number(s: Str, what: Str) -> Result[Int, Str] {
+    if !all_digits(s) {
+        return Err("{what} version `{s}` is not a number")
+    }
+    if s.len() > 1 && s.starts_with("0") {
+        return Err("{what} version `{s}` has a leading zero")
+    }
+    s.parse_int().ok_or("{what} version `{s}` is too large")
+}
+
+fn idents(s: Str, what: Str, strict_numbers: Bool) -> Result[[Str], Str] {
+    let parts = s.split(".")
+    for p in parts {
+        if p == "" {
+            return Err("empty {what} identifier")
+        }
+        for i in 0..p.len() {
+            let c = p.byte_at(i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+            if !ok {
+                return Err("invalid character in {what} identifier `{p}`")
+            }
+        }
+        if strict_numbers && all_digits(p) && p.len() > 1 && p.starts_with("0") {
+            return Err("{what} identifier `{p}` has a leading zero")
+        }
+    }
+    Ok(parts)
+}
+
+/// SemVer precedence: negative if `a` comes before `b`, 0 if they have the same
+/// precedence (build metadata is ignored), positive if after.
+///
+/// ```
+/// semver.compare(semver.parse("1.0.0-rc.1").unwrap(), semver.parse("1.0.0").unwrap()) < 0   // true
+/// ```
+pub fn compare(a: Version, b: Version) -> Int {
+    if a.major != b.major {
+        return a.major.cmp(b.major)
+    }
+    if a.minor != b.minor {
+        return a.minor.cmp(b.minor)
+    }
+    if a.patch != b.patch {
+        return a.patch.cmp(b.patch)
+    }
+    compare_pre(a.pre, b.pre)
+}
+
+// A version without pre-release identifiers comes after one with them; otherwise the
+// identifiers are compared in turn, numbers numerically and before words, and a
+// shorter list that is a prefix of a longer one comes first.
+fn compare_pre(a: [Str], b: [Str]) -> Int {
+    if a.len() == 0 || b.len() == 0 {
+        return b.len().cmp(a.len())
+    }
+    for i in 0..min(a.len(), b.len()) {
+        let c = compare_ident(a[i], b[i])
+        if c != 0 {
+            return c
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+fn compare_ident(x: Str, y: Str) -> Int {
+    let xn = all_digits(x)
+    let yn = all_digits(y)
+    if xn && yn {
+        // no leading zeros: a longer number is larger, and equal lengths compare as text
+        return if x.len() != y.len() { x.len().cmp(y.len()) } else { x.cmp(y) }
+    }
+    if xn {
+        return -1
+    }
+    if yn {
+        return 1
+    }
+    x.cmp(y)
+}
+
+/// The versions sorted from oldest to newest by precedence (versions with the same
+/// precedence keep their order).
+///
+/// ```
+/// semver.sort([semver.version(2, 0, 0), semver.parse("1.0.0-b").unwrap(), semver.version(1, 0, 0)])
+/// // [1.0.0-b, 1.0.0, 2.0.0]
+/// ```
+pub fn sort(versions: [Version]) -> [Version] {
+    versions.sort_by(compare)
+}
+
+impl Version {
+    /// The version as text, as `parse` reads it.
+    ///
+    /// ```
+    /// semver.parse("1.0.0-x+y").unwrap().to_str()   // "1.0.0-x+y"
+    /// ```
+    pub fn to_str(self) -> Str {
+        self.show()
+    }
+
+    /// Whether the version has pre-release identifiers.
+    ///
+    /// ```
+    /// semver.parse("1.0.0-rc.1").unwrap().is_prerelease()   // true
+    /// ```
+    pub fn is_prerelease(self) -> Bool {
+        self.pre.len() > 0
+    }
+
+    /// The next major release: `1.4.2` gives `2.0.0`, and `2.0.0-rc.1` gives `2.0.0`
+    /// (a pre-release of a major release becomes that release).
+    ///
+    /// ```
+    /// semver.version(1, 4, 2).next_major().to_str()   // "2.0.0"
+    /// ```
+    pub fn next_major(self) -> Version {
+        if self.pre.len() > 0 && self.minor == 0 && self.patch == 0 {
+            return version(self.major, 0, 0)
+        }
+        version(self.major + 1, 0, 0)
+    }
+
+    /// The next minor release: `1.4.2` gives `1.5.0`, `1.5.0-rc.1` gives `1.5.0`.
+    ///
+    /// ```
+    /// semver.version(1, 4, 2).next_minor().to_str()   // "1.5.0"
+    /// ```
+    pub fn next_minor(self) -> Version {
+        if self.pre.len() > 0 && self.patch == 0 {
+            return version(self.major, self.minor, 0)
+        }
+        version(self.major, self.minor + 1, 0)
+    }
+
+    /// The next patch release: `1.4.2` gives `1.4.3`, `1.4.3-rc.1` gives `1.4.3`.
+    ///
+    /// ```
+    /// semver.parse("1.4.3-rc.1").unwrap().next_patch().to_str()   // "1.4.3"
+    /// ```
+    pub fn next_patch(self) -> Version {
+        if self.pre.len() > 0 {
+            return version(self.major, self.minor, self.patch)
+        }
+        version(self.major, self.minor, self.patch + 1)
+    }
+
+    /// The version without pre-release identifiers and build metadata.
+    ///
+    /// ```
+    /// semver.parse("3.1.4-beta+x").unwrap().core().to_str()   // "3.1.4"
+    /// ```
+    pub fn core(self) -> Version {
+        version(self.major, self.minor, self.patch)
+    }
+
+    /// Whether `self` satisfies `req`.
+    ///
+    /// ```
+    /// semver.version(1, 3, 0).satisfies(semver.parse_req("~1.2").unwrap())   // false
+    /// ```
+    pub fn satisfies(self, req: Req) -> Bool {
+        req.matches(self)
+    }
+}
+
+// --- requirements ---
+
+/// `s` as a requirement. Alternatives are separated by `||`; inside one, comparators are
+/// separated by commas or spaces. Each comparator is one of:
+///
+/// - `*`, `x` or nothing: any version;
+/// - `1.2.3` or `^1.2.3`: compatible, `>=1.2.3, <2.0.0` (for `0.x` the first non-zero
+///   number may not change: `^0.2.3` is `>=0.2.3, <0.3.0`);
+/// - `~1.2.3`: `>=1.2.3, <1.3.0` (`~1` is `>=1.0.0, <2.0.0`);
+/// - `=1.2.3` exactly; `=1.2` or `1.2.x` or `1.2.*` is `>=1.2.0, <1.3.0`;
+/// - `>`, `>=`, `<`, `<=` followed by a full or partial version (`>1.2` is `>=1.3.0`,
+///   `<=1.2` is `<1.3.0`);
+/// - `1.2.3 - 2.3`: `>=1.2.3, <2.4.0`.
+///
+/// ```
+/// semver.parse_req(">=1.0, <2")   // Ok(>=1.0, <2)
+/// semver.parse_req(">=1.0, <")    // Err("invalid requirement `>=1.0, <`: `<` needs a version")
+/// ```
+pub fn parse_req(s: Str) -> Result[Req, Str] {
+    var alternatives: [[Comparator]] = []
+    for alt in s.split("||") {
+        match parse_set(alt) {
+            Ok(cs) => alternatives.push(cs),
+            Err(e) => return Err("invalid requirement `{s.trim()}`: {e}"),
+        }
+    }
+    Ok(Req { alternatives: alternatives, text: s.trim() })
+}
+
+/// Whether `version` satisfies the requirement `req`, both given as text.
+///
+/// ```
+/// semver.matches("^0.2.3", "0.2.9")   // Ok(true)
+/// semver.matches("^0.2.3", "0.3.0")   // Ok(false)
+/// ```
+pub fn matches(req: Str, version: Str) -> Result[Bool, Str] {
+    let r = parse_req(req)?
+    Ok(r.matches(parse(version)?))
+}
+
+/// The newest of `versions` that satisfies `req`, if any.
+///
+/// ```
+/// let vs = ["1.2.0", "1.9.1", "2.0.0", "1.10.0-rc.1"].map(fn(s) { semver.parse(s).unwrap() })
+/// semver.max_satisfying(vs, semver.parse_req("^1.2").unwrap())   // Some(1.9.1)
+/// ```
+pub fn max_satisfying(versions: [Version], req: Req) -> Option[Version] {
+    var best: Option[Version] = None
+    for v in versions {
+        if req.matches(v) {
+            best = match best {
+                Some(b) if compare(b, v) >= 0 => Some(b),
+                _ => Some(v),
+            }
+        }
+    }
+    best
+}
+
+/// The oldest of `versions` that satisfies `req`, if any.
+///
+/// ```
+/// let vs = [semver.version(1, 5, 0), semver.version(1, 2, 0)]
+/// semver.min_satisfying(vs, semver.parse_req(">=1.1").unwrap())   // Some(1.2.0)
+/// ```
+pub fn min_satisfying(versions: [Version], req: Req) -> Option[Version] {
+    var best: Option[Version] = None
+    for v in versions {
+        if req.matches(v) {
+            best = match best {
+                Some(b) if compare(b, v) <= 0 => Some(b),
+                _ => Some(v),
+            }
+        }
+    }
+    best
+}
+
+impl Req {
+    /// Whether `v` satisfies the requirement: every comparator of some alternative
+    /// holds, and a pre-release `v` is only accepted by an alternative that names a
+    /// pre-release of the same `major.minor.patch`.
+    ///
+    /// ```
+    /// let r = semver.parse_req(">=1.2.3-rc.1").unwrap()
+    /// (r.matches(semver.parse("1.2.3-rc.2").unwrap()), r.matches(semver.parse("1.3.0-rc.1").unwrap()))
+    /// // (true, false)
+    /// ```
+    pub fn matches(self, v: Version) -> Bool {
+        self.alternatives.any(fn(cs) { set_matches(cs, v) })
+    }
+
+    /// Whether the requirement accepts every version (`*`).
+    ///
+    /// ```
+    /// semver.parse_req("*").unwrap().is_any()   // true
+    /// ```
+    pub fn is_any(self) -> Bool {
+        self.alternatives.any(fn(cs) { cs.len() == 0 })
+    }
+}
+
+fn set_matches(cs: [Comparator], v: Version) -> Bool {
+    if !cs.all(fn(c) { holds(c, v) }) {
+        return false
+    }
+    if v.pre.len() == 0 {
+        return true
+    }
+    cs.any(fn(c) { c.version.pre.len() > 0 && same_core(c.version, v) })
+}
+
+fn same_core(a: Version, b: Version) -> Bool {
+    a.major == b.major && a.minor == b.minor && a.patch == b.patch
+}
+
+fn holds(c: Comparator, v: Version) -> Bool {
+    let d = compare(v, c.version)
+    match c.op {
+        "=" => d == 0,
+        ">" => d > 0,
+        ">=" => d >= 0,
+        "<" => d < 0,
+        _ => d <= 0,
+    }
+}
+
+// A version written in a requirement: `parts` numbers were given (0 to 3) before the
+// first wildcard or the end.
+struct Partial {
+    major: Int,
+    minor: Int,
+    patch: Int,
+    parts: Int,
+    pre: [Str],
+}
+
+fn parse_set(text: Str) -> Result[[Comparator], Str] {
+    let tokens = tokenize(text)?
+    var out: [Comparator] = []
+    var i = 0
+    while i < tokens.len() {
+        // `a - b` is a hyphen range
+        if i + 2 < tokens.len() && tokens[i + 1] == "-" {
+            let lo = partial(tokens[i])?
+            let hi = partial(tokens[i + 2])?
+            out = out + expand(">=", lo)? + expand("<=", hi)?
+            i += 3
+            continue
+        }
+        let (op, ver) = split_op(tokens[i])
+        if ver == "" {
+            return Err("`{op}` needs a version")
+        }
+        out = out + expand(op, partial(ver)?)?
+        i += 1
+    }
+    Ok(out)
+}
+
+// The comparators of `text` as tokens: separated by commas or spaces, with an operator
+// joined to the version that follows it (`>= 1.2` is one token, `>=1.2`).
+fn tokenize(text: Str) -> Result[[Str], Str] {
+    var out: [Str] = []
+    var pending_op = ""
+    for w in text.replace(",", " ").words() {
+        let (op, ver) = split_op(w)
+        if w == "-" {
+            out.push(w)
+        } else if ver == "" && op != "" {
+            if pending_op != "" {
+                return Err("`{pending_op}` needs a version")
+            }
+            pending_op = op
+        } else if pending_op != "" {
+            if op != "" {
+                return Err("`{pending_op}` needs a version")
+            }
+            out.push(pending_op + w)
+            pending_op = ""
+        } else {
+            out.push(w)
+        }
+    }
+    if pending_op != "" {
+        return Err("`{pending_op}` needs a version")
+    }
+    Ok(out)
+}
+
+fn split_op(t: Str) -> (Str, Str) {
+    for op in [">=", "<=", "=", ">", "<", "^", "~"] {
+        if t.starts_with(op) {
+            return (op, t.slice(op.len(), t.len()))
+        }
+    }
+    ("", t)
+}
+
+fn is_wild(s: Str) -> Bool {
+    s == "*" || s == "x" || s == "X"
+}
+
+fn partial(text: Str) -> Result[Partial, Str] {
+    var t = text
+    if t.starts_with("v") {
+        t = t.slice(1, t.len())
+    }
+    let core_end = first_of(t, "-+")
+    let pre = if core_end < t.len() && t.byte_at(core_end) == 45 {
+        let pre_end = t.find("+").unwrap_or(t.len())
+        idents(t.slice(core_end + 1, pre_end), "pre-release", true).map_err(fn(e) { "`{text}`: {e}" })?
+    } else {
+        []
+    }
+    let nums = t.slice(0, core_end).split(".")
+    if nums.len() > 3 {
+        return Err("`{text}` has more than three numbers")
+    }
+    var vals = [0, 0, 0]
+    var parts = 0
+    var wild = false
+    for (i, n) in nums.enumerate() {
+        if is_wild(n) {
+            wild = true
+        } else if wild {
+            return Err("`{text}`: a number after a wildcard")
+        } else {
+            vals[i] = number(n, ["major", "minor", "patch"][i]).map_err(fn(e) { "`{text}`: {e}" })?
+            parts += 1
+        }
+    }
+    if pre.len() > 0 && parts < 3 {
+        return Err("`{text}`: a pre-release needs major.minor.patch")
+    }
+    Ok(Partial { major: vals[0], minor: vals[1], patch: vals[2], parts: parts, pre: pre })
+}
+
+fn cmp(op: Str, major: Int, minor: Int, patch: Int, pre: [Str]) -> Comparator {
+    Comparator { op: op, version: Version { major: major, minor: minor, patch: patch, pre: pre, build: [] } }
+}
+
+fn bump(n: Int) -> Result[Int, Str] {
+    checked_add(n, 1).ok_or("version number too large")
+}
+
+// The comparators that `op` applied to `p` stands for.
+fn expand(op: Str, p: Partial) -> Result[[Comparator], Str] {
+    let lower = cmp(">=", p.major, p.minor, p.patch, p.pre)
+    if p.parts == 0 {
+        return if op == "" || op == "=" || op == ">=" || op == "<=" || op == "^" || op == "~" {
+            Ok([])
+        } else {
+            Err("`{op}*` matches no version")
+        }
+    }
+    // the first version after the range a partial version covers: 1.2 covers up to 1.3.0
+    let next_partial = if p.parts == 1 {
+        cmp("<", bump(p.major)?, 0, 0, [])
+    } else {
+        cmp("<", p.major, bump(p.minor)?, 0, [])
+    }
+    match op {
+        "" | "^" => {
+            if op == "" && p.parts < 3 {
+                return Ok([lower, next_partial])
+            }
+            Ok([lower, caret_upper(p)?])
+        }
+        "~" => Ok([lower, next_partial]),
+        "=" => Ok(if p.parts == 3 { [cmp("=", p.major, p.minor, p.patch, p.pre)] } else { [lower, next_partial] }),
+        ">" => Ok([if p.parts == 3 { cmp(">", p.major, p.minor, p.patch, p.pre) } else { Comparator { op: ">=", version: next_partial.version } }]),
+        ">=" => Ok([lower]),
+        "<" => Ok([cmp("<", p.major, p.minor, p.patch, p.pre)]),
+        _ => Ok([if p.parts == 3 { cmp("<=", p.major, p.minor, p.patch, p.pre) } else { next_partial }]),
+    }
+}
+
+// The exclusive upper bound of `^p`: the next change of its first non-zero number.
+fn caret_upper(p: Partial) -> Result[Comparator, Str] {
+    if p.major > 0 || p.parts == 1 {
+        return Ok(cmp("<", bump(p.major)?, 0, 0, []))
+    }
+    if p.minor > 0 || p.parts == 2 {
+        return Ok(cmp("<", 0, bump(p.minor)?, 0, []))
+    }
+    Ok(cmp("<", 0, 0, bump(p.patch)?, []))
+}
+
+fn v(s: Str) -> Version {
+    parse(s).unwrap()
+}
+
+fn m(req: Str, ver: Str) -> Bool {
+    matches(req, ver).unwrap()
+}
+
+test "parsing versions" {
+    let x = v("1.2.3-alpha.1+build.5.x-y")
+    assert(x.major == 1 && x.minor == 2 && x.patch == 3)
+    assert(x.pre == ["alpha", "1"] && x.build == ["build", "5", "x-y"])
+    assert(x.to_str() == "1.2.3-alpha.1+build.5.x-y")
+    assert("{v("0.0.0")}" == "0.0.0")
+    assert(v("1.0.0-0A.is.legal").pre == ["0A", "is", "legal"])
+    assert(v("1.0.0+0001").build == ["0001"])
+    assert(parse("1.2") == Err("invalid version `1.2`: expected major.minor.patch"))
+    assert(parse("01.2.3") == Err("invalid version `01.2.3`: major version `01` has a leading zero"))
+    assert(parse("1.2.3-01") == Err("invalid version `1.2.3-01`: pre-release identifier `01` has a leading zero"))
+    assert(parse("1.2.3-a..b").is_err())
+    assert(parse("1.2.3-").is_err())
+    assert(parse("1.2.3+").is_err())
+    assert(parse("1.2.3-a_b").is_err())
+    assert(parse("1.a.3") == Err("invalid version `1.a.3`: minor version `a` is not a number"))
+    assert(parse("-1.2.3").is_err())
+    assert(parse(" 1.2.3").is_err())
+    assert(parse("99999999999999999999.0.0") ==
+        Err("invalid version `99999999999999999999.0.0`: major version `99999999999999999999` is too large"))
+}
+
+test "loose parsing" {
+    assert(parse_loose("v1.2.3") == Ok(v("1.2.3")))
+    assert(parse_loose(" = 1 ") == Ok(v("1.0.0")))
+    assert(parse_loose("1.2-rc.1") == Ok(v("1.2.0-rc.1")))
+    assert(parse_loose("1.2+b").unwrap().build == ["b"])
+    assert(parse_loose("x").is_err())
+}
+
+test "precedence" {
+    let order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+        "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.1.0", "2.0.0", "10.0.0"]
+    for i in 0..order.len() - 1 {
+        assert(compare(v(order[i]), v(order[i + 1])) < 0)
+        assert(v(order[i + 1]) > v(order[i]))
+    }
+    assert(v("1.0.0+a") == v("1.0.0+b"))
+    assert(compare(v("1.0.0-2"), v("1.0.0-10")) < 0)
+    assert(compare(v("1.0.0-99999999999999999999"), v("1.0.0-100000000000000000000")) < 0)
+    assert(sort([v("2.0.0"), v("1.0.0-b"), v("1.0.0")]) == [v("1.0.0-b"), v("1.0.0"), v("2.0.0")])
+    assert(sorted([v("1.10.0"), v("1.9.0"), v("1.2.0")]).map(fn(x) { x.to_str() }) == ["1.2.0", "1.9.0", "1.10.0"])
+    var seen: Set[Version] = Set.new()
+    let _ = seen.insert(v("1.0.0+a"))
+    assert(seen.contains(v("1.0.0+zzz")))
+}
+
+test "bumping" {
+    assert(v("1.4.2").next_major() == v("2.0.0"))
+    assert(v("2.0.0-rc.1").next_major() == v("2.0.0"))
+    assert(v("1.4.2").next_minor() == v("1.5.0"))
+    assert(v("1.5.0-rc.1").next_minor() == v("1.5.0"))
+    assert(v("1.4.2").next_patch() == v("1.4.3"))
+    assert(v("1.4.3-rc.1").next_patch() == v("1.4.3"))
+    assert(v("3.1.4-beta+x").core().to_str() == "3.1.4")
+    assert(v("1.0.0-x").is_prerelease() && !v("1.0.0").is_prerelease())
+}
+
+test "caret and bare requirements" {
+    assert(m("^1.2.3", "1.2.3") && m("^1.2.3", "1.9.9") && !m("^1.2.3", "2.0.0") && !m("^1.2.3", "1.2.2"))
+    assert(m("1.2.3", "1.5.0") && !m("1.2.3", "2.0.0"))
+    assert(m("^0.2.3", "0.2.9") && !m("^0.2.3", "0.3.0") && !m("^0.2.3", "0.2.2"))
+    assert(m("^0.0.3", "0.0.3") && !m("^0.0.3", "0.0.4"))
+    assert(m("^1.2", "1.2.0") && m("^1.2", "1.99.0") && !m("^1.2", "1.1.9"))
+    assert(m("^1", "1.0.0") && m("^1", "1.9.0") && !m("^1", "2.0.0"))
+    assert(m("^0", "0.9.0") && !m("^0", "1.0.0"))
+    assert(m("^0.0", "0.0.9") && !m("^0.0", "0.1.0"))
+    assert(m("1.2", "1.2.9") && !m("1.2", "1.3.0"))
+    assert(m("1", "1.9.0") && !m("1", "2.0.0"))
+}
+
+test "tilde, exact and wildcards" {
+    assert(m("~1.2.3", "1.2.9") && !m("~1.2.3", "1.3.0") && !m("~1.2.3", "1.2.2"))
+    assert(m("~1.2", "1.2.0") && !m("~1.2", "1.3.0"))
+    assert(m("~1", "1.9.0") && !m("~1", "2.0.0"))
+    assert(m("=1.2.3", "1.2.3") && !m("=1.2.3", "1.2.4"))
+    assert(m("=1.2.3", "1.2.3+build"))
+    assert(m("=1.2", "1.2.5") && !m("=1.2", "1.3.0"))
+    assert(m("*", "0.0.1") && m("*", "99.0.0") && m("", "1.0.0") && m("x", "3.0.0"))
+    assert(m("1.x", "1.5.0") && !m("1.x", "2.0.0"))
+    assert(m("1.2.*", "1.2.7") && !m("1.2.*", "1.3.0"))
+    assert(m("1.X.x", "1.0.0"))
+    assert(!m("*", "1.0.0-rc.1"))
+}
+
+test "comparison operators" {
+    assert(m(">1.2.3", "1.2.4") && !m(">1.2.3", "1.2.3"))
+    assert(m(">1.2", "1.3.0") && !m(">1.2", "1.2.9"))
+    assert(m(">=1", "1.0.0") && !m(">=1", "0.9.9"))
+    assert(m("<1.2", "1.1.9") && !m("<1.2", "1.2.0"))
+    assert(m("<=1.2", "1.2.9") && !m("<=1.2", "1.3.0"))
+    assert(m("<=1.2.3", "1.2.3") && !m("<=1.2.3", "1.2.4"))
+    assert(m(">=1, <2", "1.5.0") && !m(">=1, <2", "2.0.0"))
+    assert(m(">= 1.2 < 1.4", "1.3.0") && !m(">= 1.2 < 1.4", "1.4.0"))
+    assert(m("1.2.3 - 2.3", "2.3.9") && !m("1.2.3 - 2.3", "2.4.0") && !m("1.2.3 - 2.3", "1.2.2"))
+    assert(m("1.2.3 - 2.3.4", "2.3.4") && !m("1.2.3 - 2.3.4", "2.3.5"))
+    assert(m("^1.2 || ^3", "3.1.0") && m("^1.2 || ^3", "1.4.0") && !m("^1.2 || ^3", "2.0.0"))
+}
+
+test "pre-releases" {
+    assert(m(">=1.2.3-rc.1", "1.2.3-rc.2") && !m(">=1.2.3-rc.1", "1.3.0-rc.1"))
+    assert(m(">=1.2.3-rc.1", "1.3.0"))
+    assert(!m("^1.2.3", "1.3.0-beta"))
+    assert(m("^1.2.3-beta.2", "1.2.3-beta.4") && !m("^1.2.3-beta.2", "1.2.3-beta.1"))
+    assert(!m("<2.0.0", "2.0.0-rc.1"))
+    assert(m("=1.0.0-rc.1", "1.0.0-rc.1"))
+}
+
+test "requirement errors" {
+    assert(parse_req(">=1.0, <") == Err("invalid requirement `>=1.0, <`: `<` needs a version"))
+    assert(parse_req("^1.2.3.4") == Err("invalid requirement `^1.2.3.4`: `1.2.3.4` has more than three numbers"))
+    assert(parse_req("1.x.3") == Err("invalid requirement `1.x.3`: `1.x.3`: a number after a wildcard"))
+    assert(parse_req(">*").is_err())
+    assert(parse_req("^a").is_err())
+    assert(parse_req("1.2-rc").is_err())
+    assert(parse_req("~9223372036854775807").is_err())
+    assert(matches("^1", "bad") == Err("invalid version `bad`: expected major.minor.patch"))
+    assert(parse_req("*").unwrap().is_any() && !parse_req("^1").unwrap().is_any())
+}
+
+test "max and min satisfying" {
+    let vs = ["1.2.0", "1.9.1", "2.0.0", "1.10.0-rc.1", "0.9.0"].map(v)
+    assert(max_satisfying(vs, parse_req("^1.2").unwrap()) == Some(v("1.9.1")))
+    assert(min_satisfying(vs, parse_req("^1.2").unwrap()) == Some(v("1.2.0")))
+    assert(max_satisfying(vs, parse_req("*").unwrap()) == Some(v("2.0.0")))
+    assert(max_satisfying(vs, parse_req(">=1.10.0-rc.1").unwrap()) == Some(v("2.0.0")))
+    assert(max_satisfying(vs, parse_req("~1.10.0-rc.0").unwrap()) == Some(v("1.10.0-rc.1")))
+    assert(max_satisfying(vs, parse_req("^3").unwrap()) == None)
+    assert(max_satisfying([], parse_req("*").unwrap()) == None)
+    assert(v("1.3.0").satisfies(parse_req("<1.4").unwrap()))
+}
+
+test "documented examples" {
+    let x = v("1.2.3-rc.1+exp.sha")
+    assert((x.major, x.pre, x.build) == (1, ["rc", "1"], ["exp", "sha"]))
+    assert(parse_req(">=1.2, <1.5 || ^2").unwrap().matches(v("2.4.0")))
+    assert("{parse_req("~1.2").unwrap().alternatives[0][1]}" == "Comparator \{ op: \"<\", version: 1.3.0 }")
+    assert(version(1, 0, 2).to_str() == "1.0.2")
+    assert("{parse("1.2.3-alpha.1")}" == "Ok(1.2.3-alpha.1)")
+    assert(parse_loose(" v2.1 ") == Ok(v("2.1.0")))
+    assert(compare(v("1.0.0-rc.1"), v("1.0.0")) < 0)
+    assert(v("1.0.0-x+y").to_str() == "1.0.0-x+y")
+    assert(version(1, 4, 2).next_major().to_str() == "2.0.0")
+    assert(version(1, 4, 2).next_minor().to_str() == "1.5.0")
+    assert(v("1.4.3-rc.1").next_patch().to_str() == "1.4.3")
+    assert(!version(1, 3, 0).satisfies(parse_req("~1.2").unwrap()))
+    assert("{parse_req(">=1.0, <2")}" == "Ok(>=1.0, <2)")
+    assert(matches("^0.2.3", "0.2.9") == Ok(true) && matches("^0.2.3", "0.3.0") == Ok(false))
+    let r = parse_req(">=1.2.3-rc.1").unwrap()
+    assert((r.matches(v("1.2.3-rc.2")), r.matches(v("1.3.0-rc.1"))) == (true, false))
+    assert(min_satisfying([version(1, 5, 0), version(1, 2, 0)], parse_req(">=1.1").unwrap()) == Some(v("1.2.0")))
+    assert(parse_req("*").unwrap().is_any())
+}

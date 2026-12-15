@@ -71,3 +71,31 @@ allow = []
 [datetime]
 description = "dates, ISO weeks, durations (P1DT2H), fixed UTC offsets and RFC 3339 times that keep their offset"
 allow = []
+
+[markdown]
+description = "Markdown to HTML: CommonMark (651 of 652 spec examples) with GitHub tables, strikethrough and autolinks"
+allow = []
+
+[template]
+description = "Mustache templates over std.json values: sections, inverted sections, partials, custom delimiters"
+allow = []
+
+[semver]
+description = "semantic versions and requirements (^, ~, ranges, ||) with Cargo and npm pre-release rules"
+allow = []
+
+[log]
+description = "structured logging: levels, fields, logfmt or JSON lines, timestamps"
+allow = ["console"]
+
+[term]
+description = "terminal output: colors and styles (with a no-color switch), tables, progress bars, spinners"
+allow = []
+
+[glob]
+description = "glob patterns (*, **, ?, [a-z], {a,b}) and, in glob.walk, matching files in a directory tree"
+allow = ["fs"]
+
+[config]
+description = "configuration files: .env (quotes, ${VAR} expansion) and INI with typed getters"
+allow = []

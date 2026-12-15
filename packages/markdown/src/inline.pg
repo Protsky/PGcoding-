@@ -1,0 +1,873 @@
+// Inline Markdown rendered to HTML: backslash escapes, entities, code spans, emphasis and
+// strong emphasis (the CommonMark delimiter algorithm), strikethrough, links and images
+// (inline and reference), autolinks, raw HTML and line breaks.
+
+import util
+
+/// What the inline renderer may produce: `Flags { html: false, safe_urls: true, strike:
+/// true, autolinks: true }` escapes raw HTML, drops script URLs and enables `~~x~~` and
+/// bare `https://` links.
+pub struct Flags {
+    html: Bool,
+    safe_urls: Bool,
+    strike: Bool,
+    autolinks: Bool,
+}
+
+const TEXT: Int = 0
+const DELIM: Int = 1
+const BRACKET: Int = 2
+const AUTOLINK: Int = 3
+
+// One piece of the output. TEXT holds finished HTML. DELIM is a run of `*`, `_` or `~`
+// (`count` characters left, `pre`/`post` the closing/opening tags matched so far).
+// BRACKET is a `[` or `![` that may open a link (`pos`: where its text starts). AUTOLINK
+// holds a link's HTML in `text` and its plain text in `pre`, for when it ends up inside
+// another link.
+struct Node {
+    kind: Int,
+    text: Str,
+    ch: Int,
+    count: Int,
+    orig: Int,
+    open: Bool,
+    close: Bool,
+    active: Bool,
+    pre: Str,
+    post: Str,
+    pos: Int,
+}
+
+fn node(kind: Int, text: Str) -> Node {
+    Node {
+        kind: kind,
+        text: text,
+        ch: 0,
+        count: 0,
+        orig: 0,
+        open: false,
+        close: false,
+        active: false,
+        pre: "",
+        post: "",
+        pos: 0,
+    }
+}
+
+// `brackets` holds the indexes of the BRACKET nodes still open, innermost last; a `[`
+// below `no_links_below` can no longer open a link (links do not nest).
+struct Parser {
+    s: Str,
+    i: Int,
+    nodes: [Node],
+    brackets: [Int],
+    no_links_below: Int,
+    pending: Str,
+    refs: Map[Str, (Str, Str)],
+    flags: Flags,
+}
+
+/// `text` (the content of a paragraph, heading or table cell) as HTML. `refs` maps
+/// normalized labels to link destinations and titles:
+/// `inline.render("*a*", Map.new(), flags) == "<em>a</em>"`.
+pub fn render(text: Str, refs: Map[Str, (Str, Str)], flags: Flags) -> Str {
+    var p = Parser { s: text, i: 0, nodes: [], brackets: [], no_links_below: 0, pending: "", refs: refs, flags: flags }
+    p.run()
+    p.flush()
+    process_emphasis(&p.nodes, 0)
+    render_nodes(p.nodes, 0)
+}
+
+// The bytes at which `plain` stops: those that may start markup (and `h`/`w`, which may
+// start a bare link).
+fn special(c: Int) -> Bool {
+    if c == 92 || c == 96 || c == 42 || c == 95 || c == 126 || c == 91 || c == 33 {
+        return true
+    }
+    c == 93 || c == 60 || c == 38 || c == 10 || c == 104 || c == 119
+}
+
+impl Parser {
+    fn run(inout self) {
+        while self.i < self.s.len() {
+            let c = self.s.byte_at(self.i)
+            if c == 92 {
+                self.backslash()
+            } else if c == 96 {
+                self.code_span()
+            } else if c == 42 || c == 95 || (c == 126 && self.flags.strike) {
+                self.delim(c)
+            } else if c == 91 {
+                self.open_bracket(1)
+            } else if c == 33 && util.at(self.s, self.i + 1) == 91 {
+                self.open_bracket(2)
+            } else if c == 93 {
+                self.close_bracket()
+            } else if c == 60 {
+                self.angle()
+            } else if c == 38 {
+                self.entity()
+            } else if c == 10 {
+                self.newline()
+            } else if !((c == 104 || c == 119) && self.flags.autolinks && self.bare_link()) {
+                self.plain()
+            }
+        }
+    }
+
+    fn plain(inout self) {
+        var j = self.i + 1
+        while j < self.s.len() && !special(self.s.byte_at(j)) {
+            j += 1
+        }
+        self.pending = self.pending + util.escape_html(self.s.slice(self.i, j))
+        self.i = j
+    }
+
+    fn flush(inout self) {
+        if self.pending != "" {
+            self.nodes.push(node(TEXT, self.pending))
+            self.pending = ""
+        }
+    }
+
+    fn push(inout self, n: Node) {
+        self.flush()
+        self.nodes.push(n)
+    }
+
+    fn backslash(inout self) {
+        let next = util.at(self.s, self.i + 1)
+        if next == 10 {
+            self.pending = self.pending + "<br />\n"
+            self.i += 2
+            self.skip_indent()
+        } else if util.is_punct(next) {
+            self.pending = self.pending + util.escape_html(self.s.slice(self.i + 1, self.i + 2))
+            self.i += 2
+        } else {
+            self.pending = self.pending + "\\"
+            self.i += 1
+        }
+    }
+
+    fn skip_indent(inout self) {
+        while util.at(self.s, self.i) == 32 || util.at(self.s, self.i) == 9 {
+            self.i += 1
+        }
+    }
+
+    fn newline(inout self) {
+        let p = self.pending
+        var n = 0
+        while n < p.len() && p.byte_at(p.len() - 1 - n) == 32 {
+            n += 1
+        }
+        self.pending = p.slice(0, p.len() - n) + (if n >= 2 { "<br />\n" } else { "\n" })
+        self.i += 1
+        self.skip_indent()
+    }
+
+    fn code_span(inout self) {
+        let n = run_length(self.s, self.i, 96)
+        var j = self.i + n
+        while j < self.s.len() {
+            if self.s.byte_at(j) == 96 {
+                let m = run_length(self.s, j, 96)
+                if m == n {
+                    let code = code_text(self.s.slice(self.i + n, j))
+                    self.push(node(TEXT, "<code>" + util.escape_html(code) + "</code>"))
+                    self.i = j + n
+                    return
+                }
+                j += m
+            } else {
+                j += 1
+            }
+        }
+        self.pending = self.pending + "`".repeat(n)
+        self.i += n
+    }
+
+    fn delim(inout self, c: Int) {
+        let n = run_length(self.s, self.i, c)
+        if c == 126 && n > 2 {
+            self.pending = self.pending + "~".repeat(n)
+            self.i += n
+            return
+        }
+        let before = util.code_point_before(self.s, self.i)
+        let after = util.code_point_at(self.s, self.i + n)
+        let left = left_flanking(before, after)
+        let right = left_flanking(after, before)
+        var d = node(DELIM, "")
+        d.ch = c
+        d.count = n
+        d.orig = n
+        d.active = true
+        if c == 95 {
+            d.open = left && (!right || util.is_punct_cp(before))
+            d.close = right && (!left || util.is_punct_cp(after))
+        } else {
+            d.open = left
+            d.close = right
+        }
+        self.push(d)
+        self.i += n
+    }
+
+    fn open_bracket(inout self, width: Int) {
+        var b = node(BRACKET, if width == 2 { "![" } else { "[" })
+        b.pos = self.i + width
+        self.push(b)
+        self.brackets.push(self.nodes.len() - 1)
+        self.i += width
+    }
+
+    fn close_bracket(inout self) {
+        self.flush()
+        let b = match self.brackets.pop() {
+            Some(b) => b,
+            None => {
+                self.pending = "]"
+                self.i += 1
+                return
+            }
+        }
+        let usable = self.nodes[b].text == "![" || b >= self.no_links_below
+        if usable {
+            match self.link_target(self.nodes[b].pos, self.i) {
+                Some((url, title, end)) => {
+                    self.make_link(b, url, title)
+                    self.i = end
+                    return
+                }
+                None => {}
+            }
+        }
+        self.nodes[b].kind = TEXT
+        self.pending = "]"
+        self.i += 1
+    }
+
+    // The destination and title of a link whose text runs from `start` to `close` (the
+    // `]`), and the index after the link.
+    fn link_target(self, start: Int, close: Int) -> Option[(Str, Str, Int)] {
+        let j = close + 1
+        if util.at(self.s, j) == 40 {
+            if let Some(t) = inline_target(self.s, j) {
+                return Some(t)
+            }
+        }
+        if util.at(self.s, j) == 91 {
+            if util.at(self.s, j + 1) == 93 {
+                return self.lookup(self.s.slice(start, close), j + 2)
+            }
+            if let Some((label, end)) = util.scan_label(self.s, j) {
+                return self.lookup(label, end)
+            }
+        }
+        // a shortcut reference: the link text must itself be a valid label
+        match util.scan_label(self.s, start - 1) {
+            Some((label, end)) if end == close + 1 => self.lookup(label, j),
+            _ => None,
+        }
+    }
+
+    fn lookup(self, label: Str, end: Int) -> Option[(Str, Str, Int)] {
+        match self.refs.get(util.normalize_label(label)) {
+            Some((url, title)) => Some((url, title, end)),
+            None => None,
+        }
+    }
+
+    fn make_link(inout self, b: Int, url_raw: Str, title_raw: Str) {
+        let url0 = util.unescape(url_raw)
+        let url = if self.flags.safe_urls && util.is_unsafe_url(url0) { "" } else { url0 }
+        let href = util.escape_html(util.normalize_url(url))
+        let title = util.unescape(title_raw)
+        let title_attr = if title == "" { "" } else { " title=\"" + util.escape_html(title) + "\"" }
+        process_emphasis(&self.nodes, b + 1)
+        if self.nodes[b].text == "![" {
+            let alt = plain_text(self.nodes, b + 1)
+            while self.nodes.len() > b {
+                let _ = self.nodes.pop()
+            }
+            var img = node(TEXT, "<img src=\"{href}\" alt=\"{alt}\"{title_attr} />")
+            img.pre = alt
+            self.nodes.push(img)
+            return
+        }
+        for k in b + 1..self.nodes.len() {
+            if self.nodes[k].kind == AUTOLINK {
+                self.nodes[k].text = self.nodes[k].pre
+                self.nodes[k].kind = TEXT
+            }
+        }
+        self.nodes[b] = node(TEXT, "<a href=\"{href}\"{title_attr}>")
+        self.nodes.push(node(TEXT, "</a>"))
+        // no links inside links: earlier `[` can no longer open one
+        self.no_links_below = b
+    }
+
+    fn angle(inout self) {
+        if let Some((href, text, end)) = scan_autolink(self.s, self.i) {
+            self.push_autolink(href, text)
+            self.i = end
+            return
+        }
+        if self.flags.html {
+            let end = scan_html(self.s, self.i)
+            if end > 0 {
+                self.push(node(TEXT, self.s.slice(self.i, end)))
+                self.i = end
+                return
+            }
+        }
+        self.pending = self.pending + "&lt;"
+        self.i += 1
+    }
+
+    fn push_autolink(inout self, href: Str, text: Str) {
+        let url = if self.flags.safe_urls && util.is_unsafe_url(href) { "" } else { href }
+        let shown = util.escape_html(text)
+        var n = node(AUTOLINK, "<a href=\"{util.escape_html(util.normalize_url(url))}\">{shown}</a>")
+        n.pre = shown
+        self.push(n)
+    }
+
+    fn entity(inout self) {
+        match util.scan_entity(self.s, self.i) {
+            Some((text, end)) => {
+                self.pending = self.pending + util.escape_html(text)
+                self.i = end
+            }
+            None => {
+                self.pending = self.pending + "&amp;"
+                self.i += 1
+            }
+        }
+    }
+
+    // A GFM extended autolink (`www.example.com`, `https://...`) at `i`.
+    fn bare_link(inout self) -> Bool {
+        let s = self.s
+        let i = self.i
+        let before = util.at(s, i - 1)
+        if !(util.is_ws(before) || before == 42 || before == 95 || before == 126 || before == 40) {
+            return false
+        }
+        let rest = s.slice(i, min(s.len(), i + 8))
+        let www = rest.starts_with("www.")
+        if !(www || rest.starts_with("http://") || rest.starts_with("https://")) {
+            return false
+        }
+        let end = bare_link_end(s, i)
+        let text = s.slice(i, end)
+        let host_start = if www { 0 } else { text.find("://").unwrap_or(0) + 3 }
+        if !valid_domain(text.slice(host_start, text.len())) {
+            return false
+        }
+        self.push_autolink(if www { "http://" + text } else { text }, text)
+        self.i = end
+        true
+    }
+}
+
+fn run_length(s: Str, i: Int, c: Int) -> Int {
+    var j = i
+    while j < s.len() && s.byte_at(j) == c {
+        j += 1
+    }
+    j - i
+}
+
+// Line breaks become spaces; one space is stripped from each end when both ends have one
+// and the span is not all spaces.
+fn code_text(raw: Str) -> Str {
+    let t = raw.replace("\n", " ")
+    let n = t.len()
+    if n >= 2 && t.byte_at(0) == 32 && t.byte_at(n - 1) == 32 && t.trim() != "" {
+        t.slice(1, n - 1)
+    } else {
+        t
+    }
+}
+
+// Whether a delimiter run between `before` and `after` is left-flanking; with the
+// arguments swapped, whether it is right-flanking.
+fn left_flanking(before: Int, after: Int) -> Bool {
+    !util.is_space_cp(after) && (!util.is_punct_cp(after) || util.is_space_cp(before) || util.is_punct_cp(before))
+}
+
+// `(dest "title")` at `j`.
+fn inline_target(s: Str, j: Int) -> Option[(Str, Str, Int)] {
+    var k = util.skip_space_nl(s, j + 1)
+    if util.at(s, k) == 41 {
+        return Some(("", "", k + 1))
+    }
+    let (dest, after_dest) = util.scan_dest(s, k)?
+    k = util.skip_space_nl(s, after_dest)
+    var title = ""
+    if k > after_dest {
+        if let Some((t, after_title)) = util.scan_title(s, k) {
+            title = t
+            k = util.skip_space_nl(s, after_title)
+        }
+    }
+    if util.at(s, k) == 41 { Some((dest, title, k + 1)) } else { None }
+}
+
+// The end of a bare URL at `i`: up to white space or `<`, without trailing punctuation
+// and without a `)` that closes nothing inside it.
+fn bare_link_end(s: Str, i: Int) -> Int {
+    var j = i
+    while j < s.len() && !util.is_ws(s.byte_at(j)) && s.byte_at(j) != 60 {
+        j += 1
+    }
+    while j > i {
+        let c = s.byte_at(j - 1)
+        if trailing_punct(c) {
+            j -= 1
+        } else if c == 41 && unbalanced(s.slice(i, j)) {
+            j -= 1
+        } else {
+            return j
+        }
+    }
+    j
+}
+
+fn trailing_punct(c: Int) -> Bool {
+    if c == 63 || c == 33 || c == 46 || c == 44 || c == 58 || c == 42 {
+        return true
+    }
+    c == 95 || c == 126 || c == 39 || c == 34 || c == 59
+}
+
+fn unbalanced(t: Str) -> Bool {
+    var open = 0
+    var close = 0
+    for k in 0..t.len() {
+        let c = t.byte_at(k)
+        if c == 40 {
+            open += 1
+        } else if c == 41 {
+            close += 1
+        }
+    }
+    close > open
+}
+
+// The host part of `rest` (up to `/`, `?` or `#`): letters, digits, `-`, `_` and at least
+// one `.`, not at its end.
+fn valid_domain(rest: Str) -> Bool {
+    var j = 0
+    var dots = 0
+    while j < rest.len() {
+        let c = rest.byte_at(j)
+        if c == 47 || c == 63 || c == 35 {
+            break
+        }
+        if c == 46 {
+            dots += 1
+        } else if !(util.is_alnum_byte(c) || c == 45 || c == 95 || c >= 128) {
+            return false
+        }
+        j += 1
+    }
+    dots > 0 && j > 0 && rest.byte_at(j - 1) != 46
+}
+
+// `<scheme:...>` or `<user@host>` at `i`: the link target, its text and the index after `>`.
+fn scan_autolink(s: Str, i: Int) -> Option[(Str, Str, Int)] {
+    var j = i + 1
+    while j < s.len() && j - i <= 33 && scheme_byte(s.byte_at(j), j == i + 1) {
+        j += 1
+    }
+    let scheme_len = j - i - 1
+    if scheme_len >= 2 && scheme_len <= 32 && util.at(s, j) == 58 {
+        var k = j + 1
+        while k < s.len() {
+            let c = s.byte_at(k)
+            if c == 62 {
+                let uri = s.slice(i + 1, k)
+                return Some((uri, uri, k + 1))
+            }
+            if c <= 32 || c == 60 {
+                return None
+            }
+            k += 1
+        }
+        return None
+    }
+    let end = scan_email(s, i + 1)
+    if end > 0 {
+        let addr = s.slice(i + 1, end)
+        return Some(("mailto:" + addr, addr, end + 1))
+    }
+    None
+}
+
+fn scheme_byte(c: Int, first: Bool) -> Bool {
+    util.is_alpha_byte(c) || (!first && (util.is_digit_byte(c) || c == 43 || c == 46 || c == 45))
+}
+
+// An e-mail address starting at `i` and followed by `>`: the index of the `>`, or -1.
+fn scan_email(s: Str, i: Int) -> Int {
+    var j = i
+    while j < s.len() && email_local_byte(s.byte_at(j)) {
+        j += 1
+    }
+    if j == i || util.at(s, j) != 64 {
+        return -1
+    }
+    j += 1
+    var label = 0
+    while j < s.len() {
+        let c = s.byte_at(j)
+        if util.is_alnum_byte(c) || (c == 45 && label > 0) {
+            label += 1
+            if label > 63 {
+                return -1
+            }
+        } else if c == 46 && label > 0 && s.byte_at(j - 1) != 45 {
+            label = 0
+        } else if c == 62 && label > 0 && s.byte_at(j - 1) != 45 {
+            return j
+        } else {
+            return -1
+        }
+        j += 1
+    }
+    -1
+}
+
+fn email_local_byte(c: Int) -> Bool {
+    if util.is_alnum_byte(c) || (c >= 35 && c <= 39) || (c >= 94 && c <= 96) || (c >= 123 && c <= 126) {
+        return true
+    }
+    c == 46 || c == 33 || c == 42 || c == 43 || c == 47 || c == 61 || c == 63 || c == 45
+}
+
+/// The end of a raw HTML tag, comment, processing instruction, declaration or CDATA
+/// section starting at `s[i] == '<'`, or -1: `inline.scan_html("<b>x", 0) == 3`.
+pub fn scan_html(s: Str, i: Int) -> Int {
+    let rest = s.slice(i, s.len())
+    if rest.starts_with("<!--") {
+        return find_from(s, i + 2, "-->", 3)
+    }
+    if rest.starts_with("<?") {
+        return find_from(s, i + 2, "?>", 2)
+    }
+    if rest.starts_with("<![CDATA[") {
+        return find_from(s, i + 9, "]]>", 3)
+    }
+    if rest.starts_with("<!") && util.is_alpha_byte(util.at(s, i + 2)) {
+        return find_from(s, i + 2, ">", 1)
+    }
+    if rest.starts_with("</") {
+        let j = tag_name_end(s, i + 2)
+        if j < 0 {
+            return -1
+        }
+        let k = skip_ws(s, j)
+        return if util.at(s, k) == 62 { k + 1 } else { -1 }
+    }
+    scan_open_tag(s, i)
+}
+
+fn find_from(s: Str, from: Int, needle: Str, width: Int) -> Int {
+    match s.slice(from, s.len()).find(needle) {
+        Some(k) => from + k + width,
+        None => -1,
+    }
+}
+
+fn tag_name_end(s: Str, i: Int) -> Int {
+    if !util.is_alpha_byte(util.at(s, i)) {
+        return -1
+    }
+    var j = i + 1
+    while util.is_alnum_byte(util.at(s, j)) || util.at(s, j) == 45 {
+        j += 1
+    }
+    j
+}
+
+fn skip_ws(s: Str, i: Int) -> Int {
+    var j = i
+    while j < s.len() && util.is_ws(s.byte_at(j)) {
+        j += 1
+    }
+    j
+}
+
+fn scan_open_tag(s: Str, i: Int) -> Int {
+    var j = tag_name_end(s, i + 1)
+    if j < 0 {
+        return -1
+    }
+    while true {
+        let k = skip_ws(s, j)
+        let c = util.at(s, k)
+        if c == 62 {
+            return k + 1
+        }
+        if c == 47 {
+            return if util.at(s, k + 1) == 62 { k + 2 } else { -1 }
+        }
+        if k == j {
+            return -1
+        }
+        j = scan_attribute(s, k)
+        if j < 0 {
+            return -1
+        }
+    }
+}
+
+// An attribute (`name`, `name=value`, `name="v"`, `name='v'`) at `i`: the index after it.
+fn scan_attribute(s: Str, i: Int) -> Int {
+    let c0 = util.at(s, i)
+    if !(util.is_alpha_byte(c0) || c0 == 95 || c0 == 58) {
+        return -1
+    }
+    var j = i + 1
+    while attr_name_byte(util.at(s, j)) {
+        j += 1
+    }
+    let k = skip_ws(s, j)
+    if util.at(s, k) != 61 {
+        return j
+    }
+    let v = skip_ws(s, k + 1)
+    let q = util.at(s, v)
+    if q == 34 || q == 39 {
+        return find_from(s, v + 1, if q == 34 { "\"" } else { "'" }, 1)
+    }
+    var e = v
+    while e < s.len() && unquoted_byte(s.byte_at(e)) {
+        e += 1
+    }
+    if e == v { -1 } else { e }
+}
+
+fn attr_name_byte(c: Int) -> Bool {
+    util.is_alnum_byte(c) || c == 95 || c == 46 || c == 58 || c == 45
+}
+
+fn unquoted_byte(c: Int) -> Bool {
+    !util.is_ws(c) && c != 34 && c != 39 && c != 61 && c != 60 && c != 62 && c != 96
+}
+
+// The emphasis algorithm of CommonMark over the delimiter nodes from `bottom` on.
+// Matched pairs become tags; delimiters left unmatched become literal text.
+fn process_emphasis(inout nodes: [Node], bottom: Int) {
+    var floors = [bottom - 1].repeat(18)
+    var c = bottom
+    while c < nodes.len() {
+        if !(nodes[c].kind == DELIM && nodes[c].active && nodes[c].close) {
+            c += 1
+            continue
+        }
+        let key = floor_key(nodes[c])
+        let o = find_opener(nodes, c, max(floors[key], bottom - 1))
+        if o >= 0 {
+            match_pair(&nodes, o, c)
+            if nodes[c].count == 0 {
+                nodes[c].active = false
+                c += 1
+            }
+        } else {
+            floors[key] = c - 1
+            if !nodes[c].open {
+                nodes[c].active = false
+            }
+            c += 1
+        }
+    }
+    for k in bottom..nodes.len() {
+        if nodes[k].kind == DELIM {
+            nodes[k].active = false
+        }
+    }
+}
+
+fn floor_key(d: Node) -> Int {
+    let ch = if d.ch == 42 { 0 } else if d.ch == 95 { 1 } else { 2 }
+    ch * 6 + (if d.open { 3 } else { 0 }) + d.orig % 3
+}
+
+fn find_opener(nodes: [Node], c: Int, floor: Int) -> Int {
+    var o = c - 1
+    while o > floor {
+        if opens(nodes[o], nodes[c]) {
+            return o
+        }
+        o -= 1
+    }
+    -1
+}
+
+fn opens(o: Node, c: Node) -> Bool {
+    if o.kind != DELIM || !o.active || !o.open || o.ch != c.ch || o.count == 0 {
+        return false
+    }
+    if c.ch == 126 {
+        return o.count == c.count
+    }
+    if (o.open && o.close) || (c.open && c.close) {
+        if (o.orig + c.orig) % 3 == 0 && !(o.orig % 3 == 0 && c.orig % 3 == 0) {
+            return false
+        }
+    }
+    true
+}
+
+fn match_pair(inout nodes: [Node], o: Int, c: Int) {
+    let ch = nodes[c].ch
+    let n = if ch == 126 { nodes[c].count } else if nodes[o].count >= 2 && nodes[c].count >= 2 { 2 } else { 1 }
+    let tag = if ch == 126 { "del" } else if n == 2 { "strong" } else { "em" }
+    nodes[o].count -= n
+    nodes[o].post = "<{tag}>" + nodes[o].post
+    nodes[c].count -= n
+    nodes[c].pre = nodes[c].pre + "</{tag}>"
+    if nodes[o].count == 0 {
+        nodes[o].active = false
+    }
+    for k in o + 1..c {
+        if nodes[k].kind == DELIM {
+            nodes[k].active = false
+        }
+    }
+}
+
+fn render_nodes(nodes: [Node], from: Int) -> Str {
+    var b = StrBuilder.new()
+    for k in from..nodes.len() {
+        let n = nodes[k]
+        if n.kind == DELIM {
+            b.push(n.pre)
+            b.push(chr(n.ch).repeat(n.count))
+            b.push(n.post)
+        } else {
+            b.push(n.text)
+        }
+    }
+    b.to_str()
+}
+
+// The text of the nodes from `from` on without markup (an image's `alt`): images give
+// their own alt text, autolinks their text.
+fn plain_text(nodes: [Node], from: Int) -> Str {
+    var b = StrBuilder.new()
+    for k in from..nodes.len() {
+        let n = nodes[k]
+        if n.kind == DELIM {
+            b.push(chr(n.ch).repeat(n.count))
+        } else if n.pre != "" {
+            b.push(n.pre)
+        } else {
+            b.push(util.strip_tags(n.text))
+        }
+    }
+    b.to_str()
+}
+
+fn r(s: Str) -> Str {
+    var refs: Map[Str, (Str, Str)] = Map.new()
+    refs.set("foo", ("/url", "title"))
+    refs.set("bar baz", ("/u2", ""))
+    render(s, refs, Flags { html: true, safe_urls: false, strike: true, autolinks: true })
+}
+
+test "plain text and escapes" {
+    assert(r("a < b & c") == "a &lt; b &amp; c")
+    assert(r("\\*not\\* \\a") == "*not* \\a")
+    assert(r("&copy; &#65; &bogus;") == "\u{a9} A &amp;bogus;")
+}
+
+test "code spans" {
+    assert(r("`a < b`") == "<code>a &lt; b</code>")
+    assert(r("`` a ` b ``") == "<code>a ` b</code>")
+    assert(r("` `` `") == "<code>``</code>")
+    assert(r("`  `") == "<code>  </code>")
+    assert(r("`open") == "`open")
+    assert(r("`*a*`") == "<code>*a*</code>")
+    assert(r("`a\nb`") == "<code>a b</code>")
+}
+
+test "emphasis" {
+    assert(r("*a*") == "<em>a</em>")
+    assert(r("**a**") == "<strong>a</strong>")
+    assert(r("***a***") == "<em><strong>a</strong></em>")
+    assert(r("_a_ __b__") == "<em>a</em> <strong>b</strong>")
+    assert(r("snake_case_name") == "snake_case_name")
+    assert(r("a * b * c") == "a * b * c")
+    assert(r("*a **b** c*") == "<em>a <strong>b</strong> c</em>")
+    assert(r("**a*") == "*<em>a</em>")
+    assert(r("*a**") == "<em>a</em>*")
+    assert(r("*foo**bar**baz*") == "<em>foo<strong>bar</strong>baz</em>")
+    assert(r("foo*bar*") == "foo<em>bar</em>")
+    assert(r("*(*foo*)*") == "<em>(<em>foo</em>)</em>")
+    assert(r("*\u{a0}a\u{a0}*") == "*\u{a0}a\u{a0}*")
+    assert(r("*€*x *$*y *a*€") == "*€*x *$*y <em>a</em>€")
+    assert(r("~~gone~~ ~x~ ~~~no~~~") == "<del>gone</del> <del>x</del> ~~~no~~~")
+}
+
+test "links" {
+    assert(r("[a](/u)") == "<a href=\"/u\">a</a>")
+    assert(r("[a](/u \"t\")") == "<a href=\"/u\" title=\"t\">a</a>")
+    assert(r("[a](<b c>)") == "<a href=\"b%20c\">a</a>")
+    assert(r("[a]()") == "<a href=\"\">a</a>")
+    assert(r("[*a*](/u)") == "<a href=\"/u\"><em>a</em></a>")
+    assert(r("[a [b](/x)](/y)") == "[a <a href=\"/x\">b</a>](/y)")
+    assert(r("[foo]") == "<a href=\"/url\" title=\"title\">foo</a>")
+    assert(r("[Foo][]") == "<a href=\"/url\" title=\"title\">Foo</a>")
+    assert(r("[x][bar  BAZ]") == "<a href=\"/u2\">x</a>")
+    assert(r("[x][nope]") == "[x][nope]")
+    assert(r("[nope]") == "[nope]")
+    assert(r("[a](/u?q=1&r=2)") == "<a href=\"/u?q=1&amp;r=2\">a</a>")
+    assert(r("*[a*](/u)") == "*<a href=\"/u\">a*</a>")
+    assert(r("]x[") == "]x[")
+}
+
+test "images" {
+    assert(r("![alt *x*](/i.png \"T\")") == "<img src=\"/i.png\" alt=\"alt x\" title=\"T\" />")
+    assert(r("![foo]") == "<img src=\"/url\" alt=\"foo\" title=\"title\" />")
+    assert(r("![a ![b](/x) *c*](/y)") == "<img src=\"/y\" alt=\"a b c\" />")
+    assert(r("[![i](/i)](/l)") == "<a href=\"/l\"><img src=\"/i\" alt=\"i\" /></a>")
+}
+
+test "autolinks" {
+    assert(r("<https://x.org/a b>") == "&lt;https://x.org/a b&gt;")
+    assert(r("<https://x.org/?a=1>") == "<a href=\"https://x.org/?a=1\">https://x.org/?a=1</a>")
+    assert(r("<me@x.org>") == "<a href=\"mailto:me@x.org\">me@x.org</a>")
+    assert(r("see www.x.org.") == "see <a href=\"http://www.x.org\">www.x.org</a>.")
+    assert(r("(https://x.org/a_(b))") == "(<a href=\"https://x.org/a_(b)\">https://x.org/a_(b)</a>)")
+    assert(r("http://localhost") == "http://localhost")
+    assert(r("[l](https://x.org) https://y.org") ==
+        "<a href=\"https://x.org\">l</a> <a href=\"https://y.org\">https://y.org</a>")
+}
+
+test "documented examples" {
+    let flags = Flags { html: false, safe_urls: true, strike: true, autolinks: true }
+    assert(render("*a*", Map.new(), flags) == "<em>a</em>")
+    assert(render("<b> ~~x~~ https://a.b", Map.new(), flags) ==
+        "&lt;b&gt; <del>x</del> <a href=\"https://a.b\">https://a.b</a>")
+    assert(scan_html("<b>x", 0) == 3)
+}
+
+test "raw html" {
+    assert(r("a <b class=\"x\">b</b> <!-- c -->") == "a <b class=\"x\">b</b> <!-- c -->")
+    assert(r("<a href='x' disabled/>") == "<a href='x' disabled/>")
+    assert(r("a <3 b") == "a &lt;3 b")
+    assert(r("<a b=>") == "&lt;a b=&gt;")
+}
+
+test "line breaks" {
+    assert(r("a  \nb") == "a<br />\nb")
+    assert(r("a\\\nb") == "a<br />\nb")
+    assert(r("a \n   b") == "a\nb")
+}
