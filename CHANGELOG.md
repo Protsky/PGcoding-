@@ -229,6 +229,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- Under valgrind a leak-free program reported "possibly lost" blocks (the storage of the
+  thread that runs `main`, and slab interiors), so `valgrind --error-exitcode` failed
+  every PG program; it now gets a clean report.
 - `pg test` no longer loses every later test and the summary when one test crashes.
 - `write_file`, `write_bytes` and `append_file` reported `Ok` when the write failed (a
   full disk): every `fwrite`/`fflush`/`fclose` failure is now an `Err`. `read_file` and

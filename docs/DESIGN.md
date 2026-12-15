@@ -78,7 +78,10 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   `malloc` one by one, so a block carries no allocator header: a 32-byte tree node takes
   32 bytes, not 48. On binarytrees this cut peak memory by a third and time by a fifth
   (0.67 s). `PG_NO_SLAB=1` gives each block its own `malloc` call, which
-  `tests/memcheck_pools.sh` uses so that memcheck sees every block's bounds.
+  `tests/memcheck_pools.sh` uses so that memcheck sees every block's bounds. Under
+  valgrind (detected from `LD_PRELOAD`) this is the default, and `main` stays on the
+  process stack instead of a 256 MiB thread (`PG_STACK_MB`), so a leak-free program gets
+  a clean report: no "possibly lost" thread storage, and `--error-exitcode` can gate CI.
 - A variable declared in a block is released right after the last statement that mentions
   it, not at the end of the block (as in Perceus, Reinking et al., PLDI 2021, which
   drops at the last use). A big temporary, such as binarytrees' stretch tree that is

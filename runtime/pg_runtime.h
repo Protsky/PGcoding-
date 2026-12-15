@@ -598,6 +598,13 @@ static char *pg_strdup(const char *s) {
  * worker thread frees its lists when it ends. Not under sanitizers, which must see every
  * allocation. Memory kept on the main thread's lists is not returned to the system
  * before the program exits. */
+/* whether the program runs under valgrind (its preloaded library is in LD_PRELOAD): it
+ * then uses plain malloc blocks and keeps `main` on the process's stack, so memcheck sees
+ * every block's bounds and reports no "possibly lost" thread storage */
+static int pg_under_valgrind(void) {
+    const char *p = getenv("LD_PRELOAD");
+    return p && strstr(p, "vgpreload") != NULL;
+}
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(__TINYC__)
 #define PG_NODE_POOL 1
 #if defined(__has_feature)
@@ -642,12 +649,12 @@ static PG_COLD void *pg_node_alloc_slow(size_t n) {
         if (p) { pg_node_lists[c] = *(uintptr_t *)p; return (void *)p; }
     }
     /* PG_NO_SLAB=1 gives every block its own malloc call, so that memcheck sees each
-     * block's bounds (tests/memcheck_pools.sh) */
+     * block's bounds (tests/memcheck_pools.sh); the default under valgrind */
     static int no_slab = -1;
     int ns = __atomic_load_n(&no_slab, __ATOMIC_RELAXED);
     if (ns < 0) {
         const char *e = getenv("PG_NO_SLAB");
-        ns = e && *e && *e != '0';
+        ns = e ? *e && *e != '0' : pg_under_valgrind();
         __atomic_store_n(&no_slab, ns, __ATOMIC_RELAXED);
     }
     if (ns) return pg_alloc(n);
@@ -3826,7 +3833,8 @@ static void pg_init(int argc, char **argv) {
  * same room in debug and release builds and on every platform (the main thread's stack
  * is 8 MiB on Linux and 1 MiB on Windows, and tcc's frames are larger than gcc's).
  * PG_STACK_MB sets another size; 0, or a thread that cannot be created, keeps `main` on
- * the process's own stack. */
+ * the process's own stack, as under valgrind (where the thread's storage, alive at exit,
+ * would show as "possibly lost"). */
 typedef struct { int (*entry)(int, char **); int argc; char **argv; int ret; } PgEntry;
 #if !defined(PG_WASI) && !defined(PG_WIN)
 static void *pg_entry_thread(void *p) {
@@ -3862,7 +3870,7 @@ static int pg_run_entry(int (*entry)(int, char **), int argc, char **argv) {
     }
 #elif !defined(PG_WASI)
     const char *s = getenv("PG_STACK_MB");
-    long mb = s ? atol(s) : 256;
+    long mb = s ? atol(s) : pg_under_valgrind() ? 0 : 256;
     pthread_attr_t a;
     if (mb > 0 && pthread_attr_init(&a) == 0) {
         PgEntry e = {entry, argc, argv, 0};

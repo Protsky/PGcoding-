@@ -3262,3 +3262,39 @@ fn test_crash_isolated() {
     assert!(out.contains("test last ... ok"), "{}", out);
     assert!(out.contains("2 passed, 2 failed"), "{}", out);
 }
+
+/// under valgrind a program reports no "possibly lost" blocks (it keeps `main` on the
+/// process stack and uses plain malloc blocks there), so `--error-exitcode` can gate CI
+#[test]
+fn valgrind_clean() {
+    if std::process::Command::new("valgrind").arg("--version").output().is_err() {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-valgrind-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("t.pg"),
+        "fn main(io: Io) {\n    var m: Map[Str, Int] = Map.new()\n    for i in 0..2000 {\n        m.set(\"k{i}\", i)\n    }\n    let xs = par_map(range(0, 64), fn(x: Int) -> Str { \"v{x * 2}\" })\n    io.println(\"{m.len()} {xs.len()} {xs[63]} {1.5}\")\n}\n",
+    )
+    .unwrap();
+    for opt in ["--release", "--debug"] {
+        let mut b = pg();
+        b.args(["build", "t.pg", "-o", "t"]).current_dir(&d);
+        if opt == "--release" {
+            b.arg("--release");
+        }
+        assert!(b.status().unwrap().success());
+        let o = std::process::Command::new("valgrind")
+            .args(["--leak-check=full", "--error-exitcode=9", "./t"])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        if !o.status.success() {
+            let _ = std::fs::remove_dir_all(&d);
+            panic!("{opt}: {err}");
+        }
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "2000 64 v126 1.5\n");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
