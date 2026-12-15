@@ -1,0 +1,26 @@
+// `Map.update`, as `HashMap.update`: the default for a missing key, the old value
+// otherwise, and the value grows in place (no copy per call).
+fn main(io: Io) {
+    var m: Map[Str, [Int]] = Map.new()
+    for (i, w) in ["b", "a", "b", "c", "b"].enumerate() {
+        m.update(w, [], fn(g) {
+            var a = g
+            a.push(i)
+            a
+        })
+    }
+    io.println("{m}")
+    var counts: Map[Int, Int] = Map.new()
+    for x in [3, 1, 3, 3, 2] { counts.update(x, 0, fn(c) { c + 1 }) }
+    io.println("{counts.entries()} {counts.len()}")
+    // growing one value: linear time
+    var big: Map[Int, [Int]] = Map.new()
+    for i in 0..200000 {
+        big.update(1, [], fn(g) {
+            var a = g
+            a.push(i)
+            a
+        })
+    }
+    io.println("{big.get(1).unwrap().len()}")
+}

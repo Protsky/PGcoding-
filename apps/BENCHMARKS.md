@@ -74,3 +74,20 @@ Same floating-point operations in the same order: all three print the same bits.
 
 Vectorizer cost model (`bench/pg`, `very-cheap` -> `-O3` default): sieve 0.15 -> 0.105 s,
 pipeline 0.107 -> 0.077 s, binarytrees 0.72 -> 0.65 s, the others equal within noise.
+
+## Phase 3, F3 (2026-12-15, shared 4-core VM; pkgm and the C gap)
+
+The time measurements on this VM vary by up to 30% between runs, so each gap below was
+also checked with callgrind (instruction counts are exact) and with interleaved runs (PG
+and C alternating, best of 15).
+
+| Workload | PG | C `-O3` | Instructions PG / C | Before |
+|---|---|---|---|---|
+| SHA-256 of 50 MB (`std.hash` vs portable C) | ~210 ms | ~210 ms | 339M / 316M (5 MB) | 395 ms vs 179 ms, 575M instructions (#102-#104) |
+| `pkgm publish` / `install` / `verify`, 50 MB | 0.30 / 0.28 / 0.28 s | - | - | 1.23 / 1.32 / 1.38 s |
+| `bench` hashmap (1M inserts, 2M lookups) | 139 ms | 136 ms | 268M / 180M | 158 ms, 325M (#105-#106) |
+| `bench` sieve (20M) | 88 ms | 84 ms | 306.7M / 306.6M | same code as C; the 1.2x in `bench/run.py`'s medians is noise (same instructions, same page faults, same CPU time) |
+
+`bench/run.py --runs 5 --langs pg,c,rust` after these changes: geometric mean 0.84x C
+(without fib and binarytrees); no row above 1.23x, and the two rows at 1.23x (sieve,
+hashmap) are the ones checked above.

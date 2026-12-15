@@ -90,3 +90,15 @@ linear forms of the shapes that matter most.
 verifier proves can never fail (`pg verify FILE.pg` lists them). A `requires` that
 states an index range (`requires 0 <= i && i < xs.len()`) lets the verifier remove the
 bounds checks inside the function.
+
+An index that a loop keeps inside a table, such as a hash probe
+`i = (i + 1) & mask` with `mask = t.len() - 1` and `mask >= 0` checked once before the
+loop, or a ring index `(i + 1) % n`, loses its bounds and overflow checks: the verifier
+tries `0 <= i` and `i < len` as loop invariants for the integers a small loop uses as an
+index. An index that can run past the end (`i += 1` with no wrap) keeps its checks.
+
+A counter that grows by at most one per iteration of a `for` loop (`if p { n += 1 }`) is
+bounded by the number of iterations, so its overflow check goes when its start value
+leaves room; one that grows by more, or across nested loops, keeps its check. Long
+compile times can be traced with `PG_VERIFY_TIMES=100 pg check FILE.pg` (functions whose
+verification takes 100 ms or more).

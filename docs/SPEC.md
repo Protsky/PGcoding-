@@ -730,7 +730,13 @@ panics, and so does `<<` when bits are lost, as with `*`. For hashing and checks
 `a.wrapping_add(b)`, `wrapping_sub` and `wrapping_mul` wrap around instead of panicking;
 `a.wrapping_shl(n)` drops the bits shifted out and `a.logical_shr(n)` fills with zeros
 (both take `n` modulo 64, as Rust's `wrapping_shl`), and `count_ones`, `leading_zeros`
-and `trailing_zeros` count bits (64 for zero). `x.to_bits()` is a `Float`'s IEEE 754 bit
+and `trailing_zeros` count bits (64 for zero); `a.rotate_left(n)` and `rotate_right` rotate
+the 64 bits (`n` modulo 64). The fixed-width types have `wrapping_add`, `wrapping_sub` and
+`wrapping_mul` too, modulo 2^width (two's complement for the signed ones:
+`Int8.MAX.wrapping_add(1.to_int8()) == Int8.MIN`), and `rotate_left(n)` / `rotate_right(n)`
+with an `Int` count taken modulo the width, so 32-bit hashes such as SHA-256 are written
+with `UInt32` exactly as the standards define them and compile to the same instructions as
+C. `x.to_bits()` is a `Float`'s IEEE 754 bit
 pattern as an `Int` and `Float.from_bits(n)` the reverse.
 Unlike C, the bitwise operators bind tighter than comparisons: `a & mask == 0` means
 `(a & mask) == 0`.
@@ -971,15 +977,16 @@ Rules that keep authority visible in signatures:
 ## 8. Built-in methods
 
 **Int:** `to_float abs to_str wrapping_add wrapping_sub wrapping_mul wrapping_shl
-logical_shr count_ones leading_zeros trailing_zeros`, the checked
+logical_shr rotate_left rotate_right count_ones leading_zeros trailing_zeros`, the checked
 conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min max
 clamp pow` from the prelude (`2.pow(10) == 1024`; `pow` requires `exp >= 0` and panics on
 overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UInt8.MIN`.
-**Int8 … UInt32:** `to_int to_float to_str`.
+**Int8 … UInt32:** `to_int to_float to_str wrapping_add wrapping_sub wrapping_mul rotate_left rotate_right`.
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str to_bits` (and `Float.from_bits(n)`), and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars bytes replace repeat lines is_empty trim_start trim_end strip_prefix strip_suffix trim_start_matches trim_end_matches`; `chr(n)` is the
+parse_int parse_float byte_at chars code_points bytes replace repeat lines is_empty trim_start trim_end strip_prefix strip_suffix trim_start_matches trim_end_matches`; `s.code_points()` is the
+list of its code points (`"é!".code_points() == [233, 33]`) and `chr(n)` the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
 Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is). `parse_int` takes an optional sign
 and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;
@@ -995,8 +1002,9 @@ sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_spa
 `Option` / `Result` methods (`is_some is_none is_ok is_err
 unwrap expect unwrap_or map and_then ok_or map_err ok`, and for `Result` also `unwrap_err err`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
-keys values entries iter`; `HashMap` also has `update(k, default, f)`, which sets `k` to
-`f(old)` without moving the key, taking the old value out of the map while `f` runs; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
+keys values entries iter update`; `update(k, default, f)` sets `k` to `f(old)` (`old` is
+`default` for a missing key), taking the old value out of the map while `f` runs, so
+growing a value in place does not copy it, and `HashMap`'s keeps the key's place; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the
 removed one's place; `Map` is a balanced tree, so `get`, `set` and `remove` take O(log n)
 steps, it iterates in key order, `keys`, `values` and `entries` walk the whole tree, and
 `iter` walks it lazily on a snapshot; `Map` also has the ordered queries `first last`,

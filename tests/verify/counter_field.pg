@@ -1,0 +1,28 @@
+// A field bumped by one per call climbs the ladder of candidate bounds one rung per
+// round of inference; widening drops the rest of that side after two rounds in a row,
+// so the number of rounds stays small (tests/e2e.rs `houdini_widening_few_rounds`).
+struct Vm {
+    pc: Int,
+    steps: Int,
+    sp: Int,
+}
+
+fn step(inout vm: Vm) {
+    vm.pc += 1
+    vm.steps += 1
+    if vm.sp < 10 { vm.sp += 1 }
+}
+
+fn run(inout vm: Vm, n: Int) {
+    var i = 0
+    while i < n {
+        step(&vm)
+        i += 1
+    }
+}
+
+fn main(io: Io) {
+    var vm = Vm { pc: 0, steps: 0, sp: 0 }
+    run(&vm, io.args().len() + 30)
+    io.println("{vm.pc} {vm.steps} {vm.sp}")
+}

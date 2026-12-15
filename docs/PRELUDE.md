@@ -1481,6 +1481,17 @@ fn take_or(inout self, k: K, default: V) -> V
 fn contains(self, k: K) -> Bool
 ```
 
+### `Map.update`
+
+Set the value of `k` to `f(old)`, where `old` is its current value or `default` if
+`k` is absent. As for `HashMap.update`, the old value is taken out of the map while
+`f` runs, so `m.update(k, [], fn(g) { var a = g; a.push(x); a })` changes it in
+place instead of copying it.
+
+```pg
+fn update(inout self, k: K, default: V, f: fn(V) -> V)
+```
+
 ### `Map.set`
 
 ```pg

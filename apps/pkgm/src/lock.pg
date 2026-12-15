@@ -1,0 +1,74 @@
+// The lock file, `pkgm.lock`: one line per installed package, sorted by name.
+//
+//   # pkgm lock 1
+//   NAME VERSION SHA256
+//
+// It is written through a temporary file and a rename.
+
+import semver
+
+pub struct Locked {
+    name: Str,
+    version: semver.Version,
+    sha256: Str,
+}
+
+const HEADER: Str = "# pkgm lock 1"
+
+pub fn text(ls: [Locked]) -> Str {
+    var sb = StrBuilder.new()
+    sb.push(HEADER)
+    sb.push("\n")
+    for l in ls.sort_by(fn(a, b) { if a.name < b.name { -1 } else if a.name > b.name { 1 } else { 0 } }) {
+        sb.push("{l.name} {semver.show(l.version)} {l.sha256}\n")
+    }
+    sb.to_str()
+}
+
+pub fn parse(t: Str) -> Result[[Locked], Str] {
+    let lines = t.lines()
+    if lines.len() == 0 || lines[0] != HEADER {
+        return Err("not a pkgm lock file")
+    }
+    var out: [Locked] = []
+    for i in 1..lines.len() {
+        let l = lines[i]
+        if l.is_empty() {
+            continue
+        }
+        let f = l.split(" ")
+        if f.len() != 3 || f[2].len() != 64 {
+            return Err("pkgm.lock line {i + 1}: expected NAME VERSION SHA256")
+        }
+        if out.any(fn(o) { o.name == f[0] }) {
+            return Err("pkgm.lock line {i + 1}: {f[0]} appears twice")
+        }
+        out.push(Locked { name: f[0], version: semver.parse(f[1])?, sha256: f[2] })
+    }
+    Ok(out)
+}
+
+pub fn load(io: Io, project: Str) -> Result[[Locked], Str] {
+    let p = project + "/pkgm.lock"
+    if !io.fs().exists(p) {
+        return Ok([])
+    }
+    parse(io.fs().read_file(p)?)
+}
+
+pub fn save(io: Io, project: Str, ls: [Locked]) -> Result[(), Str] {
+    let p = project + "/pkgm.lock"
+    io.fs().write_file(p + ".tmp", text(ls))?
+    io.fs().rename(p + ".tmp", p)
+}
+
+test "lock round trip" {
+    let h = "a".repeat(64)
+    let ls = [Locked { name: "zed", version: semver.parse("1.0.0").unwrap(), sha256: h }, Locked { name: "abc", version: semver.parse("0.1.0-rc.1").unwrap(), sha256: h }]
+    let t = text(ls)
+    assert(t.lines()[1].starts_with("abc 0.1.0-rc.1 "))
+    assert(text(parse(t).unwrap()) == t)
+    assert(parse("abc").is_err())
+    assert(parse(HEADER + "\nx 1.0.0 short\n").is_err())
+    assert(parse(HEADER + "\nx 1.0.0 {h}\nx 1.0.1 {h}\n").is_err())
+}

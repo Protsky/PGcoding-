@@ -4855,6 +4855,7 @@ fn copy_making(k: &TExprKind) -> Option<&'static str> {
             StrReplace => "replace",
             StrSplit => "split",
             StrChars => "chars",
+            StrCodePoints => "code_points",
             StrLines => "lines",
             StrBytes => "bytes",
             _ => return None,

@@ -1,0 +1,387 @@
+// pkgm: a package manager for a local registry. See README.md.
+//
+// Exit status: 0 ok, 1 error (no solution, damaged blob or install, I/O), 2 usage.
+
+import archive
+import lock
+import registry
+import resolve
+import semver
+import std.cli
+import std.hash
+import std.random
+
+fn spec() -> cli.Spec {
+    cli.app("pkgm", "a package manager for a local registry")
+        .command(cli.app("init-registry", "create an empty registry").positional("reg", "registry directory"))
+        .command(cli.app("publish", "pack a directory with a pkg.toml and add it to the registry")
+            .positional("reg", "registry directory")
+            .positional("dir", "package directory"))
+        .command(cli.app("yank", "hide a release from new resolutions").positional("reg", "registry").positional("name", "package").positional("version", "version"))
+        .command(cli.app("unyank", "undo yank").positional("reg", "registry").positional("name", "package").positional("version", "version"))
+        .command(cli.app("resolve", "print what install would pick")
+            .positional("reg", "registry")
+            .positional("project", "project directory (with pkg.toml)")
+            .flag("update", "u", "ignore pkgm.lock: newest versions that fit"))
+        .command(cli.app("install", "resolve, fetch, check and unpack into PROJECT/pkgs; write pkgm.lock")
+            .positional("reg", "registry")
+            .positional("project", "project directory (with pkg.toml)")
+            .flag("update", "u", "ignore pkgm.lock: newest versions that fit"))
+        .command(cli.app("verify", "check that every installed package matches pkgm.lock").positional("project", "project directory"))
+        .command(cli.app("tree", "the dependency tree of the installed packages").positional("reg", "registry").positional("project", "project directory"))
+        .command(cli.app("fsck", "check every blob of the registry against the index").positional("reg", "registry"))
+        .command(cli.app("match-file", "differential test: RANGE<TAB>VERSION lines").positional("file", "file"))
+        .command(cli.app("resolve-fuzz", "the resolver against brute force on random registries").positional("seed", "seed").positional("n", "registries"))
+        .command(cli.app("archive-fuzz", "decode damaged archives: never a panic").positional("seed", "seed").positional("n", "archives"))
+}
+
+fn match_file(io: Io, path: Str) -> Result[(), Str] {
+    let text = io.fs().read_file(path)?
+    var out = StrBuilder.new()
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 {
+            return Err("{path}: expected RANGE<TAB>VERSION: {line}")
+        }
+        let ans = match (semver.parse_range(parts[0]), semver.parse(parts[1])) {
+            (Ok(r), Ok(v)) => if semver.matches(r, v) { "1" } else { "0" },
+            _ => "ERR",
+        }
+        out.push(ans)
+        out.push("\n")
+    }
+    io.print(out.to_str())
+    Ok(())
+}
+
+fn project_manifest(io: Io, project: Str) -> Result[registry.Manifest, Str] {
+    let p = project + "/pkg.toml"
+    match registry.parse_manifest(io.fs().read_file(p)?) {
+        Ok(m) => Ok(m),
+        Err(e) => Err("{p}: {e}"),
+    }
+}
+
+fn plan(io: Io, reg: Str, project: Str, update: Bool) -> Result[resolve.Outcome, Str] {
+    let ix = registry.load(io, reg)?
+    let m = project_manifest(io, project)?
+    var prefer: Map[Str, semver.Version] = Map.new()
+    if !update {
+        for l in lock.load(io, project)? {
+            prefer.set(l.name, l.version)
+        }
+    }
+    resolve.resolve(ix, m.deps, prefer)
+}
+
+fn dir_of(p: resolve.Pick) -> Str {
+    "{p.name}-{semver.show(p.release.version)}"
+}
+
+fn install(io: Io, reg: Str, project: Str, update: Bool) -> Result[(), Str] {
+    let out = plan(io, reg, project, update)?
+    let pkgs = project + "/pkgs"
+    io.fs().create_dir_all(pkgs)?
+    var wanted: Set[Str] = Set.new()
+    var fetched = 0
+    for p in out.picks {
+        let d = dir_of(p)
+        wanted.insert(d)
+        let dest = pkgs + "/" + d
+        if io.fs().exists(dest) {
+            continue
+        }
+        let bytes = registry.fetch(io, reg, p.release)?
+        let entries = archive.decode(bytes)?
+        archive.unpack(io, entries, dest)?
+        fetched += 1
+    }
+    // what the new plan no longer has
+    var removed = 0
+    for name in io.fs().list_dir(pkgs)?.sorted() {
+        if !wanted.contains(name) {
+            archive.remove_tree(io, pkgs + "/" + name)?
+            removed += 1
+        }
+    }
+    lock.save(io, project, out.picks.map(fn(p) { lock.Locked { name: p.name, version: p.release.version, sha256: p.release.sha256 } }))?
+    io.println("{out.picks.len()} packages ({fetched} unpacked, {removed} removed, {out.steps} resolver steps)")
+    Ok(())
+}
+
+/// Packing an installed directory again gives the archive it came from, so its hash must
+/// be the one in the lock file.
+fn verify(io: Io, project: Str) -> Result[Bool, Str] {
+    let ls = lock.load(io, project)?
+    var ok = true
+    for l in ls {
+        let d = project + "/pkgs/{l.name}-{semver.show(l.version)}"
+        if !io.fs().is_dir(d) {
+            io.println("missing  {l.name} {semver.show(l.version)}")
+            ok = false
+            continue
+        }
+        let sha = hash.sha256_bytes(archive.encode(archive.read_dir(io, d)?)?)
+        if sha != l.sha256 {
+            io.println("changed  {l.name} {semver.show(l.version)}")
+            ok = false
+        }
+    }
+    if ok {
+        io.println("{ls.len()} packages match pkgm.lock")
+    }
+    Ok(ok)
+}
+
+fn tree(io: Io, reg: Str, project: Str) -> Result[(), Str] {
+    let ix = registry.load(io, reg)?
+    let m = project_manifest(io, project)?
+    var have: Map[Str, registry.Release] = Map.new()
+    for l in lock.load(io, project)? {
+        for r in ix.packages.get(l.name).unwrap_or([]) {
+            if semver.compare(r.version, l.version) == 0 {
+                have.set(l.name, r)
+            }
+        }
+    }
+    io.println("{m.name} {semver.show(m.version)}")
+    for d in m.deps {
+        tree_node(io, have, d, "  ", [])
+    }
+    Ok(())
+}
+
+fn tree_node(io: Io, have: Map[Str, registry.Release], d: registry.Dep, indent: Str, path: [Str]) {
+    match have.get(d.name) {
+        None => io.println("{indent}{d.name} {d.range} (not installed)"),
+        Some(r) => {
+            let cycle = path.contains(d.name)
+            io.println("{indent}{d.name} {semver.show(r.version)}{if cycle { " (cycle)" } else { "" }}")
+            if !cycle {
+                var p2 = path
+                p2.push(d.name)
+                for dd in r.deps {
+                    tree_node(io, have, dd, indent + "  ", p2)
+                }
+            }
+        },
+    }
+}
+
+fn fsck(io: Io, reg: Str) -> Result[Bool, Str] {
+    let ix = registry.load(io, reg)?
+    var ok = true
+    var used: Set[Str] = Set.new()
+    var n = 0
+    for name in ix.packages.keys() {
+        for r in ix.packages.get(name).unwrap_or([]) {
+            n += 1
+            used.insert(r.sha256)
+            match registry.fetch(io, reg, r) {
+                Ok(bytes) => match archive.decode(bytes) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        io.println("{name} {semver.show(r.version)}: {e}")
+                        ok = false
+                    },
+                },
+                Err(e) => {
+                    io.println("{name} {semver.show(r.version)}: {e}")
+                    ok = false
+                },
+            }
+        }
+    }
+    for b in io.fs().list_dir(reg + "/blobs")?.sorted() {
+        if !used.contains(b) {
+            io.println("unused blob {b}")
+        }
+    }
+    if ok {
+        io.println("{n} releases ok")
+    }
+    Ok(ok)
+}
+
+// ---- self-tests on random inputs ----
+
+const VERSIONS: [Str] = ["0.1.0", "0.1.1", "1.0.0", "1.1.0", "1.2.0-rc.1", "2.0.0", "2.1.0"]
+const RANGES: [Str] = ["^1", "^0.1", ">=1.1", "<2", "*", "1.0.0 - 1.1.0", "~1.1", "2.x", "^2.0.0 || ^0.1", ">=1.2.0-rc.1 <2", "=1.0.0", ">2.1"]
+
+fn random_registry(inout rng: random.Rng) -> (registry.Index, [registry.Dep]) {
+    var ps: Map[Str, [registry.Release]] = Map.new()
+    let names = ["a", "b", "c", "d", "e"].slice(0, 3 + rng.below(3))
+    for name in names {
+        var rs: [registry.Release] = []
+        for v in VERSIONS {
+            if rng.below(3) == 0 {
+                continue
+            }
+            var deps: [registry.Dep] = []
+            for other in names {
+                if rng.below(4) == 0 {
+                    deps.push(registry.Dep { name: other, range: RANGES[rng.below(RANGES.len())] })
+                }
+            }
+            rs.push(registry.Release { version: semver.parse(v).unwrap(), deps: deps, sha256: "0".repeat(64), size: 0, yanked: rng.below(10) == 0 })
+        }
+        ps.set(name, rs)
+    }
+    var root: [registry.Dep] = []
+    for name in names {
+        if root.is_empty() || rng.below(3) == 0 {
+            root.push(registry.Dep { name: name, range: RANGES[rng.below(RANGES.len())] })
+        }
+    }
+    (registry.Index { packages: ps }, root)
+}
+
+fn resolve_fuzz(io: Io, seed: Int, n: Int) -> Result[Bool, Str] {
+    var rng = random.seeded(seed)
+    var (solved, unsolved, steps) = (0, 0, 0)
+    for i in 0..n {
+        let (ix, root) = random_registry(&rng)
+        let found_any = resolve.brute_force(ix, root)
+        match resolve.resolve(ix, root, Map.new()) {
+            Ok(out) => {
+                steps += out.steps
+                if !found_any || !resolve.valid(out.picks, root) {
+                    io.println("case {i}: the resolver's answer is wrong (brute force: {found_any})")
+                    return Ok(false)
+                }
+                solved += 1
+            },
+            Err(e) => {
+                if found_any {
+                    io.println("case {i}: the resolver found nothing ({e}), brute force found a solution")
+                    return Ok(false)
+                }
+                unsolved += 1
+            },
+        }
+    }
+    io.println("{n} registries: {solved} solved, {unsolved} without a solution, both agree with brute force ({steps} steps)")
+    Ok(true)
+}
+
+fn archive_fuzz(io: Io, seed: Int, n: Int) -> Result[Bool, Str] {
+    var rng = random.seeded(seed)
+    let good = archive.encode([
+        archive.Entry { path: "pkg.toml", exec: false, data: "[package]\nname = \"x\"\nversion = \"1.0.0\"\n".bytes() },
+        archive.Entry { path: "src/a.txt", exec: true, data: "hello".bytes() },
+        archive.Entry { path: "src/b/c.txt", exec: false, data: [] },
+    ])?
+    var (ok, bad) = (0, 0)
+    for i in 0..n {
+        var bs = good
+        let k = 1 + rng.below(4)
+        for j in 0..k {
+            match rng.below(4) {
+                0 => if bs.len() > 0 {
+                    let at = rng.below(bs.len())
+                    bs[at] = rng.below(256).to_uint8()
+                },
+                1 => bs = bs.slice(0, rng.below(bs.len() + 1)),
+                2 => bs.push(rng.below(256).to_uint8()),
+                _ => if bs.len() > 0 {
+                    // a byte that often lands on a length or size field
+                    let at = rng.below(bs.len())
+                    bs[at] = [0, 1, 46, 47, 127, 255][rng.below(6)].to_uint8()
+                },
+            }
+        }
+        match archive.decode(bs) {
+            Ok(es) => {
+                // what decodes must also encode to the same bytes
+                if archive.encode(es)? != bs {
+                    io.println("case {i}: decoded but encodes differently")
+                    return Ok(false)
+                }
+                ok += 1
+            },
+            Err(_) => bad += 1,
+        }
+    }
+    io.println("{n} damaged archives: {ok} still valid (and re-encode the same), {bad} rejected, no panic")
+    Ok(true)
+}
+
+fn int_arg(a: cli.Args, name: Str) -> Result[Int, Str] {
+    match a.get(name).parse_int() {
+        Some(n) => Ok(n),
+        None => Err("{name} must be a number"),
+    }
+}
+
+/// Ok(false): a check failed (exit 1).
+fn run(io: Io, a: cli.Args) -> Result[Bool, Str] {
+    match a.command() {
+        "init-registry" => {
+            registry.init(io, a.get("reg"))?
+            Ok(true)
+        },
+        "publish" => {
+            let m = registry.publish(io, a.get("reg"), a.get("dir"))?
+            io.println("published {m.name} {semver.show(m.version)}")
+            Ok(true)
+        },
+        "yank" => {
+            registry.set_yanked(io, a.get("reg"), a.get("name"), a.get("version"), true)?
+            Ok(true)
+        },
+        "unyank" => {
+            registry.set_yanked(io, a.get("reg"), a.get("name"), a.get("version"), false)?
+            Ok(true)
+        },
+        "resolve" => {
+            let out = plan(io, a.get("reg"), a.get("project"), a.flag("update"))?
+            for p in out.picks {
+                io.println("{p.name} {semver.show(p.release.version)}")
+            }
+            Ok(true)
+        },
+        "install" => {
+            install(io, a.get("reg"), a.get("project"), a.flag("update"))?
+            Ok(true)
+        },
+        "verify" => verify(io, a.get("project")),
+        "tree" => {
+            tree(io, a.get("reg"), a.get("project"))?
+            Ok(true)
+        },
+        "fsck" => fsck(io, a.get("reg")),
+        "match-file" => {
+            match_file(io, a.get("file"))?
+            Ok(true)
+        },
+        "resolve-fuzz" => resolve_fuzz(io, int_arg(a, "seed")?, int_arg(a, "n")?),
+        "archive-fuzz" => archive_fuzz(io, int_arg(a, "seed")?, int_arg(a, "n")?),
+        other => Err("unknown command `{other}`"),
+    }
+}
+
+fn main(io: Io) {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            io.exit(2)
+        },
+    }
+    if a.flag("help") || a.command() == "" {
+        io.println(s.help_for(a))
+        if !a.flag("help") {
+            io.exit(2)
+        }
+        return
+    }
+    match run(io, a) {
+        Ok(true) => {},
+        Ok(false) => io.exit(1),
+        Err(e) => {
+            io.eprintln("pkgm: {e}")
+            io.exit(1)
+        },
+    }
+}

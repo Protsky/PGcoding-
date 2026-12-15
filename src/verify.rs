@@ -204,8 +204,45 @@ enum Atom {
 
 const MAX_DNF: usize = 256;
 
+/// The number of cases in `dnf(f)`, `None` exactly when `dnf` gives up (the same partial
+/// sums and products are compared with `MAX_DNF`): counting is linear in the size of `f`,
+/// so a formula that is too large is rejected before any case is built (a straight-line
+/// date computation spent 0.3 s per obligation building 256 cases only to give up).
+fn dnf_size(f: &F) -> Option<usize> {
+    Some(match f {
+        F::True | F::Ge(_) | F::Eq(_) => 1,
+        F::False => 0,
+        F::Or(fs) => {
+            let mut out = 0usize;
+            for f in fs {
+                out += dnf_size(f)?;
+                if out > MAX_DNF {
+                    return None;
+                }
+            }
+            out
+        }
+        F::And(fs) => {
+            let mut acc = 1usize;
+            for f in fs {
+                let d = dnf_size(f)?;
+                acc = acc.checked_mul(d)?;
+                if acc > MAX_DNF {
+                    return None;
+                }
+            }
+            acc
+        }
+    })
+}
+
 /// Disjunctive normal form; `None` if it would be too large.
 fn dnf(f: &F) -> Option<Vec<Vec<Atom>>> {
+    dnf_size(f)?;
+    dnf_build(f)
+}
+
+fn dnf_build(f: &F) -> Option<Vec<Vec<Atom>>> {
     Some(match f {
         F::True => vec![vec![]],
         F::False => vec![],
@@ -214,7 +251,7 @@ fn dnf(f: &F) -> Option<Vec<Vec<Atom>>> {
         F::Or(fs) => {
             let mut out = Vec::new();
             for f in fs {
-                out.extend(dnf(f)?);
+                out.extend(dnf_build(f)?);
                 if out.len() > MAX_DNF {
                     return None;
                 }
@@ -224,7 +261,7 @@ fn dnf(f: &F) -> Option<Vec<Vec<Atom>>> {
         F::And(fs) => {
             let mut acc: Vec<Vec<Atom>> = vec![vec![]];
             for f in fs {
-                let d = dnf(f)?;
+                let d = dnf_build(f)?;
                 let mut next = Vec::new();
                 for a in &acc {
                     for b in &d {
@@ -860,6 +897,9 @@ struct Verifier<'a> {
     infer_depth: u32,
     /// prover calls left for loop-invariant inference in the current function
     infer_budget: u32,
+    /// the same for the `NonNeg` and `Below` candidates (entry and step proofs), apart so
+    /// that they never take proofs from the others
+    extra_budget: u32,
     /// bounds outcome of each array index, by `IxKey`: proved on every evaluation so far
     ixs: HashMap<IxKey, bool>,
     /// `a.len()` calls: the constant proved on every path so far (`None`: not one)
@@ -920,10 +960,13 @@ struct Verifier<'a> {
     str_lits: HashMap<usize, String>,
 }
 
-/// Prover calls that loop-invariant inference may make in one function: a candidate that
+/// Prover calls that loop-invariant inference may make in one function (32 since loops
+/// over arrays and the `Rate` candidates also use it): a candidate that
 /// needs the prover once they are spent is dropped (deterministic, so builds are
 /// reproducible).
-const INFER_BUDGET: u32 = 24;
+const INFER_BUDGET: u32 = 32;
+/// Proofs for the `NonNeg` and `Below` candidates in one function (see `extra_budget`).
+const EXTRA_BUDGET: u32 = 24;
 
 /// A candidate loop invariant relating a variable at the head of an iteration to its
 /// value when the loop was entered (see `infer_loop`).
@@ -935,6 +978,18 @@ enum Cand {
     Le(LocalId, Lin),
     /// the array variable keeps its entry length
     Len(LocalId, Lin),
+    /// the integer variable has grown by at most the number of iterations run so far:
+    /// `v <= entry + base`, where `base` is that number at the start of an iteration
+    /// (`i - lo` for a range loop's counter `i`), one more at its end. A counter bumped
+    /// at most once per iteration of a loop over an array is then bounded by the
+    /// array's length, and its overflow check goes.
+    Rate(LocalId, Lin, Lin),
+    /// the integer variable is non-negative (kept only if it is on entry)
+    NonNeg(LocalId),
+    /// the integer variable is below a length known on entry, `v < len` (kept only if it
+    /// is on entry): a probe `i = (i + 1) & mask` over a table whose `mask` is its length
+    /// minus one keeps its index in range, and the check on `t[i]` goes
+    Below(LocalId, Lin),
 }
 
 impl<'a> Verifier<'a> {
@@ -3215,7 +3270,13 @@ impl<'a> Verifier<'a> {
     /// it: each integer variable stays at least (and at most) its entry value, and each
     /// array variable keeps its entry length. They hold on entry by construction;
     /// `infer_loop` keeps those that every iteration preserves.
-    fn loop_cands(&mut self, entry: &State, ids: &HashSet<LocalId>) -> Vec<Cand> {
+    fn loop_cands(
+        &mut self,
+        entry: &State,
+        ids: &HashSet<LocalId>,
+        base: Option<&Lin>,
+        indexed: &HashSet<LocalId>,
+    ) -> Vec<Cand> {
         let Some(f) = self.p.fns.get(&self.cur) else {
             return vec![];
         };
@@ -3228,6 +3289,9 @@ impl<'a> Verifier<'a> {
                 Some(Val::Int(l)) => {
                     out.push(Cand::Ge(id, l.clone()));
                     out.push(Cand::Le(id, l.clone()));
+                    if let Some(b) = base {
+                        out.push(Cand::Rate(id, l.clone(), b.clone()));
+                    }
                 }
                 Some(v @ Val::Obj(_)) if is_arr => {
                     let v = v.clone();
@@ -3238,7 +3302,61 @@ impl<'a> Verifier<'a> {
                 _ => {}
             }
         }
+        // bounds that are not relative to the entry value, for the integers the loop
+        // changes: kept only if they hold on entry (one proof each, within the budget)
+        // (only for the integers the body uses as an index, `a[v]`: the others would cost
+        // proofs for no check)
+        let ints: Vec<LocalId> = out
+            .iter()
+            .filter_map(|c| match c {
+                Cand::Ge(id, _) if indexed.contains(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if ints.is_empty() {
+            return out;
+        }
+        // the lengths most recently seen (those computed just before the loop): a length
+        // atom is a fixed number, so `v < len` is a claim about the loop whatever the
+        // array is now
+        let mut lens: Vec<usize> = self
+            .atoms
+            .iter()
+            .filter(|(k, _)| k.starts_with("len("))
+            .map(|(_, v)| *v)
+            .collect();
+        lens.sort_unstable_by(|a, b| b.cmp(a));
+        lens.truncate(3);
+        for id in ints {
+            let mut extra = vec![Cand::NonNeg(id)];
+            extra.extend(lens.iter().map(|a| Cand::Below(id, Lin::var(*a))));
+            for c in extra {
+                if self.extra_budget == 0 {
+                    return out;
+                }
+                let Some(g) = self.cand_formula(&c, entry) else {
+                    continue;
+                };
+                self.extra_budget -= 1;
+                let facts = self.context(entry, &State::default());
+                let lemmas = self.lemmas.clone();
+                if prove(&facts, &g, &lemmas) == Status::Proved {
+                    out.push(c);
+                } else if matches!(c, Cand::NonNeg(_)) {
+                    // an index is non-negative first
+                    break;
+                }
+            }
+        }
         out
+    }
+
+    /// The proof budget candidate `c` draws on.
+    fn budget_of(&mut self, c: &Cand) -> &mut u32 {
+        match c {
+            Cand::NonNeg(_) | Cand::Below(..) => &mut self.extra_budget,
+            _ => &mut self.infer_budget,
+        }
     }
 
     /// The formula of candidate `c` in state `st`.
@@ -3246,10 +3364,18 @@ impl<'a> Verifier<'a> {
         match (
             c,
             st.env.get(match c {
-                Cand::Ge(id, _) | Cand::Le(id, _) | Cand::Len(id, _) => id,
+                Cand::Ge(id, _)
+                | Cand::Le(id, _)
+                | Cand::Len(id, _)
+                | Cand::Rate(id, ..)
+                | Cand::NonNeg(id)
+                | Cand::Below(id, _) => id,
             }),
         ) {
             (Cand::Ge(_, e), Some(Val::Int(v))) => Some(F::Ge(v.sub(e)?)),
+            (Cand::NonNeg(_), Some(Val::Int(v))) => Some(F::Ge(v.clone())),
+            (Cand::Below(_, n), Some(Val::Int(v))) => Some(F::Ge(n.sub(v)?.add(&Lin::konst(-1))?)),
+            (Cand::Rate(_, e, b), Some(Val::Int(v))) => Some(F::Ge(e.add(b)?.sub(v)?)),
             (Cand::Le(_, e), Some(Val::Int(v))) => Some(F::Ge(e.sub(v)?)),
             (Cand::Len(_, e), Some(v @ Val::Obj(_))) => {
                 let v = v.clone();
@@ -3259,15 +3385,40 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The formula of candidate `c` at the end of an iteration in state `st`: one more
+    /// iteration has run, so a `Rate` bound is one higher.
+    fn cand_end_formula(&mut self, c: &Cand, st: &State) -> Option<F> {
+        match c {
+            Cand::Rate(id, e, b) => {
+                let b1 = b.add(&Lin::konst(1))?;
+                self.cand_formula(&Cand::Rate(*id, e.clone(), b1), st)
+            }
+            _ => self.cand_formula(c, st),
+        }
+    }
+
     /// Decide candidate `c` at the end of an iteration without the prover when its variable
     /// changed by a constant `k` since the start `head` (where `c` is assumed): `>=` holds
     /// when `k >= 0`, `<=` when `k <= 0`, and an unchanged array keeps its length. A
     /// constant step the wrong way drops the candidate. Otherwise `None`.
     fn cand_step(&self, c: &Cand, head: &State, end: &State) -> Option<bool> {
         let id = match c {
-            Cand::Ge(id, _) | Cand::Le(id, _) | Cand::Len(id, _) => id,
+            Cand::Ge(id, _)
+            | Cand::Le(id, _)
+            | Cand::Len(id, _)
+            | Cand::Rate(id, ..)
+            | Cand::NonNeg(id)
+            | Cand::Below(id, _) => id,
         };
         match (c, head.env.get(id), end.env.get(id)) {
+            (Cand::NonNeg(_), Some(Val::Int(h)), Some(Val::Int(e))) => {
+                let k = e.sub(h)?.as_const()?;
+                if k >= 0 { Some(true) } else { None }
+            }
+            (Cand::Below(..), ..) => None,
+            (Cand::Rate(..), Some(Val::Int(h)), Some(Val::Int(e))) => {
+                Some(e.sub(h)?.as_const()? <= 1)
+            }
             (Cand::Ge(..) | Cand::Le(..), Some(Val::Int(h)), Some(Val::Int(e))) => {
                 let k = e.sub(h)?.as_const()?;
                 Some(if matches!(c, Cand::Ge(..)) {
@@ -3297,19 +3448,58 @@ impl<'a> Verifier<'a> {
     /// may `continue` is not modelled (its end is not the end of the body): nothing is
     /// inferred for it. Inference does not nest more than two loops deep, which bounds
     /// its cost; deeper loops just get no inferred invariants.
+    /// `infer_loop` on the candidates relative to entry values, then on the `NonNeg` and
+    /// `Below` ones with the invariants found first assumed: the second pass cannot cost
+    /// the first any invariant (more facts at the head can make the prover give up), and
+    /// it is sound because the first invariants hold at the head of every iteration.
+    fn infer_two(
+        &mut self,
+        cands: Vec<Cand>,
+        head: &State,
+        run: &mut dyn FnMut(&mut Self, &mut State),
+    ) -> Vec<(Cand, F)> {
+        let (extra, base): (Vec<Cand>, Vec<Cand>) = cands
+            .into_iter()
+            .partition(|c| matches!(c, Cand::NonNeg(_) | Cand::Below(..)));
+        let mut out = self.infer_loop(base, head, run, 3);
+        if !extra.is_empty() {
+            let mut h = head.clone();
+            h.facts.extend(out.iter().map(|(_, f)| f.clone()));
+            // loops nested in the body get no inference of their own in this pass: it
+            // would spend the budget of the loops that follow (and they keep, havocked,
+            // what the first pass gave them)
+            let depth = std::mem::replace(&mut self.infer_depth, 1);
+            // two rounds: a probe's bounds hold at once or not at all
+            let more = self.infer_loop(
+                extra,
+                &h,
+                &mut |v, s| {
+                    let d = std::mem::replace(&mut v.infer_depth, 2);
+                    run(v, s);
+                    v.infer_depth = d;
+                },
+                2,
+            );
+            self.infer_depth = depth;
+            out.extend(more);
+        }
+        out
+    }
+
     fn infer_loop(
         &mut self,
         mut cands: Vec<Cand>,
         head: &State,
         run: &mut dyn FnMut(&mut Self, &mut State),
-    ) -> Vec<F> {
+        rounds: usize,
+    ) -> Vec<(Cand, F)> {
         if cands.is_empty() || self.infer_depth >= 2 || self.unfolding {
             return vec![];
         }
         let saved = std::mem::replace(&mut self.quiet, true);
         self.infer_depth += 1;
         let mut kept = vec![];
-        for _ in 0..3 {
+        for _ in 0..rounds {
             // what the run adds to the function-wide context (atoms, axioms, lemmas, index
             // terms) is about its own values only: dropped after the round, so the
             // context stays small (proofs slow down as it grows)
@@ -3336,12 +3526,12 @@ impl<'a> Verifier<'a> {
                 let holds = s.dead
                     || match self.cand_step(c, head, &s) {
                         Some(h) => h,
-                        None if self.infer_budget == 0 => false,
-                        None => match self.cand_formula(c, &s) {
+                        None if *self.budget_of(c) == 0 => false,
+                        None => match self.cand_end_formula(c, &s) {
                             Some(f) => {
                                 // without the unfolded definitions (`st.defs`): the
                                 // retry with them is the costly part
-                                self.infer_budget -= 1;
+                                *self.budget_of(c) -= 1;
                                 let facts = self.context(&s, &State::default());
                                 let lemmas = self.lemmas.clone();
                                 prove(&facts, &f, &lemmas) == Status::Proved
@@ -3374,9 +3564,9 @@ impl<'a> Verifier<'a> {
         self.infer_depth -= 1;
         self.quiet = saved;
         let mut out = vec![];
-        for c in &kept {
-            if let Some(f) = self.cand_formula(c, head) {
-                out.push(f);
+        for c in kept {
+            if let Some(f) = self.cand_formula(&c, head) {
+                out.push((c, f));
             }
         }
         out
@@ -4316,8 +4506,20 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if !has_jump(body, true) {
-                    let cands = self.loop_cands(&entry, &assigned);
-                    let inferred = self.infer_loop(cands, st, &mut |v, s| {
+                    let mut ix = indexed_in(body);
+                    crate::tir::walk_expr(
+                        c,
+                        &mut |e| {
+                            if let TExprKind::Index(_, i) = &e.kind {
+                                if let TExprKind::Local(id) = &i.kind {
+                                    ix.insert(*id);
+                                }
+                            }
+                        },
+                        &mut |_| {},
+                    );
+                    let cands = self.loop_cands(&entry, &assigned, None, &ix);
+                    let inferred = self.infer_two(cands, st, &mut |v, s| {
                         let cv = v.eval(cond, s);
                         if let Some(f) = v.formula(&cv) {
                             s.facts.push(f);
@@ -4325,7 +4527,7 @@ impl<'a> Verifier<'a> {
                         v.refine(cond, true, s);
                         v.block(body, s);
                     });
-                    st.facts.extend(inferred);
+                    st.facts.extend(inferred.into_iter().map(|(_, f)| f));
                 }
                 let cv = self.eval(cond, st);
                 let cf = self.formula(&cv);
@@ -4435,14 +4637,34 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if !has_jump(body, true) {
-                    let cands = self.loop_cands(&pre, &assigned);
-                    let inferred = self.infer_loop(cands, &sb, &mut |v, s| {
+                    let base = i.sub(&l);
+                    let cands = self.loop_cands(&pre, &assigned, base.as_ref(), &indexed_in(body));
+                    let inferred = self.infer_two(cands, &sb, &mut |v, s| {
                         v.block(body, s);
                     });
-                    sb.facts.extend(inferred.iter().cloned());
-                    // they also hold after the loop, unless it can stop with `break`
+                    sb.facts.extend(inferred.iter().map(|(_, f)| f.clone()));
+                    // they also hold after the loop, unless it can stop with `break`;
+                    // a counter has then grown by at most the number of iterations,
+                    // `end - lo` if the loop ran, none if it did not
                     if !has_jump(body, false) {
-                        st.facts.extend(inferred);
+                        let ran = end.sub(&l);
+                        for (c, f) in inferred {
+                            match (&c, &ran) {
+                                (Cand::Rate(id, e, _), Some(r)) => {
+                                    let a = self.cand_formula(&Cand::Ge(*id, e.clone()), st);
+                                    let b = self
+                                        .cand_formula(&Cand::Rate(*id, e.clone(), r.clone()), st);
+                                    if let (Some(F::Ge(a)), Some(b)) = (a, b) {
+                                        // `v <= e` or `v <= e + ran`
+                                        if let Some(le) = a.scale(-1) {
+                                            st.facts.push(F::Or(vec![F::Ge(le), b]));
+                                        }
+                                    }
+                                }
+                                (Cand::Rate(..), None) => {}
+                                _ => st.facts.push(f),
+                            }
+                        }
                     }
                 }
                 self.block(body, &mut sb);
@@ -4493,9 +4715,13 @@ impl<'a> Verifier<'a> {
             }
             TStmt::ForArray { var, arr, body } => {
                 self.publish_dirty(st);
-                self.eval(arr, st);
+                let av = self.eval(arr, st);
+                // the loop runs over the array's value at the start (later changes to
+                // the variable do not change it): `len` iterations
+                let len = self.len_of(&av);
                 let mut assigned = HashSet::new();
                 assigned_block(body, &mut assigned);
+                let pre = st.clone();
                 self.havoc(st, &assigned);
                 let mut sb = st.clone();
                 let t = match &arr.ty {
@@ -4504,9 +4730,42 @@ impl<'a> Verifier<'a> {
                 };
                 let v = self.fresh_val(&t);
                 sb.env.insert(*var, v);
+                let mut post = vec![];
+                if let (Some(n), false) = (&len, has_jump(body, true)) {
+                    // the number of iterations run so far: 0 <= i < len
+                    let i = self.fresh();
+                    sb.facts.push(F::Ge(i.clone()));
+                    if let Some(d) = n.sub(&i).and_then(|d| d.add(&Lin::konst(-1))) {
+                        sb.facts.push(F::Ge(d));
+                    }
+                    let cands = self.loop_cands(&pre, &assigned, Some(&i), &indexed_in(body));
+                    let inferred = self.infer_two(cands, &sb, &mut |v, s| {
+                        v.block(body, s);
+                    });
+                    sb.facts.extend(inferred.iter().map(|(_, f)| f.clone()));
+                    if !has_jump(body, false) {
+                        for (c, f) in inferred {
+                            match c {
+                                // after `len` iterations (`len >= 0`)
+                                Cand::Rate(id, e, _) => {
+                                    if let Some(f) =
+                                        self.cand_formula(&Cand::Rate(id, e, n.clone()), st)
+                                    {
+                                        post.push(f);
+                                    }
+                                }
+                                _ => post.push(f),
+                            }
+                        }
+                    }
+                }
                 self.block(body, &mut sb);
                 self.publish_dirty(&mut sb);
-                self.havoc(st, &assigned);
+                if post.is_empty() {
+                    self.havoc(st, &assigned);
+                } else {
+                    st.facts.extend(post);
+                }
             }
             TStmt::Return(e, span) => {
                 let v = match e {
@@ -4654,6 +4913,21 @@ impl<'a> Verifier<'a> {
     }
 
     fn function(&mut self, name: &str, f: &TFn) {
+        // `PG_VERIFY_TIMES=MS`: report each function that takes MS ms or more
+        let timed = std::env::var("PG_VERIFY_TIMES")
+            .ok()
+            .and_then(|v| v.parse::<u128>().ok())
+            .map(|ms| (ms, std::time::Instant::now()));
+        self.function_inner(name, f);
+        if let Some((ms, t0)) = timed {
+            let el = t0.elapsed().as_millis();
+            if el >= ms {
+                eprintln!("verify: {} ms in {}", el, name);
+            }
+        }
+    }
+
+    fn function_inner(&mut self, name: &str, f: &TFn) {
         self.cur = name.to_string();
         if self.skip_goals && !self.quiet {
             self.rverified.insert(name.to_string());
@@ -4671,6 +4945,7 @@ impl<'a> Verifier<'a> {
         self.tyax_int.clear();
         self.ensures_failed = false;
         self.infer_budget = INFER_BUDGET;
+        self.extra_budget = EXTRA_BUDGET;
         let mut st = State::default();
         for (id, l) in f.locals.iter().enumerate() {
             if l.is_param || l.is_capture {
@@ -4864,6 +5139,51 @@ pub fn has_jump(b: &TBlock, cont: bool) -> bool {
         }
     }
     b.stmts.iter().any(|x| s(x, cont)) || b.tail.as_ref().is_some_and(|t| ex(t, cont))
+}
+
+/// Loop bodies with more expressions than this get no `NonNeg` / `Below` candidates: the
+/// second inference pass verifies the whole body again (an interpreter's dispatch loop:
+/// +50% checking time for no check removed), while the loops it helps (probes, scans,
+/// searches) are small.
+const EXTRA_MAX_BODY: usize = 250;
+
+/// The locals used as an index, `a[v]` or `a[v] = x`, in `b` (none if `b` is larger than
+/// `EXTRA_MAX_BODY` expressions).
+fn indexed_in(b: &TBlock) -> HashSet<LocalId> {
+    let mut out = HashSet::new();
+    let mut size = 0usize;
+    crate::tir::walk_block(
+        b,
+        &mut |e| {
+            size += 1;
+            if let TExprKind::Index(_, i) = &e.kind {
+                if let TExprKind::Local(id) = &i.kind {
+                    out.insert(*id);
+                }
+            }
+        },
+        &mut |_| {},
+    );
+    if size > EXTRA_MAX_BODY {
+        return HashSet::new();
+    }
+    // writes `a[v] = x`: the index is in the place
+    let mut places = vec![];
+    crate::tir::walk_block(b, &mut |_| {}, &mut |st| {
+        if let TStmt::Assign(pl, _) = st {
+            places.push(pl.clone());
+        }
+    });
+    for pl in places {
+        for el in &pl.path {
+            if let PlaceElem::Index(ix) = el {
+                if let TExprKind::Local(id) = &ix.kind {
+                    out.insert(*id);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn assigned_block(b: &TBlock, out: &mut HashSet<LocalId>) {
@@ -5118,6 +5438,7 @@ pub fn verify(p: &Program) -> Report {
         ops: HashMap::new(),
         infer_depth: 0,
         infer_budget: 0,
+        extra_budget: 0,
         ixs: HashMap::new(),
         lconst: HashMap::new(),
         lens: lens.clone(),
@@ -5170,6 +5491,22 @@ pub fn verify(p: &Program) -> Report {
         let mut hv = new_v(&hyp, &fhyp, &rhyp);
         hv.skip_goals = true;
         let mut round = 0;
+        // widening: the round in which a bound (a function's parameter, a field, a
+        // result; one side) last lost a candidate. A bound that loses candidates in two
+        // rounds running is climbing the ladder of constants one rung per round (a
+        // counter field bumped by one): it loses the rest of that side at once, so the
+        // rounds stay few (kite's VM: 28 rounds of 0.3-1 s each before)
+        let mut last_h: HashMap<(String, usize, bool), usize> = HashMap::new();
+        let mut last_f: HashMap<(String, usize, bool), usize> = HashMap::new();
+        let mut last_r: HashMap<(String, bool), usize> = HashMap::new();
+        fn widen<K: std::hash::Hash + Eq>(
+            last: &mut HashMap<K, usize>,
+            key: K,
+            round: usize,
+        ) -> bool {
+            let prev = last.insert(key, round);
+            round > 0 && prev == Some(round - 1)
+        }
         while !dirty.is_empty() {
             hv.hyp = hyp.clone();
             hv.fhyp = fhyp.clone();
@@ -5192,7 +5529,19 @@ pub fn verify(p: &Program) -> Report {
                 if !all_seen {
                     hs.clear();
                 } else {
-                    hs.retain(|&(pi, lo, k)| !hv.refuted.contains(&(f.clone(), pi, lo, k)));
+                    let lost: BTreeSet<(usize, bool)> = hs
+                        .iter()
+                        .filter(|&&(pi, lo, k)| hv.refuted.contains(&(f.clone(), pi, lo, k)))
+                        .map(|&(pi, lo, _)| (pi, lo))
+                        .collect();
+                    let wide: BTreeSet<(usize, bool)> = lost
+                        .iter()
+                        .filter(|&&(pi, lo)| widen(&mut last_h, (f.clone(), pi, lo), round))
+                        .copied()
+                        .collect();
+                    hs.retain(|&(pi, lo, k)| {
+                        !wide.contains(&(pi, lo)) && !hv.refuted.contains(&(f.clone(), pi, lo, k))
+                    });
                 }
                 if hs.len() != before {
                     if let Some((k, _)) = p.fns.get_key_value(f) {
@@ -5214,7 +5563,18 @@ pub fn verify(p: &Program) -> Report {
                 if !all_seen {
                     hs.clear();
                 } else {
-                    hs.retain(|&(lo, k)| !hv.frefuted.contains(&(key.0.clone(), key.1, lo, k)));
+                    let lost: BTreeSet<bool> = hs
+                        .iter()
+                        .filter(|&&(lo, k)| hv.frefuted.contains(&(key.0.clone(), key.1, lo, k)))
+                        .map(|&(lo, _)| lo)
+                        .collect();
+                    let wide: BTreeSet<bool> = lost
+                        .into_iter()
+                        .filter(|&lo| widen(&mut last_f, (key.0.clone(), key.1, lo), round))
+                        .collect();
+                    hs.retain(|&(lo, k)| {
+                        !wide.contains(&lo) && !hv.frefuted.contains(&(key.0.clone(), key.1, lo, k))
+                    });
                 }
                 if hs.len() != before {
                     fchanged.push(key.clone());
@@ -5229,7 +5589,18 @@ pub fn verify(p: &Program) -> Report {
                 if !hv.rverified.contains(f) {
                     hs.clear();
                 } else {
-                    hs.retain(|&(lo, k)| !hv.rrefuted.contains(&(f.clone(), lo, k)));
+                    let lost: BTreeSet<bool> = hs
+                        .iter()
+                        .filter(|&&(lo, k)| hv.rrefuted.contains(&(f.clone(), lo, k)))
+                        .map(|&(lo, _)| lo)
+                        .collect();
+                    let wide: BTreeSet<bool> = lost
+                        .into_iter()
+                        .filter(|&lo| widen(&mut last_r, (f.clone(), lo), round))
+                        .collect();
+                    hs.retain(|&(lo, k)| {
+                        !wide.contains(&lo) && !hv.rrefuted.contains(&(f.clone(), lo, k))
+                    });
                 }
                 if hs.len() != before {
                     rchanged.push(f.clone());
@@ -6097,4 +6468,48 @@ fn houdini_candidates(
         out.insert(name.clone(), hs);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A formula of random shape (a fixed generator: the test is deterministic).
+    fn random_f(seed: &mut u64, depth: u32) -> F {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let r = (*seed >> 33) % 7;
+        if depth == 0 || r < 2 {
+            return match r % 4 {
+                0 => F::True,
+                1 => F::False,
+                2 => F::Eq(Lin::konst(0)),
+                _ => F::Ge(Lin::konst(1)),
+            };
+        }
+        let n = 1 + (*seed >> 40) as usize % 5;
+        let fs = (0..n).map(|_| random_f(seed, depth - 1)).collect();
+        if r % 2 == 0 { F::And(fs) } else { F::Or(fs) }
+    }
+
+    /// `dnf_size` rejects exactly the formulas `dnf_build` gives up on, and otherwise
+    /// counts its cases.
+    #[test]
+    fn dnf_size_matches_dnf() {
+        let mut seed = 7u64;
+        let (mut big, mut small) = (0, 0);
+        for _ in 0..20000 {
+            let f = random_f(&mut seed, 5);
+            let built = dnf_build(&f).map(|d| d.len());
+            assert_eq!(dnf_size(&f), built, "{:?}", f);
+            if built.is_none() {
+                big += 1
+            } else {
+                small += 1
+            }
+        }
+        // both outcomes are exercised
+        assert!(big > 100 && small > 100, "{} {}", big, small);
+    }
 }

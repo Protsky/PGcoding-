@@ -1,0 +1,25 @@
+// A `for` over tuples (and a `let` with a tuple pattern) as the body of a `match` arm:
+// the arm used to read a single statement, which has no tuple pattern (E0100).
+fn pairs(o: Option[[(Str, Int)]]) -> Int {
+    var total = 0
+    match o {
+        Some(kvs) => for (k, v) in kvs { total += v * k.len() },
+        None => {},
+    }
+    total
+}
+
+fn main(io: Io) {
+    io.println(pairs(Some([("ab", 2), ("c", 5)])))
+    io.println(pairs(None))
+    let nested: Option[[(Str, (Int, Int))]] = Some([("p", (1, 2)), ("q", (3, 4))])
+    match nested {
+        Some(xs) => for (k, (x, y)) in xs { io.println("{k} {x + y}") },
+        None => {},
+    }
+    match 7 {
+        7 => let (a, b) = (1, 2),
+        _ => {},
+    }
+    io.println("done")
+}

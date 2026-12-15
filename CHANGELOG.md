@@ -38,6 +38,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `rotate_left` and `rotate_right` on the
+  fixed-width integer types (modulo 2^width, two's complement for the signed ones; the
+  rotation count modulo the width), and `rotate_left`/`rotate_right` on `Int`.
+- `Str.code_points() -> [Int]`: the code points of a string, the inverse of `chr`.
+- `Map.update(k, default, f)`: change a value in place (`f` gets the only reference, so
+  pushing onto an array value is not a copy).
+- A `for` loop, `while`, `let`, `var`, `return`, `break` or `continue` can be a `match`
+  arm's body without braces (it was E0100).
 - `collections.Deque[T]`: a double-ended queue (`push_back push_front pop_back
   pop_front front back get set clear len is_empty to_array`).
 - Hex and binary literals are 64-bit patterns: `0x9E3779B97F4A7C15` is the `Int` with
@@ -188,6 +196,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- The verifier proves that a loop index stays below a length known before the loop
+  (a hash-table probe `i = (i + 1) & mask`, a ring index `(i + 1) % n`), so such loops
+  lose their bounds and overflow checks; `HashMap` hashes a new key once and rebuilds
+  without comparing keys (the `hashmap` benchmark: 1.35x -> 1.02x C).
+- `std.hash` SHA-256 runs at the speed of portable C (50 MB: 395 ms -> about 210 ms, C
+  about 210 ms): `UInt32` words, local working variables, rotations.
+- Constant tables of numbers or booleans are static data in the generated C: a use is a
+  constant address (no first-use construction, no atomic load, no retain or release).
+- The verifier bounds a counter bumped at most once per iteration of a loop over an
+  array or a range by the trip count, so `count += 1` in `for x in xs` loses its
+  overflow check and such loops vectorize; loops over arrays get invariant inference.
+- Faster checking: candidate bounds that keep weakening are widened (kite: 28 inference
+  rounds -> 6), and formulas too large to split into cases are rejected before any case is
+  built. `pg check` on a program importing `std.time` 2.2 s -> 0.07 s; the apps compile
+  2-5x faster with the same checks removed. `PG_VERIFY_TIMES=MS` reports functions
+  whose verification takes MS ms or more.
 - Loop versioning: an innermost `for i in lo..hi` whose array indexes are `i`, `i + k`
   or `i - w` (offsets the body does not change) checks the whole range once and runs an
   unchecked, vectorizable copy; out-of-range loops run the checked copy and panic as

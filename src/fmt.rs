@@ -327,7 +327,10 @@ pub fn format(src: &str, file: u32) -> Result<String> {
     let mut continued: Vec<bool> = vec![false; lines.len()];
     let ends_open: Vec<bool> = lines
         .iter()
-        .map(|l| l.last().is_some_and(|t| t.k == K::Punct && matches!(t.s.as_str(), "(" | "[")))
+        .map(|l| {
+            l.last()
+                .is_some_and(|t| t.k == K::Punct && matches!(t.s.as_str(), "(" | "["))
+        })
         .collect();
     for (li, line) in lines.iter().enumerate() {
         if line.is_empty() {

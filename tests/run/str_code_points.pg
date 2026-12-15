@@ -1,0 +1,15 @@
+// `s.code_points()` is the inverse of `chr`: one Int per Unicode scalar value.
+fn main(io: Io) {
+    io.println("é!".code_points())
+    io.println("".code_points())
+    io.println("aß€😀".code_points())
+    let s = "x\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}"
+    let cps = s.code_points()
+    io.println(cps)
+    var back = ""
+    for c in cps {
+        back = back + chr(c)
+    }
+    io.println(back == s)
+    io.println(cps.len() == s.chars().len())
+}

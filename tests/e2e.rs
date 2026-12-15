@@ -881,7 +881,7 @@ fn call_graph() {
     let r = String::from_utf8(o.stdout).unwrap();
     assert!(
         r.contains(r#""function":"main.same","line":18}"#)
-            && r.contains(r#""function":"std.HashMap.find""#),
+            && r.contains(r#""function":"std.HashMap.find_h""#),
         "{}",
         r
     );
@@ -1938,6 +1938,87 @@ fn proved_bounds_match_checked_builds() {
         );
     }
     assert!(c.contains("pg_add_i(p0_big, INT64_C(1), \"tests/bounds/index_steps.pg:30:9\")"));
+    // a counter bumped at most once per iteration is bounded by the trip count: no check
+    // on lines 9, 17, 26 (`+=`), 76, 90; checks kept where it can overflow
+    let c = pg()
+        .args(["emit-c", "--release", "tests/bounds/counter_rate.pg"])
+        .output()
+        .unwrap();
+    let c = String::from_utf8_lossy(&c.stdout);
+    let checked = |op: &str, l: u32| {
+        c.lines().any(|x| {
+            x.contains(&format!("pg_{}_i(", op)) && x.contains(&format!("counter_rate.pg:{}:", l))
+        })
+    };
+    for (op, l) in [
+        ("add", 9),
+        ("add", 17),
+        ("add", 26),
+        ("mul", 76),
+        ("add", 90),
+    ] {
+        assert!(!checked(op, l), "an overflow check left at line {}", l);
+    }
+    for (op, l) in [
+        ("sub", 26),
+        ("add", 35),
+        ("add", 36),
+        ("add", 45),
+        ("add", 53),
+        ("add", 63),
+    ] {
+        assert!(checked(op, l), "no overflow check at line {}", l);
+    }
+    // a probe index stays below the table's length: no bounds check on lines 14, 33, 48
+    // and no overflow check on 17, 36; checks kept where the index can leave (62, 65, 74, 77)
+    let c = pg()
+        .args(["emit-c", "--release", "tests/bounds/probe_below.pg"])
+        .output()
+        .unwrap();
+    let c = String::from_utf8_lossy(&c.stdout);
+    let has = |f: &str, l: u32| {
+        c.lines().any(|x| {
+            x.contains(&format!("{}(", f)) && x.contains(&format!("probe_below.pg:{}:", l))
+        })
+    };
+    for (f, l) in [
+        ("pg_arr_ix", 14),
+        ("pg_arr_ix", 33),
+        ("pg_arr_ix", 48),
+        ("pg_add_i", 17),
+        ("pg_add_i", 36),
+    ] {
+        assert!(!has(f, l), "a check left at line {}", l);
+    }
+    for (f, l) in [
+        ("pg_arr_ix", 62),
+        ("pg_add_i", 65),
+        ("pg_arr_ix", 74),
+        ("pg_add_i", 77),
+    ] {
+        assert!(has(f, l), "no check at line {}", l);
+    }
+}
+
+/// Inference rounds stay few when a field climbs one rung of candidate bounds per round
+/// (widening): 11 rounds before, each verifying every function that reads the field
+/// again (28 on kite's VM, 12 s of a 12 s compile).
+#[test]
+fn houdini_widening_few_rounds() {
+    let out = pg()
+        .env("PG_HOUDINI_DEBUG", "1")
+        .args(["check", "tests/verify/counter_field.pg"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let rounds = err.lines().filter(|l| l.starts_with("round ")).count();
+    assert!(out.status.success(), "{}", err);
+    assert!((1..=4).contains(&rounds), "{} rounds", rounds);
+    let run = pg()
+        .args(["run", "--release", "tests/verify/counter_field.pg"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "30 30 10\n");
 }
 
 /// Loop invariants inferred by the verifier: a variable that only grows (or shrinks) stays

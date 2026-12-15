@@ -555,7 +555,11 @@ impl<'a> Lexer<'a> {
             // constants are written as they are published). Decimal literals stay in range.
             let what = if radix == 16 { "hex" } else { "binary" };
             if txt.is_empty() {
-                return Err(err(span, "E0003", format!("this {what} literal has no digits")));
+                return Err(err(
+                    span,
+                    "E0003",
+                    format!("this {what} literal has no digits"),
+                ));
             }
             return match u64::from_str_radix(&txt, radix) {
                 Ok(v) => Ok(Tok::Int(v as i64)),
@@ -564,8 +568,13 @@ impl<'a> Lexer<'a> {
                     "E0003",
                     format!("this {what} literal has more than 64 bits"),
                 )),
-                Err(_) => Err(err(span, "E0003", format!("invalid {what} literal"))
-                    .help(if radix == 2 { "binary digits are 0 and 1" } else { "hex digits are 0-9 and a-f" })),
+                Err(_) => Err(err(span, "E0003", format!("invalid {what} literal")).help(
+                    if radix == 2 {
+                        "binary digits are 0 and 1"
+                    } else {
+                        "hex digits are 0-9 and a-f"
+                    },
+                )),
             };
         }
         while self.peek().is_ascii_digit() || self.peek() == b'_' {

@@ -1,0 +1,260 @@
+// A registry: a directory with `index.json` (every release of every package, its
+// dependencies and the SHA-256 of its archive) and `blobs/SHA256` (the archives).
+// The index is rewritten through a temporary file and a rename, so a crash never leaves
+// it half-written; a blob is written before the index names it.
+
+import archive
+import semver
+import std.hash
+import std.json
+import std.toml
+
+pub struct Dep {
+    name: Str,
+    range: Str,
+}
+
+pub struct Release {
+    version: semver.Version,
+    deps: [Dep],
+    sha256: Str,
+    size: Int,
+    yanked: Bool,
+}
+
+pub struct Index {
+    packages: Map[Str, [Release]],
+}
+
+/// A manifest: `pkg.toml` with `[package]` name and version, and `[dependencies]`.
+pub struct Manifest {
+    name: Str,
+    version: semver.Version,
+    deps: [Dep],
+}
+
+/// Package names: 1 to 64 of `a-z 0-9 - _`, starting with a letter.
+pub fn check_name(n: Str) -> Result[(), Str] {
+    if n.is_empty() || n.len() > 64 {
+        return Err("bad package name `{n}`")
+    }
+    let bs = n.bytes()
+    for i in 0..bs.len() {
+        let b = bs[i].to_int()
+        let letter = b >= 97 && b <= 122
+        let ok = letter || (i > 0 && ((b >= 48 && b <= 57) || b == 45 || b == 95))
+        if !ok {
+            return Err("bad package name `{n}`")
+        }
+    }
+    Ok(())
+}
+
+fn check_deps(deps: [Dep], who: Str) -> Result[(), Str] {
+    for i in 0..deps.len() {
+        check_name(deps[i].name)?
+        match semver.parse_range(deps[i].range) {
+            Ok(_) => {},
+            Err(e) => return Err("{who}: {e}"),
+        }
+        for j in 0..i {
+            if deps[j].name == deps[i].name {
+                return Err("{who}: {deps[i].name} is listed twice")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_manifest(text: Str) -> Result[Manifest, Str] {
+    let t = toml.parse(text)?
+    let name = match t.get("package.name").and_then(fn(v) { v.as_str() }) {
+        Some(n) => n,
+        None => return Err("pkg.toml: no [package] name"),
+    }
+    check_name(name)?
+    let vtext = match t.get("package.version").and_then(fn(v) { v.as_str() }) {
+        Some(v) => v,
+        None => return Err("pkg.toml: no [package] version"),
+    }
+    let version = semver.parse(vtext)?
+    var deps: [Dep] = []
+    if let Some(d) = t.get("dependencies") {
+        match d.as_table() {
+            Some(kvs) => for (k, v) in kvs {
+                match v.as_str() {
+                    Some(r) => deps.push(Dep { name: k, range: r }),
+                    None => return Err("pkg.toml: the range of {k} is not a string"),
+                }
+            },
+            None => return Err("pkg.toml: [dependencies] is not a table"),
+        }
+    }
+    check_deps(deps, "pkg.toml")?
+    Ok(Manifest { name: name, version: version, deps: deps })
+}
+
+fn release_json(r: Release) -> json.Json {
+    json.object([
+        ("version", json.Text(semver.show(r.version))),
+        ("deps", json.object(r.deps.map(fn(d) { (d.name, json.Text(d.range)) }))),
+        ("sha256", json.Text(r.sha256)),
+        ("size", json.int(r.size)),
+        ("yanked", json.Boolean(r.yanked)),
+    ])
+}
+
+pub fn index_text(ix: Index) -> Str {
+    var pkgs: [(Str, json.Json)] = []
+    for name in ix.packages.keys() {
+        let rs = ix.packages.get(name).unwrap_or([])
+        pkgs.push((name, json.Array(rs.map(release_json))))
+    }
+    json.object([("format", json.int(1)), ("packages", json.object(pkgs))]).pretty() + "\n"
+}
+
+fn str_field(j: json.Json, k: Str) -> Result[Str, Str] {
+    json.decode_str(json.field(j, k)?)
+}
+
+fn release_of(name: Str, j: json.Json) -> Result[Release, Str] {
+    let v = semver.parse(str_field(j, "version")?)?
+    var deps: [Dep] = []
+    match json.field(j, "deps")? {
+        json.Object(kvs) => for (k, r) in kvs {
+            deps.push(Dep { name: k, range: json.decode_str(r)? })
+        },
+        _ => return Err("deps of {name} is not an object"),
+    }
+    check_deps(deps, "{name} {semver.show(v)}")?
+    let sha = str_field(j, "sha256")?
+    if sha.len() != 64 || !sha.bytes().all(fn(b) { (b >= 48 && b <= 57) || (b >= 97 && b <= 102) }) {
+        return Err("bad sha256 for {name}")
+    }
+    let size = json.decode_int(json.field(j, "size")?)?
+    Ok(Release { version: v, deps: deps, sha256: sha, size: size, yanked: json.decode_bool(json.field(j, "yanked")?)? })
+}
+
+pub fn parse_index(text: Str) -> Result[Index, Str] {
+    let j = json.parse(text)?
+    if json.decode_int(json.field(j, "format")?)? != 1 {
+        return Err("unknown index format")
+    }
+    var packages: Map[Str, [Release]] = Map.new()
+    match json.field(j, "packages")? {
+        json.Object(kvs) => for (name, rs) in kvs {
+            check_name(name)?
+            var out: [Release] = []
+            for r in json.decode_array(rs, fn(x) { Ok(x) })? {
+                let rel = release_of(name, r)?
+                if out.any(fn(o) { semver.compare(o.version, rel.version) == 0 }) {
+                    return Err("{name} {semver.show(rel.version)} is listed twice")
+                }
+                out.push(rel)
+            }
+            packages.set(name, out)
+        },
+        _ => return Err("packages is not an object"),
+    }
+    Ok(Index { packages: packages })
+}
+
+pub fn load(io: Io, reg: Str) -> Result[Index, Str] {
+    let p = reg + "/index.json"
+    if !io.fs().exists(p) {
+        return Err("{reg} is not a registry (no index.json; run `pkgm init-registry`)")
+    }
+    match parse_index(io.fs().read_file(p)?) {
+        Ok(ix) => Ok(ix),
+        Err(e) => Err("{p}: {e}"),
+    }
+}
+
+pub fn save(io: Io, reg: Str, ix: Index) -> Result[(), Str] {
+    let tmp = reg + "/index.json.tmp"
+    io.fs().write_file(tmp, index_text(ix))?
+    io.fs().sync(tmp)?
+    io.fs().rename(tmp, reg + "/index.json")
+}
+
+pub fn init(io: Io, reg: Str) -> Result[(), Str] {
+    if io.fs().exists(reg + "/index.json") {
+        return Err("{reg} is already a registry")
+    }
+    io.fs().create_dir_all(reg + "/blobs")?
+    save(io, reg, Index { packages: Map.new() })
+}
+
+/// Pack `dir` (which holds `pkg.toml`) and add it to the registry.
+pub fn publish(io: Io, reg: Str, dir: Str) -> Result[Manifest, Str] {
+    var ix = load(io, reg)?
+    let m = parse_manifest(io.fs().read_file(dir + "/pkg.toml")?)?
+    let rs = ix.packages.get(m.name).unwrap_or([])
+    if rs.any(fn(r) { semver.compare(r.version, m.version) == 0 }) {
+        return Err("{m.name} {semver.show(m.version)} is already published")
+    }
+    let bytes = archive.encode(archive.read_dir(io, dir)?)?
+    let sha = hash.sha256_bytes(bytes)
+    let blob = reg + "/blobs/" + sha
+    if !io.fs().exists(blob) {
+        io.fs().write_bytes(blob + ".tmp", bytes)?
+        io.fs().rename(blob + ".tmp", blob)?
+    }
+    var nrs = rs
+    nrs.push(Release { version: m.version, deps: m.deps, sha256: sha, size: bytes.len(), yanked: false })
+    ix.packages.set(m.name, nrs)
+    save(io, reg, ix)?
+    Ok(m)
+}
+
+pub fn set_yanked(io: Io, reg: Str, name: Str, vtext: Str, yanked: Bool) -> Result[(), Str] {
+    var ix = load(io, reg)?
+    let v = semver.parse(vtext)?
+    let rs = ix.packages.get(name).unwrap_or([])
+    var found = false
+    var out: [Release] = []
+    for r in rs {
+        var r2 = r
+        if semver.compare(r.version, v) == 0 {
+            r2.yanked = yanked
+            found = true
+        }
+        out.push(r2)
+    }
+    if !found {
+        return Err("no release {name} {vtext}")
+    }
+    ix.packages.set(name, out)
+    save(io, reg, ix)
+}
+
+/// The archive of a release, checked against its size and hash.
+pub fn fetch(io: Io, reg: Str, r: Release) -> Result[[UInt8], Str] {
+    let bytes = io.fs().read_bytes(reg + "/blobs/" + r.sha256)?
+    if bytes.len() != r.size {
+        return Err("blob {r.sha256} has {bytes.len()} bytes, the index says {r.size}")
+    }
+    let got = hash.sha256_bytes(bytes)
+    if got != r.sha256 {
+        return Err("blob {r.sha256} is damaged (its hash is {got})")
+    }
+    Ok(bytes)
+}
+
+test "manifest" {
+    let m = parse_manifest("[package]\nname = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\nleft-pad = \"^1.2\"\nzed = \"*\"\n").unwrap()
+    assert(m.name == "app" && m.deps.len() == 2 && m.deps[0].name == "left-pad")
+    assert(parse_manifest("[package]\nname = \"App\"\nversion = \"1.0.0\"\n").is_err())
+    assert(parse_manifest("[package]\nname = \"a\"\nversion = \"1.0\"\n").is_err())
+    assert(parse_manifest("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nb = \"^^1\"\n").is_err())
+}
+
+test "index round trip" {
+    var ps: Map[Str, [Release]] = Map.new()
+    let v = semver.parse("1.2.3-rc.1").unwrap()
+    ps.set("a", [Release { version: v, deps: [Dep { name: "b", range: "^2 || 3.x" }], sha256: "0".repeat(64), size: 10, yanked: true }])
+    let text = index_text(Index { packages: ps })
+    let back = parse_index(text).unwrap()
+    assert(index_text(back) == text)
+    assert(parse_index(text.replace("\"size\": 10", "\"size\": \"10\"")).is_err())
+}

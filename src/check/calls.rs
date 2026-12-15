@@ -1543,6 +1543,7 @@ impl Checker {
             StrParseFloat => s(false, vec![], opt_ty(Ty::Float)),
             StrByteAt => s(false, vec![Ty::Int], Ty::Int),
             StrChars | StrLines => s(false, vec![], Ty::Array(Box::new(Ty::Str))),
+            StrCodePoints => s(false, vec![], Ty::Array(Box::new(Ty::Int))),
             StrReplace => s(false, vec![Ty::Str, Ty::Str], Ty::Str),
             StrRepeat => s(false, vec![Ty::Int], Ty::Str),
             StrFromChar => s(false, vec![Ty::Int], Ty::Str),
@@ -1551,9 +1552,10 @@ impl Checker {
             IntToW(w) => s(false, vec![], Ty::IntN(w)),
             WToInt => s(false, vec![], Ty::Int),
             WToFloat => s(false, vec![], Ty::Float),
-            IntWrapAdd | IntWrapSub | IntWrapMul | IntWrapShl | IntLogicalShr => {
-                s(false, vec![Ty::Int], Ty::Int)
-            }
+            IntWrapAdd | IntWrapSub | IntWrapMul | IntWrapShl | IntLogicalShr | IntRotl
+            | IntRotr => s(false, vec![Ty::Int], Ty::Int),
+            WWrapAdd | WWrapSub | WWrapMul => s(false, vec![rt.clone()], rt.clone()),
+            WRotl | WRotr => s(false, vec![Ty::Int], rt.clone()),
             IntCountOnes | IntLeadingZeros | IntTrailingZeros => s(false, vec![], Ty::Int),
             FloatToBits => s(false, vec![], Ty::Int),
             FloatFromBits => s(false, vec![Ty::Int], Ty::Float),
@@ -1700,6 +1702,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "parse_float" => StrParseFloat,
             "byte_at" => StrByteAt,
             "chars" => StrChars,
+            "code_points" => StrCodePoints,
             "replace" => StrReplace,
             "repeat" => StrRepeat,
             "lines" => StrLines,
@@ -1709,6 +1712,11 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
         Ty::IntN(_) => match name {
             "to_int" => WToInt,
             "to_float" => WToFloat,
+            "wrapping_add" => WWrapAdd,
+            "wrapping_sub" => WWrapSub,
+            "wrapping_mul" => WWrapMul,
+            "rotate_left" => WRotl,
+            "rotate_right" => WRotr,
             _ => return None,
         },
         Ty::Int => match name {
@@ -1722,6 +1730,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "count_ones" => IntCountOnes,
             "leading_zeros" => IntLeadingZeros,
             "trailing_zeros" => IntTrailingZeros,
+            "rotate_left" => IntRotl,
+            "rotate_right" => IntRotr,
             n if n.starts_with("to_")
                 && IntW::ALL.iter().any(|w| w.name().to_lowercase() == n[3..]) =>
             {
@@ -1874,6 +1884,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "parse_float",
             "byte_at",
             "chars",
+            "code_points",
             "replace",
             "repeat",
             "lines",
@@ -1890,6 +1901,8 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "count_ones",
             "leading_zeros",
             "trailing_zeros",
+            "rotate_left",
+            "rotate_right",
         ],
         Ty::Float => &[
             "to_int",
@@ -1922,6 +1935,16 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "abs",
             "to_str",
             "to_bits",
+        ],
+        Ty::IntN(_) => &[
+            "to_int",
+            "to_float",
+            "to_str",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "rotate_left",
+            "rotate_right",
         ],
         _ => &["to_str"],
     }

@@ -1,0 +1,92 @@
+// A loop index that stays below a length known before the loop (the verifier's `Below`
+// and `NonNeg` invariants, kept only when they hold on entry): a hash-table probe
+// `i = (i + 1) & mask` loses its bounds and overflow checks. Each case where the index
+// can leave the table must still panic, in debug and release builds alike.
+
+// linear probing over a table whose length is a power of two
+fn probe(t: [Int], h: Int) -> Int {
+    let mask = t.len() - 1
+    if mask < 0 {
+        return -1
+    }
+    var i = h & mask
+    while true {
+        if t[i] == 0 {
+            return i
+        }
+        i = (i + 1) & mask
+    }
+}
+
+// the same through a struct field, as `HashMap` does
+struct Table {
+    slots: [Int],
+}
+
+fn probe_field(t: Table, h: Int) -> Int {
+    let mask = t.slots.len() - 1
+    if mask < 0 {
+        return -1
+    }
+    var i = h & mask
+    while true {
+        if t.slots[i] == 0 {
+            return i
+        }
+        i = (i + 1) & mask
+    }
+}
+
+// wraps with `%` of the length: also stays inside (when it starts inside)
+fn probe_mod(t: [Int], start: Int) -> Int {
+    let n = t.len()
+    if n == 0 || start < 0 || start >= n {
+        return -1
+    }
+    var i = start
+    while true {
+        if t[i] == 0 {
+            return i
+        }
+        i = (i + 1) % n
+    }
+}
+
+// no wrap: runs off the end of a table with no empty slot after `start`
+fn scan(t: [Int], start: Int) -> Int {
+    if start < 0 || start >= t.len() {
+        return -1
+    }
+    var i = start
+    while true {
+        if t[i] == 0 {
+            return i
+        }
+        i += 1
+    }
+}
+
+// the mask is one too large: the index can reach the length
+fn probe_wide(t: [Int], h: Int) -> Int {
+    let mask = t.len()
+    var i = h & mask
+    while true {
+        if t[i] == 0 {
+            return i
+        }
+        i = (i + 1) & mask
+    }
+}
+
+fn main(io: Io) {
+    let t = [1, 1, 0, 1, 1, 1, 1, 0]
+    io.println(probe(t, 5))
+    io.println(probe(t, 6))
+    io.println(probe(t, -1))
+    io.println(probe_field(Table { slots: t }, 13))
+    io.println(probe_field(Table { slots: [] }, 13))
+    io.println(probe_mod(t, 3))
+    io.println(scan(t, 3))
+    io.println(probe_wide([0, 1, 1, 1], 1))
+    io.println(probe_wide([1, 1, 1, 1], 4))
+}

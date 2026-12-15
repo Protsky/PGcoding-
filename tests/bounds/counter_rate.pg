@@ -1,0 +1,110 @@
+// A counter bumped at most once per iteration of a loop over an array or a range grows by
+// at most the number of iterations (the verifier's `Rate` invariant): its overflow check
+// goes when its start value leaves room for that many. Each case that can overflow must
+// still panic, in debug and release builds alike.
+
+fn count_pos(xs: [Int]) -> Int {
+    var c = 0
+    for x in xs {
+        if x > 0 { c += 1 }
+    }
+    c
+}
+
+fn count_range(n: Int) -> Int {
+    var c = 0
+    for i in 0..n {
+        if i % 3 == 0 { c += 1 }
+    }
+    c
+}
+
+// counted down as well: the upper bound holds, the lower one does not
+fn up_down(xs: [Int]) -> Int {
+    var c = 0
+    for x in xs {
+        if x > 0 { c += 1 } else { c -= 1 }
+    }
+    c
+}
+
+// two steps per iteration: not a rate of one
+fn twice(xs: [Int]) -> Int {
+    var c = 0
+    for x in xs {
+        c += 1
+        c += 1
+    }
+    c
+}
+
+// the start leaves no room: the check stays and fires
+fn near_top(xs: [Int], start: Int) -> Int {
+    var c = start
+    for x in xs {
+        c += 1
+    }
+    c
+}
+
+fn near_top_range(lo: Int, hi: Int, start: Int) -> Int {
+    var c = start
+    for i in lo..hi {
+        c += 1
+    }
+    c
+}
+
+// nested: the inner counter starts where the outer left it
+fn nested(xss: [[Int]]) -> Int {
+    var c = 0
+    for xs in xss {
+        for x in xs {
+            c += 1
+        }
+    }
+    c
+}
+
+// the counter after the loop is at most the number of iterations
+fn after(xs: [Int]) -> Int {
+    var c = 0
+    for x in xs {
+        if x % 2 == 0 { c += 1 }
+    }
+    c * 2
+}
+
+// a range that runs backwards (empty)
+fn empty_range(start: Int) -> Int {
+    var c = start
+    for i in 5..3 {
+        c += 1
+    }
+    c
+}
+
+// reset inside the loop
+fn runs(xs: [Int]) -> Int {
+    var best = 0
+    var c = 0
+    for x in xs {
+        if x > 0 { c += 1 } else { c = 0 }
+        if c > best { best = c }
+    }
+    best
+}
+
+fn main(io: Io) {
+    io.println(count_pos([1, -2, 3, 4, 0]))
+    io.println(count_range(10))
+    io.println(up_down([1, -1, -1, -1]))
+    io.println(twice([1, 2, 3]))
+    io.println(nested([[1, 2], [], [3, 4, 5]]))
+    io.println(after([1, 2, 4, 6]))
+    io.println(empty_range(9223372036854775807))
+    io.println(runs([1, 1, 0, 1, 1, 1, -1, 1]))
+    io.println(near_top_range(0, 2, 9223372036854775805))
+    io.println(near_top([1, 2], 9223372036854775805))
+    io.println(near_top([1, 2, 3], 9223372036854775805))
+}

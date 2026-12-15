@@ -804,6 +804,17 @@ PG_FIT(i32, int32_t, INT32_MIN, INT32_MAX, "Int32")
 PG_FIT(u8, uint8_t, 0, UINT8_MAX, "UInt8")
 PG_FIT(u16, uint16_t, 0, UINT16_MAX, "UInt16")
 PG_FIT(u32, uint32_t, 0, (int64_t)UINT32_MAX, "UInt32")
+/* rotations: `n` is already reduced modulo the width; the form GCC and Clang turn into
+   one rotate instruction (no undefined shift by the width when n == 0) */
+#define PG_ROT(bits) \
+    static inline uint##bits##_t pg_rot##bits(uint##bits##_t x, unsigned n, int left) { \
+        if (!left) n = (bits - n) & (bits - 1); \
+        return (uint##bits##_t)((x << n) | (x >> ((bits - n) & (bits - 1)))); \
+    }
+PG_ROT(8)
+PG_ROT(16)
+PG_ROT(32)
+PG_ROT(64)
 static inline int64_t pg_shl_i(int64_t a, int64_t n, const char *loc) {
     if (n < 0 || n > 63) pg_panic("shift amount out of range in `<<`", loc);
     int64_t r = (int64_t)((uint64_t)a << n);
@@ -2780,6 +2791,23 @@ static PgStr *pg_fs_remove(PgStr *path) {
     return rc == 0 ? NULL : pg_errno_err("cannot remove", path);
 }
 static const PgTypeDesc pg_desc_i64 = {8, NULL, NULL};
+/* the code points of a (valid UTF-8) string */
+static PgArr *pg_str_code_points(PgStr *s) {
+    PgArr *a = pg_arr_new(&pg_desc_i64, s->len);
+    const unsigned char *p = (const unsigned char *)s->data;
+    int64_t i = 0, k = 0;
+    while (i < s->len) {
+        unsigned c = p[i];
+        int64_t v;
+        if (c < 0x80) { v = c; i += 1; }
+        else if ((c >> 5) == 6) { v = ((int64_t)(c & 0x1f) << 6) | (p[i + 1] & 0x3f); i += 2; }
+        else if ((c >> 4) == 14) { v = ((int64_t)(c & 0x0f) << 12) | ((int64_t)(p[i + 1] & 0x3f) << 6) | (p[i + 2] & 0x3f); i += 3; }
+        else { v = ((int64_t)(c & 0x07) << 18) | ((int64_t)(p[i + 1] & 0x3f) << 12) | ((int64_t)(p[i + 2] & 0x3f) << 6) | (p[i + 3] & 0x3f); i += 4; }
+        ((int64_t *)a->data)[k++] = v;
+    }
+    a->len = k;
+    return a;
+}
 static int64_t pg_stat_mtime_ms(struct stat *st) {
 #if defined(__APPLE__)
     return (int64_t)st->st_mtimespec.tv_sec * 1000 + st->st_mtimespec.tv_nsec / 1000000;

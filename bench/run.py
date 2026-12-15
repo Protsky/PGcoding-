@@ -115,7 +115,15 @@ def main():
     ap.add_argument("--write", action="store_true", help="rewrite bench/RESULTS.md")
     args = ap.parse_args()
     names = args.names or [b for b, _ in BENCHMARKS]
-    langs = [l for l in args.langs.split(",") if l in LANGS]
+    by_lower = {l.lower(): l for l in LANGS}
+    langs = []
+    for l in args.langs.split(","):
+        if l.strip().lower() not in by_lower:
+            ap.error(f"unknown language {l!r} (known: {', '.join(LANGS)})")
+        langs.append(by_lower[l.strip().lower()])
+    unknown = [n for n in names if n not in dict(BENCHMARKS)]
+    if unknown:
+        ap.error(f"unknown benchmark {unknown[0]!r}")
     missing = [l for l in langs if not available(l)]
     for l in missing:
         print(f"skipping {l}: {LANGS[l][2]()[0]} not found", file=sys.stderr)

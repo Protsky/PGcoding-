@@ -433,6 +433,8 @@ pub enum Builtin {
     StrParseFloat,
     StrByteAt,
     StrChars,
+    /// `s.code_points()`: the Unicode scalar values of `s` (the inverse of `chr`)
+    StrCodePoints,
     StrReplace,
     StrRepeat,
     StrLines,
@@ -467,6 +469,17 @@ pub enum Builtin {
     IntWrapAdd,
     IntWrapSub,
     IntWrapMul,
+    /// `x.rotate_left(n)`, `x.rotate_right(n)` on `Int` (64 bits), `n` taken modulo 64
+    IntRotl,
+    IntRotr,
+    /// `x.wrapping_add(y)` (and `_sub`, `_mul`), `x.rotate_left(n)`, `x.rotate_right(n)` on
+    /// a fixed-width integer: modulo 2^width (two's complement for the signed ones), the
+    /// rotation count modulo the width
+    WWrapAdd,
+    WWrapSub,
+    WWrapMul,
+    WRotl,
+    WRotr,
     // `checked_add(a, b)` and the like: the prelude's functions, inlined
     IntCheckedAdd,
     IntCheckedSub,

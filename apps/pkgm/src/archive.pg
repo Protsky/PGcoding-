@@ -1,0 +1,263 @@
+// The package archive: the files of a package directory in one byte string.
+//
+//   "PKGM1\n"
+//   per file: path length (u16 LE, 1..1024), path (UTF-8, `/`-separated), mode (u8:
+//             0 plain, 1 executable), size (u64 LE), contents
+//   end:      a path length of 0
+//
+// Paths are sorted, so the same directory always packs to the same bytes (and hash).
+// Unpacking trusts nothing: every path must be relative, without `.`, `..`, empty or
+// hidden-control components, backslashes or NUL; no path may repeat or be the parent
+// directory of another; sizes must fit in what is left of the archive and in the limits.
+
+const MAGIC: [UInt8] = [80, 75, 71, 77, 49, 10]
+const MAX_PATH: Int = 1024
+const MAX_FILES: Int = 10000
+const MAX_TOTAL: Int = 268435456
+
+pub struct Entry {
+    path: Str,
+    exec: Bool,
+    data: [UInt8],
+}
+
+fn put_le(inout out: [UInt8], x: Int, n: Int) {
+    var v = x
+    for i in 0..n {
+        out.push((v & 255).to_uint8())
+        v = v.logical_shr(8)
+    }
+}
+
+fn push_all(inout out: [UInt8], bs: [UInt8]) {
+    for b in bs {
+        out.push(b)
+    }
+}
+
+/// The archive of `entries` (sorted by path here).
+pub fn encode(entries: [Entry]) -> Result[[UInt8], Str] {
+    let es = entries.sort_by(fn(a, b) { if a.path < b.path { -1 } else if a.path > b.path { 1 } else { 0 } })
+    var out: [UInt8] = []
+    push_all(&out, MAGIC)
+    for i in 0..es.len() {
+        let e = es[i]
+        check_path(e.path)?
+        if i > 0 && es[i - 1].path == e.path {
+            return Err("duplicate path {e.path}")
+        }
+        let pb = e.path.bytes()
+        put_le(&out, pb.len(), 2)
+        push_all(&out, pb)
+        out.push(if e.exec { 1 } else { 0 })
+        put_le(&out, e.data.len(), 8)
+        push_all(&out, e.data)
+    }
+    put_le(&out, 0, 2)
+    Ok(out)
+}
+
+/// Why `p` may not be a path in an archive, if it may not.
+pub fn check_path(p: Str) -> Result[(), Str] {
+    if p.is_empty() || p.len() > MAX_PATH {
+        return Err("bad path length {p.len()}")
+    }
+    if p.starts_with("/") || p.contains("\\") {
+        return Err("path {p} is not relative")
+    }
+    for b in p.bytes() {
+        if b.to_int() < 32 || b.to_int() == 127 {
+            return Err("path has a control character")
+        }
+    }
+    for c in p.split("/") {
+        if c.is_empty() || c == "." || c == ".." {
+            return Err("path {p} has an empty, `.` or `..` component")
+        }
+    }
+    Ok(())
+}
+
+fn get_le(bs: [UInt8], at: Int, n: Int) -> Int {
+    var v = 0
+    for i in 0..n {
+        v = v | bs[at + i].to_int().wrapping_shl(8 * i)
+    }
+    v
+}
+
+/// The entries of an archive, or why it is not a valid one. Never panics, whatever the
+/// bytes (`archive-fuzz` checks this).
+pub fn decode(bs: [UInt8]) -> Result[[Entry], Str] {
+    let n = bs.len()
+    if n < MAGIC.len() || bs.slice(0, MAGIC.len()) != MAGIC {
+        return Err("not a pkgm archive")
+    }
+    var at = MAGIC.len()
+    var out: [Entry] = []
+    var seen: Set[Str] = Set.new()
+    var total = 0
+    while true {
+        if n - at < 2 {
+            return Err("truncated at byte {at}")
+        }
+        let plen = get_le(bs, at, 2)
+        at += 2
+        if plen == 0 {
+            break
+        }
+        if plen > MAX_PATH || n - at < plen + 9 {
+            return Err("truncated or bad entry at byte {at}")
+        }
+        let path = match bs.slice(at, at + plen).utf8() {
+            Some(s) => s,
+            None => return Err("path at byte {at} is not UTF-8"),
+        }
+        at += plen
+        check_path(path)?
+        let mode = bs[at].to_int()
+        if mode > 1 {
+            return Err("bad mode {mode} for {path}")
+        }
+        at += 1
+        // a size above 2^63 reads as negative
+        let size = get_le(bs, at, 8)
+        at += 8
+        if size < 0 || size > n - at {
+            return Err("size of {path} runs past the end")
+        }
+        total += size
+        if total > MAX_TOTAL || out.len() >= MAX_FILES {
+            return Err("archive too large")
+        }
+        if seen.contains(path) {
+            return Err("duplicate path {path}")
+        }
+        // the one encoding of a set of files: paths in increasing order (so that packing
+        // an unpacked archive gives its bytes, and its hash, again)
+        if out.len() > 0 && !(out[out.len() - 1].path < path) {
+            return Err("{path} is out of order")
+        }
+        seen.insert(path)
+        out.push(Entry { path: path, exec: mode == 1, data: bs.slice(at, at + size) })
+        at += size
+    }
+    if at != n {
+        return Err("{n - at} bytes after the end")
+    }
+    // `a` and `a/b` cannot both be files
+    for e in out {
+        let parts = e.path.split("/")
+        var prefix = ""
+        for i in 0..parts.len() - 1 {
+            prefix = if prefix.is_empty() { parts[i] } else { prefix + "/" + parts[i] }
+            if seen.contains(prefix) {
+                return Err("{prefix} is both a file and a directory")
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files under `dir`, as entries with paths relative to it. Symbolic links are an
+/// error (a package is plain files).
+pub fn read_dir(io: Io, dir: Str) -> Result[[Entry], Str] {
+    var out: [Entry] = []
+    walk(io, dir, "", &out)?
+    Ok(out)
+}
+
+fn walk(io: Io, root: Str, rel: Str, inout out: [Entry]) -> Result[(), Str] {
+    let here = if rel.is_empty() { root } else { root + "/" + rel }
+    let names = io.fs().list_dir(here)?.sorted()
+    for name in names {
+        let r = if rel.is_empty() { name } else { rel + "/" + name }
+        let full = root + "/" + r
+        let info = io.fs().lstat(full)?
+        if info.is_symlink {
+            return Err("{full} is a symbolic link")
+        } else if info.is_dir {
+            walk(io, root, r, &out)?
+        } else {
+            let data = io.fs().read_bytes(full)?
+            out.push(Entry { path: r, exec: (info.mode & 64) != 0, data: data })
+        }
+    }
+    Ok(())
+}
+
+/// Write `entries` under `dest`, which must not exist yet: into a temporary directory
+/// first, renamed at the end, so a failure leaves nothing half-written at `dest`.
+pub fn unpack(io: Io, entries: [Entry], dest: Str) -> Result[(), Str] {
+    let fs = io.fs()
+    if fs.exists(dest) {
+        return Err("{dest} already exists")
+    }
+    let tmp = dest + ".partial"
+    if fs.exists(tmp) {
+        remove_tree(io, tmp)?
+    }
+    fs.create_dir_all(tmp)?
+    for e in entries {
+        check_path(e.path)?
+        let full = tmp + "/" + e.path
+        let slash = e.path.split("/")
+        if slash.len() > 1 {
+            fs.create_dir_all(tmp + "/" + slash.slice(0, slash.len() - 1).join("/"))?
+        }
+        fs.write_bytes(full, e.data)?
+        if e.exec {
+            fs.set_mode(full, 493)?
+        }
+    }
+    fs.rename(tmp, dest)
+}
+
+/// Delete a directory and everything under it (not following symbolic links).
+pub fn remove_tree(io: Io, dir: Str) -> Result[(), Str] {
+    let fs = io.fs()
+    for name in fs.list_dir(dir)? {
+        let p = dir + "/" + name
+        let info = fs.lstat(p)?
+        if info.is_dir && !info.is_symlink {
+            remove_tree(io, p)?
+        } else {
+            fs.remove_file(p)?
+        }
+    }
+    fs.remove_dir(dir)
+}
+
+test "round trip" {
+    let es = [Entry { path: "src/b.txt", exec: false, data: "bee".bytes() }, Entry { path: "a", exec: true, data: [] }]
+    let bs = encode(es).unwrap()
+    let back = decode(bs).unwrap()
+    assert(back.len() == 2)
+    assert(back[0].path == "a" && back[0].exec && back[0].data.len() == 0)
+    assert(back[1].path == "src/b.txt" && back[1].data.utf8() == Some("bee"))
+    // the order of the input does not matter
+    assert(encode([es[1], es[0]]).unwrap() == bs)
+}
+
+test "hostile archives" {
+    for p in ["/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a\\b", "", "a/.", "a\u{1}"] {
+        assert(check_path(p).is_err())
+    }
+    let ok = encode([Entry { path: "a", exec: false, data: "x".bytes() }]).unwrap()
+    // every truncation fails cleanly
+    for k in 0..ok.len() {
+        assert(decode(ok.slice(0, k)).is_err())
+    }
+    var extra = ok
+    extra.push(0)
+    assert(decode(extra).is_err())
+    // a size field of 2^64 - 1
+    var big = ok
+    for i in 0..8 {
+        big[MAGIC.len() + 2 + 1 + 1 + i] = 255
+    }
+    assert(decode(big).is_err())
+    assert(encode([Entry { path: "a", exec: false, data: [] }, Entry { path: "a", exec: false, data: [] }]).is_err())
+    let fd = encode([Entry { path: "a", exec: false, data: [] }, Entry { path: "a/b", exec: false, data: [] }]).unwrap()
+    assert(decode(fd).is_err())
+}

@@ -222,3 +222,29 @@ overflow checks kept in release builds (callgrind: 152M instructions vs Rust's 1
 **Gates.** Full Rust suite green; 400 random loop programs, new vs previous compiler,
 0 differences; `sim/run_tests.sh` and `SANITIZE=1` pass; every earlier app's suite
 re-run (lisp, logstat, ledger, snap, tracker, colq, kvd, jobq, kite); 274 doc blocks.
+
+## Iteration 6 (2026-12-15): phase 3, F3 `pkgm` (a package manager) and the last C gaps
+
+**Goal.** Bring the benchmarks to within about 1.2x of C, and keep building apps until
+one finds no serious bug.
+
+**Built.** `pkgm` (1.7k lines): semantic versions and ranges, a backtracking resolver
+with a lock file, content-addressed archives, atomic installs, refusal of hostile
+archives. Checked against an independent Python semver implementation (140k cases), a
+brute-force resolver (2k registries), 250k damaged archives and 24 end-to-end checks.
+
+**Found (PG, BUGS #99-#104).** A parser bug (`for (k, v) in xs` as a match arm, #99),
+two API gaps (`Map.update`, #100; no wrapping arithmetic or rotations on fixed-width
+integers, #103) and three performance problems (const tables retained per use, #101;
+SHA-256 2.2x C, #102; const tables built on first use, #104). All fixed with tests.
+
+**The C gap** (BUGS #95, #105, #106). `bench/run.py` showed sieve and hashmap at 1.23x.
+Sieve compiles to the same instructions as C (the medians on this VM are noise).
+Hashmap was a real 1.35x: probe loops kept a bounds and an overflow check at every
+probe, and `set` hashed twice. A new verifier invariant (an index stays below a length
+known before the loop, kept only if true on entry) and a cheaper `HashMap` give 1.02x.
+SHA-256 now matches portable C.
+
+**Gates.** Full Rust suite green; 600 random probe loops and 600 random counter loops,
+release vs `--no-contracts`, 0 differences; soundness oracle; every app's suite
+(lisp, logstat, ledger, snap, tracker, colq, kvd, jobq, kite, sim, pkgm); doc blocks.

@@ -3530,8 +3530,8 @@ impl<'a> Gen<'a> {
     /// An array literal whose elements are all literals (a `const` table, or `[1, 2, 3, 4]`
     /// in a loop) is built once, on first use, and shared: its reference count is pinned
     /// so high that it never reaches zero, and copy-on-write gives anyone who changes it
-    /// a copy of their own. Each use costs a retain instead of an allocation and a push
-    /// per element.
+    /// a copy of their own. Each use costs a load (and a retain if the use keeps it)
+    /// instead of an allocation and a push per element.
     fn const_array(&mut self, res: &str, d: &str, et: &Ty, elems: &[TExpr]) -> Val {
         // the elements' code, generated apart (literals: no effects, nothing to release)
         let saved = std::mem::take(&mut self.lines);
@@ -3556,8 +3556,26 @@ impl<'a> Gen<'a> {
             None => {
                 let k = format!("pg_karr_{}", self.const_arrays);
                 self.const_arrays += 1;
-                let _ = writeln!(self.helper_protos, "static PgArr *{};", k);
                 let scalar = matches!(et, Ty::Int | Ty::Float | Ty::Bool | Ty::IntN(_));
+                if scalar && !elems.is_empty() {
+                    // a static object, data included: a use is a constant address (no
+                    // load, no test, no first-use construction), and a loop over it reads
+                    // the table like C reads a `static const` one
+                    let n = elems.len();
+                    let _ = writeln!(
+                        self.helpers,
+                        "static {ec} {k}_data[{n}] = {{{}}};\nstatic PgArr {k}_obj = {{ PG_RC_PINNED, {n}, {n}, &{d}, (char *){k}_data, 0 }};",
+                        codes.join(", ")
+                    );
+                    let k = format!("(&{}_obj)", k);
+                    self.karr_keys.insert(key, k.clone());
+                    self.emit(format!("PgArr *{res} = {k};"));
+                    return Val {
+                        code: res.to_string(),
+                        owned: false,
+                    };
+                }
+                let _ = writeln!(self.helper_protos, "static PgArr *{};", k);
                 let mut f = format!(
                     "static PgArr *{k}_make(void) {{\n    PgArr *b = pg_arr_new(&{d}, {});\n",
                     elems.len()
@@ -3588,14 +3606,20 @@ impl<'a> Gen<'a> {
                 k
             }
         };
-        self.emit(format!(
-            "PgArr *{res} = __atomic_load_n(&{k}, __ATOMIC_ACQUIRE);"
-        ));
-        self.emit(format!("if (!{res}) {res} = {k}_make();"));
-        self.emit(format!("pg_arr_retain({res});"));
+        if k.starts_with('(') {
+            self.emit(format!("PgArr *{res} = {k};"));
+        } else {
+            self.emit(format!(
+                "PgArr *{res} = __atomic_load_n(&{k}, __ATOMIC_ACQUIRE);"
+            ));
+            self.emit(format!("if (!{res}) {res} = {k}_make();"));
+        }
+        // borrowed: the table is pinned and never freed, so a use that only reads it
+        // (`K[t]` in a loop) costs no retain and release; a use that keeps it retains it
+        // as for any borrowed value
         Val {
             code: res.to_string(),
-            owned: true,
+            owned: false,
         }
     }
 
@@ -4881,6 +4905,12 @@ impl<'a> Gen<'a> {
             };
             let code = match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => wide,
+                // the result of these always fits: `&`, `|` and `^` of two values of the
+                // width (sign- or zero-extended) is one, `>>` only moves bits down and the
+                // remainder is no larger than the dividend
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shr | BinOp::Rem => {
+                    format!("(({}){})", w.c_type(), wide)
+                }
                 _ => format!("pg_fit_{}({}, {})", w.short(), wide, loc),
             };
             return Val { code, owned: false };
@@ -6532,6 +6562,7 @@ impl<'a> Gen<'a> {
                 owned: false,
             },
             StrChars => owned_result(self, format!("pg_str_chars({})", v(0))),
+            StrCodePoints => owned_result(self, format!("pg_str_code_points({})", v(0))),
             StrLines => owned_result(self, format!("pg_str_lines({})", v(0))),
             StrReplace => owned_result(
                 self,
@@ -6587,6 +6618,61 @@ impl<'a> Gen<'a> {
                 let some = self.mk_option(ty, Some(r.clone()));
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("({r}_o ? {none} : {some})"))
+            }
+            IntRotl | IntRotr => Val {
+                // the rotate idiom GCC and Clang compile to one instruction
+                code: format!(
+                    "((int64_t)pg_rot64((uint64_t)({}), (unsigned)(({}) & 63), {}))",
+                    v(0),
+                    v(1),
+                    if matches!(op, IntRotl) { 1 } else { 0 }
+                ),
+                owned: false,
+            },
+            WWrapAdd | WWrapSub | WWrapMul => {
+                let Ty::IntN(w) = ty else { unreachable!() };
+                let o = match op {
+                    WWrapAdd => "+",
+                    WWrapSub => "-",
+                    _ => "*",
+                };
+                // in uint32_t (no promotion to signed int, no overflow in C), truncated to
+                // the unsigned type of the width, then to the type itself
+                let u = w.c_type().trim_start_matches('u');
+                Val {
+                    code: format!(
+                        "(({})(u{})((uint32_t)(u{})({}) {} (uint32_t)(u{})({})))",
+                        w.c_type(),
+                        u,
+                        u,
+                        v(0),
+                        o,
+                        u,
+                        v(1)
+                    ),
+                    owned: false,
+                }
+            }
+            WRotl | WRotr => {
+                let Ty::IntN(w) = ty else { unreachable!() };
+                let bits = match w {
+                    IntW::I8 | IntW::U8 => 8,
+                    IntW::I16 | IntW::U16 => 16,
+                    _ => 32,
+                };
+                Val {
+                    code: format!(
+                        "(({})pg_rot{}((uint{}_t)({}), (unsigned)(({}) & {}), {}))",
+                        w.c_type(),
+                        bits,
+                        bits,
+                        v(0),
+                        v(1),
+                        bits - 1,
+                        if matches!(op, WRotl) { 1 } else { 0 }
+                    ),
+                    owned: false,
+                }
             }
             IntWrapShl | IntLogicalShr => Val {
                 code: format!(

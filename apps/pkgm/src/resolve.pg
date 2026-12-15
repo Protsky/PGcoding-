@@ -1,0 +1,223 @@
+// Dependency resolution: pick one release per package so that every requirement (from the
+// project and from each picked release) holds. Depth-first search with backtracking: the
+// package to decide next is the first, by name, that is required and not yet picked; its
+// candidates are tried newest first (a version the lock file names, first of all). Yanked
+// releases are only taken when the lock file names them.
+
+import registry
+import semver
+
+pub struct Need {
+    range: semver.Range,
+    text: Str,
+    from: Str,
+}
+
+pub struct Pick {
+    name: Str,
+    release: registry.Release,
+}
+
+pub struct Outcome {
+    picks: [Pick],
+    steps: Int,
+}
+
+/// The search state: what is picked, what is required of each package.
+struct St {
+    chosen: Map[Str, registry.Release],
+    needs: Map[Str, [Need]],
+}
+
+/// Why the search failed where it went deepest, for the error message.
+struct Why {
+    depth: Int,
+    text: Str,
+}
+
+const MAX_STEPS: Int = 200000
+
+fn why_none(name: Str, needs: [Need], any_release: Bool) -> Str {
+    let reqs = needs.map(fn(n) { "{n.text} (from {n.from})" }).join(" and ")
+    if !any_release {
+        "no package named {name} (required as {reqs})"
+    } else {
+        "no version of {name} satisfies {reqs}"
+    }
+}
+
+fn candidates(ix: registry.Index, name: Str, needs: [Need], prefer: Map[Str, semver.Version]) -> [registry.Release] {
+    let rs = ix.packages.get(name).unwrap_or([])
+    let locked = prefer.get(name)
+    let ok = rs.filter(fn(r) {
+        let pinned = match locked {
+            Some(v) => semver.compare(v, r.version) == 0,
+            None => false,
+        }
+        (!r.yanked || pinned) && needs.all(fn(n) { semver.matches(n.range, r.version) })
+    })
+    var sorted = ok.sort_by(fn(a, b) { semver.compare(b.version, a.version) })
+    if let Some(v) = locked {
+        let first = sorted.filter(fn(r) { semver.compare(r.version, v) == 0 })
+        let rest = sorted.filter(fn(r) { semver.compare(r.version, v) != 0 })
+        sorted = first.concat(rest)
+    }
+    sorted
+}
+
+fn search(ix: registry.Index, st: St, prefer: Map[Str, semver.Version], depth: Int, inout steps: Int, inout why: Why) -> Result[Option[St], Str] {
+    steps += 1
+    if steps > MAX_STEPS {
+        return Err("resolution gave up after {MAX_STEPS} steps")
+    }
+    var next: Option[Str] = None
+    for name in st.needs.keys() {
+        if !st.chosen.contains(name) {
+            next = Some(name)
+            break
+        }
+    }
+    let name = match next {
+        Some(n) => n,
+        None => return Ok(Some(st)),
+    }
+    let needs = st.needs.get(name).unwrap_or([])
+    let cands = candidates(ix, name, needs, prefer)
+    if cands.is_empty() && depth >= why.depth {
+        why = Why { depth: depth, text: why_none(name, needs, ix.packages.contains(name)) }
+    }
+    for c in cands {
+        var s2 = st
+        s2.chosen.set(name, c)
+        let from = "{name} {semver.show(c.version)}"
+        var ok = true
+        for d in c.deps {
+            let r = semver.parse_range(d.range)?
+            if let Some(have) = s2.chosen.get(d.name) {
+                if !semver.matches(r, have.version) {
+                    if depth + 1 >= why.depth {
+                        why = Why { depth: depth + 1, text: "{from} needs {d.name} {d.range}, but {d.name} {semver.show(have.version)} is already picked" }
+                    }
+                    ok = false
+                    break
+                }
+            }
+            s2.needs.update(d.name, [], fn(ns) {
+                var a = ns
+                a.push(Need { range: r, text: d.range, from: from })
+                a
+            })
+        }
+        if ok {
+            match search(ix, s2, prefer, depth + 1, &steps, &why)? {
+                Some(done) => return Ok(Some(done)),
+                None => {},
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve the project's dependencies `deps`, preferring the versions in `prefer`.
+pub fn resolve(ix: registry.Index, deps: [registry.Dep], prefer: Map[Str, semver.Version]) -> Result[Outcome, Str] {
+    var needs: Map[Str, [Need]] = Map.new()
+    for d in deps {
+        let r = semver.parse_range(d.range)?
+        needs.update(d.name, [], fn(ns) {
+            var a = ns
+            a.push(Need { range: r, text: d.range, from: "the project" })
+            a
+        })
+    }
+    var steps = 0
+    var why = Why { depth: -1, text: "no solution" }
+    match search(ix, St { chosen: Map.new(), needs: needs }, prefer, 0, &steps, &why)? {
+        Some(st) => {
+            var picks: [Pick] = []
+            for name in st.chosen.keys() {
+                picks.push(Pick { name: name, release: st.chosen.get(name).unwrap() })
+            }
+            Ok(Outcome { picks: picks, steps: steps })
+        },
+        None => Err(why.text),
+    }
+}
+
+/// Whether `picks` meets every requirement of `deps` and of the picked releases.
+pub fn valid(picks: [Pick], deps: [registry.Dep]) -> Bool {
+    var have: Map[Str, semver.Version] = Map.new()
+    for p in picks {
+        if have.contains(p.name) {
+            return false
+        }
+        have.set(p.name, p.release.version)
+    }
+    let ok = fn(d: registry.Dep) -> Bool {
+        match (semver.parse_range(d.range), have.get(d.name)) {
+            (Ok(r), Some(v)) => semver.matches(r, v),
+            _ => false,
+        }
+    }
+    deps.all(ok) && picks.all(fn(p) { p.release.deps.all(ok) })
+}
+
+/// Whether any choice of releases (each package left out or one of its releases that is
+/// not yanked) meets the requirements: every combination is tried.
+pub fn brute_force(ix: registry.Index, deps: [registry.Dep]) -> Bool {
+    let names = ix.packages.keys()
+    var choice: [Int] = [-1].repeat(names.len())
+    while true {
+        var picks: [Pick] = []
+        var usable = true
+        for i in 0..names.len() {
+            if choice[i] >= 0 {
+                let r = ix.packages.get(names[i]).unwrap()[choice[i]]
+                if r.yanked {
+                    usable = false
+                }
+                picks.push(Pick { name: names[i], release: r })
+            }
+        }
+        if usable && valid(picks, deps) {
+            return true
+        }
+        // the next combination, like counting
+        var i = 0
+        while i < names.len() {
+            let n = ix.packages.get(names[i]).unwrap().len()
+            if choice[i] + 1 < n {
+                choice[i] += 1
+                break
+            }
+            choice[i] = -1
+            i += 1
+        }
+        if i == names.len() {
+            return false
+        }
+    }
+}
+
+fn rel(v: Str, deps: [(Str, Str)]) -> registry.Release {
+    registry.Release { version: semver.parse(v).unwrap(), deps: deps.map(fn(d) { registry.Dep { name: d.0, range: d.1 } }), sha256: "0".repeat(64), size: 0, yanked: false }
+}
+
+test "newest that fits, with backtracking" {
+    var ps: Map[Str, [registry.Release]] = Map.new()
+    ps.set("a", [rel("1.0.0", [("b", "^1")]), rel("2.0.0", [("b", "^2")])])
+    ps.set("b", [rel("1.5.0", []), rel("2.0.0", [("c", "^9")])])
+    ps.set("c", [rel("1.0.0", [])])
+    let ix = registry.Index { packages: ps }
+    let out = resolve(ix, [registry.Dep { name: "a", range: "*" }], Map.new()).unwrap()
+    // a 2.0.0 needs b ^2, whose only release needs c ^9: back to a 1.0.0
+    assert(out.picks.len() == 2)
+    assert(semver.show(out.picks[0].release.version) == "1.0.0")
+    assert(semver.show(out.picks[1].release.version) == "1.5.0")
+    assert(valid(out.picks, [registry.Dep { name: "a", range: "*" }]))
+    let bad = resolve(ix, [registry.Dep { name: "a", range: "^2" }], Map.new())
+    assert(bad.is_err())
+    assert(brute_force(ix, [registry.Dep { name: "a", range: "*" }]))
+    assert(!brute_force(ix, [registry.Dep { name: "a", range: "^2" }]))
+    let missing = resolve(ix, [registry.Dep { name: "zz", range: "*" }], Map.new())
+    assert(missing.err().unwrap().contains("no package named zz"))
+}

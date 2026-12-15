@@ -1517,13 +1517,12 @@ impl Parser {
             | Tok::Var
             | Tok::While
             | Tok::For => {
-                let s = self.stmt()?;
+                // `stmt_multi`, as in a block: `for (k, v) in xs` and `let (a, b) = e`
+                // become several statements (a bare `stmt` rejected the pattern)
+                let stmts = self.stmt_multi()?;
                 Ok(Expr {
                     span,
-                    kind: ExprKind::Block(Block {
-                        stmts: vec![s],
-                        span,
-                    }),
+                    kind: ExprKind::Block(Block { stmts, span }),
                 })
             }
             _ => match self.stmt()? {
