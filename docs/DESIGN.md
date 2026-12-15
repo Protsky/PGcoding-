@@ -66,14 +66,26 @@ main hurdle for beginners, and the most promising ergonomic improvements are
   `tests/memcheck_pools.sh` runs the `tests/run` programs on the pooled runtime under
   valgrind memcheck (about a minute; not part of `cargo test`). Programs that start threads (`par`, `par_map`, `par_all`) have one set of lists per thread, so
   there is no locking: a node freed on another thread joins that thread's lists. A worker
-  thread gives its lists back to `malloc` when it ends; without that, 300 rounds of
+  thread hands its lists (and the rest of its slab) to shared lists when it ends, which the
+  next thread to run out of blocks takes over; without that, 300 rounds of
   `par_map` building trees grew to 1.25 GB instead of 13 MB (`tests/run/parallel_trees.pg`,
   checked under a memory limit by the e2e test `worker_pools_are_freed`). A parallel
   binarytrees (depths computed with `par_map`, 4 cores) went from 2.51 s to 1.12 s of CPU
   time and from 0.73 s to 0.37 s of wall time, with the same peak memory. The lists are
   not used under sanitizers, which must see every allocation. Memory on a list is reused
   only for blocks of the same size class, and the main thread's lists are not returned to
-  the system until exit.
+  the system until exit. Blocks are carved from 64 KB slabs rather than taken from
+  `malloc` one by one, so a block carries no allocator header: a 32-byte tree node takes
+  32 bytes, not 48. On binarytrees this cut peak memory by a third and time by a fifth
+  (0.67 s). `PG_NO_SLAB=1` gives each block its own `malloc` call, which
+  `tests/memcheck_pools.sh` uses so that memcheck sees every block's bounds.
+- A variable declared in a block is released right after the last statement that mentions
+  it, not at the end of the block (as in Perceus, Reinking et al., PLDI 2021, which
+  drops at the last use). A big temporary, such as binarytrees' stretch tree that is
+  checked once and never read again, is freed before the rest of the block runs: peak
+  memory went from 100 MB to 51 MB, and to 34.5 MB with slabs (Rust: 35 MB). Variables a
+  closure captures stay to the end of the block, and none is released while a borrowed
+  cursor, which may point into it, is still in use.
 - `for line in s.lines()` does not build the array of lines, which the program could not
   see: the loop cuts one line per round (`pg_str_next_line`, the same cuts as `lines()`)
   and releases it at the end of the round, or at `break`, `continue` or `return`. The

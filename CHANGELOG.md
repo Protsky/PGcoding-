@@ -61,6 +61,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Lower peak memory: a variable is released right after the last statement that
+  mentions it instead of at the end of its block (Perceus-style drop at last use), and
+  pooled blocks are carved from 64 KB slabs, so they carry no `malloc` header. binarytrees
+  went from 100 MB to 34.5 MB peak (Rust: 35 MB) and from 0.85 s to 0.67 s.
 - `[Float]` sorts with a typed merge sort, like `[Int]`.
 - `split` and `lines` about 25% faster (no push overhead, shared one-character pieces).
 - An array literal of literals (every `const` array) is built once and shared;

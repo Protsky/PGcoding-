@@ -2244,6 +2244,12 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_block_stmts(&mut self, b: &TBlock) -> Option<Val> {
+        // variables declared in this block are released right after their last mention
+        // (not at the end of the block), so their memory can be used again sooner
+        let early = self.opts.moves && self.no_moves == 0 && b.stmts.len() > 1;
+        let depth = self.scopes.len();
+        let start = self.scopes.last().map_or(0, |sc| sc.len());
+        let (later, captured) = if early { later_mentions(b) } else { (vec![], HashSet::new()) };
         for (k, s) in b.stmts.iter().enumerate() {
             let outer = std::mem::take(&mut self.ixc_pending);
             self.gen_block_stmt(b, k, s);
@@ -2255,11 +2261,43 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+            if early && depth > 0 && self.scopes.len() == depth && k + 1 < b.stmts.len() {
+                self.release_dead(depth - 1, start, &later[k + 1], &captured);
+            }
         }
         if let Some(t) = &b.tail {
             self.mark(t.span);
         }
         b.tail.as_ref().map(|t| self.gen_expr(t))
+    }
+
+    /// Release the variables declared in scope `d` (from entry `start` on) that nothing
+    /// in `later` mentions. A borrowed cursor may point into any of them, so none is
+    /// released while one is still mentioned; a variable a closure captures is kept.
+    fn release_dead(&mut self, d: usize, start: usize, later: &HashSet<LocalId>, captured: &HashSet<LocalId>) {
+        if later.iter().any(|i| self.cur_cursors.contains(i)) {
+            return;
+        }
+        let mut i = start;
+        while i < self.scopes[d].len() {
+            let (c, t) = self.scopes[d][i].clone();
+            let id = (0..self.locals.len())
+                .find(|&j| matches!(&self.locals[j], Some(LKind::Owned(n)) if *n == c));
+            let ok = matches!(t, Ty::Str | Ty::Array(_) | Ty::Adt(..) | Ty::Tuple(_))
+                && id.is_some_and(|id| {
+                    !later.contains(&id)
+                        && !captured.contains(&id)
+                        && !self.lazy_rest.contains_key(&id)
+                        && !self.pinned.contains(&id)
+                        && !self.cur_cursors.contains(&id)
+                });
+            if ok && let Some(r) = self.release_stmt(c.clone(), &t) {
+                self.emit(format!("{};", r));
+                self.scopes[d].remove(i);
+                continue;
+            }
+            i += 1;
+        }
     }
 
     fn gen_block_stmt(&mut self, b: &TBlock, k: usize, s: &TStmt) {
@@ -6655,6 +6693,57 @@ fn place_ids(p: &TPlace, out: &mut Vec<LocalId>) {
 
 /// Whether the statements read or write any of `ids` (also through closures' captures,
 /// `inout` arguments and assigned places).
+/// For each statement of `b`, the variables mentioned by it, the statements after it and
+/// the tail (index `stmts.len()`: the tail alone); and the variables any closure in `b`
+/// captures.
+fn later_mentions(b: &TBlock) -> (Vec<HashSet<LocalId>>, HashSet<LocalId>) {
+    let captured: std::cell::RefCell<HashSet<LocalId>> = Default::default();
+    let mention = |ss: Vec<TStmt>| -> HashSet<LocalId> {
+        let seen: std::cell::RefCell<Vec<LocalId>> = Default::default();
+        let places: std::cell::RefCell<Vec<TPlace>> = Default::default();
+        let blk = TBlock { stmts: ss, tail: None, ty: Ty::Unit };
+        walk_block(
+            &blk,
+            &mut |e| match &e.kind {
+                TExprKind::Local(id) => seen.borrow_mut().push(*id),
+                TExprKind::Lambda { captures, .. } => {
+                    seen.borrow_mut().extend(captures.iter().copied());
+                    captured.borrow_mut().extend(captures.iter().copied());
+                }
+                TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                    for a in args {
+                        if let Some(p) = &a.inout {
+                            places.borrow_mut().push(p.clone());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            &mut |s| match s {
+                TStmt::Assign(p, _) => places.borrow_mut().push(p.clone()),
+                TStmt::ForRange { var, .. } | TStmt::ForArray { var, .. } => seen.borrow_mut().push(*var),
+                _ => {}
+            },
+        );
+        let mut seen = seen.into_inner();
+        for p in places.borrow().iter() {
+            place_ids(p, &mut seen);
+        }
+        seen.into_iter().collect()
+    };
+    let n = b.stmts.len();
+    let mut out = vec![HashSet::new(); n + 1];
+    if let Some(t) = &b.tail {
+        out[n] = mention(vec![TStmt::Expr((**t).clone())]);
+    }
+    for k in (0..n).rev() {
+        let mut m = mention(vec![b.stmts[k].clone()]);
+        m.extend(out[k + 1].iter().copied());
+        out[k] = m;
+    }
+    (out, captured.into_inner())
+}
+
 fn stmts_mention(ss: &[TStmt], ids: &HashSet<LocalId>) -> bool {
     let seen: std::cell::RefCell<Vec<LocalId>> = Default::default();
     let b = TBlock {
