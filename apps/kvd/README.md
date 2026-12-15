@@ -215,7 +215,31 @@ localhost; client and server share the CPUs.
 | | python | 1,159 (1,139-1,290) | 2,190 | 5,207 | 46.2 |
 | | rust | 1,095 (1,055-1,454) | 2,336 | 6,361 | 33.2 |
 
-What the numbers say:
+Run again after the task-switch fixes (task stack pool, assembly context switch, no
+signal-mask system calls; FINDINGS.md 4-5), same script, same day, lower machine load
+(load average ~1):
+
+| workload | server | req/s (median, range) | p50 us | p99 us | peak RSS MB |
+|---|---|---|---|---|---|
+| small GET | kvd | 41,928 (40,899-43,196) | 188 | 230 | 2.6 |
+| | python | 11,154 (10,504-11,527) | 612 | 1,467 | 18.7 |
+| | rust | 83,333 (76,628-84,745) | 82 | 178 | 2.6 |
+| small PUT | kvd | 34,782 (33,613-34,904) | 224 | 274 | 2.7 |
+| | kvd --sync | 9,070 (8,605-9,242) | 868 | 1,322 | 2.7 |
+| | python | 9,813 (9,629-11,990) | 479 | 3,160 | 18.8 |
+| | rust | 69,444 (63,897-73,800) | 98 | 211 | 2.7 |
+| 1 MiB mix | kvd | 437 (434-453) | 4,054 | 46,889 | 32.3 |
+| | kvd --sync | 361 (353-371) | 5,568 | 61,618 | 31.3 |
+| | python | 1,413 (1,384-1,438) | 1,666 | 5,619 | 46.2 |
+| | rust | 1,454 (1,454-1,492) | 1,527 | 3,924 | 36.5 |
+
+The machine was less loaded than for the first table, so compare within a table: on
+small requests kvd went from 0.22x to 0.50x of the Rust server and is now 3.8x Python,
+with the same memory as Rust. The rest of the gap is the design (one event loop for
+all connections, a log append per PUT) against a thread per connection with no disk.
+The 1 MiB case is unchanged: compaction on the loop.
+
+What the first table said:
 
 * Small requests: kvd is level with Python's threaded server (and does more: every PUT
   is checksummed and appended to the log) and 4.5x behind a thread-per-connection Rust
