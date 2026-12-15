@@ -5,6 +5,7 @@ mod bindgen;
 mod build;
 mod check;
 mod codegen;
+mod coverage;
 mod debugger;
 mod derive;
 mod diag;
@@ -98,8 +99,10 @@ usage:
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
   pg check FILE.pg            type-check only
-  pg test FILE.pg [--filter TEXT]...
-                              run the `test` blocks (only those whose name contains TEXT)
+  pg test FILE.pg [--filter TEXT]... [--coverage]
+                              run the `test` blocks (only those whose name contains TEXT);
+                              --coverage reports the lines run (GCC and gcov) and writes
+                              pg-coverage.lcov
   pg fmt FILE.pg [--check]    format source in place
   pg fix FILE.pg              apply the compiler's machine-applicable fixes in place
   pg doc FILE.pg [--html DIR] print API docs (Markdown) from `///` comments, or write HTML
@@ -168,6 +171,8 @@ struct Opts {
     compare: Option<String>,
     /// `pg test --filter TEXT` (repeatable): only tests whose name contains one of them
     filter: Vec<String>,
+    /// `pg test --coverage`: report which lines of the program the run executed
+    coverage: bool,
 }
 
 /// The checker, verifier and code generator recurse over the program; deeply nested code
@@ -213,6 +218,7 @@ fn real_main() -> ExitCode {
         profile: false,
         compare: None,
         filter: vec![],
+        coverage: false,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" | "search" => return pkg_cmd(&cmd, &args),
@@ -253,6 +259,7 @@ fn real_main() -> ExitCode {
                     opts.release = true;
                     opts.profile = true;
                 }
+                "--coverage" => opts.coverage = true,
                 "--no-contracts" => opts.contracts = false,
                 "--no-moves" => opts.moves = false,
                 "--check" => opts.check_only = true,
@@ -512,6 +519,7 @@ fn real_main() -> ExitCode {
             contracts: opts.contracts,
             moves: opts.moves,
             trace: !opts.release || opts.profile,
+            all_fns: opts.coverage,
         },
     )
     .generate_units(
@@ -577,6 +585,7 @@ fn real_main() -> ExitCode {
         && !opts.release
         && opts.link.is_empty()
         && !debug
+        && !opts.coverage
         && !uses_threads
         && std::env::var_os("PG_NO_TCC").is_none()
         && !cfg!(windows)
@@ -696,6 +705,14 @@ fn real_main() -> ExitCode {
         ldflags.push("-lws2_32".into());
         ldflags.push("-static".into());
     }
+    if opts.coverage {
+        if wasm || opts.release || !(cmd == "test" || cmd == "run") {
+            eprintln!("error: --coverage works with `pg test` and `pg run` on native debug builds");
+            return ExitCode::from(1);
+        }
+        cflags.push("--coverage".into());
+        ldflags.push("--coverage".into());
+    }
     let job = build::Job {
         compiler: &compiler,
         units: &units,
@@ -704,7 +721,7 @@ fn real_main() -> ExitCode {
         out: &core,
         dir: &build_dir,
         stem: &stem,
-        cache: std::env::var_os("PG_NO_CACHE").is_none(),
+        cache: std::env::var_os("PG_NO_CACHE").is_none() && !opts.coverage,
     };
     match build::compile(&job) {
         Ok(()) => {}
@@ -813,6 +830,11 @@ fn real_main() -> ExitCode {
         }
         c.args(&rest).status()
     };
+    if opts.coverage && st.is_ok() {
+        if let Err(e) = coverage::report(&build_dir, &prog.file_names) {
+            eprintln!("error: no coverage report: {}", e);
+        }
+    }
     let _ = std::fs::remove_dir_all(&build_dir);
     match st {
         Ok(s) => match s.code() {

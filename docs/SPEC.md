@@ -1140,6 +1140,12 @@ test "parsing" {
 `--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
 
+`pg test --coverage` (also `pg run --coverage`) builds with GCC's coverage
+instrumentation, runs the tests, and reports for each of the program's own files the
+lines of code that ran at least once and the ranges that never did, counting functions
+no test calls; `pg-coverage.lcov` (`$PG_COVERAGE_OUT`) holds the counts in LCOV format.
+It needs `gcc` and `gcov`, and native debug builds.
+
 A test that needs files, the clock, randomness or the network takes the program's `Io`,
 as `main` does: `test "roundtrip" (io: Io) { ... }`. No other parameter is allowed
 (E0331). The test's own capabilities are those of the package being tested, so code

@@ -38,6 +38,9 @@ pub struct Options {
     pub moves: bool,
     /// debug builds: `#line` markers and a shadow stack for panic stack traces
     pub trace: bool,
+    /// generate every non-generic function of the program's own files, called or not
+    /// (`--coverage` counts the lines of functions no test reached)
+    pub all_fns: bool,
 }
 
 pub struct Gen<'a> {
@@ -594,6 +597,28 @@ impl<'a> Gen<'a> {
             main_c.push_str(
                 "int main(void) { fprintf(stderr, \"no main function\\n\"); return 1; }\n",
             );
+        }
+        if self.opts.all_fns {
+            let mut names: Vec<String> = self
+                .p
+                .fns
+                .iter()
+                .filter(|(n, f)| {
+                    f.type_params.is_empty()
+                        && !n.contains(".lambda")
+                        && !self.p.lemmas.contains(*n)
+                        && self
+                            .p
+                            .file_names
+                            .get(f.span.file as usize)
+                            .is_some_and(|name| !name.starts_with('<'))
+                })
+                .map(|(n, _)| n.clone())
+                .collect();
+            names.sort();
+            for n in names {
+                self.request_fn(&n, &[]);
+            }
         }
         if main_c.contains("static int pg_entry(") {
             // the program runs on a thread with a large stack (pg_run_entry in the runtime)

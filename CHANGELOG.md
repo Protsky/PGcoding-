@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `pg test --coverage`: line coverage of the program's files (uncalled functions
+  included), with LCOV output for editors and coverage services.
 - The MCP tool `pg_packages` searches the package index for agents; `pg_doc` with
   `module: "std"` lists the standard modules. The website has a Packages page.
 - A line starting with `&&` or `||` continues the condition above it; `pg fmt` indents

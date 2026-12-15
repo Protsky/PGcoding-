@@ -2948,3 +2948,31 @@ fn habit_hints() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_coverage() {
+    let has = |t: &str| Command::new(t).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !cfg!(unix) || !has("gcov") || !has("gcc") {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-cov-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("t.pg"),
+        "fn sign(n: Int) -> Int {\n    if n < 0 {\n        -1\n    } else {\n        1\n    }\n}\n\nfn unused(x: Int) -> Int {\n    x * 2\n}\n\nfn main() {}\n\ntest \"sign\" {\n    assert(sign(5) == 1)\n}\n",
+    )
+    .unwrap();
+    let out = pg()
+        .args(["test", "--coverage", "t.pg"])
+        .env("CC", "gcc")
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let lcov = std::fs::read_to_string(d.join("pg-coverage.lcov")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(out.status.success(), "{}{}", text, String::from_utf8_lossy(&out.stderr));
+    // line 3 (`-1`) and the uncalled `unused` (9-10) never ran
+    assert!(text.contains("t.pg") && text.contains("not run: 3, 9-10"), "{}", text);
+    assert!(lcov.contains("DA:3,0") && lcov.contains("DA:5,1"), "{}", lcov);
+}
