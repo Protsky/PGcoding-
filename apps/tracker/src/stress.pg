@@ -1,0 +1,80 @@
+// stress: many writers on one database. Each worker adds comments to one issue, each in
+// its own transaction that first reads how many comments there are and writes the next
+// sequence number into the new comment. If two transactions ever interleaved (a lost
+// update), two comments would carry the same number; `verify` checks that the numbers
+// are exactly 1..N.
+import sqlite
+import store
+import issues
+import model
+import schema
+
+/// Adds `count` comments to issue `id` as `worker` at time `t`, one transaction each.
+pub fn add_comments(clock: Clock, st: store.Store, id: Int, count: Int, worker: Str, t: Str) -> Result[Int, Str] {
+    for _ in 0..count {
+        let _ = store.tx(clock, st, fn(db: sqlite.Db) -> Result[Int, Str] {
+            let n = store.scalar_int(db.query("SELECT count(*) FROM comments WHERE issue_id = ?", [sqlite.Int(id)])?)?
+            issues.comment(db, id, worker, "seq {n + 1}", t)
+        })?
+    }
+    Ok(count)
+}
+
+/// The same from `threads` threads at once, each with its own connection.
+pub fn add_comments_threads(io: Io, path: Str, id: Int, count: Int, threads: Int, prefix: Str, t: Str) -> Result[Int, Str] {
+    let results = par_map_io(io, range(0, threads), fn(io: Io, w: Int) -> Result[Int, Str] {
+        let st = store.open(io.fs(), path, false)?
+        let r = add_comments(io.clock(), st, id, count, "{prefix}t{w}", t)
+        store.close(st)
+        r
+    })
+    var total = 0
+    for r in results {
+        total += r?
+    }
+    Ok(total)
+}
+
+/// The number of comments on issue `id`, after checking that their sequence numbers are
+/// exactly 1..N (no number twice, none missing).
+pub fn verify(db: sqlite.Db, id: Int) -> Result[Int, Str] {
+    let n = store.scalar_int(db.query("SELECT count(*) FROM comments WHERE issue_id = ?", [sqlite.Int(id)])?)?
+    let distinct = store.scalar_int(db.query("SELECT count(DISTINCT body) FROM comments WHERE issue_id = ? AND body LIKE 'seq %'", [sqlite.Int(id)])?)?
+    let max = store.scalar_int(db.query("SELECT coalesce(max(CAST(substr(body, 5) AS INTEGER)), 0) FROM comments WHERE issue_id = ? AND body LIKE 'seq %'", [sqlite.Int(id)])?)?
+    if distinct != n || max != n {
+        return Err("lost update: {n} comments but {distinct} distinct sequence numbers (highest {max})")
+    }
+    let hist = store.scalar_int(db.query("SELECT count(*) FROM history WHERE issue_id = ? AND action = 'comment'", [sqlite.Int(id)])?)?
+    if hist != n {
+        return Err("{n} comments but {hist} comment rows in the history")
+    }
+    Ok(n)
+}
+
+test "threads add comments without losing any" (io: Io) {
+    let path = "/tmp/tracker-stress-test.db"
+    for suffix in ["", "-wal", "-shm"] {
+        if io.fs().exists(path + suffix) {
+            let _ = io.fs().remove_file(path + suffix)
+        }
+    }
+    let st = store.open(io.fs(), path, true).unwrap()
+    store.use_wal(st).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), "t").unwrap()
+    let _ = issues.add_project(st.db, "WEB", "Web", "t").unwrap()
+    let n = model.NewIssue { project: "WEB", title: "x", body: "", priority: 2, assignee: None, due: None, labels: [] }
+    let id = issues.create(st.db, n, "ann", "t").unwrap()
+    assert(add_comments_threads(io, path, id, 25, 4, "w", "t") == Ok(100))
+    assert(add_comments(io.clock(), st, id, 5, "solo", "t") == Ok(5))
+    assert(verify(st.db, id) == Ok(105))
+    // a duplicated sequence number is detected
+    let _ = issues.comment(st.db, id, "ann", "seq 3", "t").unwrap()
+    assert(verify(st.db, id).unwrap_err().contains("lost update"))
+    assert(add_comments_threads(io, path, 999, 1, 2, "w", "t").unwrap_err().contains("not found"))
+    store.close(st)
+    for suffix in ["", "-wal", "-shm"] {
+        if io.fs().exists(path + suffix) {
+            let _ = io.fs().remove_file(path + suffix)
+        }
+    }
+}

@@ -1,0 +1,25 @@
+// STATUS: fixed by the compiler/runtime rebuild of 2026-12-15 ~05:00: read_file now gives
+// Err("'...' is not valid UTF-8 text (byte 1); read it with read_bytes").
+//
+// Finding: Fs.read_file returns a `Str` holding invalid UTF-8, although the language
+// promises that every Str is valid UTF-8 (SPEC §8: chr, slice, utf8 all keep that
+// invariant). Command-line arguments, in contrast, are converted with U+FFFD.
+// Code that relies on the invariant (chars(), char_count(), json.quote, a database
+// that expects UTF-8 text) then sees a malformed string.
+//
+//   printf 'a\xffb' > /tmp/bad.txt
+//   pg run repro/05_read_file_invalid_utf8.pg /tmp/bad.txt
+//
+// Expected: Err("... not valid UTF-8 ...") (or U+FFFD replacement, as for argv).
+// Actual:   Ok, len 3, chars ["a", "\xff", "b"] -- the 0xFF byte is kept, and
+//           bytes().utf8() of the same string says it is not UTF-8.
+fn main(io: Io) {
+    let path = io.args()[0]
+    match io.fs().read_file(path) {
+        Ok(s) => {
+            io.println("len {s.len()} chars {s.chars().len()} char_count {s.char_count()}")
+            io.println("valid utf8 according to bytes().utf8(): {s.bytes().utf8().is_some()}")
+        },
+        Err(e) => io.println("error: {e}"),
+    }
+}

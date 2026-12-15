@@ -142,10 +142,17 @@ impl DateTime {
         "{pad(self.year, 4)}-{pad(self.month, 2)}-{pad(self.day, 2)}"
     }
 
-    /// `2026-12-13T19:03:59.249Z` (milliseconds only when not zero)
+    /// `2026-12-13T19:03:59.249Z` (milliseconds only when not zero, so the text is not
+    /// fixed width: to store or sort timestamps as text, use `iso_ms`)
     pub fn iso(self) -> Str {
         let frac = if self.ms != 0 { "." + pad(self.ms, 3) } else { "" }
         "{self.date_iso()}T{pad(self.hour, 2)}:{pad(self.minute, 2)}:{pad(self.second, 2)}{frac}Z"
+    }
+
+    /// `2026-12-13T19:03:59.000Z`: always with milliseconds, so for years 0-9999 these
+    /// texts sort in time order
+    pub fn iso_ms(self) -> Str {
+        "{self.date_iso()}T{pad(self.hour, 2)}:{pad(self.minute, 2)}:{pad(self.second, 2)}.{pad(self.ms, 3)}Z"
     }
 
     /// Text from a pattern: `YYYY MM DD hh mm ss SSS` are replaced by the fields.
@@ -287,6 +294,9 @@ fn trim_zeros(s: Str) -> Str {
 
 test "civil dates" {
     assert(from_unix_ms(0).iso() == "1970-01-01T00:00:00Z")
+    assert(from_unix_ms(0).iso_ms() == "1970-01-01T00:00:00.000Z")
+    assert(from_unix_ms(0).iso_ms() < from_unix_ms(500).iso_ms())
+    assert(parse_iso(from_unix_ms(1765792800007).iso_ms()).unwrap().unix_ms() == 1765792800007)
     assert(from_unix_ms(1797099839249).iso() == "2026-12-12T18:23:59.249Z")
     assert(from_unix_ms(-1).iso() == "1969-12-31T23:59:59.999Z")
     assert(date(2000, 2, 29).unix_ms() == 951782400000)

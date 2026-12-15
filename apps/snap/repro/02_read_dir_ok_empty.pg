@@ -1,0 +1,12 @@
+// Fs.read_bytes / read_file on a directory return Ok (empty) instead of an error.
+// Expected: Err("cannot read /tmp: Is a directory") twice.
+// Actual:   Ok([]) and Ok("")  -- pg_io_read_file never checks ferror(): fopen() of a
+//           directory succeeds on Linux, the first fread() fails with EISDIR, and the
+//           loop ends as if at end of file. A read error in the middle of a file
+//           (EIO) would likewise return a silently truncated Ok.
+// Command:  pg run repro/02_read_dir_ok_empty.pg
+fn main(io: Io) {
+    let fs = io.fs()
+    io.println("{fs.read_bytes("/tmp")}")
+    io.println("{fs.read_file("/tmp")}")
+}

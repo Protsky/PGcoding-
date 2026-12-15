@@ -579,7 +579,7 @@ impl<'a> Gen<'a> {
                 let name = self.p.fns[t].test_name.clone().unwrap_or_default();
                 let _ = writeln!(
                     calls,
-                    "    if (pg_test_chosen(\"{n}\", pg_filter)) {{\n    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    if (setjmp(pg_test_jmp) == 0) {{ {c}({a}); printf(\"ok\\n\"); passed++; }} else {{ printf(\"FAILED\\n\"); }}\n    }}",
+                    "    if (pg_test_chosen(\"{n}\", pg_filter)) {{\n    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    int pg_r = pg_test_spawn();\n    if (pg_r < 0) {{ if (setjmp(pg_test_jmp) == 0) {{ {c}({a}); pg_r = pg_test_end(0); }} else pg_r = pg_test_end(1); }}\n    if (pg_r == 0) {{ printf(\"ok\\n\"); passed++; }} else if (pg_r == 1) printf(\"FAILED\\n\");\n    }}",
                     n = c_escape(&name),
                     c = c,
                     a = a
@@ -5714,6 +5714,10 @@ impl<'a> Gen<'a> {
             }
             ClockMs => Val {
                 code: self.materialize("pg_io_clock_ms()".into(), &Ty::Int),
+                owned: false,
+            },
+            ClockNs => Val {
+                code: self.materialize("pg_io_clock_ns()".into(), &Ty::Int),
                 owned: false,
             },
             ClockUnixMs => Val {

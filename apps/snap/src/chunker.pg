@@ -1,0 +1,184 @@
+// Splitting file contents into chunks. Two modes:
+//
+// - fixed: every chunk is `size` bytes (the last one shorter);
+// - cdc: content-defined chunking with a gear rolling hash. The hash of the last 32
+//   bytes decides where a chunk ends (when its top `bits` bits are zero), so inserting
+//   or deleting bytes in a file moves only the boundaries near the edit, and the chunks
+//   after it are found again by deduplication. Chunks are at least `min` and at most
+//   `max` bytes long; `avg` (a power of two) is the expected distance between cuts.
+
+/// How to cut: `fixed` mode uses `avg` as the fixed size.
+pub struct Params {
+    fixed: Bool,
+    min: Int,
+    avg: Int,
+    max: Int,
+}
+
+/// Content-defined chunks around `avg` bytes (min avg/4, max avg*4).
+pub fn cdc(avg: Int) -> Params
+    requires avg >= 64
+{
+    Params { fixed: false, min: avg / 4, avg: avg, max: avg * 4 }
+}
+
+/// Fixed-size chunks of `size` bytes.
+pub fn fixed(size: Int) -> Params
+    requires size >= 1
+{
+    Params { fixed: true, min: size, avg: size, max: size }
+}
+
+/// Whether `n` is a power of two.
+pub fn is_pow2(n: Int) -> Bool {
+    n > 0 && n & (n - 1) == 0
+}
+
+/// The base-2 logarithm of a power of two.
+pub fn log2(n: Int) -> Int
+    requires is_pow2(n)
+{
+    var k = 0
+    var v = n
+    while v > 1 {
+        v = v >> 1
+        k += 1
+    }
+    k
+}
+
+/// The 256 random 32-bit values of the gear hash, from a fixed xorshift seed, so
+/// that every run and every repository cuts the same data the same way.
+pub fn gear_table() -> [Int] {
+    var t: [Int] = []
+    var x = 0x2545f4914f6cdd1d
+    for i in 0..256 {
+        // xorshift64 with the high bits masked so that no shift loses bits
+        x = x ^ (x & 0x3ffffffffffff) << 13
+        x = x ^ x >> 7
+        x = x ^ (x & 0x3fffffffffff) << 17
+        t.push(x & 0xffffffff)
+    }
+    t
+}
+
+/// The chunks of `data` as `(start, end)` byte ranges, in order, covering it exactly.
+/// Empty data has no chunks.
+pub fn boundaries(data: [UInt8], p: Params, gear: [Int]) -> [(Int, Int)] {
+    let n = data.len()
+    var out: [(Int, Int)] = []
+    if p.fixed {
+        var s = 0
+        while s < n {
+            let e = min(s + p.avg, n)
+            out.push((s, e))
+            s = e
+        }
+        return out
+    }
+    let bits = log2(p.avg)
+    let mask = ((1 << bits) - 1) << (32 - bits)
+    var start = 0
+    while start < n {
+        if n - start <= p.min {
+            out.push((start, n))
+            return out
+        }
+        let limit = min(start + p.max, n)
+        // the hash covers the last 32 bytes; start it 32 bytes before the minimum
+        var i = max(start, start + p.min - 32)
+        var h = 0
+        var cut = limit
+        while i < limit {
+            h = ((h << 1) & 0xffffffff) + gear[data[i].to_int()]
+            i += 1
+            if h & mask == 0 && i - start >= p.min {
+                cut = i
+                break
+            }
+        }
+        out.push((start, cut))
+        start = cut
+    }
+    out
+}
+
+test "gear table is fixed and 32-bit" {
+    let g = gear_table()
+    assert(g.len() == 256)
+    assert(g.all(fn(v) { v >= 0 && v < 4294967296 }))
+    assert(g == gear_table())
+    // the values are spread out: no two equal
+    let s: Set[Int] = Set.from(g)
+    assert(s.len() == 256)
+}
+
+test "fixed chunks" {
+    let data = [1.to_uint8()].repeat(10)
+    let g = gear_table()
+    assert(boundaries(data, fixed(4), g) == [(0, 4), (4, 8), (8, 10)])
+    assert(boundaries([], fixed(4), g) == [])
+    assert(boundaries(data, fixed(10), g) == [(0, 10)])
+}
+
+fn pseudo_random(n: Int, seed: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    var x = seed
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push((x >> 16 & 255).to_uint8())
+    }
+    out
+}
+
+fn check_cover(cs: [(Int, Int)], n: Int, p: Params) -> Bool {
+    var pos = 0
+    for (k, (s, e)) in cs.enumerate() {
+        if s != pos || e <= s || e - s > p.max {
+            return false
+        }
+        if k + 1 < cs.len() && e - s < p.min {
+            return false
+        }
+        pos = e
+    }
+    pos == n
+}
+
+test "cdc covers the data within the size limits" {
+    let g = gear_table()
+    let p = cdc(1024)
+    let data = pseudo_random(200000, 7)
+    let cs = boundaries(data, p, g)
+    assert(check_cover(cs, data.len(), p))
+    // about 200000 / 1024 chunks, give or take
+    assert(cs.len() > 60 && cs.len() < 400)
+    // small inputs are one chunk
+    assert(boundaries(pseudo_random(100, 1), p, g) == [(0, 100)])
+    // runs of zeros never match the hash: cut at max
+    let zeros = [0.to_uint8()].repeat(10000)
+    let zc = boundaries(zeros, p, g)
+    assert(check_cover(zc, 10000, p))
+    assert(zc[0] == (0, 4096))
+}
+
+test "cdc resynchronizes after an insertion" {
+    let g = gear_table()
+    let p = cdc(1024)
+    let data = pseudo_random(100000, 3)
+    let edited = data.slice(0, 5000) + [9.to_uint8(), 9.to_uint8(), 9.to_uint8()] + data.slice(5000, data.len())
+    let a = boundaries(data, p, g).map(fn(r) { data.slice(r.0, r.1) })
+    let b = boundaries(edited, p, g).map(fn(r) { edited.slice(r.0, r.1) })
+    let sa: Set[[UInt8]] = Set.from(a)
+    var shared = 0
+    for c in b {
+        if sa.contains(c) { shared += 1 }
+    }
+    // all but the chunks around the edit are found again
+    assert(shared >= b.len() - 3)
+}
+
+test "powers of two" {
+    assert(is_pow2(1) && is_pow2(1024) && !is_pow2(0) && !is_pow2(1000) && !is_pow2(-4))
+    assert(log2(1) == 0 && log2(1 << 20) == 20)
+}

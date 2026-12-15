@@ -1,0 +1,18 @@
+// Finding (low): every PG program ends with "possibly lost" blocks under valgrind, so
+// `valgrind --leak-check=full --error-exitcode=N` fails even for a correct program:
+// the 288-byte TLS block of the thread `main` runs on (pthread_create in pg_run_entry),
+// plus the runtime's node-allocator slabs (pg_node_alloc_slow, 64 KiB each) that are
+// still on free lists at exit. No "definitely lost" bytes.
+//
+//   pg build repro/07_valgrind_possibly_lost.pg -o /tmp/v && \
+//     valgrind --leak-check=full --error-exitcode=42 /tmp/v; echo $?
+//
+// Expected: exit 0 (or a shipped valgrind suppression file for the runtime).
+// Actual:   possibly lost: 65,824 bytes in 2 blocks ... exit 42
+fn main(io: Io) {
+    var xs: [Str] = []
+    for i in 0..2000 {
+        xs.push("item {i}")
+    }
+    io.println(xs.len())
+}

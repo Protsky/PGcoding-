@@ -1,0 +1,20 @@
+// Finding (missing API): the sqlite package reports every failure as a `Str` holding
+// SQLite's message. There is no result code (SQLITE_BUSY = 5, SQLITE_CONSTRAINT = 19,
+// SQLITE_CORRUPT = 11, SQLITE_NOTADB = 26 ...) and no extended code, so a program that
+// must retry on lock contention or tell a constraint violation from a corrupt file has to
+// match message text, which SQLite does not promise to keep stable. There is also no
+// `busy_timeout` call (a PRAGMA works) and no transaction helper.
+//
+//   cd apps/tracker && pg run repro/02_sqlite_no_error_codes.pg
+//
+// Expected: something like `Err(sqlite.Error { code: 19, extended: 2067, message: ... })`.
+// Actual:   Err("sqlite: UNIQUE constraint failed: t.x")  -- text only.
+import sqlite
+
+fn main(io: Io) {
+    let db = sqlite.open_memory().unwrap()
+    db.exec("create table t (x integer unique)").unwrap()
+    let _ = db.execute("insert into t values (1)", []).unwrap()
+    io.println(db.execute("insert into t values (1)", []))
+    db.close()
+}

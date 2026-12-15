@@ -1,0 +1,52 @@
+// STATUS: reproduced with the compiler built 2026-12-15 04:33; no longer reproduces with
+// the compiler rebuilt at 05:00 (src/codegen.rs, src/tir.rs changed 04:59). Kept as a
+// regression test: both cases must print/pass.
+//
+// CRITICAL compiler bug (last-use moves): a local string that is used in an
+// interpolation inside an early-return branch and then captured by two closures is
+// *moved* into the first closure, so the second closure captures a NULL string and the
+// program segfaults (reported as "most likely a stack overflow", which it is not).
+//
+//   pg run repro/04_closure_capture_after_interp_return.pg      -> segfault
+//   pg run --no-moves repro/04_closure_capture_after_interp_return.pg  -> "item 1xitem 1y"
+//   (also with --release, and in `pg test`)
+//
+// Expected: item 1xitem 1y
+// Actual:   fatal: segmentation fault (most likely a stack overflow from too deep recursion)
+//           at main.check (...:13)
+// Generated C for the first capture: `PgStr* t12 = at_1; at_1 = (PgStr*){0};` and the
+// second capture then calls pg_str_retain(NULL).
+// Writing `return at` instead of `return "{at}"` makes the bug disappear.
+fn check(id: Int) -> Str {
+    let at = "item {id}"
+    if id < 1 {
+        return "{at}"
+    }
+    let f = fn(e: Str) -> Str { at + e }
+    let g = fn(e: Str) -> Str { at + e }
+    f("x") + g("y")
+}
+
+fn main(io: Io) {
+    io.println(check(1))
+}
+
+// The same bug inside a loop needs only one closure: the capture in the first iteration
+// moves `at`, the second iteration captures NULL.
+//   expected "n0n1", actual: segfault in <closure main.check_loop>
+fn check_loop(xs: [Int]) -> Str {
+    let at = "n"
+    var out = ""
+    for k in 0..2 {
+        if xs.len() > 5 {
+            return "{at}"
+        }
+        let f = fn(e: Str) -> Str { at + e }
+        out = out + f("{k}")
+    }
+    out
+}
+
+test "loop variant" {
+    assert(check_loop([1]) == "n0n1")
+}

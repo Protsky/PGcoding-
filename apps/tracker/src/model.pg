@@ -1,0 +1,448 @@
+// model: the tracker's domain values (statuses, priorities, issues) and the validation of
+// everything a user can type. Nothing here touches the database.
+import std.time
+
+/// Where an issue is in its life. The allowed moves are in `can_move`.
+pub enum Status {
+    Open,
+    InProgress,
+    Closed,
+    WontFix,
+}
+
+pub const STATUS_NAMES: [Str] = ["open", "in_progress", "closed", "wontfix"]
+
+pub const PRIORITY_NAMES: [Str] = ["low", "normal", "high", "critical"]
+
+pub const MAX_TITLE: Int = 200
+
+pub const MAX_BODY: Int = 65536
+
+pub const MAX_LABELS: Int = 20
+
+impl Status {
+    /// The name stored in the database and printed to users.
+    pub fn name(self) -> Str {
+        match self {
+            Open => "open",
+            InProgress => "in_progress",
+            Closed => "closed",
+            WontFix => "wontfix",
+        }
+    }
+
+    /// Whether the issue counts as finished (closed either way).
+    pub fn is_done(self) -> Bool {
+        match self {
+            Closed | WontFix => true,
+            _ => false,
+        }
+    }
+}
+
+/// Parses a status name; `in-progress` and upper case are accepted too.
+pub fn parse_status(s: Str) -> Result[Status, Str] {
+    let k = s.trim().to_lower().replace("-", "_")
+    if k == "open" {
+        Ok(Open)
+    } else if k == "in_progress" {
+        Ok(InProgress)
+    } else if k == "closed" {
+        Ok(Closed)
+    } else if k == "wontfix" {
+        Ok(WontFix)
+    } else {
+        Err("unknown status `{s}` (expected one of: {STATUS_NAMES.join(", ")})")
+    }
+}
+
+/// The workflow: open -> in_progress -> closed | wontfix. An open issue may also be
+/// declined directly (wontfix), work may stop (in_progress -> open), and a finished issue
+/// may be reopened. Every other move, and a move to the same status, is refused.
+pub fn can_move(from: Status, to: Status) -> Bool {
+    match (from, to) {
+        (Open, InProgress) => true,
+        (Open, WontFix) => true,
+        (InProgress, Open) => true,
+        (InProgress, Closed) => true,
+        (InProgress, WontFix) => true,
+        (Closed, Open) => true,
+        (WontFix, Open) => true,
+        _ => false,
+    }
+}
+
+/// `Ok` if the move is allowed, otherwise an error that lists the allowed moves.
+pub fn check_move(id: Int, from: Status, to: Status) -> Result[(), Str] {
+    if can_move(from, to) {
+        return Ok(())
+    }
+    let allowed = [Open, InProgress, Closed, WontFix].filter(fn(s) { can_move(from, s) }).map(fn(s) { s.name() })
+    if from == to {
+        return Err("issue {id} is already {from.name()}")
+    }
+    Err("issue {id} cannot move from {from.name()} to {to.name()} (allowed: {allowed.join(", ")})")
+}
+
+/// A priority name or number (1-4) to its number: 1 low, 2 normal, 3 high, 4 critical.
+pub fn parse_priority(s: Str) -> Result[Int, Str] {
+    let k = s.trim().to_lower()
+    match PRIORITY_NAMES.index_of(k) {
+        Some(i) => return Ok(i + 1),
+        None => {},
+    }
+    match k.parse_int() {
+        Some(n) if n >= 1 && n <= 4 => Ok(n),
+        _ => Err("unknown priority `{s}` (expected low, normal, high, critical or 1-4)"),
+    }
+}
+
+/// The name of priority `p` (1-4).
+pub fn priority_name(p: Int) -> Str
+    requires p >= 1 && p <= 4
+{
+    PRIORITY_NAMES[p - 1]
+}
+
+/// Characters that would make text unprintable or that the SQLite binding cannot carry:
+/// NUL is cut off silently by the C boundary (FINDINGS.md #1), so it is refused here.
+/// Control characters are single ASCII bytes, so the check walks bytes, not characters.
+fn bad_byte(b: Int, allow_newlines: Bool) -> Bool {
+    if b == 0 || b == 127 {
+        return true
+    }
+    if b < 32 {
+        return !(allow_newlines && (b == 10 || b == 9 || b == 13))
+    }
+    false
+}
+
+fn check_text(what: Str, s: Str, allow_newlines: Bool) -> Result[(), Str] {
+    // character position, counting bytes that start a UTF-8 sequence
+    var pos = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 128 || b >= 192 {
+            pos += 1
+        }
+        if b < 128 && bad_byte(b, allow_newlines) {
+            return Err("{what} contains control character U+{hex4(b)} at position {pos}")
+        }
+    }
+    Ok(())
+}
+
+fn hex4(n: Int) -> Str {
+    let digits = "0123456789ABCDEF"
+    var s = ""
+    var v = n
+    for _ in 0..4 {
+        s = digits.slice(v % 16, v % 16 + 1) + s
+        v = v / 16
+    }
+    s
+}
+
+/// A title: one line, 1 to MAX_TITLE characters after trimming.
+pub fn check_title(s: Str) -> Result[Str, Str] {
+    let t = s.trim()
+    if t == "" {
+        return Err("the title is empty")
+    }
+    if t.char_count() > MAX_TITLE {
+        return Err("the title has {t.char_count()} characters (at most {MAX_TITLE})")
+    }
+    check_text("the title", t, false)?
+    Ok(t)
+}
+
+/// A body or comment: any text up to MAX_BODY bytes, newlines and tabs allowed.
+pub fn check_body(what: Str, s: Str) -> Result[Str, Str] {
+    if s.len() > MAX_BODY {
+        return Err("{what} has {s.len()} bytes (at most {MAX_BODY})")
+    }
+    check_text(what, s, true)?
+    Ok(s)
+}
+
+fn is_lower_alnum(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+fn is_upper_alnum(b: Int) -> Bool {
+    (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+/// A person's handle: 1-32 of `a-z 0-9 . _ -`, starting with a letter or digit.
+pub fn check_user(s: Str) -> Result[Str, Str] {
+    let bad = Err("invalid user name `{s}`: use 1-32 of a-z, 0-9, `.`, `_`, `-`, starting with a letter or digit")
+    if s.len() == 0 || s.len() > 32 || !is_lower_alnum(s.byte_at(0)) {
+        return bad
+    }
+    for b in s.bytes() {
+        let c = b.to_int()
+        if !(is_lower_alnum(c) || c == 46 || c == 95 || c == 45) {
+            return bad
+        }
+    }
+    Ok(s)
+}
+
+/// A label: 1-40 of `a-z 0-9 . _ - :`, starting with a letter or digit. Labels are
+/// lower-cased first, so `Bug` and `bug` are the same label.
+pub fn check_label(s: Str) -> Result[Str, Str] {
+    let l = s.trim().to_lower()
+    let bad = Err("invalid label `{s}`: use 1-40 of a-z, 0-9, `.`, `_`, `-`, `:`, starting with a letter or digit")
+    if l.len() == 0 || l.len() > 40 || !is_lower_alnum(l.byte_at(0)) {
+        return bad
+    }
+    for b in l.bytes() {
+        let c = b.to_int()
+        if !(is_lower_alnum(c) || c == 46 || c == 95 || c == 45 || c == 58) {
+            return bad
+        }
+    }
+    Ok(l)
+}
+
+/// Labels, checked, without duplicates, sorted.
+pub fn check_labels(ls: [Str]) -> Result[[Str], Str] {
+    var out: [Str] = []
+    for l in ls {
+        let c = check_label(l)?
+        if !out.contains(c) {
+            out.push(c)
+        }
+    }
+    if out.len() > MAX_LABELS {
+        return Err("an issue may have at most {MAX_LABELS} labels ({out.len()} given)")
+    }
+    Ok(out.sorted())
+}
+
+/// A project key: an upper-case letter then 1-9 upper-case letters or digits (`WEB`, `API2`).
+pub fn check_key(s: Str) -> Result[Str, Str] {
+    let bad = Err("invalid project key `{s}`: use 2-10 of A-Z and 0-9, starting with a letter")
+    if s.len() < 2 || s.len() > 10 {
+        return bad
+    }
+    let first = s.byte_at(0)
+    if first < 65 || first > 90 {
+        return bad
+    }
+    for b in s.bytes() {
+        if !is_upper_alnum(b.to_int()) {
+            return bad
+        }
+    }
+    Ok(s)
+}
+
+/// A project name: one line of 1-100 characters.
+pub fn check_project_name(s: Str) -> Result[Str, Str] {
+    let t = s.trim()
+    if t == "" || t.char_count() > 100 {
+        return Err("a project name must have 1-100 characters")
+    }
+    check_text("the project name", t, false)?
+    Ok(t)
+}
+
+/// A calendar date written `YYYY-MM-DD` (a real date: no February 30).
+pub fn check_date(s: Str) -> Result[Str, Str] {
+    let t = s.trim()
+    if t.len() != 10 {
+        return Err("invalid date `{s}`: expected YYYY-MM-DD")
+    }
+    match time.parse_iso(t) {
+        Ok(d) => Ok(d.date_iso()),
+        Err(_) => Err("invalid date `{s}`: expected YYYY-MM-DD"),
+    }
+}
+
+/// A timestamp in the form the tracker stores (`2026-12-15T09:30:00.000Z`); any ISO 8601
+/// time is accepted and converted to UTC.
+pub fn check_time(s: Str) -> Result[Str, Str] {
+    match time.parse_iso(s.trim()) {
+        Ok(d) => Ok(stamp(d)),
+        Err(_) => Err("invalid time `{s}`: expected ISO 8601 such as 2026-12-15T09:30:00Z"),
+    }
+}
+
+/// The stored form of a time: always with milliseconds, so that stored times sort as
+/// text (`DateTime.iso` leaves out a zero millisecond part, FINDINGS.md #8).
+pub fn stamp(d: time.DateTime) -> Str {
+    d.format("YYYY-MM-DDThh:mm:ss.SSSZ")
+}
+
+/// Milliseconds since 1970 of a stored timestamp.
+pub fn time_ms(s: Str) -> Result[Int, Str] {
+    match time.parse_iso(s) {
+        Ok(d) => Ok(d.unix_ms()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A positive id typed by a user.
+pub fn parse_id(s: Str) -> Result[Int, Str] {
+    let t = if s.starts_with("#") { s.slice(1, s.len()) } else { s }
+    match t.parse_int() {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err("invalid issue id `{s}`: expected a positive number"),
+    }
+}
+
+/// An issue as the tracker shows and exports it.
+pub struct Issue {
+    id: Int,
+    project: Str,
+    title: Str,
+    body: Str,
+    status: Str,
+    priority: Int,
+    assignee: Option[Str],
+    due: Option[Str],
+    labels: [Str],
+    created_at: Str,
+    updated_at: Str,
+    started_at: Option[Str],
+    closed_at: Option[Str],
+}
+
+/// What a new issue needs; everything checked by `check_new`.
+pub struct NewIssue {
+    project: Str,
+    title: Str,
+    body: Str,
+    priority: Int,
+    assignee: Option[Str],
+    due: Option[Str],
+    labels: [Str],
+}
+
+/// Validates every field of a new issue, giving back the cleaned values.
+pub fn check_new(n: NewIssue) -> Result[NewIssue, Str] {
+    let project = check_key(n.project)?
+    let title = check_title(n.title)?
+    let body = check_body("the body", n.body)?
+    if n.priority < 1 || n.priority > 4 {
+        return Err("priority must be 1-4, got {n.priority}")
+    }
+    let assignee = match n.assignee {
+        Some(a) => Some(check_user(a)?),
+        None => None,
+    }
+    let due = match n.due {
+        Some(d) => Some(check_date(d)?),
+        None => None,
+    }
+    let labels = check_labels(n.labels)?
+    Ok(NewIssue {
+        project: project,
+        title: title,
+        body: body,
+        priority: n.priority,
+        assignee: assignee,
+        due: due,
+        labels: labels,
+    })
+}
+
+test "status names round-trip" {
+    for n in STATUS_NAMES {
+        assert(parse_status(n).unwrap().name() == n)
+    }
+    assert(parse_status("In-Progress") == Ok(InProgress))
+    assert(parse_status("done").unwrap_err().contains("unknown status"))
+}
+
+test "workflow transitions" {
+    assert(can_move(Open, InProgress))
+    assert(can_move(InProgress, Closed))
+    assert(can_move(InProgress, WontFix))
+    assert(can_move(Open, WontFix))
+    assert(can_move(Closed, Open))
+    assert(!can_move(Open, Closed))
+    assert(!can_move(Closed, WontFix))
+    assert(!can_move(Open, Open))
+    assert(check_move(3, Open, Closed).unwrap_err() == "issue 3 cannot move from open to closed (allowed: in_progress, wontfix)")
+    assert(check_move(3, Closed, Closed).unwrap_err() == "issue 3 is already closed")
+    assert(check_move(3, Closed, Open).is_ok())
+    assert(Closed.is_done() && WontFix.is_done() && !Open.is_done())
+}
+
+test "priorities" {
+    assert(parse_priority("HIGH") == Ok(3))
+    assert(parse_priority("1") == Ok(1))
+    assert(parse_priority("5").is_err())
+    assert(parse_priority("urgent").is_err())
+    assert(priority_name(4) == "critical")
+}
+
+test "titles and bodies" {
+    assert(check_title("  Fix it  ") == Ok("Fix it"))
+    assert(check_title("   ").is_err())
+    assert(check_title("a\nb").unwrap_err().contains("U+000A"))
+    assert(check_title("x".repeat(201)).is_err())
+    assert(check_title("é".repeat(200)).is_ok())
+    assert(check_title("'; DROP TABLE issues; --") == Ok("'; DROP TABLE issues; --"))
+    assert(check_body("the body", "line\n\tindented\r\n").is_ok())
+    assert(check_body("the body", "a" + chr(0) + "b").unwrap_err().contains("U+0000"))
+    assert(check_body("the body", "x".repeat(MAX_BODY + 1)).is_err())
+    assert(check_body("the body", "emoji 🐛 and 中文").is_ok())
+    assert(check_title("é🐛" + chr(7)).unwrap_err() == "the title contains control character U+0007 at position 3")
+}
+
+test "users, labels, keys" {
+    assert(check_user("ada.l_2-x") == Ok("ada.l_2-x"))
+    assert(check_user("Ada").is_err())
+    assert(check_user("").is_err())
+    assert(check_user("-x").is_err())
+    assert(check_user("a b").is_err())
+    assert(check_label(" Bug ") == Ok("bug"))
+    assert(check_label("area:ui") == Ok("area:ui"))
+    assert(check_label("a,b").is_err())
+    assert(check_label("x".repeat(41)).is_err())
+    assert(check_labels(["b", "a", "B"]) == Ok(["a", "b"]))
+    assert(check_labels(range(0, 21).map(fn(i) { "l{i}" })).is_err())
+    assert(check_key("WEB") == Ok("WEB"))
+    assert(check_key("web").is_err())
+    assert(check_key("W").is_err())
+    assert(check_key("1AB").is_err())
+    assert(check_project_name(" Web site ") == Ok("Web site"))
+    assert(check_project_name("").is_err())
+}
+
+test "dates and ids" {
+    assert(check_date("2026-02-28") == Ok("2026-02-28"))
+    assert(check_date("2026-02-30").is_err())
+    assert(check_date("2026-2-3").is_err())
+    assert(check_date("tomorrow").is_err())
+    assert(check_time("2026-12-15T10:00:00+01:00") == Ok("2026-12-15T09:00:00.000Z"))
+    assert(check_time("x").is_err())
+    assert(stamp(time.from_unix_ms(0)) == "1970-01-01T00:00:00.000Z")
+    assert(time_ms("1970-01-01T00:00:01.000Z") == Ok(1000))
+    assert(parse_id("#12") == Ok(12))
+    assert(parse_id("0").is_err())
+    assert(parse_id("1e3").is_err())
+    assert(hex4(255) == "00FF")
+}
+
+test "new issues are validated as a whole" {
+    let n = NewIssue {
+        project: "WEB",
+        title: " t ",
+        body: "",
+        priority: 2,
+        assignee: Some("ann"),
+        due: Some("2027-01-05"),
+        labels: ["UI", "ui", "bug"],
+    }
+    let c = check_new(n).unwrap()
+    assert(c.title == "t")
+    assert(c.labels == ["bug", "ui"])
+    assert(check_new(NewIssue { priority: 0, ..n }).is_err())
+    assert(check_new(NewIssue { assignee: Some("Bad Name"), ..n }).is_err())
+    assert(check_new(NewIssue { due: Some("2027-13-01"), ..n }).is_err())
+    assert(check_new(NewIssue { project: "x", ..n }).is_err())
+}

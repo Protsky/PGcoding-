@@ -1,0 +1,224 @@
+// Low-level binary encoding shared by the pack and index formats: unsigned LEB128
+// varints, fixed little-endian 32-bit words, hex text for 32-byte ids, and a bounds-
+// checked `Reader` whose every method fails with an error naming the offset instead of
+// panicking, so a truncated or corrupted file is reported, never trusted.
+
+import std.encoding
+
+/// Appends `n` (which must be >= 0) as an unsigned LEB128 varint.
+pub fn put_varint(inout out: [UInt8], n: Int)
+    requires n >= 0
+{
+    var v = n
+    while v >= 128 {
+        out.push((v & 127 | 128).to_uint8())
+        v = v >> 7
+    }
+    out.push(v.to_uint8())
+}
+
+/// Appends `n` (0 <= n < 2^32) as four little-endian bytes.
+pub fn put_u32(inout out: [UInt8], n: Int)
+    requires n >= 0 && n < 4294967296
+{
+    out.push((n & 255).to_uint8())
+    out.push((n >> 8 & 255).to_uint8())
+    out.push((n >> 16 & 255).to_uint8())
+    out.push((n >> 24 & 255).to_uint8())
+}
+
+/// The bytes of an ASCII string (magic numbers).
+pub fn ascii(s: Str) -> [UInt8] {
+    s.bytes()
+}
+
+/// Lower-case hex of `bs`.
+pub fn hex(bs: [UInt8]) -> Str {
+    encoding.hex_encode_bytes(bs)
+}
+
+/// The 32 bytes named by a 64-character hex id.
+pub fn unhex_id(s: Str) -> Result[[UInt8], Str] {
+    if s.len() != 64 {
+        return Err("invalid id `{s}`: expected 64 hex digits")
+    }
+    encoding.hex_decode(s).map_err(fn(e) { "invalid id `{s}`: {e}" })
+}
+
+/// Whether `s` is a 64-digit lower-case hex id.
+pub fn is_hex_id(s: Str) -> Bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        let digit = b >= 48 && b <= 57
+        let lower = b >= 97 && b <= 102
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+/// A cursor over a byte array. Every read checks the remaining length and returns an
+/// error that names `what` (the file being read) and the offset.
+pub struct Reader {
+    data: [UInt8],
+    pos: Int,
+    what: Str,
+}
+
+/// A reader at the start of `data`; `what` names the source in error messages.
+pub fn reader(data: [UInt8], what: Str) -> Reader {
+    Reader { data: data, pos: 0, what: what }
+}
+
+impl Reader {
+    /// Bytes not yet read.
+    pub fn remaining(self) -> Int {
+        self.data.len() - self.pos
+    }
+
+    /// Whether every byte has been read.
+    pub fn at_end(self) -> Bool {
+        self.pos >= self.data.len()
+    }
+
+    /// An error at the current offset.
+    pub fn fail(self, msg: Str) -> Str {
+        "{self.what}: {msg} at offset {self.pos}"
+    }
+
+    /// One byte.
+    pub fn byte(inout self) -> Result[Int, Str] {
+        if self.pos >= self.data.len() {
+            return Err(self.fail("unexpected end of data"))
+        }
+        let b = self.data[self.pos].to_int()
+        self.pos += 1
+        Ok(b)
+    }
+
+    /// `n` bytes.
+    pub fn take(inout self, n: Int) -> Result[[UInt8], Str] {
+        if n < 0 || n > self.data.len() - self.pos {
+            return Err(self.fail("truncated: need {n} bytes, {self.data.len() - self.pos} left"))
+        }
+        let out = self.data.slice(self.pos, self.pos + n)
+        self.pos += n
+        Ok(out)
+    }
+
+    /// Skips `n` bytes.
+    pub fn skip(inout self, n: Int) -> Result[(), Str] {
+        if n < 0 || n > self.data.len() - self.pos {
+            return Err(self.fail("truncated: need {n} bytes, {self.data.len() - self.pos} left"))
+        }
+        self.pos += n
+        Ok(())
+    }
+
+    /// An unsigned LEB128 varint of at most 9 bytes (63 bits).
+    pub fn varint(inout self) -> Result[Int, Str] {
+        var result = 0
+        var shift = 0
+        while true {
+            let b = self.byte()?
+            if shift == 56 && b > 127 {
+                return Err(self.fail("varint too long"))
+            }
+            result = result | (b & 127) << shift
+            if b < 128 {
+                return Ok(result)
+            }
+            shift += 7
+        }
+    }
+
+    /// Four little-endian bytes as a non-negative integer.
+    pub fn u32(inout self) -> Result[Int, Str] {
+        if self.data.len() - self.pos < 4 {
+            return Err(self.fail("truncated: need 4 bytes"))
+        }
+        let p = self.pos
+        let lo = self.data[p].to_int() | self.data[p + 1].to_int() << 8
+        let v = lo | self.data[p + 2].to_int() << 16 | self.data[p + 3].to_int() << 24
+        self.pos += 4
+        Ok(v)
+    }
+
+    /// Checks that the next bytes are `magic`.
+    pub fn expect(inout self, magic: [UInt8], name: Str) -> Result[(), Str] {
+        let got = self.take(magic.len()).map_err(fn(e) { "{e} (no {name} header)" })?
+        if got != magic {
+            self.pos -= magic.len()
+            return Err(self.fail("bad magic: not a {name}"))
+        }
+        Ok(())
+    }
+}
+
+test "varint round trip" {
+    let values = [0, 1, 127, 128, 255, 300, 16383, 16384, 1 << 31, (1 << 62) + 12345, Int.MAX]
+    var buf: [UInt8] = []
+    for v in values {
+        put_varint(&buf, v)
+    }
+    var r = reader(buf, "test")
+    for v in values {
+        assert(r.varint() == Ok(v))
+    }
+    assert(r.at_end())
+    assert(r.varint().is_err())
+}
+
+test "varint encodings" {
+    var b: [UInt8] = []
+    put_varint(&b, 300)
+    assert(b == [172.to_uint8(), 2.to_uint8()])
+    var r = reader([255.to_uint8()].repeat(10), "x")
+    let e = r.varint()
+    assert(e.is_err())
+    assert(e.unwrap_err().contains("varint too long"))
+    var trunc = reader([128.to_uint8()], "f")
+    assert(trunc.varint().unwrap_err().contains("unexpected end"))
+}
+
+test "u32 and take" {
+    var b: [UInt8] = []
+    put_u32(&b, 0xdeadbeef)
+    put_u32(&b, 7)
+    var r = reader(b, "t")
+    assert(r.u32() == Ok(0xdeadbeef))
+    assert(r.remaining() == 4)
+    assert(r.take(5).is_err())
+    assert(r.take(4).unwrap().len() == 4)
+    assert(r.u32().unwrap_err().contains("truncated"))
+    assert(r.skip(1).is_err())
+    var r2 = reader([1.to_uint8(), 2.to_uint8()], "t2")
+    assert(r2.skip(2).is_ok())
+    assert(r2.byte().is_err())
+}
+
+test "magic" {
+    var r = reader(ascii("SNPKrest"), "p")
+    assert(r.expect(ascii("SNPK"), "pack").is_ok())
+    var bad = reader(ascii("XXXXrest"), "p")
+    assert(bad.expect(ascii("SNPK"), "pack").unwrap_err().contains("bad magic"))
+    var short = reader(ascii("SN"), "p")
+    assert(short.expect(ascii("SNPK"), "pack").unwrap_err().contains("no pack header"))
+}
+
+test "hex ids" {
+    let id = [0.to_uint8(), 255.to_uint8()].repeat(16)
+    let h = hex(id)
+    assert(h.len() == 64)
+    assert(is_hex_id(h))
+    assert(unhex_id(h) == Ok(id))
+    assert(!is_hex_id("abc"))
+    assert(!is_hex_id("G".repeat(64)))
+    assert(!is_hex_id("A".repeat(64)))
+    assert(unhex_id("zz").is_err())
+    assert(unhex_id("z".repeat(64)).is_err())
+}

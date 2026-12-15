@@ -1,0 +1,268 @@
+// The repository configuration, `config.toml`: written by `snap init`, read by every
+// other command. Unknown sections or keys, wrong types and out-of-range values are
+// errors (with the key's name), so a typo never silently falls back to a default.
+//
+//     [repository]
+//     version = 1
+//     id = "…64 hex digits…"
+//     created = "2026-12-15T10:00:00.000Z"
+//
+//     [chunker]
+//     mode = "cdc"            # or "fixed"
+//     size = 1048576          # average (cdc, a power of two) or fixed chunk size
+//
+//     [compression]
+//     level = 6               # zlib level, 0 = store
+//
+//     [pack]
+//     target_size = 16777216
+//
+//     [backup]
+//     exclude = ["*.tmp", ".cache"]
+
+import binfmt
+import chunker
+import glob
+import std.toml
+
+pub const FORMAT_VERSION: Int = 1
+pub const MIN_CHUNK: Int = 64
+pub const MAX_CHUNK: Int = 64 * 1024 * 1024
+
+pub struct Config {
+    version: Int,
+    id: Str,
+    created: Str,
+    mode: Str,
+    chunk_size: Int,
+    level: Int,
+    pack_size: Int,
+    excludes: [Str],
+}
+
+/// The defaults for a new repository.
+pub fn defaults(id: Str, created: Str) -> Config {
+    Config {
+        version: FORMAT_VERSION,
+        id: id,
+        created: created,
+        mode: "cdc",
+        chunk_size: 1024 * 1024,
+        level: 6,
+        pack_size: 16 * 1024 * 1024,
+        excludes: [],
+    }
+}
+
+/// `s` as a TOML basic string.
+pub fn quote(s: Str) -> Str {
+    var b = StrBuilder.new()
+    b.push("\"")
+    for c in s.chars() {
+        if c == "\"" {
+            b.push("\\\"")
+        } else if c == "\\" {
+            b.push("\\\\")
+        } else if c == "\n" {
+            b.push("\\n")
+        } else if c == "\t" {
+            b.push("\\t")
+        } else if c == "\r" {
+            b.push("\\r")
+        } else if c.byte_at(0) < 32 || c.byte_at(0) == 127 {
+            b.push("\\u" + binfmt.hex([0.to_uint8(), c.byte_at(0).to_uint8()]).to_upper())
+        } else {
+            b.push(c)
+        }
+    }
+    b.push("\"")
+    b.to_str()
+}
+
+/// The text of `config.toml` for `c`.
+pub fn render(c: Config) -> Str {
+    let ex = c.excludes.map(quote).join(", ")
+    "# snap repository configuration\n\n" +
+        "[repository]\nversion = {c.version}\nid = {quote(c.id)}\ncreated = {quote(c.created)}\n\n" +
+        "[chunker]\n# \"cdc\" (content-defined, size = average, a power of two) or \"fixed\"\n" +
+        "mode = {quote(c.mode)}\nsize = {c.chunk_size}\n\n" +
+        "[compression]\n# zlib level 0-9 (0 stores chunks uncompressed)\nlevel = {c.level}\n\n" +
+        "[pack]\ntarget_size = {c.pack_size}\n\n" +
+        "[backup]\n# glob patterns; a pattern without `/` matches a name at any depth\n" +
+        "exclude = [{ex}]\n"
+}
+
+fn table(doc: toml.Toml, name: Str) -> Result[[(Str, toml.Toml)], Str] {
+    match doc.key(name) {
+        None => Ok([]),
+        Some(toml.Table(ps)) => Ok(ps),
+        Some(v) => Err("[{name}] must be a table, found {v.kind()}"),
+    }
+}
+
+fn get_int(ps: [(Str, toml.Toml)], sec: Str, key: Str, dflt: Option[Int]) -> Result[Int, Str] {
+    for (k, v) in ps {
+        if k == key {
+            return v.as_int().ok_or("{sec}.{key} must be an integer, found {v.kind()}")
+        }
+    }
+    dflt.ok_or("{sec}.{key} is missing")
+}
+
+fn get_str(ps: [(Str, toml.Toml)], sec: Str, key: Str, dflt: Option[Str]) -> Result[Str, Str] {
+    for (k, v) in ps {
+        if k == key {
+            return v.as_str().ok_or("{sec}.{key} must be a string, found {v.kind()}")
+        }
+    }
+    dflt.ok_or("{sec}.{key} is missing")
+}
+
+fn only_keys(ps: [(Str, toml.Toml)], sec: Str, allowed: [Str]) -> Result[(), Str] {
+    for (k, _) in ps {
+        if !allowed.contains(k) {
+            return Err("unknown key {sec}.{k} (expected one of: {allowed.join(", ")})")
+        }
+    }
+    Ok(())
+}
+
+/// Checks the values of `c`.
+pub fn validate(c: Config) -> Result[Config, Str] {
+    if c.version != FORMAT_VERSION {
+        return Err("unsupported repository version {c.version} (this snap reads version {FORMAT_VERSION})")
+    }
+    if !binfmt.is_hex_id(c.id) {
+        return Err("repository.id must be 64 lower-case hex digits")
+    }
+    if c.mode != "cdc" && c.mode != "fixed" {
+        return Err("chunker.mode must be \"cdc\" or \"fixed\", found {quote(c.mode)}")
+    }
+    if c.chunk_size < MIN_CHUNK || c.chunk_size > MAX_CHUNK {
+        return Err("chunker.size must be between {MIN_CHUNK} and {MAX_CHUNK}, found {c.chunk_size}")
+    }
+    if c.mode == "cdc" && !chunker.is_pow2(c.chunk_size) {
+        return Err("chunker.size must be a power of two in cdc mode, found {c.chunk_size}")
+    }
+    if c.level < 0 || c.level > 9 {
+        return Err("compression.level must be between 0 and 9, found {c.level}")
+    }
+    if c.pack_size < 4096 || c.pack_size > 1 << 30 {
+        return Err("pack.target_size must be between 4096 and {1 << 30}, found {c.pack_size}")
+    }
+    for e in c.excludes {
+        if e.is_empty() {
+            return Err("backup.exclude: empty pattern")
+        }
+        let _ = glob.compile(e).map_err(fn(m) { "backup.exclude: {m}" })?
+    }
+    Ok(c)
+}
+
+/// Reads and checks the text of `config.toml`.
+pub fn parse(text: Str) -> Result[Config, Str] {
+    let doc = toml.parse(text)?
+    let top = match doc {
+        toml.Table(ps) => ps,
+        _ => return Err("not a table"),
+    }
+    only_keys(top, "config", ["repository", "chunker", "compression", "pack", "backup"])?
+    let repo = table(doc, "repository")?
+    if repo.is_empty() {
+        return Err("no [repository] section: not a snap repository configuration")
+    }
+    only_keys(repo, "repository", ["version", "id", "created"])?
+    let ch = table(doc, "chunker")?
+    only_keys(ch, "chunker", ["mode", "size"])?
+    let comp = table(doc, "compression")?
+    only_keys(comp, "compression", ["level"])?
+    let pk = table(doc, "pack")?
+    only_keys(pk, "pack", ["target_size"])?
+    let bk = table(doc, "backup")?
+    only_keys(bk, "backup", ["exclude"])?
+    let d = defaults("", "")
+    var excludes: [Str] = []
+    for (k, v) in bk {
+        if k == "exclude" {
+            let items = v.as_array().ok_or("backup.exclude must be an array of strings")?
+            for it in items {
+                excludes.push(it.as_str().ok_or("backup.exclude must hold strings, found {it.kind()}")?)
+            }
+        }
+    }
+    let c = Config {
+        version: get_int(repo, "repository", "version", None)?,
+        id: get_str(repo, "repository", "id", None)?,
+        created: get_str(repo, "repository", "created", Some(""))?,
+        mode: get_str(ch, "chunker", "mode", Some(d.mode))?,
+        chunk_size: get_int(ch, "chunker", "size", Some(d.chunk_size))?,
+        level: get_int(comp, "compression", "level", Some(d.level))?,
+        pack_size: get_int(pk, "pack", "target_size", Some(d.pack_size))?,
+        excludes: excludes,
+    }
+    validate(c)
+}
+
+/// The chunker parameters of `c`.
+pub fn chunk_params(c: Config) -> chunker.Params {
+    if c.mode == "fixed" {
+        chunker.fixed(max(1, c.chunk_size))
+    } else {
+        chunker.cdc(max(64, c.chunk_size))
+    }
+}
+
+const ID: Str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "render and parse round trip" {
+    var c = defaults(ID, "2026-12-15T00:00:00.000Z")
+    c.excludes = ["*.tmp", "a \"quoted\" name", "back\\slash", "ünï"]
+    let back = parse(render(c)).unwrap()
+    assert(back == c)
+    var f = c
+    f.mode = "fixed"
+    f.chunk_size = 1000
+    f.level = 0
+    assert(parse(render(f)).unwrap() == f)
+    assert(chunk_params(f).fixed && chunk_params(f).avg == 1000)
+    assert(!chunk_params(c).fixed)
+}
+
+test "defaults fill missing sections" {
+    let c = parse("[repository]\nversion = 1\nid = \"{ID}\"\n").unwrap()
+    assert(c.mode == "cdc" && c.level == 6 && c.excludes == [])
+}
+
+fn err_of(text: Str) -> Str {
+    match parse(text) {
+        Ok(_) => "no error",
+        Err(e) => e,
+    }
+}
+
+test "malformed configurations are refused with the key's name" {
+    let head = "[repository]\nversion = 1\nid = \"{ID}\"\n"
+    assert(err_of("").contains("no [repository] section"))
+    assert(err_of("[repository\n").contains("line 1"))
+    assert(err_of("[repository]\nversion = 2\nid = \"{ID}\"\n").contains("unsupported repository version"))
+    assert(err_of("[repository]\nversion = \"1\"\nid = \"{ID}\"\n").contains("repository.version must be an integer"))
+    assert(err_of("[repository]\nversion = 1\n").contains("repository.id is missing"))
+    assert(err_of("[repository]\nversion = 1\nid = \"abc\"\n").contains("repository.id"))
+    assert(err_of(head + "[chunker]\nmode = \"rabin\"\n").contains("chunker.mode"))
+    assert(err_of(head + "[chunker]\nsize = 1000\n").contains("power of two"))
+    assert(err_of(head + "[chunker]\nsize = 1\n").contains("between"))
+    assert(err_of(head + "[chunker]\nmode = \"fixed\"\nsize = 1000\n") == "no error")
+    assert(err_of(head + "[compression]\nlevel = 12\n").contains("compression.level"))
+    assert(err_of(head + "[compression]\nlvl = 1\n").contains("unknown key compression.lvl"))
+    assert(err_of(head + "[pack]\ntarget_size = 1\n").contains("pack.target_size"))
+    assert(err_of(head + "[backup]\nexclude = \"*.tmp\"\n").contains("array"))
+    assert(err_of(head + "[backup]\nexclude = [1]\n").contains("strings"))
+    assert(err_of(head + "[backup]\nexclude = [\"a[b\"]\n").contains("unclosed"))
+    assert(err_of(head + "[extra]\nx = 1\n").contains("unknown key config.extra"))
+    assert(err_of("repository = 5\n").contains("must be a table"))
+}
+
+test "quote escapes control characters" {
+    assert(quote("a\u{1}b") == "\"a\\u0001b\"")
+    assert(toml.parse("x = " + quote("tab\there \"q\" \\ \u{7f}")).unwrap().get("x").unwrap().as_str() == Some("tab\there \"q\" \\ \u{7f}"))
+}

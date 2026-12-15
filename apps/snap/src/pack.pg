@@ -1,0 +1,408 @@
+// Pack files: many compressed chunks ("blobs") in one file, in a self-describing format,
+// so that the index can be rebuilt from the packs alone and every byte is covered by a
+// checksum.
+//
+//     pack    = "SNPK" version:u8 record* trailer
+//     record  = 0xB1 body_len:varint body crc32(tag, body_len, body):u32le
+//     body    = id:32 bytes (SHA-256 of the raw data) raw_len:varint codec:u8 payload
+//     trailer = 0xEE count:varint crc32(every byte before it):u32le
+//
+// codec 0 stores the payload raw, codec 1 is zlib. A pack's file name is the SHA-256 of
+// its whole content, so renaming, truncating or editing one is detected too.
+
+import binfmt
+import crypto
+import zlib
+
+pub const VERSION: Int = 1
+pub const TAG_BLOB: Int = 0xB1
+pub const TAG_END: Int = 0xEE
+pub const CODEC_RAW: Int = 0
+pub const CODEC_ZLIB: Int = 1
+
+/// Where a blob lives: the pack's id, the record's offset and total length in the pack,
+/// and the length of the data once decompressed.
+pub struct Loc {
+    pack: Str,
+    offset: Int,
+    length: Int,
+    raw_len: Int,
+}
+
+/// A record read back from a pack.
+pub struct Blob {
+    id: Str,
+    raw_len: Int,
+    codec: Int,
+    payload: [UInt8],
+}
+
+/// A record found while scanning a pack: its id, offset, length and stored size.
+pub struct RecordInfo {
+    id: Str,
+    offset: Int,
+    length: Int,
+    raw_len: Int,
+    stored: Int,
+}
+
+/// A pack being filled.
+pub struct Writer {
+    buf: [UInt8],
+    // (id, offset, length, raw_len) of each record so far
+    records: [(Str, Int, Int, Int)],
+}
+
+fn magic() -> [UInt8] {
+    binfmt.ascii("SNPK")
+}
+
+/// An empty pack: just the header.
+pub fn writer() -> Writer {
+    var b = magic()
+    b.push(VERSION.to_uint8())
+    Writer { buf: b, records: [] }
+}
+
+/// `data` encoded for storage at zlib `level` (0 means never compress): the codec and
+/// the payload. Data that does not shrink is stored raw.
+pub fn encode_payload(data: [UInt8], level: Int) -> (Int, [UInt8])
+    requires level >= 0 && level <= 9
+{
+    if level == 0 || data.len() < 64 {
+        return (CODEC_RAW, data)
+    }
+    let z = zlib.compress_level(data, level)
+    if z.len() < data.len() {
+        (CODEC_ZLIB, z)
+    } else {
+        (CODEC_RAW, data)
+    }
+}
+
+/// One complete record (tag to checksum).
+pub fn encode_record(id: [UInt8], raw_len: Int, codec: Int, payload: [UInt8]) -> [UInt8]
+    requires raw_len >= 0 && codec >= 0 && codec < 256
+{
+    var body = id
+    binfmt.put_varint(&body, raw_len)
+    body.push(codec.to_uint8())
+    body = body + payload
+    var rec: [UInt8] = [TAG_BLOB.to_uint8()]
+    binfmt.put_varint(&rec, body.len())
+    rec = rec + body
+    let crc = zlib.crc32(rec)
+    binfmt.put_u32(&rec, crc)
+    rec
+}
+
+impl Writer {
+    /// Bytes written so far.
+    pub fn size(self) -> Int {
+        self.buf.len()
+    }
+
+    /// Number of blobs.
+    pub fn count(self) -> Int {
+        self.records.len()
+    }
+
+    /// Appends a blob already encoded with `encode_payload`.
+    pub fn add(inout self, id: [UInt8], raw_len: Int, codec: Int, payload: [UInt8])
+        requires raw_len >= 0 && codec >= 0 && codec < 256
+    {
+        let rec = encode_record(id, raw_len, codec, payload)
+        self.records.push((binfmt.hex(id), self.buf.len(), rec.len(), raw_len))
+        self.buf = self.buf + rec
+    }
+
+    /// Appends a complete record copied from another pack (used by gc to repack).
+    pub fn add_record(inout self, id: Str, raw_len: Int, rec: [UInt8]) {
+        self.records.push((id, self.buf.len(), rec.len(), raw_len))
+        self.buf = self.buf + rec
+    }
+
+    /// The finished pack: its bytes, its id and the location of every blob in it.
+    pub fn finish(self) -> ([UInt8], Str, [(Str, Loc)]) {
+        var b = self.buf
+        b.push(TAG_END.to_uint8())
+        binfmt.put_varint(&b, self.records.len())
+        let crc = zlib.crc32(b)
+        binfmt.put_u32(&b, crc)
+        let pid = crypto.sha256_hex(b)
+        var locs: [(Str, Loc)] = []
+        for (id, off, len, raw) in self.records {
+            locs.push((id, Loc { pack: pid, offset: off, length: len, raw_len: raw }))
+        }
+        (b, pid, locs)
+    }
+}
+
+/// Parses the record that starts at `r`'s position, checking its checksum.
+fn read_one(inout r: binfmt.Reader) -> Result[(Blob, Int, Int), Str] {
+    let start = r.pos
+    let tag = r.byte()?
+    if tag != TAG_BLOB {
+        r.pos = start
+        return Err(r.fail("expected a blob record, found tag {tag}"))
+    }
+    let body_len = r.varint()?
+    if body_len < 34 {
+        return Err(r.fail("record body too short ({body_len} bytes)"))
+    }
+    let body_start = r.pos
+    r.skip(body_len)?
+    let crc_at = r.pos
+    let stored_crc = r.u32()?
+    let actual = zlib.crc32(r.data.slice(start, crc_at))
+    if actual != stored_crc {
+        r.pos = start
+        return Err(r.fail("record checksum mismatch"))
+    }
+    var b = binfmt.reader(r.data.slice(body_start, crc_at), r.what)
+    let id = b.take(32)?
+    let raw_len = b.varint()?
+    let codec = b.byte()?
+    if codec != CODEC_RAW && codec != CODEC_ZLIB {
+        return Err(r.fail("unknown codec {codec}"))
+    }
+    let payload = b.take(b.remaining())?
+    if codec == CODEC_RAW && payload.len() != raw_len {
+        return Err(r.fail("raw blob of {payload.len()} bytes claims {raw_len}"))
+    }
+    Ok((Blob { id: binfmt.hex(id), raw_len: raw_len, codec: codec, payload: payload }, start, r.pos - start))
+}
+
+/// The record at `offset` (of `length` bytes) of the pack `data`.
+pub fn read_record(data: [UInt8], offset: Int, length: Int, what: Str) -> Result[Blob, Str] {
+    if offset < 5 || length < 1 || offset + length > data.len() {
+        return Err("{what}: record at {offset}+{length} lies outside the pack ({data.len()} bytes)")
+    }
+    var r = binfmt.reader(data, what)
+    r.pos = offset
+    let (blob, _, len) = read_one(&r)?
+    if len != length {
+        return Err("{what}: record at {offset} is {len} bytes, the index says {length}")
+    }
+    Ok(blob)
+}
+
+/// The raw bytes of a record (for copying it to another pack).
+pub fn record_bytes(data: [UInt8], offset: Int, length: Int) -> [UInt8] {
+    data.slice(offset, offset + length)
+}
+
+/// The original data of `blob`, decompressed and checked against its id.
+pub fn decode_blob(blob: Blob, what: Str) -> Result[[UInt8], Str] {
+    let data = if blob.codec == CODEC_ZLIB {
+        zlib.decompress_limit(blob.payload, blob.raw_len).map_err(fn(e) { "{what}: blob {blob.id.slice(0, 12)}: {e}" })?
+    } else {
+        blob.payload
+    }
+    if data.len() != blob.raw_len {
+        return Err("{what}: blob {blob.id.slice(0, 12)} decodes to {data.len()} bytes, expected {blob.raw_len}")
+    }
+    if crypto.sha256_hex(data) != blob.id {
+        return Err("{what}: blob {blob.id.slice(0, 12)} content does not match its hash")
+    }
+    Ok(data)
+}
+
+/// What a tolerant scan found: the records that are intact and a description of each
+/// problem. A damaged record is skipped using its length field when that still points
+/// inside the pack, so one flipped byte costs one chunk, not the whole pack.
+pub struct ScanResult {
+    records: [RecordInfo],
+    problems: [Str],
+}
+
+/// Checks a whole pack (header, every record checksum, trailer, whole-file checksum),
+/// going on after damaged records where it can.
+pub fn scan_lenient(data: [UInt8], what: Str) -> ScanResult {
+    var res = ScanResult { records: [], problems: [] }
+    var r = binfmt.reader(data, what)
+    if let Err(e) = r.expect(magic(), "snap pack") {
+        res.problems.push(e)
+        return res
+    }
+    match r.byte() {
+        Ok(v) if v == VERSION => {},
+        Ok(v) => {
+            res.problems.push(r.fail("unsupported pack version {v}"))
+            return res
+        }
+        Err(e) => {
+            res.problems.push(e)
+            return res
+        }
+    }
+    var damaged = 0
+    while true {
+        if r.at_end() {
+            res.problems.push(r.fail("truncated pack: no trailer"))
+            return res
+        }
+        if r.data[r.pos].to_int() == TAG_END {
+            break
+        }
+        let start = r.pos
+        match read_one(&r) {
+            Ok((blob, off, len)) => res.records.push(RecordInfo { id: blob.id, offset: off, length: len, raw_len: blob.raw_len, stored: blob.payload.len() }),
+            Err(e) => {
+                res.problems.push(e)
+                damaged += 1
+                // skip the record if its header still makes sense
+                r.pos = start + 1
+                match r.varint() {
+                    Ok(n) if n >= 34 && n <= r.remaining() - 4 => r.pos = r.pos + n + 4,
+                    _ => {
+                        res.problems.push(r.fail("cannot find the next record; the rest of the pack is unreadable"))
+                        return res
+                    }
+                }
+            }
+        }
+    }
+    let trailer_at = r.pos
+    r.pos += 1
+    let count = match r.varint() {
+        Ok(c) => c,
+        Err(e) => {
+            res.problems.push(e)
+            return res
+        }
+    }
+    let crc_at = r.pos
+    match r.u32() {
+        Ok(crc) => {
+            if zlib.crc32(data.slice(0, crc_at)) != crc {
+                res.problems.push("{what}: pack checksum mismatch")
+            }
+        }
+        Err(e) => res.problems.push(e),
+    }
+    if !r.at_end() {
+        res.problems.push(r.fail("{r.remaining()} unexpected bytes after the trailer"))
+    }
+    if count != res.records.len() + damaged {
+        res.problems.push("{what}: trailer counts {count} records, found {res.records.len() + damaged} (at offset {trailer_at})")
+    }
+    res
+}
+
+/// Checks a whole pack and lists its records; the first problem is an error.
+pub fn scan(data: [UInt8], what: Str) -> Result[[RecordInfo], Str] {
+    let res = scan_lenient(data, what)
+    if res.problems.len() > 0 {
+        return Err(res.problems[0])
+    }
+    Ok(res.records)
+}
+
+fn sample_pack() -> ([UInt8], Str, [(Str, Loc)], [[UInt8]]) {
+    let datas = [
+        "hello world".bytes(),
+        "abc".repeat(1000).bytes(),
+        [],
+        [0.to_uint8(), 255.to_uint8(), 7.to_uint8()].repeat(50),
+    ]
+    var w = writer()
+    for d in datas {
+        let (codec, payload) = encode_payload(d, 6)
+        w.add(crypto.sha256(d), d.len(), codec, payload)
+    }
+    let (bytes, pid, locs) = w.finish()
+    (bytes, pid, locs, datas)
+}
+
+test "pack round trip" {
+    let (bytes, pid, locs, datas) = sample_pack()
+    assert(pid == crypto.sha256_hex(bytes))
+    assert(locs.len() == 4)
+    let recs = scan(bytes, "p").unwrap()
+    assert(recs.len() == 4)
+    for (i, (id, loc)) in locs.enumerate() {
+        assert(recs[i].offset == loc.offset && recs[i].length == loc.length)
+        let blob = read_record(bytes, loc.offset, loc.length, "p").unwrap()
+        assert(blob.id == id)
+        assert(decode_blob(blob, "p").unwrap() == datas[i])
+    }
+    // the repetitive blob was compressed, the tiny ones stored raw
+    assert(recs[1].stored < 100 && recs[0].stored == 11)
+}
+
+test "empty pack" {
+    let (bytes, _, locs) = writer().finish()
+    assert(locs.len() == 0)
+    assert(scan(bytes, "e").unwrap().len() == 0)
+}
+
+test "corruption is detected" {
+    let (bytes, _, locs, _) = sample_pack()
+    // flip one byte in every position of the second record: its checksum fails
+    let (_, loc) = locs[1]
+    var i = loc.offset
+    while i < loc.offset + loc.length {
+        var bad = bytes
+        bad[i] = (bad[i].to_int() ^ 0x40).to_uint8()
+        assert(scan(bad, "p").is_err())
+        assert(read_record(bad, loc.offset, loc.length, "p").is_err())
+        i += 7
+    }
+    // truncation anywhere
+    for cut in [0, 3, 5, 20, bytes.len() / 2, bytes.len() - 1] {
+        assert(scan(bytes.slice(0, cut), "p").is_err())
+    }
+    // trailing garbage, wrong magic, wrong version
+    assert(scan(bytes + [1.to_uint8()], "p").unwrap_err().contains("unexpected bytes"))
+    var m = bytes
+    m[0] = 88.to_uint8()
+    assert(scan(m, "p").unwrap_err().contains("bad magic"))
+    var v = bytes
+    v[4] = 9.to_uint8()
+    assert(scan(v, "p").unwrap_err().contains("unsupported pack version"))
+    // an index pointing at the wrong place
+    assert(read_record(bytes, loc.offset + 1, loc.length, "p").is_err())
+    assert(read_record(bytes, loc.offset, loc.length + 1, "p").is_err())
+    assert(read_record(bytes, bytes.len() - 2, 10, "p").unwrap_err().contains("outside"))
+}
+
+test "a lenient scan skips one damaged record" {
+    let (bytes, _, locs, _) = sample_pack()
+    let (_, loc) = locs[1]
+    var bad = bytes
+    // a byte inside the payload: the record's checksum fails, its length is intact
+    let at = loc.offset + loc.length - 10
+    bad[at] = (bad[at].to_int() ^ 1).to_uint8()
+    let res = scan_lenient(bad, "p")
+    assert(res.records.len() == 3)
+    assert(res.problems.len() == 2)
+    assert(res.problems[0].contains("record checksum mismatch"))
+    assert(res.problems[1].contains("pack checksum mismatch"))
+    // a damaged length field: the rest cannot be found
+    var bad2 = bytes
+    bad2[loc.offset + 1] = 255.to_uint8()
+    bad2[loc.offset + 2] = 255.to_uint8()
+    let res2 = scan_lenient(bad2, "p")
+    assert(res2.records.len() == 1)
+    assert(res2.problems.any(fn(p) { p.contains("cannot find the next record") }))
+}
+
+test "a blob whose content does not match its id is refused" {
+    let d = "some data".bytes()
+    let (codec, payload) = encode_payload(d, 6)
+    let wrong = Blob { id: crypto.sha256_hex("other".bytes()), raw_len: d.len(), codec: codec, payload: payload }
+    assert(decode_blob(wrong, "x").unwrap_err().contains("does not match"))
+    let short = Blob { id: crypto.sha256_hex(d), raw_len: 3, codec: CODEC_RAW, payload: d }
+    assert(decode_blob(short, "x").unwrap_err().contains("decodes to"))
+    let junk = Blob { id: crypto.sha256_hex(d), raw_len: 9, codec: CODEC_ZLIB, payload: d }
+    assert(decode_blob(junk, "x").is_err())
+}
+
+test "encode_payload" {
+    let big = "z".repeat(5000).bytes()
+    let (c1, p1) = encode_payload(big, 6)
+    assert(c1 == CODEC_ZLIB && p1.len() < 100)
+    let (c0, p0) = encode_payload(big, 0)
+    assert(c0 == CODEC_RAW && p0 == big)
+}

@@ -1,0 +1,6 @@
+fn main(io: Io) {
+    let c = io.clock()
+    let a = c.now_ns()
+    let b = c.now_ns()
+    io.println("{b >= a} {a > 1000000} {c.now_ns() / 1000000 - c.now_ms() <= 1}")
+}

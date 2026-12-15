@@ -1,0 +1,19 @@
+// Finding (std, low): `DateTime.iso()` leaves out the milliseconds when they are zero, so
+// the strings it produces do not sort in time order as text ("Z" sorts after "."):
+// 10:00:00Z is written after 10:00:00.500Z although it is earlier. Text timestamps are
+// what one stores in SQLite, CSV or JSON, where text order is what ORDER BY and range
+// queries use. The tracker formats with `format("YYYY-MM-DDThh:mm:ss.SSSZ")` instead.
+//
+//   pg run repro/08_datetime_iso_not_sortable.pg
+//
+// Expected: a fixed-width form (or a documented `iso_ms()`), so that a < b as text iff
+//           a < b as times.
+// Actual:   "2026-12-15T10:00:00Z" > "2026-12-15T10:00:00.500Z" as text -> prints true
+import std.time
+
+fn main(io: Io) {
+    let a = time.parse_iso("2026-12-15T10:00:00Z").unwrap()
+    let b = a.add_ms(500)
+    io.println("{a.iso()} {b.iso()}")
+    io.println("earlier time sorts later as text: {a.iso() > b.iso()}")
+}

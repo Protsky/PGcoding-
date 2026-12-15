@@ -1,0 +1,20 @@
+// Finding: the sqlite package silently truncates text at an embedded NUL.
+// A PG `Str` may contain U+0000 (`chr(0)`, or "\u0000" decoded by std.json), but
+// `pgsq_bind_text` receives a NUL-terminated `const char *` and binds with length -1,
+// so everything after the NUL is lost without an error.
+//
+//   cd apps/tracker && pg run repro/01_sqlite_nul_truncation.pg
+//
+// Expected: the stored value has length 3 (or bind returns an error).
+// Actual:   [[Text("a"), Int(1)]]  - the "b" is gone, no error.
+import sqlite
+
+fn main(io: Io) {
+    let db = sqlite.open_memory().unwrap()
+    db.exec("create table t (x text)").unwrap()
+    let s = "a" + chr(0) + "b"
+    io.println("PG length {s.len()}")
+    let _ = db.execute("insert into t values (?)", [sqlite.Text(s)]).unwrap()
+    io.println(db.query("select x, length(x) from t", []).unwrap().rows())
+    db.close()
+}

@@ -1,0 +1,593 @@
+// transfer: export to and import from JSON (everything: projects, issues, labels,
+// comments, history, with their ids and times) and CSV (issues only, one per row).
+// Exporting, importing into an empty database and exporting again gives the same bytes.
+// An import is one transaction: on any error nothing is imported.
+import sqlite
+import std.json
+import std.csv
+import store
+import model
+import issues
+import schema
+
+pub const FORMAT: Str = "tracker-export"
+
+pub const FORMAT_VERSION: Int = 1
+
+@derive(Json)
+pub struct ExProject {
+    id: Int,
+    key: Str,
+    name: Str,
+    created_at: Str,
+}
+
+@derive(Json)
+pub struct ExComment {
+    id: Int,
+    author: Str,
+    body: Str,
+    created_at: Str,
+}
+
+@derive(Json)
+pub struct ExIssue {
+    id: Int,
+    project: Str,
+    title: Str,
+    body: Str,
+    status: Str,
+    priority: Str,
+    assignee: Option[Str],
+    due: Option[Str],
+    labels: [Str],
+    created_at: Str,
+    updated_at: Str,
+    started_at: Option[Str],
+    closed_at: Option[Str],
+    comments: [ExComment],
+}
+
+@derive(Json)
+pub struct ExEvent {
+    id: Int,
+    issue_id: Int,
+    at: Str,
+    actor: Str,
+    action: Str,
+    field: Option[Str],
+    old_value: Option[Str],
+    new_value: Option[Str],
+}
+
+@derive(Json)
+pub struct Export {
+    format: Str,
+    version: Int,
+    projects: [ExProject],
+    issues: [ExIssue],
+    history: [ExEvent],
+}
+
+// ---- export ----
+
+/// Everything in the database, ordered by id.
+pub fn collect(db: sqlite.Db) -> Result[Export, Str] {
+    var projects: [ExProject] = []
+    for p in issues.projects(db)?.sorted_by_id() {
+        projects.push(ExProject { id: p.id, key: p.key, name: p.name, created_at: p.created_at })
+    }
+    let r = db.query("SELECT {issues.ISSUE_COLS} FROM {issues.ISSUE_FROM} ORDER BY i.id", [])?
+    let all = issues.issues_from_rows(db, r.rows())?
+    // comments grouped by issue, in one pass
+    let cr = db.query("SELECT id, issue_id, author, body, created_at FROM comments ORDER BY issue_id, id", [])?
+    var by_issue: HashMap[Int, [ExComment]] = HashMap.new()
+    for row in cr.rows() {
+        let c = ExComment { id: store.int_at(row, 0)?, author: store.text_at(row, 2)?, body: store.text_at(row, 3)?, created_at: store.text_at(row, 4)? }
+        by_issue.update(store.int_at(row, 1)?, [], fn(g) {
+            var a = g
+            a.push(c)
+            a
+        })
+    }
+    var out: [ExIssue] = []
+    for i in all {
+        out.push(ExIssue {
+            id: i.id,
+            project: i.project,
+            title: i.title,
+            body: i.body,
+            status: i.status,
+            priority: model.priority_name(i.priority),
+            assignee: i.assignee,
+            due: i.due,
+            labels: i.labels,
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+            started_at: i.started_at,
+            closed_at: i.closed_at,
+            comments: by_issue.get_or(i.id, []),
+        })
+    }
+    let hr = db.query("SELECT id, issue_id, at, actor, action, field, old_value, new_value FROM history ORDER BY id", [])?
+    var history: [ExEvent] = []
+    for row in hr.rows() {
+        let e = issues.event_from_row(row)?
+        history.push(ExEvent { id: e.id, issue_id: e.issue_id, at: e.at, actor: e.actor, action: e.action, field: e.field, old_value: e.old_value, new_value: e.new_value })
+    }
+    Ok(Export { format: FORMAT, version: FORMAT_VERSION, projects: projects, issues: out, history: history })
+}
+
+fn sorted_by_id(ps: [issues.Project]) -> [issues.Project] {
+    ps.sort_by_key(fn(p) { p.id })
+}
+
+/// The JSON export: one line per project, issue and history row, so that it diffs well.
+pub fn to_json(e: Export) -> Str {
+    var b = StrBuilder.new()
+    b.push_line("\{\"format\":{json.quote(e.format)},\"version\":{e.version},")
+    push_list(&b, "projects", e.projects.map(fn(p) { p.to_json().stringify() }), false)
+    push_list(&b, "issues", e.issues.map(fn(i) { i.to_json().stringify() }), false)
+    push_list(&b, "history", e.history.map(fn(h) { h.to_json().stringify() }), true)
+    b.push_line("\}")
+    b.to_str()
+}
+
+fn push_list(inout b: StrBuilder, name: Str, items: [Str], last: Bool) {
+    b.push("\"{name}\":[")
+    for (k, s) in items.enumerate() {
+        b.push("\n")
+        b.push(s)
+        if k + 1 < items.len() {
+            b.push(",")
+        }
+    }
+    b.push(if last { "]\n" } else { "],\n" })
+}
+
+pub const CSV_HEADER: [Str] = ["id", "project", "title", "body", "status", "priority", "assignee", "due", "labels", "created_at", "updated_at", "started_at", "closed_at"]
+
+/// The issues as CSV with a header row (comments and history are not included).
+pub fn to_csv(e: Export) -> Str {
+    var b = StrBuilder.new()
+    b.push_line(csv.format_row(CSV_HEADER))
+    for i in e.issues {
+        b.push_line(csv.format_row([
+            i.id.to_str(),
+            i.project,
+            i.title,
+            i.body,
+            i.status,
+            i.priority,
+            i.assignee.unwrap_or(""),
+            i.due.unwrap_or(""),
+            i.labels.join(";"),
+            i.created_at,
+            i.updated_at,
+            i.started_at.unwrap_or(""),
+            i.closed_at.unwrap_or(""),
+        ]))
+    }
+    b.to_str()
+}
+
+// ---- validation of imported data ----
+
+fn opt_time(what: Str, s: Option[Str]) -> Result[Option[Str], Str] {
+    match s {
+        Some(t) => Ok(Some(exact_time(what, t)?)),
+        None => Ok(None),
+    }
+}
+
+/// A stored time must already be in the stored form, or the round trip would not be exact.
+fn exact_time(what: Str, t: Str) -> Result[Str, Str] {
+    let c = model.check_time(t).map_err(fn(e) { "{what}: {e}" })?
+    if c != t {
+        return Err("{what}: `{t}` is not in the form {c}")
+    }
+    Ok(t)
+}
+
+/// Checks one imported issue as thoroughly as `create` would, plus the workflow fields.
+fn check_issue(i: ExIssue) -> Result[ExIssue, Str] {
+    let at = "issue {i.id}"
+    if i.id < 1 {
+        return Err("{at}: the id must be positive")
+    }
+    let n = model.check_new(model.NewIssue {
+        project: i.project,
+        title: i.title,
+        body: i.body,
+        priority: model.parse_priority(i.priority).map_err(fn(e) { "{at}: {e}" })?,
+        assignee: i.assignee,
+        due: i.due,
+        labels: i.labels,
+    }).map_err(fn(e) { "{at}: {e}" })?
+    if n.title != i.title {
+        return Err("{at}: the title has surrounding spaces")
+    }
+    if n.labels != i.labels {
+        return Err("{at}: labels must be lower case, unique and sorted")
+    }
+    let st = model.parse_status(i.status).map_err(fn(e) { "{at}: {e}" })?
+    if st.name() != i.status {
+        return Err("{at}: status `{i.status}` is not in its stored form `{st.name()}`")
+    }
+    let _ = exact_time("{at} created_at", i.created_at)?
+    let _ = exact_time("{at} updated_at", i.updated_at)?
+    let _ = opt_time("{at} started_at", i.started_at)?
+    let _ = opt_time("{at} closed_at", i.closed_at)?
+    if st.is_done() != i.closed_at.is_some() {
+        return Err("{at}: closed_at must be set exactly when the status is closed or wontfix")
+    }
+    if st == model.InProgress && i.started_at.is_none() {
+        return Err("{at}: an issue in progress needs started_at")
+    }
+    for c in i.comments {
+        if c.id < 1 {
+            return Err("{at}: comment ids must be positive")
+        }
+        let _ = model.check_user(c.author).map_err(fn(e) { "{at} comment {c.id}: {e}" })?
+        let _ = model.check_body("comment {c.id}", c.body).map_err(fn(e) { "{at}: {e}" })?
+        let _ = exact_time("{at} comment {c.id}", c.created_at)?
+    }
+    Ok(i)
+}
+
+fn check_event(h: ExEvent) -> Result[(), Str] {
+    let at = "history row {h.id}"
+    if h.id < 1 || h.issue_id < 1 {
+        return Err("{at}: ids must be positive")
+    }
+    let _ = exact_time(at, h.at)?
+    for s in [h.actor, h.action, h.field.unwrap_or(""), h.old_value.unwrap_or(""), h.new_value.unwrap_or("")] {
+        let _ = model.check_body(at, s)?
+    }
+    Ok(())
+}
+
+/// Parses and checks a JSON export without touching any database.
+pub fn parse_json(text: Str) -> Result[Export, Str] {
+    let j = json.parse(text).map_err(fn(e) { "not valid JSON: {e}" })?
+    let e = Export.from_json(j).map_err(fn(e) { "not a tracker export: {e}" })?
+    if e.format != FORMAT {
+        return Err("not a tracker export: format is `{e.format}`")
+    }
+    if e.version != FORMAT_VERSION {
+        return Err("export format version {e.version} is not supported (this tracker reads {FORMAT_VERSION})")
+    }
+    var keys: Set[Str] = Set.new()
+    for p in e.projects {
+        let _ = model.check_key(p.key)?
+        let _ = model.check_project_name(p.name)?
+        let _ = exact_time("project {p.key}", p.created_at)?
+        if !keys.insert(p.key) {
+            return Err("project {p.key} appears twice")
+        }
+    }
+    var ids: Set[Int] = Set.new()
+    for i in e.issues {
+        let _ = check_issue(i)?
+        if !keys.contains(i.project) {
+            return Err("issue {i.id}: project {i.project} is not in the export")
+        }
+        if !ids.insert(i.id) {
+            return Err("issue {i.id} appears twice")
+        }
+    }
+    for h in e.history {
+        check_event(h)?
+    }
+    Ok(e)
+}
+
+// ---- writing an import ----
+
+/// Summary of an import.
+pub struct Imported {
+    projects: Int,
+    issues: Int,
+    comments: Int,
+    history: Int,
+}
+
+fn insert_issue(db: sqlite.Db, pid: Int, i: ExIssue, label_ids: HashMap[Str, Int]) -> Result[Int, Str] {
+    let taken = db.query("SELECT count(*) FROM issues WHERE id = ?", [sqlite.Int(i.id)])?
+    if store.scalar_int(taken)? > 0 {
+        return Err("issue {i.id} already exists in the database")
+    }
+    let _ = db.execute("INSERT INTO issues (id, project_id, title, body, status, priority, assignee, due, created_at, updated_at, started_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        sqlite.Int(i.id),
+        sqlite.Int(pid),
+        sqlite.Text(i.title),
+        sqlite.Text(i.body),
+        sqlite.Text(i.status),
+        sqlite.Int(model.parse_priority(i.priority)?),
+        store.opt(i.assignee),
+        store.opt(i.due),
+        sqlite.Text(i.created_at),
+        sqlite.Text(i.updated_at),
+        store.opt(i.started_at),
+        store.opt(i.closed_at),
+    ])?
+    for l in i.labels {
+        let lid = match label_ids.get(l) {
+            Some(x) => x,
+            None => return Err("label {l} was not prepared"),
+        }
+        let _ = db.execute("INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)", [sqlite.Int(i.id), sqlite.Int(lid)])?
+    }
+    var nc = 0
+    for c in i.comments {
+        let _ = db.execute("INSERT INTO comments (id, issue_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)", [sqlite.Int(c.id), sqlite.Int(i.id), sqlite.Text(c.author), sqlite.Text(c.body), sqlite.Text(c.created_at)]).map_err(fn(e) { "issue {i.id} comment {c.id}: {e}" })?
+        nc += 1
+    }
+    Ok(nc)
+}
+
+/// The ids of every label the issues use, created where missing.
+fn prepare_labels(db: sqlite.Db, all: [ExIssue]) -> Result[HashMap[Str, Int], Str] {
+    var names: Set[Str] = Set.new()
+    for i in all {
+        for l in i.labels {
+            let _ = names.insert(l)
+        }
+    }
+    var out: HashMap[Str, Int] = HashMap.new()
+    for l in names.to_array().sorted() {
+        let _ = db.execute("INSERT OR IGNORE INTO labels (name) VALUES (?)", [sqlite.Text(l)])?
+        let id = store.scalar_int(db.query("SELECT id FROM labels WHERE name = ?", [sqlite.Text(l)])?)?
+        out.set(l, id)
+    }
+    Ok(out)
+}
+
+/// Restores a JSON export into the database (in the caller's transaction). Projects
+/// that exist with the same key are reused; issue, comment and history ids must be free.
+/// The history is restored as it was exported: an import is a restore, not an edit.
+pub fn import_export(db: sqlite.Db, e: Export) -> Result[Imported, Str] {
+    var pids: HashMap[Str, Int] = HashMap.new()
+    var np = 0
+    for p in e.projects {
+        let r = db.query("SELECT id FROM projects WHERE key = ?", [sqlite.Text(p.key)])?
+        if r.len() > 0 {
+            pids.set(p.key, store.int_at(r.rows()[0], 0)?)
+        } else {
+            let taken = store.scalar_int(db.query("SELECT count(*) FROM projects WHERE id = ?", [sqlite.Int(p.id)])?)?
+            if taken > 0 {
+                let _ = db.execute("INSERT INTO projects (key, name, created_at) VALUES (?, ?, ?)", [sqlite.Text(p.key), sqlite.Text(p.name), sqlite.Text(p.created_at)])?
+            } else {
+                let _ = db.execute("INSERT INTO projects (id, key, name, created_at) VALUES (?, ?, ?, ?)", [sqlite.Int(p.id), sqlite.Text(p.key), sqlite.Text(p.name), sqlite.Text(p.created_at)])?
+            }
+            pids.set(p.key, db.last_insert_id())
+            np += 1
+        }
+    }
+    let label_ids = prepare_labels(db, e.issues)?
+    var nc = 0
+    for i in e.issues {
+        let pid = pids.get(i.project).unwrap()
+        nc += insert_issue(db, pid, i, label_ids)?
+    }
+    for h in e.history {
+        let _ = db.execute("INSERT INTO history (id, issue_id, at, actor, action, field, old_value, new_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [sqlite.Int(h.id), sqlite.Int(h.issue_id), sqlite.Text(h.at), sqlite.Text(h.actor), sqlite.Text(h.action), store.opt(h.field), store.opt(h.old_value), store.opt(h.new_value)]).map_err(fn(e) { "history row {h.id}: {e}" })?
+    }
+    Ok(Imported { projects: np, issues: e.issues.len(), comments: nc, history: e.history.len() })
+}
+
+fn opt_field(s: Str) -> Option[Str] {
+    if s == "" { None } else { Some(s) }
+}
+
+/// Parses a CSV of issues (the columns of CSV_HEADER, in any order; only `project` and
+/// `title` are required). Rows without an id get one from the database; missing times
+/// are `now`. Errors name the CSV line.
+pub fn parse_csv(text: Str, now: Str) -> Result[[ExIssue], Str] {
+    let rows = csv.parse(text)?
+    if rows.is_empty() {
+        return Err("the CSV file is empty (it needs at least a header row)")
+    }
+    let header = rows[0]
+    for h in header {
+        if !CSV_HEADER.contains(h) {
+            return Err("line 1: unknown column `{h}` (known: {CSV_HEADER.join(", ")})")
+        }
+    }
+    for need in ["project", "title"] {
+        if !header.contains(need) {
+            return Err("line 1: the column `{need}` is required")
+        }
+    }
+    var out: [ExIssue] = []
+    for k in 1..rows.len() {
+        let row = rows[k]
+        if row == [""] {
+            continue
+        }
+        let at = "line {k + 1}"
+        if row.len() != header.len() {
+            return Err("{at}: {row.len()} fields, the header has {header.len()}")
+        }
+        let get = fn(name: Str) -> Str {
+            match header.index_of(name) {
+                Some(c) => row[c],
+                None => "",
+            }
+        }
+        let id = if get("id") == "" { 0 } else { model.parse_id(get("id")).map_err(fn(e) { "{at}: {e}" })? }
+        let status = if get("status") == "" { "open" } else { get("status") }
+        let priority = if get("priority") == "" { "normal" } else { get("priority") }
+        let created = if get("created_at") == "" { now } else { get("created_at") }
+        let updated = if get("updated_at") == "" { created } else { get("updated_at") }
+        let labels = if get("labels") == "" { [] } else { get("labels").split(";") }
+        let st = model.parse_status(status).map_err(fn(e) { "{at}: {e}" })?
+        let closed = opt_field(get("closed_at"))
+        let started = opt_field(get("started_at"))
+        let i = ExIssue {
+            id: id,
+            project: get("project"),
+            title: get("title"),
+            body: get("body"),
+            status: st.name(),
+            priority: model.priority_name(model.parse_priority(priority).map_err(fn(e) { "{at}: {e}" })?),
+            assignee: opt_field(get("assignee")),
+            due: opt_field(get("due")),
+            labels: model.check_labels(labels).map_err(fn(e) { "{at}: {e}" })?,
+            created_at: model.check_time(created).map_err(fn(e) { "{at}: {e}" })?,
+            updated_at: model.check_time(updated).map_err(fn(e) { "{at}: {e}" })?,
+            started_at: if st == model.InProgress && started.is_none() { Some(now) } else { started },
+            closed_at: if st.is_done() && closed.is_none() { Some(now) } else { closed },
+            comments: [],
+        }
+        let checked = check_issue(if i.id == 0 { ExIssue { id: 1, ..i } } else { i }).map_err(fn(e) { "{at}: {e}" })?
+        out.push(if i.id == 0 { ExIssue { id: 0, ..checked } } else { checked })
+    }
+    Ok(out)
+}
+
+/// Imports CSV rows (in the caller's transaction). Missing projects are created with the
+/// key as their name. Each imported issue gets an `import` history row.
+pub fn import_csv_rows(db: sqlite.Db, rows: [ExIssue], actor: Str, now: Str) -> Result[Imported, Str] {
+    var np = 0
+    let label_ids = prepare_labels(db, rows)?
+    var pids: HashMap[Str, Int] = HashMap.new()
+    for (k, i) in rows.enumerate() {
+        let pid = match pids.get(i.project) {
+            Some(p) => p,
+            None => {
+                let r = db.query("SELECT id FROM projects WHERE key = ?", [sqlite.Text(i.project)])?
+                let p = if r.len() > 0 {
+                    store.int_at(r.rows()[0], 0)?
+                } else {
+                    np += 1
+                    issues.add_project(db, i.project, i.project, now)?
+                }
+                pids.set(i.project, p)
+                p
+            },
+        }
+        let id = if i.id > 0 {
+            i.id
+        } else {
+            let next = db.query("SELECT coalesce(max(id), 0) + 1 FROM issues", [])?
+            store.scalar_int(next)?
+        }
+        let _ = insert_issue(db, pid, ExIssue { id: id, ..i }, label_ids).map_err(fn(e) { "row {k + 1}: {e}" })?
+        issues.record(db, id, actor, now, "import", None, None, Some(i.title))?
+    }
+    Ok(Imported { projects: np, issues: rows.len(), comments: 0, history: rows.len() })
+}
+
+// ---- tests ----
+
+const T: Str = "2026-12-01T09:00:00.000Z"
+
+fn fresh(io: Io) -> store.Store {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), T).unwrap()
+    st
+}
+
+fn hostile() -> [Str] {
+    [
+        "'; DROP TABLE issues; --",
+        "Robert'); DELETE FROM history; --",
+        "\"double\" and 'single' and `back`",
+        "comma, \"quote\"\nnew line\r\nCRLF and a lone \r CR",
+        "Ünïcödé 中文 العربية 🐛🚀 \u{200B}zero width\u{FEFF}",
+        "tab\tand backslash \\ and %_ wildcards",
+        "\u{10FFFF} last scalar, \u{7F}x",
+    ]
+}
+
+fn populate(io: Io, st: store.Store) {
+    let db = st.db
+    let _ = issues.add_project(db, "WEB", "Web 'site'", T).unwrap()
+    let _ = issues.add_project(db, "API", "API, \"v2\"", T).unwrap()
+    for (k, h) in hostile().enumerate() {
+        let title = h.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{7F}", "")
+        let n = model.NewIssue {
+            project: if k % 2 == 0 { "WEB" } else { "API" },
+            title: title,
+            body: h.replace("\u{7F}", ""),
+            priority: k % 4 + 1,
+            assignee: if k % 3 == 0 { None } else { Some("dev{k}") },
+            due: if k % 2 == 0 { Some("2027-01-0{k + 1}") } else { None },
+            labels: if k % 2 == 0 { ["bug", "area:ui"] } else { [] },
+        }
+        let id = issues.create(db, n, "ann", T).unwrap()
+        let _ = issues.comment(db, id, "bob", h.replace("\u{7F}", ""), T).unwrap()
+    }
+    let _ = issues.set_status(db, 2, model.InProgress, "ann", "2026-12-02T00:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 2, model.Closed, "ann", "2026-12-03T00:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 3, model.WontFix, "ann", "2026-12-03T00:00:00.000Z").unwrap()
+}
+
+test "json round trip is exact" (io: Io) {
+    let a = fresh(io)
+    populate(io, a)
+    let text = to_json(collect(a.db).unwrap())
+    let b = fresh(io)
+    let e = parse_json(text).unwrap()
+    let n = store.tx(io.clock(), b, fn(db: sqlite.Db) -> Result[Imported, Str] { import_export(db, e) }).unwrap()
+    assert(n.issues == 7 && n.comments == 7 && n.projects == 2)
+    assert(to_json(collect(b.db).unwrap()) == text)
+    // a second import of the same data conflicts and leaves everything as it was
+    let again = store.tx(io.clock(), b, fn(db: sqlite.Db) -> Result[Imported, Str] { import_export(db, e) })
+    assert(again.unwrap_err().contains("already exists"))
+    assert(to_json(collect(b.db).unwrap()) == text)
+    store.close(a)
+    store.close(b)
+}
+
+test "csv round trip is exact" (io: Io) {
+    let a = fresh(io)
+    populate(io, a)
+    let text = to_csv(collect(a.db).unwrap())
+    let b = fresh(io)
+    let rows = parse_csv(text, T).unwrap()
+    let _ = store.tx(io.clock(), b, fn(db: sqlite.Db) -> Result[Imported, Str] { import_csv_rows(db, rows, "ann", T) }).unwrap()
+    assert(to_csv(collect(b.db).unwrap()) == text)
+    store.close(a)
+    store.close(b)
+}
+
+test "csv import fills defaults and checks rows" (io: Io) {
+    let rows = parse_csv("project,title\nWEB,first\n\nWEB,second\n", T).unwrap()
+    assert(rows.len() == 2 && rows[0].status == "open" && rows[0].created_at == T && rows[0].id == 0)
+    assert(parse_csv("", T).unwrap_err().contains("empty"))
+    assert(parse_csv("project,title,colour\n", T).unwrap_err().contains("unknown column `colour`"))
+    assert(parse_csv("title\nx\n", T).unwrap_err().contains("`project` is required"))
+    assert(parse_csv("project,title\nWEB\n", T).unwrap_err().contains("line 2: 1 fields"))
+    assert(parse_csv("project,title,status\nWEB,x,done\n", T).unwrap_err().contains("line 2: unknown status"))
+    assert(parse_csv("project,title,due\nWEB,x,2026-02-30\n", T).unwrap_err().contains("line 2"))
+    assert(parse_csv("project,title\nweb,x\n", T).unwrap_err().contains("invalid project key"))
+    assert(parse_csv("project,title\nWEB,\"unterminated\n", T).unwrap_err().contains("unterminated"))
+    let st = fresh(io)
+    let n = store.tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Imported, Str] { import_csv_rows(db, rows, "ann", T) }).unwrap()
+    assert(n.projects == 1 && n.issues == 2)
+    assert(issues.get(st.db, 2).unwrap().title == "second")
+    store.close(st)
+}
+
+test "json import refuses bad documents" {
+    assert(parse_json("not json").unwrap_err().contains("not valid JSON"))
+    assert(parse_json("[]").unwrap_err().contains("not a tracker export"))
+    let ok = "\{\"format\":\"tracker-export\",\"version\":1,\"projects\":[],\"issues\":[],\"history\":[]\}"
+    assert(parse_json(ok).is_ok())
+    assert(parse_json(ok.replace("\"version\":1", "\"version\":2")).unwrap_err().contains("version 2"))
+    assert(parse_json(ok.replace("tracker-export", "other")).unwrap_err().contains("format"))
+    let issue = "\{\"id\":1,\"project\":\"WEB\",\"title\":\"t\",\"body\":\"\",\"status\":\"open\",\"priority\":\"normal\",\"assignee\":null,\"due\":null,\"labels\":[],\"created_at\":\"{T}\",\"updated_at\":\"{T}\",\"started_at\":null,\"closed_at\":null,\"comments\":[]\}"
+    let proj = "\{\"id\":1,\"key\":\"WEB\",\"name\":\"Web\",\"created_at\":\"{T}\"\}"
+    let doc = ok.replace("\"projects\":[]", "\"projects\":[{proj}]").replace("\"issues\":[]", "\"issues\":[{issue}]")
+    assert(parse_json(doc).is_ok())
+    assert(parse_json(doc.replace("\"status\":\"open\"", "\"status\":\"closed\"")).unwrap_err().contains("closed_at"))
+    assert(parse_json(doc.replace("\"title\":\"t\"", "\"title\":\" t\"")).unwrap_err().contains("spaces"))
+    assert(parse_json(doc.replace("\"priority\":\"normal\"", "\"priority\":\"huge\"")).unwrap_err().contains("priority"))
+    assert(parse_json(doc.replace("\"created_at\":\"{T}\",\"updated", "\"created_at\":\"2026-12-01T09:00:00Z\",\"updated")).unwrap_err().contains("not in the form"))
+    assert(parse_json(doc.replace("\"project\":\"WEB\"", "\"project\":\"API\"")).unwrap_err().contains("not in the export"))
+    assert(parse_json(doc.replace("\"title\":\"t\"", "\"title\":\"a\\u0000b\"")).unwrap_err().contains("U+0000"))
+    assert(parse_json(doc.replace("\"labels\":[]", "\"labels\":[\"b\",\"a\"]")).unwrap_err().contains("sorted"))
+    assert(parse_json(doc.replace("[{issue}]", "[{issue},{issue}]")).unwrap_err().contains("twice"))
+}

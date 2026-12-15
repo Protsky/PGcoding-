@@ -1,0 +1,25 @@
+// What a backup tool needs from the file system and `Fs` does not offer. Each call
+// below is refused by `pg check` (E0333, no such method); snap binds mkdir and rename
+// to libc with `unsafe extern` (src/fsx.pg) and does without the rest:
+//   - mkdir / remove_dir: restore must create directories (remove_file happens to
+//     remove an empty directory, since it calls remove(3));
+//   - rename: atomic replacement of index and snapshot files;
+//   - stat / lstat: file size, mtime and mode (restore cannot keep permissions or
+//     times; backup cannot skip unchanged files by mtime; symlinks cannot be told from
+//     their targets, so they are followed and link cycles need a depth limit);
+//   - symlink / readlink, chmod, fsync;
+//   - open / read(n) / seek / append_bytes: files can only be read and written whole,
+//     so a 60 MB file costs 120 MB of memory (see #8) and restore assembles each file
+//     in memory before writing it.
+// Expected: these exist on Fs (with Result errors).
+// Actual:   error[E0333]: no method `mkdir` on type `std.Fs` (and so on).
+// Command:  pg check repro/11_fs_missing_api.pg
+fn main(io: Io) {
+    let fs = io.fs()
+    let _ = fs.mkdir("/tmp/x")
+    let _ = fs.rename("/tmp/x", "/tmp/y")
+    let _ = fs.stat("/tmp/y")
+    let _ = fs.lstat("/tmp/y")
+    let _ = fs.read_link("/tmp/y")
+    let _ = fs.open("/tmp/y")
+}

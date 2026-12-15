@@ -1,0 +1,386 @@
+// Backup, restore, listing and comparing snapshots.
+//
+// Backup data flow: walk the tree -> read files in batches (about 32 MiB) -> cut each
+// file into chunks -> hash every chunk (SHA-256, in parallel) -> look the ids up in the
+// index (deduplication across files and snapshots) -> compress the new chunks (zlib, in
+// parallel) -> append them to the open pack -> when the pack reaches its target size,
+// write it -> at the end write the last pack, one index file for the new packs and the
+// snapshot manifest.
+//
+// Restore reads the manifest, and for each file reads its chunks back through a small
+// pack cache, checks each against its hash, and writes the file.
+
+import binfmt
+import chunker
+import config
+import crypto
+import fsx
+import log
+import pack
+import repo
+import snapshot
+import std.time
+import testkit
+import walk
+
+pub const BATCH_BYTES: Int = 32 * 1024 * 1024
+pub const BATCH_FILES: Int = 512
+
+/// What a backup did.
+pub struct BackupResult {
+    id: Str,
+    summary: snapshot.Summary,
+    problems: [Str],
+}
+
+// The state of a running backup.
+struct Job {
+    params: chunker.Params,
+    gear: [Int],
+    level: Int,
+    pack_size: Int,
+    writer: pack.Writer,
+    added: Set[Str],
+    new_locs: [(Str, pack.Loc)],
+    entries: [snapshot.Entry],
+    sum: snapshot.Summary,
+    packs_written: Int,
+}
+
+// A file read into memory, waiting to be chunked.
+struct Pending {
+    rel: Str,
+    data: [UInt8],
+}
+
+// One chunk of a file in a batch: which file, which bytes.
+struct Piece {
+    file: Int,
+    start: Int,
+    end: Int,
+}
+
+fn flush_pack(fs: Fs, con: Console, lg: log.Logger, r: repo.Repo, inout job: Job) -> Result[(), Str] {
+    if job.writer.count() == 0 {
+        return Ok(())
+    }
+    let w = job.writer
+    job.writer = pack.writer()
+    let (bytes, pid, locs) = w.finish()
+    repo.save_pack(fs, r, bytes, pid)?
+    lg.debug(con, "pack written", [log.str("pack", pid.slice(0, 12)), log.int("blobs", locs.len()), log.int("bytes", bytes.len())])
+    job.new_locs = job.new_locs + locs
+    job.packs_written += 1
+    Ok(())
+}
+
+fn hash_piece(datas: [[UInt8]], p: Piece) -> [UInt8] {
+    crypto.sha256(datas[p.file].slice(p.start, p.end))
+}
+
+// Chunks, hashes, deduplicates and stores the files of one batch.
+fn run_batch(fs: Fs, con: Console, lg: log.Logger, r: repo.Repo, inout job: Job, batch: [Pending]) -> Result[(), Str] {
+    let datas = batch.map(fn(p) { p.data })
+    var pieces: [Piece] = []
+    var per_file: [(Int, Int)] = []
+    for (i, d) in datas.enumerate() {
+        let first = pieces.len()
+        for (s, e) in chunker.boundaries(d, job.params, job.gear) {
+            pieces.push(Piece { file: i, start: s, end: e })
+        }
+        per_file.push((first, pieces.len()))
+    }
+    let digests = pieces.par_map(fn(p) { hash_piece(datas, p) })
+    let ids = digests.map(binfmt.hex)
+    // the chunks not yet stored, each once
+    var fresh: [Int] = []
+    var fresh_ids: Set[Str] = Set.new()
+    for (k, id) in ids.enumerate() {
+        if !r.blobs.contains(id) && !job.added.contains(id) && !fresh_ids.contains(id) {
+            fresh_ids.insert(id)
+            fresh.push(k)
+        }
+    }
+    let level = job.level
+    let encoded = fresh.par_map(fn(k) {
+        let p = pieces[k]
+        pack.encode_payload(datas[p.file].slice(p.start, p.end), level)
+    })
+    for (j, k) in fresh.enumerate() {
+        let p = pieces[k]
+        let (codec, payload) = encoded[j]
+        job.writer.add(digests[k], p.end - p.start, codec, payload)
+        job.added.insert(ids[k])
+        job.sum.new_chunks += 1
+        job.sum.new_raw += p.end - p.start
+        job.sum.new_stored += payload.len()
+        if job.writer.size() >= job.pack_size {
+            flush_pack(fs, con, lg, r, &job)?
+        }
+    }
+    for (i, f) in batch.enumerate() {
+        let (a, b) = per_file[i]
+        let chunk_ids = ids.slice(a, b)
+        job.entries.push(snapshot.Entry { path: f.rel, kind: "file", size: f.data.len(), chunks: chunk_ids })
+        job.sum.files += 1
+        job.sum.bytes += f.data.len()
+        job.sum.chunks += chunk_ids.len()
+        lg.debug(con, "file", [log.str("path", f.rel), log.int("size", f.data.len()), log.int("chunks", chunk_ids.len())])
+    }
+    Ok(())
+}
+
+/// Backs up the tree at `root` into `r` and records a snapshot. Files that cannot be
+/// read are skipped and listed in `problems`.
+pub fn backup(fs: Fs, con: Console, lg: log.Logger, inout r: repo.Repo, root: Str, tags: [Str], extra_excludes: [Str], now_ms: Int) -> Result[BackupResult, Str] {
+    let ex = walk.excludes(r.config.excludes + extra_excludes)?
+    let (items, walk_problems) = walk.walk(fs, root, ex)?
+    var problems = walk_problems
+    var job = Job {
+        params: config.chunk_params(r.config),
+        gear: chunker.gear_table(),
+        level: r.config.level,
+        pack_size: r.config.pack_size,
+        writer: pack.writer(),
+        added: Set.new(),
+        new_locs: [],
+        entries: [],
+        sum: snapshot.zero_summary(),
+        packs_written: 0,
+    }
+    var batch: [Pending] = []
+    var batch_bytes = 0
+    for it in items {
+        if it.is_dir {
+            // files of the batch come before this directory in walk order; keep order
+            if batch.len() > 0 {
+                run_batch(fs, con, lg, r, &job, batch)?
+                batch = []
+                batch_bytes = 0
+            }
+            job.entries.push(snapshot.Entry { path: it.rel, kind: "dir", size: 0, chunks: [] })
+            job.sum.dirs += 1
+            continue
+        }
+        let path = fsx.join(root, it.rel)
+        match fs.read_bytes(path) {
+            Ok(data) => {
+                batch_bytes += data.len()
+                batch.push(Pending { rel: it.rel, data: data })
+            }
+            Err(e) => {
+                problems.push(e)
+                job.sum.skipped += 1
+                lg.warn(con, "skipped", [log.str("path", path), log.err(e)])
+                continue
+            }
+        }
+        if batch_bytes >= BATCH_BYTES || batch.len() >= BATCH_FILES {
+            run_batch(fs, con, lg, r, &job, batch)?
+            batch = []
+            batch_bytes = 0
+        }
+    }
+    if batch.len() > 0 {
+        run_batch(fs, con, lg, r, &job, batch)?
+    }
+    flush_pack(fs, con, lg, r, &job)?
+    if job.new_locs.len() > 0 {
+        let idx = repo.save_index(fs, r, job.new_locs)?
+        r.index_files.push(idx)
+        for (id, loc) in job.new_locs {
+            r.blobs.set(id, loc)
+        }
+    }
+    let m = snapshot.Manifest {
+        format: snapshot.FORMAT,
+        time: time.from_unix_ms(now_ms).iso(),
+        unix_ms: now_ms,
+        source: root,
+        tags: tags,
+        summary: job.sum,
+        entries: job.entries,
+    }
+    let id = repo.save_snapshot(fs, r, m)?
+    lg.info(con, "snapshot saved", [log.str("id", id.slice(0, 8)), log.int("files", job.sum.files), log.int("new_chunks", job.sum.new_chunks), log.int("packs", job.packs_written)])
+    Ok(BackupResult { id: id, summary: job.sum, problems: problems })
+}
+
+/// What a restore did.
+pub struct RestoreResult {
+    files: Int,
+    dirs: Int,
+    bytes: Int,
+    pack_reads: Int,
+}
+
+/// Restores snapshot `s` into `dest`, which must not exist or be an empty directory.
+pub fn restore(fs: Fs, con: Console, lg: log.Logger, r: repo.Repo, s: snapshot.Snapshot, dest: Str) -> Result[RestoreResult, Str] {
+    if fs.exists(dest) {
+        if !fs.is_dir(dest) {
+            return Err("destination {dest} exists and is not a directory")
+        }
+        if fs.list_dir(dest)?.len() > 0 {
+            return Err("destination {dest} is not empty")
+        }
+    }
+    fsx.mkdir_all(fs, dest)?
+    var cache = repo.pack_cache()
+    var res = RestoreResult { files: 0, dirs: 0, bytes: 0, pack_reads: 0 }
+    for e in s.manifest.entries {
+        let path = fsx.join(dest, e.path)
+        if e.kind == "dir" {
+            fsx.mkdir(fs, path)?
+            res.dirs += 1
+            continue
+        }
+        var out: [UInt8] = []
+        for c in e.chunks {
+            let data = repo.read_blob(fs, r, &cache, c).map_err(fn(m) { "{e.path}: {m}" })?
+            out = out + data
+        }
+        if out.len() != e.size {
+            return Err("{e.path}: restored {out.len()} bytes, the snapshot says {e.size}")
+        }
+        fs.write_bytes(path, out)?
+        lg.debug(con, "restored", [log.str("path", e.path), log.int("size", out.len())])
+        res.files += 1
+        res.bytes += out.len()
+    }
+    res.pack_reads = cache.reads
+    Ok(res)
+}
+
+/// One line per entry: kind, size and path.
+pub fn ls_lines(s: snapshot.Snapshot) -> [Str] {
+    s.manifest.entries.map(fn(e) {
+        if e.kind == "dir" {
+            "d " + "-".pad_left(12) + "  " + e.path + "/"
+        } else {
+            "f " + e.size.to_str().pad_left(12) + "  " + e.path
+        }
+    })
+}
+
+/// The differences from `a` to `b`: `+ path` added, `- path` removed, `M path` changed
+/// (content or kind), sorted by path.
+pub fn diff_lines(a: snapshot.Snapshot, b: snapshot.Snapshot) -> [Str] {
+    var old: HashMap[Str, snapshot.Entry] = HashMap.new()
+    for e in a.manifest.entries {
+        old.set(e.path, e)
+    }
+    var out: [(Str, Str)] = []
+    var seen: Set[Str] = Set.new()
+    for e in b.manifest.entries {
+        seen.insert(e.path)
+        let shown = if e.kind == "dir" { e.path + "/" } else { e.path }
+        match old.get(e.path) {
+            None => out.push((e.path, "+ " + shown)),
+            Some(o) => {
+                if o.kind != e.kind || o.chunks != e.chunks || o.size != e.size {
+                    out.push((e.path, "M " + shown))
+                }
+            }
+        }
+    }
+    for e in a.manifest.entries {
+        if !seen.contains(e.path) {
+            let shown = if e.kind == "dir" { e.path + "/" } else { e.path }
+            out.push((e.path, "- " + shown))
+        }
+    }
+    out.sort_by_key(fn(p) { p.0 }).map(fn(p) { p.1 })
+}
+
+fn entry(p: Str, k: Str, chunks: [Str]) -> snapshot.Entry {
+    snapshot.Entry { path: p, kind: k, size: chunks.len(), chunks: chunks }
+}
+
+fn snap_of(es: [snapshot.Entry]) -> snapshot.Snapshot {
+    snapshot.Snapshot {
+        id: "x",
+        manifest: snapshot.Manifest { format: 1, time: "", unix_ms: 0, source: "", tags: [], summary: snapshot.zero_summary(), entries: es },
+    }
+}
+
+test "diff" {
+    let a = snap_of([entry("d", "dir", []), entry("d/x", "file", ["1"]), entry("gone", "file", []), entry("same", "file", ["2"])])
+    let b = snap_of([entry("d", "dir", []), entry("d/x", "file", ["3"]), entry("new", "file", []), entry("same", "file", ["2"])])
+    assert(diff_lines(a, b) == ["M d/x", "- gone", "+ new"])
+    assert(diff_lines(a, a) == [])
+    let c = snap_of([entry("d", "file", [])])
+    assert(diff_lines(a, c) == ["M d", "- d/x", "- gone", "- same"])
+}
+
+test "ls" {
+    let a = snap_of([entry("d", "dir", []), entry("d/x", "file", ["1", "2"])])
+    assert(ls_lines(a) == ["d            -  d/", "f            2  d/x"])
+}
+
+fn quiet() -> log.Logger {
+    log.logger(log.Error)
+}
+
+fn new_repo(io: Io, mode: Str, size: Int) -> (Str, repo.Repo) {
+    let base = testkit.temp_dir(io, "engine")
+    var c = config.defaults("ab".repeat(32), "now")
+    c.mode = mode
+    c.chunk_size = size
+    c.pack_size = 65536
+    repo.init(io.fs(), base + "/repo", c).unwrap()
+    (base, repo.open(io.fs(), base + "/repo").unwrap())
+}
+
+test "backup and restore round trip" (io: Io) {
+    let fs = io.fs()
+    for mode in ["cdc", "fixed"] {
+        var (base, r) = new_repo(io, mode, 4096)
+        testkit.make_tree(fs, base + "/src", 7)
+        let res = backup(fs, io.console(), quiet(), &r, base + "/src", ["t1"], [], 1000).unwrap()
+        assert(res.problems == [])
+        assert(res.summary.files == 5 && res.summary.dirs == 4)
+        // the duplicate file costs nothing: fewer new chunks than chunks
+        assert(res.summary.new_chunks < res.summary.chunks)
+        // several packs were written (64 KiB target)
+        assert(repo.list_ids(fs, r, "packs", ".pack").unwrap().len() > 1)
+        let s = repo.resolve(fs, r, "latest").unwrap()
+        assert(s.id == res.id && s.manifest.tags == ["t1"])
+        let rr = restore(fs, io.console(), quiet(), repo.open(fs, base + "/repo").unwrap(), s, base + "/out").unwrap()
+        assert(rr.files == 5 && rr.dirs == 4)
+        assert(testkit.same_tree(fs, base + "/src", base + "/out"))
+        // restoring into a non-empty directory or over a file is refused
+        assert(restore(fs, io.console(), quiet(), r, s, base + "/out").unwrap_err().contains("not empty"))
+        assert(restore(fs, io.console(), quiet(), r, s, base + "/out/empty").unwrap_err().contains("not a directory"))
+        // a second backup of the same tree stores nothing new
+        let again = backup(fs, io.console(), quiet(), &r, base + "/src", [], [], 2000).unwrap()
+        assert(again.summary.new_chunks == 0 && again.summary.new_stored == 0)
+        assert(diff_lines(s, repo.resolve(fs, r, again.id.slice(0, 10)).unwrap()) == [])
+        testkit.remove_tree(fs, base)
+    }
+}
+
+test "excludes and unreadable files" (io: Io) {
+    let fs = io.fs()
+    var (base, r) = new_repo(io, "cdc", 1024)
+    testkit.make_tree(fs, base + "/src", 3)
+    let res = backup(fs, io.console(), quiet(), &r, base + "/src", [], ["*.bin", "ünï"], 1000).unwrap()
+    let s = repo.resolve(fs, r, res.id).unwrap()
+    let paths = s.manifest.entries.map(fn(e) { e.path })
+    assert(paths == ["empty", "empty dir", "sub", "sub/deep", "text file.txt"])
+    assert(backup(fs, io.console(), quiet(), &r, base + "/nope", [], [], 1).unwrap_err().contains("no such file"))
+    assert(backup(fs, io.console(), quiet(), &r, base + "/src", [], ["[bad"], 1).unwrap_err().contains("unclosed"))
+    testkit.remove_tree(fs, base)
+}
+
+test "a missing chunk fails the restore with the file's name" (io: Io) {
+    let fs = io.fs()
+    var (base, r) = new_repo(io, "cdc", 1024)
+    testkit.make_tree(fs, base + "/src", 5)
+    let res = backup(fs, io.console(), quiet(), &r, base + "/src", [], [], 1000).unwrap()
+    let s = repo.resolve(fs, r, res.id).unwrap()
+    var r2 = r
+    r2.blobs = HashMap.new()
+    let e = restore(fs, io.console(), quiet(), r2, s, base + "/out").unwrap_err()
+    assert(e.contains("copy.bin") && e.contains("not in the index"))
+    testkit.remove_tree(fs, base)
+}

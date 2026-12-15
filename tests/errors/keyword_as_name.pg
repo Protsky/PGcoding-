@@ -1,0 +1,9 @@
+// error: E0100
+// help: `forall` is a reserved word in PG and cannot be used as a name
+fn forall(x: Int) -> Bool {
+    x > 0
+}
+
+fn main(io: Io) {
+    io.println("x")
+}

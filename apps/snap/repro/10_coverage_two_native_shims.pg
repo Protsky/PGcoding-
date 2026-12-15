@@ -1,0 +1,21 @@
+// `pg test --coverage` fails for a program whose dependencies both link a native file
+// called `native/shim.c` (here zlib and crypto, two first-party packages): both are
+// compiled to objects named `main-shim`, so their gcov data files collide.
+// Expected: a coverage report for this file.
+// Actual:   "libgcov profiling error: .../main-shim.gcda:overwriting an existing profile
+//           data with a different checksum" and "error: no coverage report: `gcov`
+//           failed: .../main-shim.gcda:stamp mismatch with notes file". (The tests pass.)
+//           With only one of the two packages imported, coverage works.
+// Command:  (in apps/snap, whose pg.toml has both dependencies)
+//           pg test --coverage repro/10_coverage_two_native_shims.pg
+import crypto
+import zlib
+
+fn both(data: [UInt8]) -> (Int, Str) {
+    (zlib.crc32(data), crypto.sha256_hex(data))
+}
+
+test "both" {
+    let (c, h) = both("abc".bytes())
+    assert(c == 891568578 && h.len() == 64)
+}

@@ -125,7 +125,19 @@ impl Parser {
                 let sp = self.bump().span;
                 Ok((s, sp))
             }
-            _ => Err(self.unexpected(what)),
+            t => {
+                let d = self.unexpected(what);
+                let kw = crate::lexer::tok_text(&t);
+                if !matches!(t, Tok::True | Tok::False)
+                    && !kw.is_empty()
+                    && kw.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                {
+                    return Err(d.help(format!(
+                        "`{kw}` is a reserved word in PG and cannot be used as a name; choose another, e.g. `{kw}_`"
+                    )));
+                }
+                Err(d)
+            }
         }
     }
     fn skip_semis(&mut self) {
@@ -1426,6 +1438,12 @@ impl Parser {
             }
             Tok::Forall | Tok::Exists => {
                 let all = self.bump().tok == Tok::Forall;
+                if self.at(&Tok::LParen) {
+                    let kw = if all { "forall" } else { "exists" };
+                    return Err(self.unexpected("bound variable").help(format!(
+                        "`{kw}` is a reserved word in PG (a contract quantifier: `{kw} i in 0..n: xs[i] > 0`), so no function can be named `{kw}`; a method call such as `fs.exists(path)` is fine"
+                    )));
+                }
                 let (var, _) = self.ident("bound variable")?;
                 self.expect(&Tok::In, "`in`")?;
                 let lo = self.binary(0)?;

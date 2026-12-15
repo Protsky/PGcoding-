@@ -1,0 +1,105 @@
+// File-system operations that `Fs` does not offer: creating directories and renaming
+// files (for atomic writes). They are bound straight to libc; see FINDINGS.md (#11) for
+// the missing `Fs` API. The wrappers take `Fs` anyway so that signatures still say which
+// functions touch the file system.
+
+unsafe extern fn c_mkdir(path: Str, mode: UInt32) -> Int32 = "mkdir"
+unsafe extern fn c_rename(from: Str, to: Str) -> Int32 = "rename"
+
+/// The directory part of `p` ("" when there is none).
+pub fn parent(p: Str) -> Str {
+    var i = p.len() - 1
+    while i > 0 {
+        if p.byte_at(i) == 47 {
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// `a/b`, without doubling the separator.
+pub fn join(a: Str, b: Str) -> Str {
+    if a.is_empty() {
+        b
+    } else if a.ends_with("/") {
+        a + b
+    } else {
+        a + "/" + b
+    }
+}
+
+/// Creates directory `p` (its parent must exist); succeeds if it already is one.
+pub fn mkdir(fs: Fs, p: Str) -> Result[(), Str] {
+    if c_mkdir(p, 493.to_uint32()).to_int() == 0 {
+        return Ok(())
+    }
+    if fs.is_dir(p) {
+        return Ok(())
+    }
+    if fs.exists(p) {
+        return Err("cannot create directory {p}: a file is in the way")
+    }
+    let up = parent(p)
+    if !up.is_empty() && !fs.is_dir(up) {
+        return Err("cannot create directory {p}: {up} is not a directory")
+    }
+    Err("cannot create directory {p}: permission denied or read-only file system")
+}
+
+/// Creates `p` and any missing parents.
+pub fn mkdir_all(fs: Fs, p: Str) -> Result[(), Str] {
+    if p.is_empty() || fs.is_dir(p) {
+        return Ok(())
+    }
+    let up = parent(p)
+    if !up.is_empty() {
+        mkdir_all(fs, up)?
+    }
+    mkdir(fs, p)
+}
+
+/// Renames `from` to `to`, replacing `to`.
+pub fn rename(fs: Fs, from: Str, to: Str) -> Result[(), Str] {
+    if c_rename(from, to).to_int() == 0 {
+        Ok(())
+    } else {
+        Err("cannot rename {from} to {to}")
+    }
+}
+
+/// Writes `data` to `path` through a temporary file and a rename, so that a reader
+/// sees either the old file or the complete new one.
+pub fn write_atomic(fs: Fs, path: Str, data: [UInt8]) -> Result[(), Str] {
+    let tmp = path + ".tmp"
+    fs.write_bytes(tmp, data)?
+    rename(fs, tmp, path)
+}
+
+test "paths" {
+    assert(parent("a/b/c") == "a/b")
+    assert(parent("a") == "")
+    assert(parent("/x") == "")
+    assert(join("a", "b") == "a/b" && join("a/", "b") == "a/b" && join("", "b") == "b")
+}
+
+test "mkdir, rename and atomic writes" (io: Io) {
+    let fs = io.fs()
+    let base = "/tmp/snap-fsx-test-{io.clock().unix_ms()}-{io.rand().int(0, 1000000)}"
+    assert(mkdir_all(fs, base + "/x/y/z").is_ok())
+    assert(fs.is_dir(base + "/x/y/z"))
+    assert(mkdir(fs, base + "/x").is_ok())
+    assert(write_atomic(fs, base + "/x/f", [1.to_uint8(), 2.to_uint8()]).is_ok())
+    assert(fs.read_bytes(base + "/x/f") == Ok([1.to_uint8(), 2.to_uint8()]))
+    assert(!fs.exists(base + "/x/f.tmp"))
+    assert(mkdir(fs, base + "/x/f").unwrap_err().contains("in the way"))
+    assert(mkdir(fs, base + "/nope/a").unwrap_err().contains("not a directory"))
+    assert(mkdir_all(fs, base + "/x/f/g").is_err())
+    assert(rename(fs, base + "/missing", base + "/m2").is_err())
+    assert(rename(fs, base + "/x/f", base + "/x/g").is_ok())
+    let _ = fs.remove_file(base + "/x/g")
+    for d in ["/x/y/z", "/x/y", "/x", ""] {
+        let _ = fs.remove_file(base + d)
+    }
+    assert(!fs.exists(base))
+}

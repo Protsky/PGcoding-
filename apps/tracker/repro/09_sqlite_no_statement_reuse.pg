@@ -1,0 +1,35 @@
+// Finding (performance / missing API): the sqlite package prepares, binds, steps and
+// finalizes the statement on every `query`/`execute` call; there is no way to keep a
+// prepared statement and run it again, and no statement cache. Python's sqlite3 caches
+// the 128 most recent statements, so short queries are several times faster there.
+//
+//   cd apps/tracker && pg build --release repro/09_sqlite_no_statement_reuse.pg -o /tmp/r9 && /tmp/r9
+//   python3 -c "import sqlite3,time; d=sqlite3.connect(':memory:'); d.execute('create table t (id integer primary key, v text)'); d.executemany('insert into t values (?, ?)', [(i, 'v%d' % i) for i in range(1000)]); t=time.perf_counter(); [d.execute('select id, v from t where id = ?', (i % 1000,)).fetchall() for i in range(200000)]; print('%.2f us per query' % ((time.perf_counter()-t)/200000*1e6))"
+//
+// Measured on the development container (4 cores), 200,000 primary-key lookups:
+//   PG (this program, --release):   2.4-2.6 us per query (3 runs)
+//   Python 3.x sqlite3 (cached):    1.5-1.6 us per query (3 runs)
+//   Python with cached_statements=0: 3.0-3.3 us per query (2 runs)
+// so the gap is the statement cache: PG's per-call path is otherwise faster than Python's.
+// (`pg run --profile` attributes all of it to sqlite.Db.query: time inside C is not split.)
+import sqlite
+
+fn main(io: Io) {
+    let db = sqlite.open_memory().unwrap()
+    db.exec("create table t (id integer primary key, v text)").unwrap()
+    db.exec("begin").unwrap()
+    for i in 0..1000 {
+        let _ = db.execute("insert into t values (?, ?)", [sqlite.Int(i), sqlite.Text("v{i}")]).unwrap()
+    }
+    db.exec("commit").unwrap()
+    let c = io.clock()
+    let n = 200000
+    let t0 = c.now_ms()
+    var rows = 0
+    for i in 0..n {
+        rows += db.query("select id, v from t where id = ?", [sqlite.Int(i % 1000)]).unwrap().len()
+    }
+    let ms = c.now_ms() - t0
+    io.println("{rows} rows, {(ms * 1000).to_float() / n.to_float()} us per query")
+    db.close()
+}

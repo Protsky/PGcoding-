@@ -1,0 +1,262 @@
+// bulk: a list of operations read from JSON and applied in one transaction. If any of
+// them fails, none is applied and the error names the operation.
+//
+//   [{"op": "create", "project": "WEB", "title": "t", "labels": ["bug"]},
+//    {"op": "update", "id": 3, "priority": "high", "assignee": null},
+//    {"op": "status", "id": 3, "to": "in_progress"},
+//    {"op": "comment", "id": 3, "author": "ann", "body": "on it"},
+//    {"op": "label", "id": 3, "add": ["ui"], "remove": ["bug"]},
+//    {"op": "delete", "id": 4}]
+import sqlite
+import std.json
+import model
+import issues
+import store
+import schema
+import transfer
+
+/// One operation.
+pub enum Op {
+    Create(model.NewIssue),
+    Update(Int, issues.Edit),
+    Move(Int, model.Status),
+    Comment(Int, Str, Str),
+    Label(Int, [Str], [Str]),
+    Delete(Int),
+}
+
+const KNOWN: [Str] = ["op", "id", "project", "title", "body", "priority", "assignee", "due", "labels", "to", "author", "add", "remove"]
+
+fn str_field(o: json.Json, name: Str) -> Result[Str, Str] {
+    match o.get(name) {
+        Some(json.Text(s)) => Ok(s),
+        Some(v) => Err("`{name}` must be a string, found {json.kind(v)}"),
+        None => Err("`{name}` is missing"),
+    }
+}
+
+fn opt_str(o: json.Json, name: Str) -> Result[Option[Str], Str] {
+    match o.get(name) {
+        Some(json.Text(s)) => Ok(Some(s)),
+        Some(json.Null) => Ok(None),
+        Some(v) => Err("`{name}` must be a string or null, found {json.kind(v)}"),
+        None => Ok(None),
+    }
+}
+
+/// For fields that may be cleared: absent is `None`, null is `Some(None)`.
+fn clearable(o: json.Json, name: Str) -> Result[Option[Option[Str]], Str] {
+    match o.get(name) {
+        Some(json.Text(s)) => Ok(Some(Some(s))),
+        Some(json.Null) => Ok(Some(None)),
+        Some(v) => Err("`{name}` must be a string or null, found {json.kind(v)}"),
+        None => Ok(None),
+    }
+}
+
+fn id_field(o: json.Json) -> Result[Int, Str] {
+    match o.get("id") {
+        Some(json.Integer(n)) if n > 0 => Ok(n),
+        Some(v) => Err("`id` must be a positive integer, found {v.stringify()}"),
+        None => Err("`id` is missing"),
+    }
+}
+
+fn str_list(o: json.Json, name: Str) -> Result[[Str], Str] {
+    match o.get(name) {
+        None => Ok([]),
+        Some(json.Array(items)) => {
+            var out: [Str] = []
+            for it in items {
+                match it {
+                    json.Text(s) => out.push(s),
+                    _ => return Err("`{name}` must be a list of strings"),
+                }
+            }
+            Ok(out)
+        },
+        Some(_) => Err("`{name}` must be a list of strings"),
+    }
+}
+
+fn priority_field(o: json.Json) -> Result[Option[Int], Str] {
+    match o.get("priority") {
+        None => Ok(None),
+        Some(json.Text(s)) => Ok(Some(model.parse_priority(s)?)),
+        Some(json.Integer(n)) => Ok(Some(model.parse_priority(n.to_str())?)),
+        Some(v) => Err("`priority` must be a name or 1-4, found {json.kind(v)}"),
+    }
+}
+
+/// One operation from its JSON object. Unknown keys are refused (a typo must not be
+/// ignored silently).
+pub fn parse_op(o: json.Json) -> Result[Op, Str] {
+    let fields = match o.as_object() {
+        Some(f) => f,
+        None => return Err("an operation must be a JSON object"),
+    }
+    for (k, _) in fields {
+        if !KNOWN.contains(k) {
+            return Err("unknown key `{k}`")
+        }
+    }
+    let op = str_field(o, "op")?
+    if op == "create" {
+        Ok(Create(model.NewIssue {
+            project: str_field(o, "project")?,
+            title: str_field(o, "title")?,
+            body: opt_str(o, "body")?.unwrap_or(""),
+            priority: priority_field(o)?.unwrap_or(2),
+            assignee: opt_str(o, "assignee")?,
+            due: opt_str(o, "due")?,
+            labels: str_list(o, "labels")?,
+        }))
+    } else if op == "update" {
+        let e = issues.Edit {
+            title: opt_str(o, "title")?,
+            body: opt_str(o, "body")?,
+            priority: priority_field(o)?,
+            assignee: clearable(o, "assignee")?,
+            due: clearable(o, "due")?,
+        }
+        Ok(Update(id_field(o)?, e))
+    } else if op == "status" {
+        Ok(Move(id_field(o)?, model.parse_status(str_field(o, "to")?)?))
+    } else if op == "comment" {
+        Ok(Comment(id_field(o)?, str_field(o, "author")?, str_field(o, "body")?))
+    } else if op == "label" {
+        Ok(Label(id_field(o)?, str_list(o, "add")?, str_list(o, "remove")?))
+    } else if op == "delete" {
+        Ok(Delete(id_field(o)?))
+    } else {
+        Err("unknown op `{op}` (expected create, update, status, comment, label or delete)")
+    }
+}
+
+/// Every operation of a bulk file; errors name the item (counting from 1).
+pub fn parse(text: Str) -> Result[[Op], Str] {
+    let j = match json.parse(text) {
+        Ok(j) => j,
+        Err(e) => return Err("not valid JSON: {e}"),
+    }
+    let items = match j {
+        json.Array(xs) => xs,
+        _ => return Err("a bulk file must hold a JSON array of operations"),
+    }
+    var ops: [Op] = []
+    for (k, it) in items.enumerate() {
+        match parse_op(it) {
+            Ok(op) => ops.push(op),
+            Err(e) => return Err("item {k + 1}: {e}"),
+        }
+    }
+    Ok(ops)
+}
+
+fn name(op: Op) -> Str {
+    match op {
+        Create(_) => "create",
+        Update(..) => "update",
+        Move(..) => "status",
+        Comment(..) => "comment",
+        Label(..) => "label",
+        Delete(_) => "delete",
+    }
+}
+
+fn apply_one(db: sqlite.Db, op: Op, actor: Str, now: Str) -> Result[(), Str] {
+    match op {
+        Create(n) => {
+            let _ = issues.create(db, n, actor, now)?
+        },
+        Update(id, e) => {
+            let _ = issues.edit(db, id, e, actor, now)?
+        },
+        Move(id, to) => {
+            let _ = issues.set_status(db, id, to, actor, now)?
+        },
+        Comment(id, author, body) => {
+            let _ = issues.comment(db, id, author, body, now)?
+        },
+        Label(id, add, remove) => {
+            let _ = issues.relabel(db, id, add, remove, actor, now)?
+        },
+        Delete(id) => issues.delete(db, id, actor, now)?,
+    }
+    Ok(())
+}
+
+/// Applies the operations in order (in the caller's transaction); stops at the first
+/// error, which names the item.
+pub fn apply(db: sqlite.Db, ops: [Op], actor: Str, now: Str) -> Result[Int, Str] {
+    for (k, op) in ops.enumerate() {
+        match apply_one(db, op, actor, now) {
+            Ok(_) => {},
+            Err(e) => return Err("item {k + 1} ({name(op)}): {e}"),
+        }
+    }
+    Ok(ops.len())
+}
+
+test "parse operations" {
+    let ops = parse("[\{\"op\":\"create\",\"project\":\"WEB\",\"title\":\"t\",\"priority\":3\},
+        \{\"op\":\"update\",\"id\":2,\"assignee\":null,\"due\":\"2027-01-01\"\},
+        \{\"op\":\"status\",\"id\":2,\"to\":\"in-progress\"\},
+        \{\"op\":\"comment\",\"id\":2,\"author\":\"ann\",\"body\":\"x\"\},
+        \{\"op\":\"label\",\"id\":2,\"add\":[\"a\"]\},
+        \{\"op\":\"delete\",\"id\":9\}]").unwrap()
+    assert(ops.len() == 6)
+    match ops[0] {
+        Create(n) => assert(n.priority == 3 && n.body == "" && n.labels == []),
+        _ => assert(false),
+    }
+    match ops[1] {
+        Update(id, e) => assert(id == 2 && e.assignee == Some(None) && e.due == Some(Some("2027-01-01")) && e.title.is_none()),
+        _ => assert(false),
+    }
+    assert(ops[2] == Move(2, model.InProgress))
+    assert(ops[4] == Label(2, ["a"], []))
+}
+
+test "bad operations name the item" {
+    assert(parse("\{\}").unwrap_err().contains("JSON array"))
+    assert(parse("[1]").unwrap_err() == "item 1: an operation must be a JSON object")
+    assert(parse("[\{\"op\":\"fly\"\}]").unwrap_err().contains("unknown op `fly`"))
+    assert(parse("[\{\"op\":\"delete\"\}]").unwrap_err() == "item 1: `id` is missing")
+    assert(parse("[\{\"op\":\"delete\",\"id\":-1\}]").unwrap_err().contains("positive"))
+    assert(parse("[\{\"op\":\"delete\",\"id\":1,\"colour\":2\}]").unwrap_err().contains("unknown key `colour`"))
+    assert(parse("[\{\"op\":\"status\",\"id\":1,\"to\":\"done\"\}]").unwrap_err().contains("unknown status"))
+    assert(parse("[\{\"op\":\"create\",\"project\":\"WEB\",\"title\":5\}]").unwrap_err().contains("must be a string"))
+    assert(parse("[\{\"op\":\"label\",\"id\":1,\"add\":\"x\"\}]").unwrap_err().contains("list of strings"))
+    assert(parse("[\{\"op\":\"update\",\"id\":1,\"priority\":true\}]").unwrap_err().contains("priority"))
+    assert(parse("[").unwrap_err().contains("not valid JSON"))
+}
+
+fn snapshot(db: sqlite.Db) -> Str {
+    transfer.to_json(transfer.collect(db).unwrap())
+}
+
+test "a failing item leaves the database unchanged" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), "t").unwrap()
+    let _ = issues.add_project(st.db, "WEB", "Web", "2026-12-01T00:00:00.000Z").unwrap()
+    let setup = parse("[\{\"op\":\"create\",\"project\":\"WEB\",\"title\":\"one\"\},\{\"op\":\"create\",\"project\":\"WEB\",\"title\":\"two\"\}]").unwrap()
+    let now = "2026-12-02T00:00:00.000Z"
+    assert(store.tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Int, Str] { apply(db, setup, "ann", now) }) == Ok(2))
+    let before = snapshot(st.db)
+    // four good operations, then one that breaks the workflow (open -> closed)
+    let ops = parse("[\{\"op\":\"create\",\"project\":\"WEB\",\"title\":\"three\",\"labels\":[\"x\"]\},
+        \{\"op\":\"comment\",\"id\":1,\"author\":\"bob\",\"body\":\"hi\"\},
+        \{\"op\":\"label\",\"id\":2,\"add\":[\"y\"]\},
+        \{\"op\":\"delete\",\"id\":1\},
+        \{\"op\":\"status\",\"id\":2,\"to\":\"closed\"\}]").unwrap()
+    let r = store.tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Int, Str] { apply(db, ops, "ann", "2026-12-03T00:00:00.000Z") })
+    assert(r.unwrap_err() == "item 5 (status): issue 2 cannot move from open to closed (allowed: in_progress, wontfix)")
+    assert(snapshot(st.db) == before)
+    // the same operations with a valid last step all apply
+    let fixed = ops.slice(0, 4)
+    assert(store.tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Int, Str] { apply(db, fixed, "ann", now) }) == Ok(4))
+    assert(snapshot(st.db) != before)
+    assert(issues.get(st.db, 1).is_err() && issues.get(st.db, 3).unwrap().labels == ["x"])
+    store.close(st)
+}

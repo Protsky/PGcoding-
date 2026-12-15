@@ -1,0 +1,227 @@
+// report: counts by status and assignee, the overdue list, and cycle-time statistics.
+import sqlite
+import stats
+import store
+import model
+import issues
+import schema
+
+/// Issue counts per status for one assignee (or for everyone).
+pub struct Counts {
+    name: Str,
+    open: Int,
+    in_progress: Int,
+    closed: Int,
+    wontfix: Int,
+}
+
+impl Counts {
+    pub fn total(self) -> Int {
+        self.open + self.in_progress + self.closed + self.wontfix
+    }
+}
+
+fn zero(name: Str) -> Counts {
+    Counts { name: name, open: 0, in_progress: 0, closed: 0, wontfix: 0 }
+}
+
+fn add(c: Counts, status: Str, n: Int) -> Counts {
+    if status == "open" {
+        Counts { open: c.open + n, ..c }
+    } else if status == "in_progress" {
+        Counts { in_progress: c.in_progress + n, ..c }
+    } else if status == "closed" {
+        Counts { closed: c.closed + n, ..c }
+    } else {
+        Counts { wontfix: c.wontfix + n, ..c }
+    }
+}
+
+fn project_cond(project: Option[Str]) -> Result[(Str, [sqlite.Value]), Str] {
+    match project {
+        Some(k) => Ok(("p.key = ?", [sqlite.Text(model.check_key(k)?)])),
+        None => Ok(("1 = 1", [])),
+    }
+}
+
+/// Counts per status, over every issue (of one project if given).
+pub fn by_status(db: sqlite.Db, project: Option[Str]) -> Result[Counts, Str] {
+    let (w, ps) = project_cond(project)?
+    let r = db.query("SELECT i.status, count(*) FROM {issues.ISSUE_FROM} WHERE {w} GROUP BY i.status", ps)?
+    var c = zero("all")
+    for row in r.rows() {
+        c = add(c, store.text_at(row, 0)?, store.int_at(row, 1)?)
+    }
+    Ok(c)
+}
+
+/// Counts per status for each assignee, by name; unassigned issues come last as `-`.
+pub fn by_assignee(db: sqlite.Db, project: Option[Str]) -> Result[[Counts], Str] {
+    let (w, ps) = project_cond(project)?
+    let r = db.query("SELECT i.assignee, i.status, count(*) FROM {issues.ISSUE_FROM} WHERE {w} GROUP BY i.assignee, i.status ORDER BY i.assignee IS NULL, i.assignee", ps)?
+    var out: [Counts] = []
+    for row in r.rows() {
+        let name = store.opt_text_at(row, 0)?.unwrap_or("-")
+        let st = store.text_at(row, 1)?
+        let n = store.int_at(row, 2)?
+        match out.last() {
+            Some(c) if c.name == name => {
+                let _ = out.pop()
+                out.push(add(c, st, n))
+            },
+            _ => out.push(add(zero(name), st, n)),
+        }
+    }
+    Ok(out)
+}
+
+/// An unfinished issue whose due date has passed.
+pub struct Overdue {
+    issue: model.Issue,
+    days: Int,
+}
+
+/// The unfinished issues due before `as_of` (a date), most overdue first.
+pub fn overdue(db: sqlite.Db, as_of: Str, project: Option[Str]) -> Result[[Overdue], Str] {
+    let day = model.check_date(as_of)?
+    let (w, ps) = project_cond(project)?
+    var params = ps
+    params.push(sqlite.Text(day))
+    let r = db.query("SELECT {issues.ISSUE_COLS} FROM {issues.ISSUE_FROM} WHERE {w} AND i.status IN ('open', 'in_progress') AND i.due IS NOT NULL AND i.due < ? ORDER BY i.due, i.id", params)?
+    let list = issues.issues_from_rows(db, r.rows())?
+    let now_ms = model.time_ms(day)?
+    var out: [Overdue] = []
+    for i in list {
+        let due_ms = model.time_ms(i.due.unwrap_or(day))?
+        out.push(Overdue { issue: i, days: (now_ms - due_ms) / 86400000 })
+    }
+    Ok(out)
+}
+
+/// Summary statistics of durations, in hours.
+pub struct Durations {
+    count: Int,
+    mean: Float,
+    median: Float,
+    p90: Float,
+    min: Float,
+    max: Float,
+}
+
+/// The statistics of `hours`; all zero when there are none.
+pub fn summarize(hours: [Float]) -> Durations {
+    if hours.is_empty() {
+        return Durations { count: 0, mean: 0.0, median: 0.0, p90: 0.0, min: 0.0, max: 0.0 }
+    }
+    let q = stats.quantiles(hours, [0.5, 0.9])
+    Durations {
+        count: hours.len(),
+        mean: stats.mean(hours),
+        median: q[0],
+        p90: q[1],
+        min: stats.min(hours),
+        max: stats.max(hours),
+    }
+}
+
+/// Lead time (created to closed) of every closed issue, and cycle time (first start to
+/// closed) of those that were started. Issues closed as wontfix are left out: they were
+/// not done.
+pub struct Cycle {
+    lead: Durations,
+    cycle: Durations,
+}
+
+pub fn cycle(db: sqlite.Db, project: Option[Str]) -> Result[Cycle, Str] {
+    let (w, ps) = project_cond(project)?
+    let r = db.query("SELECT i.created_at, i.started_at, i.closed_at FROM {issues.ISSUE_FROM} WHERE {w} AND i.status = 'closed' AND i.closed_at IS NOT NULL", ps)?
+    var lead: [Float] = []
+    var cyc: [Float] = []
+    for row in r.rows() {
+        let created = model.time_ms(store.text_at(row, 0)?)?
+        let closed = model.time_ms(store.text_at(row, 2)?)?
+        lead.push((closed - created).to_float() / 3600000.0)
+        match store.opt_text_at(row, 1)? {
+            Some(s) => cyc.push((closed - model.time_ms(s)?).to_float() / 3600000.0),
+            None => {},
+        }
+    }
+    Ok(Cycle { lead: summarize(lead), cycle: summarize(cyc) })
+}
+
+// ---- tests ----
+
+fn fixture(io: Io) -> store.Store {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), "t").unwrap()
+    let db = st.db
+    let _ = issues.add_project(db, "WEB", "Web", "t").unwrap()
+    let _ = issues.add_project(db, "API", "Api", "t").unwrap()
+    let who = [Some("bob"), Some("ann"), None, Some("ann")]
+    for k in 0..8 {
+        let n = model.NewIssue {
+            project: if k < 6 { "WEB" } else { "API" },
+            title: "issue {k}",
+            body: "",
+            priority: 2,
+            assignee: who[k % 4],
+            due: Some("2026-12-1{k}"),
+            labels: [],
+        }
+        let _ = issues.create(db, n, "ann", "2026-12-01T00:00:00.000Z").unwrap()
+    }
+    // 1: started after 1 h, closed after 3 h; 2: closed after 10 h; 3: wontfix; 4: in progress
+    let _ = issues.set_status(db, 1, model.InProgress, "ann", "2026-12-01T01:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 1, model.Closed, "ann", "2026-12-01T03:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 2, model.InProgress, "ann", "2026-12-01T09:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 2, model.Closed, "ann", "2026-12-01T10:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 3, model.WontFix, "ann", "2026-12-02T00:00:00.000Z").unwrap()
+    let _ = issues.set_status(db, 4, model.InProgress, "ann", "2026-12-02T00:00:00.000Z").unwrap()
+    st
+}
+
+test "counts by status" (io: Io) {
+    let st = fixture(io)
+    let c = by_status(st.db, None).unwrap()
+    assert(c.open == 4 && c.in_progress == 1 && c.closed == 2 && c.wontfix == 1 && c.total() == 8)
+    assert(by_status(st.db, Some("API")).unwrap().total() == 2)
+    assert(by_status(st.db, Some("bad key")).is_err())
+    store.close(st)
+}
+
+test "counts by assignee" (io: Io) {
+    let st = fixture(io)
+    let a = by_assignee(st.db, None).unwrap()
+    assert(a.map(fn(c) { c.name }) == ["ann", "bob", "-"])
+    assert(a[0].total() == 4 && a[0].closed == 1 && a[0].in_progress == 1)
+    assert(a[1].total() == 2 && a[1].closed == 1)
+    assert(a[2].wontfix == 1 && a[2].total() == 2)
+    store.close(st)
+}
+
+test "overdue" (io: Io) {
+    let st = fixture(io)
+    let o = overdue(st.db, "2026-12-15", None).unwrap()
+    // due 12-10..12-14 are issues 1..5; 1, 2 closed and 3 wontfix
+    assert(o.map(fn(x) { x.issue.id }) == [4, 5])
+    assert(o[0].days == 2 && o[1].days == 1)
+    assert(overdue(st.db, "2026-12-10", None).unwrap().is_empty())
+    assert(overdue(st.db, "15/12/2026", None).is_err())
+    store.close(st)
+}
+
+test "cycle times" (io: Io) {
+    let st = fixture(io)
+    let c = cycle(st.db, None).unwrap()
+    assert(c.lead.count == 2 && c.lead.min == 3.0 && c.lead.max == 10.0 && c.lead.mean == 6.5)
+    assert(c.cycle.count == 2 && c.cycle.median == 1.5)
+    assert(cycle(st.db, Some("API")).unwrap().lead.count == 0)
+    store.close(st)
+}
+
+test "summary of nothing" {
+    let d = summarize([])
+    assert(d.count == 0 && d.mean == 0.0)
+    let e = summarize([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+    assert(e.median == 5.5 && e.p90 == 9.1 && e.min == 1.0)
+}

@@ -25,7 +25,9 @@ unsafe extern fn pgsq_column_float(st: CPtr, i: Int) -> Float = "pgsq_column_flo
 unsafe extern fn pgsq_column_bytes(st: CPtr, i: Int) -> Int = "pgsq_column_bytes"
 unsafe extern fn pgsq_column_copy(st: CPtr, i: Int, inout buf: [UInt8]) = "pgsq_column_copy"
 unsafe extern fn pgsq_column_name(st: CPtr, i: Int) -> Str = "pgsq_column_name"
-unsafe extern fn pgsq_finalize(st: CPtr) -> Int = "pgsq_finalize"
+unsafe extern fn pgsq_finalize(db: CPtr, st: CPtr) -> Int = "pgsq_finalize"
+unsafe extern fn pgsq_errcode(db: CPtr) -> Int = "pgsq_errcode"
+unsafe extern fn pgsq_busy_timeout(db: CPtr, ms: Int) -> Int = "pgsq_busy_timeout"
 unsafe extern fn pgsq_changes(db: CPtr) -> Int = "pgsq_changes"
 unsafe extern fn pgsq_last_rowid(db: CPtr) -> Int = "pgsq_last_rowid"
 unsafe extern fn pgsq_version() -> Str = "pgsq_version"
@@ -38,6 +40,14 @@ fn column_text(st: CPtr, i: Int) -> Str {
     pgsq_column_copy(st, i, &buf)
     buf.utf8_lossy()
 }
+
+/// Primary result codes, as `db.error_code() % 256` gives them after a failure.
+pub const BUSY: Int = 5
+pub const LOCKED: Int = 6
+pub const CORRUPT: Int = 11
+pub const FULL: Int = 13
+pub const CONSTRAINT: Int = 19
+pub const NOTADB: Int = 26
 
 /// A value stored in or read from a column.
 pub enum Value {
@@ -53,7 +63,8 @@ pub struct Rows {
     rows: [[Value]],
 }
 
-/// An open database. `close` it when done: the handle is not closed for you.
+/// An open database. `close` it when done: the handle is not closed for you. It keeps
+/// its last 32 statements prepared, so repeating a query does not parse it again.
 pub struct Db {
     handle: CPtr,
 }
@@ -139,7 +150,7 @@ impl Db {
         }
         match bind_all(st, params) {
             Err(e) => {
-                let _ = pgsq_finalize(st)
+                let _ = pgsq_finalize(self.handle, st)
                 return Err(e)
             }
             Ok(_) => {}
@@ -157,7 +168,7 @@ impl Db {
             }
             if rc != 100 {
                 let msg = pgsq_errmsg(self.handle)
-                let _ = pgsq_finalize(st)
+                let _ = pgsq_finalize(self.handle, st)
                 return Err("sqlite: {msg}")
             }
             var row: [Value] = []
@@ -176,8 +187,24 @@ impl Db {
             }
             rows.push(row)
         }
-        let _ = pgsq_finalize(st)
+        let _ = pgsq_finalize(self.handle, st)
         Ok(Rows { columns: columns, rows: rows })
+    }
+
+    /// The SQLite extended result code of the last call on this database that failed,
+    /// 0 when it succeeded: compare `error_code() % 256` with `BUSY`, `CONSTRAINT`,
+    /// `CORRUPT`, ... rather than matching error texts. Read it right after the failure.
+    pub fn error_code(self) -> Int {
+        pgsq_errcode(self.handle)
+    }
+
+    /// Wait up to `ms` milliseconds for another connection's lock before failing with
+    /// `BUSY` (0: fail at once, the default).
+    pub fn busy_timeout(self, ms: Int) -> Result[(), Str] {
+        if pgsq_busy_timeout(self.handle, ms) != 0 {
+            return Err("sqlite: {pgsq_errmsg(self.handle)}")
+        }
+        Ok(())
     }
 
     /// The rowid of the last row inserted.
@@ -244,5 +271,44 @@ test "text keeps every character" {
     assert(db.execute("insert into t values (?)", [Text(s)]).unwrap() == 1)
     let r = db.query("select x from t", []).unwrap()
     assert(r.get(0, "x") == Some(Text(s)))
+    db.close()
+}
+
+test "error codes" {
+    let db = open_memory().unwrap()
+    db.exec("create table t (id integer primary key, name text not null unique)").unwrap()
+    assert(db.execute("insert into t (name) values (?)", [Text("a")]).unwrap() == 1)
+    assert(db.error_code() == 0)
+    assert(db.execute("insert into t (name) values (?)", [Text("a")]).is_err())
+    assert(db.error_code() % 256 == CONSTRAINT)
+    assert(db.execute("insert into t (name) values (?)", [Null]).is_err())
+    assert(db.error_code() % 256 == CONSTRAINT)
+    assert(db.busy_timeout(100).is_ok())
+    db.close()
+}
+
+test "a repeated statement is reused and sees new rows" {
+    let db = open_memory().unwrap()
+    db.exec("create table t (x integer)").unwrap()
+    for i in 0..100 {
+        assert(db.execute("insert into t values (?)", [Int(i)]).unwrap() == 1)
+        let r = db.query("select count(*) as n, max(x) as m from t", []).unwrap()
+        assert(r.get(0, "n") == Some(Int(i + 1)))
+        assert(r.get(0, "m") == Some(Int(i)))
+    }
+    // more distinct statements than the cache holds
+    for i in 0..100 {
+        let r = db.query("select ? + {i} as v", [Int(1)]).unwrap()
+        assert(r.get(0, "v") == Some(Int(i + 1)))
+    }
+    // a schema change after a statement was cached
+    db.exec("alter table t add column y text").unwrap()
+    let r = db.query("select * from t where x = ?", [Int(5)]).unwrap()
+    assert(r.columns() == ["x", "y"])
+    // a failed step leaves the cached statement usable
+    db.exec("create table u (k integer primary key)").unwrap()
+    assert(db.execute("insert into u values (?)", [Int(1)]).is_ok())
+    assert(db.execute("insert into u values (?)", [Int(1)]).is_err())
+    assert(db.execute("insert into u values (?)", [Int(2)]).is_ok())
     db.close()
 }

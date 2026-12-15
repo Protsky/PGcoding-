@@ -1,0 +1,24 @@
+// STATUS: fixed in the rebuilt compiler (coordinator, 2026-12-15); re-checked: the program now
+// behaves as expected.
+// A string read by an early `return` (inside an interpolation) and then captured by two
+// closures is moved into the FIRST closure as if that were its last use; the second
+// closure gets a NULL string and the program crashes (in debug and --release builds;
+// --sanitize: "member access within null pointer of type 'struct PgStr'").
+// Expected: Ok("xx")
+// Actual:   fatal: segmentation fault ... at main.f (line of the second closure)
+//           `pg run --no-moves` prints Ok("xx"), so the last-use move analysis is wrong.
+//           With `return Err(what)` instead of `return Err("{what}")`, it works.
+// Command:  pg run repro/05_closure_capture_moved_twice.pg
+fn f(a: Str) -> Result[Str, Str] {
+    let what = "w{a}"
+    if a.is_empty() {
+        return Err("{what}")
+    }
+    let x = Ok(a).map_err(fn(e: Str) -> Str { what + e })?
+    let y = Ok(a).map_err(fn(e: Str) -> Str { what + e })?
+    Ok(x + y)
+}
+
+fn main(io: Io) {
+    io.println("{f("x")}")
+}

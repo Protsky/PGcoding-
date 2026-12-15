@@ -1,0 +1,214 @@
+// Snapshot manifests: one JSON document per backup, named by the SHA-256 of its text.
+// A manifest lists every directory and file of the backed-up tree (paths relative to
+// the backup root, `/`-separated, sorted) and, for each file, the ids of its chunks in
+// order. Everything read back is checked: the name against the content, the JSON shape
+// (by the derived decoder), and the paths (no absolute paths, no `..`, no duplicates),
+// so a damaged or malicious manifest cannot make `restore` write outside its target.
+
+import binfmt
+import crypto
+import std.json
+
+pub const FORMAT: Int = 1
+
+@derive(Json)
+pub struct Entry {
+    path: Str,
+    kind: Str,
+    size: Int,
+    chunks: [Str],
+}
+
+@derive(Json)
+pub struct Summary {
+    files: Int,
+    dirs: Int,
+    bytes: Int,
+    chunks: Int,
+    new_chunks: Int,
+    new_raw: Int,
+    new_stored: Int,
+    skipped: Int,
+}
+
+@derive(Json)
+pub struct Manifest {
+    format: Int,
+    time: Str,
+    unix_ms: Int,
+    source: Str,
+    tags: [Str],
+    summary: Summary,
+    entries: [Entry],
+}
+
+/// A manifest with its id (the SHA-256 of its JSON text).
+pub struct Snapshot {
+    id: Str,
+    manifest: Manifest,
+}
+
+/// An empty summary.
+pub fn zero_summary() -> Summary {
+    Summary { files: 0, dirs: 0, bytes: 0, chunks: 0, new_chunks: 0, new_raw: 0, new_stored: 0, skipped: 0 }
+}
+
+/// The JSON text of `m` and its id.
+pub fn encode(m: Manifest) -> (Str, Str) {
+    let text = m.to_json().pretty() + "\n"
+    (text, crypto.sha256_hex(text.bytes()))
+}
+
+/// Whether `p` is a safe relative path: non-empty components, none `.` or `..`, no
+/// leading or doubled `/`, no NUL.
+pub fn safe_path(p: Str) -> Bool {
+    if p.is_empty() || p.contains("\u{0}") {
+        return false
+    }
+    for c in p.split("/") {
+        if c.is_empty() || c == "." || c == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks the content of a decoded manifest.
+pub fn validate(m: Manifest) -> Result[Manifest, Str] {
+    if m.format != FORMAT {
+        return Err("unsupported manifest format {m.format}")
+    }
+    var seen: Set[Str] = Set.new()
+    var dirs: Set[Str] = Set.new()
+    for e in m.entries {
+        if !safe_path(e.path) {
+            return Err("unsafe path {json.quote(e.path)}")
+        }
+        if seen.contains(e.path) {
+            return Err("duplicate path {json.quote(e.path)}")
+        }
+        seen.insert(e.path)
+        if e.size < 0 {
+            return Err("negative size for {json.quote(e.path)}")
+        }
+        // a parent must be listed (as a directory) before its children
+        if let Some(k) = last_slash(e.path) {
+            if !dirs.contains(e.path.slice(0, k)) {
+                return Err("{json.quote(e.path)} comes before its directory")
+            }
+        }
+        if e.kind == "dir" {
+            if e.chunks.len() > 0 || e.size != 0 {
+                return Err("directory {json.quote(e.path)} has content")
+            }
+            dirs.insert(e.path)
+        } else if e.kind == "file" {
+            for c in e.chunks {
+                if !binfmt.is_hex_id(c) {
+                    return Err("invalid chunk id in {json.quote(e.path)}")
+                }
+            }
+            if e.size > 0 && e.chunks.is_empty() {
+                return Err("file {json.quote(e.path)} of {e.size} bytes has no chunks")
+            }
+        } else {
+            return Err("unknown entry kind {json.quote(e.kind)} for {json.quote(e.path)}")
+        }
+    }
+    Ok(m)
+}
+
+fn last_slash(p: Str) -> Option[Int] {
+    var i = p.len() - 1
+    while i >= 0 {
+        if p.byte_at(i) == 47 {
+            return Some(i)
+        }
+        i -= 1
+    }
+    None
+}
+
+/// Parses and checks a manifest whose file name says its id is `id`.
+pub fn decode(text: Str, id: Str) -> Result[Snapshot, Str] {
+    let what = "snapshot {id.slice(0, min(8, id.len()))}"
+    if crypto.sha256_hex(text.bytes()) != id {
+        return Err("{what}: content does not match its id (corrupt or edited)")
+    }
+    let j = json.parse(text).map_err(fn(e) { "{what}: invalid JSON: {e}" })?
+    let m = Manifest.from_json(j).map_err(fn(e) { "{what}: malformed manifest: {e}" })?
+    let ok = validate(m).map_err(fn(e) { "{what}: malformed manifest: {e}" })?
+    Ok(Snapshot { id: id, manifest: ok })
+}
+
+fn sample() -> Manifest {
+    let c = crypto.sha256_hex("x".bytes())
+    Manifest {
+        format: FORMAT,
+        time: "2026-12-15T10:00:00.000Z",
+        unix_ms: 1797328800000,
+        source: "/data",
+        tags: ["daily"],
+        summary: zero_summary(),
+        entries: [
+            Entry { path: "a b", kind: "dir", size: 0, chunks: [] },
+            Entry { path: "a b/ü.txt", kind: "file", size: 1, chunks: [c] },
+            Entry { path: "empty", kind: "file", size: 0, chunks: [] },
+        ],
+    }
+}
+
+test "manifest round trip" {
+    let m = sample()
+    let (text, id) = encode(m)
+    let s = decode(text, id).unwrap()
+    assert(s.manifest == m)
+    assert(s.id == id)
+}
+
+test "tampering and malformed manifests are refused" {
+    let (text, id) = encode(sample())
+    assert(decode(text + " ", id).unwrap_err().contains("does not match"))
+    let bad_json = "\{\"format\": 1,"
+    assert(decode(bad_json, crypto.sha256_hex(bad_json.bytes())).unwrap_err().contains("invalid JSON"))
+    let wrong_shape = "\{\"format\": 1, \"entries\": 3\}"
+    assert(decode(wrong_shape, crypto.sha256_hex(wrong_shape.bytes())).unwrap_err().contains("malformed"))
+    let checks = [
+        ("../etc/passwd", "file", "unsafe path"),
+        ("/abs", "file", "unsafe path"),
+        ("a//b", "file", "unsafe path"),
+        ("x/./y", "file", "unsafe path"),
+        ("empty", "file", "duplicate"),
+        ("zz", "link", "unknown entry kind"),
+        ("nodir/f", "file", "before its directory"),
+    ]
+    for (p, k, msg) in checks {
+        var m = sample()
+        m.entries.push(Entry { path: p, kind: k, size: 0, chunks: [] })
+        let (t, i) = encode(m)
+        let e = decode(t, i)
+        assert(e.is_err())
+        assert(e.unwrap_err().contains(msg))
+    }
+    var m2 = sample()
+    m2.entries[1].chunks = ["nothex"]
+    let (t2, i2) = encode(m2)
+    assert(decode(t2, i2).unwrap_err().contains("invalid chunk id"))
+    var m3 = sample()
+    m3.format = 7
+    let (t3, i3) = encode(m3)
+    assert(decode(t3, i3).unwrap_err().contains("unsupported manifest format"))
+    var m4 = sample()
+    m4.entries[2].size = 10
+    let (t4, i4) = encode(m4)
+    assert(decode(t4, i4).unwrap_err().contains("has no chunks"))
+    var m5 = sample()
+    m5.entries[0].size = 3
+    let (t5, i5) = encode(m5)
+    assert(decode(t5, i5).unwrap_err().contains("has content"))
+}
+
+test "safe paths" {
+    assert(safe_path("a") && safe_path("a/b c/ü") && safe_path(".hidden"))
+    assert(!safe_path("") && !safe_path("a/") && !safe_path("..") && !safe_path("a/../b"))
+}

@@ -1,0 +1,307 @@
+// search: filters over issues, turned into one SQL query. The WHERE clause is assembled
+// only from fixed fragments; every value the user typed is a bound `?` parameter, and
+// the ORDER BY column comes from a fixed table of names.
+import sqlite
+import std.time
+import store
+import model
+import issues
+import schema
+
+/// What to look for. Empty lists and `None` mean "any".
+pub struct Filter {
+    project: Option[Str],
+    statuses: [model.Status],
+    /// every one of these labels
+    labels: [Str],
+    /// `Some(None)` means unassigned
+    assignee: Option[Option[Str]],
+    /// a substring of the title or body (ASCII letters match either case)
+    text: Option[Str],
+    min_priority: Option[Int],
+    created_from: Option[Str],
+    created_to: Option[Str],
+    due_from: Option[Str],
+    due_to: Option[Str],
+    sort: Str,
+    desc: Bool,
+    limit: Int,
+    offset: Int,
+}
+
+pub const MAX_LIMIT: Int = 1000
+
+pub const SORT_KEYS: [Str] = ["id", "created", "updated", "due", "priority", "title", "status"]
+
+/// No filter: the first 50 issues by id.
+pub fn any() -> Filter {
+    Filter {
+        project: None,
+        statuses: [],
+        labels: [],
+        assignee: None,
+        text: None,
+        min_priority: None,
+        created_from: None,
+        created_to: None,
+        due_from: None,
+        due_to: None,
+        sort: "id",
+        desc: false,
+        limit: 50,
+        offset: 0,
+    }
+}
+
+/// `text` with LIKE's wildcards escaped (the escape character is `\`).
+pub fn like_escape(text: Str) -> Str {
+    text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+/// The ORDER BY clause for a sort key; unknown keys are an error. Missing due dates sort
+/// last either way, and the id breaks ties so that pages never overlap.
+pub fn order_by(key: Str, desc: Bool) -> Result[Str, Str] {
+    let dir = if desc { "DESC" } else { "ASC" }
+    let col = if key == "id" {
+        return Ok("i.id {dir}")
+    } else if key == "created" {
+        "i.created_at"
+    } else if key == "updated" {
+        "i.updated_at"
+    } else if key == "due" {
+        return Ok("i.due IS NULL, i.due {dir}, i.id")
+    } else if key == "priority" {
+        "i.priority"
+    } else if key == "title" {
+        "i.title"
+    } else if key == "status" {
+        "CASE i.status WHEN 'open' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'closed' THEN 3 ELSE 4 END"
+    } else {
+        return Err("unknown sort key `{key}` (expected one of: {SORT_KEYS.join(", ")})")
+    }
+    Ok("{col} {dir}, i.id {dir}")
+}
+
+fn next_day(d: Str) -> Result[Str, Str] {
+    Ok(time.parse_iso(d)?.add_days(1).date_iso())
+}
+
+/// The WHERE clause (without the keyword) and its parameters. Checks every value.
+pub fn where_clause(f: Filter) -> Result[(Str, [sqlite.Value]), Str] {
+    var conds: [Str] = []
+    var params: [sqlite.Value] = []
+    match f.project {
+        Some(p) => {
+            conds.push("p.key = ?")
+            params.push(sqlite.Text(model.check_key(p)?))
+        },
+        None => {},
+    }
+    if !f.statuses.is_empty() {
+        conds.push("i.status IN ({store.placeholders(f.statuses.len())})")
+        for s in f.statuses {
+            params.push(sqlite.Text(s.name()))
+        }
+    }
+    for l in model.check_labels(f.labels)? {
+        conds.push("EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id AND l.name = ?)")
+        params.push(sqlite.Text(l))
+    }
+    match f.assignee {
+        Some(Some(a)) => {
+            conds.push("i.assignee = ?")
+            params.push(sqlite.Text(model.check_user(a)?))
+        },
+        Some(None) => conds.push("i.assignee IS NULL"),
+        None => {},
+    }
+    match f.text {
+        Some(t) => {
+            if t == "" {
+                return Err("the search text is empty")
+            }
+            let _ = model.check_body("the search text", t)?
+            let pat = "%" + like_escape(t) + "%"
+            conds.push("(i.title LIKE ? ESCAPE '\\' OR i.body LIKE ? ESCAPE '\\')")
+            params.push(sqlite.Text(pat))
+            params.push(sqlite.Text(pat))
+        },
+        None => {},
+    }
+    match f.min_priority {
+        Some(p) => {
+            if p < 1 || p > 4 {
+                return Err("priority must be 1-4, got {p}")
+            }
+            conds.push("i.priority >= ?")
+            params.push(sqlite.Int(p))
+        },
+        None => {},
+    }
+    match f.created_from {
+        Some(d) => {
+            conds.push("i.created_at >= ?")
+            params.push(sqlite.Text(model.check_date(d)?))
+        },
+        None => {},
+    }
+    match f.created_to {
+        Some(d) => {
+            conds.push("i.created_at < ?")
+            params.push(sqlite.Text(next_day(model.check_date(d)?)?))
+        },
+        None => {},
+    }
+    match f.due_from {
+        Some(d) => {
+            conds.push("i.due >= ?")
+            params.push(sqlite.Text(model.check_date(d)?))
+        },
+        None => {},
+    }
+    match f.due_to {
+        Some(d) => {
+            conds.push("i.due <= ?")
+            params.push(sqlite.Text(model.check_date(d)?))
+        },
+        None => {},
+    }
+    let w = if conds.is_empty() { "1 = 1" } else { conds.join(" AND ") }
+    Ok((w, params))
+}
+
+/// A page of results and the number of issues that match in all.
+pub struct Page {
+    total: Int,
+    issues: [model.Issue],
+}
+
+/// The issues matching `f`, one page of them.
+pub fn search(db: sqlite.Db, f: Filter) -> Result[Page, Str] {
+    if f.limit < 1 || f.limit > MAX_LIMIT {
+        return Err("--limit must be between 1 and {MAX_LIMIT}, got {f.limit}")
+    }
+    if f.offset < 0 {
+        return Err("--offset must not be negative, got {f.offset}")
+    }
+    let (w, params) = where_clause(f)?
+    let order = order_by(f.sort, f.desc)?
+    let total = store.scalar_int(db.query("SELECT count(*) FROM {issues.ISSUE_FROM} WHERE {w}", params)?)?
+    var page_params = params
+    page_params.push(sqlite.Int(f.limit))
+    page_params.push(sqlite.Int(f.offset))
+    let r = db.query("SELECT {issues.ISSUE_COLS} FROM {issues.ISSUE_FROM} WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?", page_params)?
+    Ok(Page { total: total, issues: issues.issues_from_rows(db, r.rows())? })
+}
+
+// ---- tests ----
+
+test "like escaping" {
+    assert(like_escape("100%_done\\") == "100\\%\\_done\\\\")
+    assert(like_escape("plain") == "plain")
+}
+
+test "order by only from the table" {
+    assert(order_by("id", true) == Ok("i.id DESC"))
+    assert(order_by("priority", false) == Ok("i.priority ASC, i.id ASC"))
+    assert(order_by("title; DROP TABLE issues", false).is_err())
+    for k in SORT_KEYS {
+        assert(order_by(k, false).is_ok())
+    }
+}
+
+test "where clause binds every value" {
+    let f = Filter {
+        project: Some("WEB"),
+        statuses: [model.Open, model.InProgress],
+        labels: ["Bug"],
+        assignee: Some(None),
+        text: Some("'; DROP TABLE issues; --"),
+        created_to: Some("2026-12-31"),
+        ..any()
+    }
+    let (w, ps) = where_clause(f).unwrap()
+    assert(!w.contains("DROP"))
+    assert(ps.len() == 7)
+    assert(ps[3] == sqlite.Text("bug"))
+    assert(ps[5] == sqlite.Text("%'; DROP TABLE issues; --%"))
+    assert(ps[6] == sqlite.Text("2027-01-01"))
+    assert(where_clause(any()) == Ok(("1 = 1", [])))
+}
+
+test "bad filter values are refused" {
+    assert(where_clause(Filter { project: Some("x"), ..any() }).is_err())
+    assert(where_clause(Filter { labels: ["no spaces"], ..any() }).is_err())
+    assert(where_clause(Filter { assignee: Some(Some("A B")), ..any() }).is_err())
+    assert(where_clause(Filter { text: Some(""), ..any() }).is_err())
+    assert(where_clause(Filter { text: Some("a" + chr(0)), ..any() }).is_err())
+    assert(where_clause(Filter { min_priority: Some(0), ..any() }).is_err())
+    assert(where_clause(Filter { due_to: Some("2026-02-30"), ..any() }).is_err())
+}
+
+fn seeded(io: Io) -> store.Store {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), "t").unwrap()
+    let db = st.db
+    let _ = issues.add_project(db, "WEB", "Web", "t").unwrap()
+    let _ = issues.add_project(db, "API", "Api", "t").unwrap()
+    let titles = ["Login fails", "100% CPU on save", "Typo in footer", "Crash: 'quote' \"double\"", "Slow search", "Ünïcödé title 🐛"]
+    for (k, t) in titles.enumerate() {
+        let n = model.NewIssue {
+            project: if k % 2 == 0 { "WEB" } else { "API" },
+            title: t,
+            body: "body {k}",
+            priority: k % 4 + 1,
+            assignee: if k % 3 == 0 { None } else { Some("dev{k % 3}") },
+            due: Some("2027-01-0{k + 1}"),
+            labels: if k % 2 == 0 { ["bug"] } else { ["bug", "perf"] },
+        }
+        let _ = issues.create(db, n, "ann", "2026-12-0{k + 1}T10:00:00.000Z").unwrap()
+    }
+    let _ = issues.set_status(db, 1, model.InProgress, "ann", "t").unwrap()
+    st
+}
+
+fn ids(p: Page) -> [Int] {
+    p.issues.map(fn(i) { i.id })
+}
+
+test "search filters" (io: Io) {
+    let st = seeded(io)
+    let db = st.db
+    assert(search(db, any()).unwrap().total == 6)
+    assert(ids(search(db, Filter { project: Some("API"), ..any() }).unwrap()) == [2, 4, 6])
+    assert(ids(search(db, Filter { statuses: [model.InProgress], ..any() }).unwrap()) == [1])
+    assert(ids(search(db, Filter { labels: ["perf", "bug"], ..any() }).unwrap()) == [2, 4, 6])
+    assert(ids(search(db, Filter { assignee: Some(None), ..any() }).unwrap()) == [1, 4])
+    assert(ids(search(db, Filter { assignee: Some(Some("dev2")), ..any() }).unwrap()) == [3, 6])
+    assert(ids(search(db, Filter { text: Some("100%"), ..any() }).unwrap()) == [2])
+    assert(ids(search(db, Filter { text: Some("%"), ..any() }).unwrap()) == [2])
+    assert(ids(search(db, Filter { text: Some("_"), ..any() }).unwrap()) == [])
+    assert(ids(search(db, Filter { text: Some("'quote' \"double\""), ..any() }).unwrap()) == [4])
+    assert(ids(search(db, Filter { text: Some("LOGIN"), ..any() }).unwrap()) == [1])
+    assert(ids(search(db, Filter { text: Some("🐛"), ..any() }).unwrap()) == [6])
+    assert(ids(search(db, Filter { text: Some("'; DROP TABLE issues; --"), ..any() }).unwrap()) == [])
+    assert(ids(search(db, Filter { min_priority: Some(3), ..any() }).unwrap()) == [3, 4])
+    assert(ids(search(db, Filter { created_from: Some("2026-12-02"), created_to: Some("2026-12-03"), ..any() }).unwrap()) == [2, 3])
+    assert(ids(search(db, Filter { due_from: Some("2027-01-05"), ..any() }).unwrap()) == [5, 6])
+    assert(ids(search(db, Filter { due_to: Some("2027-01-01"), ..any() }).unwrap()) == [1])
+    store.close(st)
+}
+
+test "sorting and pages" (io: Io) {
+    let st = seeded(io)
+    let db = st.db
+    assert(ids(search(db, Filter { sort: "priority", desc: true, ..any() }).unwrap()) == [4, 3, 6, 2, 5, 1])
+    assert(ids(search(db, Filter { sort: "title", ..any() }).unwrap()) == [2, 4, 1, 5, 3, 6])
+    let p1 = search(db, Filter { limit: 4, ..any() }).unwrap()
+    let p2 = search(db, Filter { limit: 4, offset: 4, ..any() }).unwrap()
+    assert(ids(p1) == [1, 2, 3, 4] && ids(p2) == [5, 6] && p2.total == 6)
+    assert(ids(search(db, Filter { offset: 100, ..any() }).unwrap()) == [])
+    assert(search(db, Filter { limit: 0, ..any() }).is_err())
+    assert(search(db, Filter { limit: 1001, ..any() }).is_err())
+    assert(search(db, Filter { offset: -1, ..any() }).is_err())
+    assert(search(db, Filter { sort: "nope", ..any() }).is_err())
+    assert(search(db, any()).unwrap().issues[1].labels == ["bug", "perf"])
+    store.close(st)
+}

@@ -1,0 +1,18 @@
+// Finding (missing API): `Clock` has only millisecond clocks (`now_ms`, `unix_ms`), so a
+// program cannot time a single fast operation (a 3 us SQLite lookup reads as 0 ms). The
+// benchmark in src/bench.pg has to repeat each query until 200 ms have passed and divide.
+// `pg bench` measures nanoseconds internally, but that is not available to programs.
+//
+//   pg run repro/06_no_subms_clock.pg
+//
+// Expected: a monotonic `now_ns()` / `now_us()` (Python: time.perf_counter_ns).
+// Actual:   elapsed 0 ms for 1000 additions; nothing finer exists.
+fn main(io: Io) {
+    let c = io.clock()
+    let t0 = c.now_ms()
+    var s = 0
+    for i in 0..1000 {
+        s += i
+    }
+    io.println("sum {s}, elapsed {c.now_ms() - t0} ms")
+}

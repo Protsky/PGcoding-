@@ -1,0 +1,288 @@
+// bench: inserts N generated issues in batched transactions, then times common searches
+// with and without the indexes of migration 5. `bench/bench.py` runs the same SQL with
+// the same generated data in Python's sqlite3 module; `tracker bench --workload FILE`
+// writes the SQL and parameters it uses, so that the two cannot drift apart.
+import sqlite
+import std.json
+import std.time
+import store
+import model
+import issues
+import schema
+
+pub const INSERT_ISSUE: Str = "INSERT INTO issues (project_id, title, body, status, priority, assignee, due, created_at, updated_at, started_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+pub const INSERT_LABEL: Str = "INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)"
+
+pub const INSERT_HISTORY: Str = "INSERT INTO history (issue_id, at, actor, action, field, old_value, new_value) VALUES (?, ?, 'bench', 'create', NULL, NULL, ?)"
+
+pub const CHECKSUM: Str = "SELECT count(*), sum(priority), count(assignee), count(due), sum(length(title)), sum(length(body)), (SELECT count(*) FROM issue_labels), sum(status = 'closed') FROM issues"
+
+pub const INDEXES: [Str] = ["issues_status", "issues_assignee", "issues_project", "issues_due", "issues_created", "issue_labels_label", "comments_issue", "history_issue"]
+
+const WORDS: [Str] = ["login", "crash", "slow", "button", "page", "error", "timeout", "cache", "query", "export", "import", "label", "report", "search", "filter", "sort", "date", "user", "admin", "token", "upload", "image", "layout", "font", "colour", "menu", "dialog", "save", "load", "sync", "mobile", "email"]
+
+const LABELS: [Str] = ["bug", "feature", "ui", "backend", "perf", "security", "docs", "test", "infra", "api", "db", "mobile", "web", "ux", "build", "ci", "release", "i18n", "a11y", "chore"]
+
+const STATUS_BY_DIGIT: [Str] = ["open", "open", "open", "open", "in_progress", "in_progress", "closed", "closed", "closed", "wontfix"]
+
+/// A small linear congruential generator, written the same way in bench/bench.py.
+pub struct Lcg {
+    s: Int,
+}
+
+impl Lcg {
+    pub fn next(inout self, n: Int) -> Int
+        requires n > 0
+    {
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        self.s % n
+    }
+}
+
+/// One generated issue: the issue's parameters and its label ids.
+pub struct Gen {
+    params: [sqlite.Value],
+    labels: [Int],
+    created: Str,
+    title: Str,
+}
+
+const DAY_MS: Int = 86400000
+
+/// Issue number `k` (from 1) of the generated data; `g` carries the generator's state.
+pub fn generate(inout g: Lcg, k: Int, base_ms: Int) -> Gen {
+    let status = STATUS_BY_DIGIT[g.next(10)]
+    let priority = g.next(4) + 1
+    let a = g.next(60)
+    let assignee = if a < 50 { sqlite.Text("user{a}") } else { sqlite.Null }
+    let due = if g.next(3) == 0 { sqlite.Null } else { sqlite.Text(time.from_unix_ms(base_ms + 365 * DAY_MS + g.next(730) * DAY_MS).date_iso()) }
+    let created_ms = base_ms + g.next(700 * 86400) * 1000
+    let created = model.stamp(time.from_unix_ms(created_ms))
+    let title = "Issue {k}: {WORDS[g.next(32)]} {WORDS[g.next(32)]} {WORDS[g.next(32)]}"
+    var body = "Body of issue {k}. Steps: {WORDS[g.next(32)]}, {WORDS[g.next(32)]}, {WORDS[g.next(32)]}."
+    if g.next(100) == 0 {
+        body = body + " needle"
+    }
+    let started_ms = created_ms + g.next(10 * 86400) * 1000
+    let closed_ms = started_ms + g.next(20 * 86400) * 1000
+    let started = if status == "in_progress" || status == "closed" { sqlite.Text(model.stamp(time.from_unix_ms(started_ms))) } else { sqlite.Null }
+    let closed = if status == "closed" || status == "wontfix" { sqlite.Text(model.stamp(time.from_unix_ms(closed_ms))) } else { sqlite.Null }
+    let updated = if status == "open" || status == "in_progress" { sqlite.Text(created) } else { closed }
+    let nl = g.next(3)
+    var labels: [Int] = []
+    if nl >= 1 {
+        labels.push(g.next(20) + 1)
+    }
+    if nl == 2 {
+        let first = labels[0]
+        labels.push((first + g.next(19)) % 20 + 1)
+    }
+    let params = [sqlite.Int(1 + k % 3), sqlite.Text(title), sqlite.Text(body), sqlite.Text(status), sqlite.Int(priority), assignee, due, sqlite.Text(created), updated, started, closed]
+    Gen { params: params, labels: labels, created: created, title: title }
+}
+
+/// A timed query.
+pub struct Query {
+    name: Str,
+    sql: Str,
+    params: [sqlite.Value],
+}
+
+fn cols() -> Str {
+    issues.ISSUE_COLS
+}
+
+/// The searches the benchmark times: those `tracker list` and `tracker report` run.
+pub fn queries() -> [Query] {
+    let from = issues.ISSUE_FROM
+    let label = "EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id AND l.name = ?)"
+    [
+        Query { name: "get by id", sql: "SELECT {cols()} FROM {from} WHERE i.id = ?", params: [sqlite.Int(50000)] },
+        Query { name: "count by status", sql: "SELECT count(*) FROM {from} WHERE i.status IN (?)", params: [sqlite.Text("in_progress")] },
+        Query { name: "page: assignee+status by priority", sql: "SELECT {cols()} FROM {from} WHERE i.status IN (?, ?) AND i.assignee = ? ORDER BY i.priority DESC, i.id DESC LIMIT ? OFFSET ?", params: [sqlite.Text("open"), sqlite.Text("in_progress"), sqlite.Text("user7"), sqlite.Int(50), sqlite.Int(0)] },
+        Query { name: "count: label", sql: "SELECT count(*) FROM {from} WHERE {label}", params: [sqlite.Text("security")] },
+        Query { name: "page: label+status by id", sql: "SELECT {cols()} FROM {from} WHERE i.status IN (?) AND {label} ORDER BY i.id ASC LIMIT ? OFFSET ?", params: [sqlite.Text("wontfix"), sqlite.Text("security"), sqlite.Int(50), sqlite.Int(0)] },
+        Query { name: "count: text search", sql: "SELECT count(*) FROM {from} WHERE (i.title LIKE ? ESCAPE '\\' OR i.body LIKE ? ESCAPE '\\')", params: [sqlite.Text("%needle%"), sqlite.Text("%needle%")] },
+        Query { name: "page: due range by due", sql: "SELECT {cols()} FROM {from} WHERE i.due >= ? AND i.due <= ? ORDER BY i.due IS NULL, i.due ASC, i.id LIMIT ? OFFSET ?", params: [sqlite.Text("2027-03-01"), sqlite.Text("2027-03-07"), sqlite.Int(50), sqlite.Int(0)] },
+        Query { name: "page: created range by created", sql: "SELECT {cols()} FROM {from} WHERE i.created_at >= ? AND i.created_at < ? ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?", params: [sqlite.Text("2025-06-01"), sqlite.Text("2025-06-03"), sqlite.Int(50), sqlite.Int(0)] },
+        Query { name: "report: by status", sql: "SELECT i.status, count(*) FROM {from} WHERE 1 = 1 GROUP BY i.status", params: [] },
+        Query { name: "report: overdue (all rows)", sql: "SELECT {cols()} FROM {from} WHERE 1 = 1 AND i.status IN ('open', 'in_progress') AND i.due IS NOT NULL AND i.due < ? ORDER BY i.due, i.id", params: [sqlite.Text("2026-03-01")] },
+    ]
+}
+
+fn value_json(v: sqlite.Value) -> json.Json {
+    match v {
+        sqlite.Null => json.Null,
+        sqlite.Int(n) => json.Integer(n),
+        sqlite.Float(x) => json.Number(x),
+        sqlite.Text(s) => json.Text(s),
+    }
+}
+
+/// The SQL of the benchmark, for bench/bench.py.
+pub fn workload_json() -> Str {
+    let qs = queries().map(fn(q) { json.object([("name", json.Text(q.name)), ("sql", json.Text(q.sql)), ("params", json.Array(q.params.map(value_json)))]) })
+    json.object([
+        ("insert_issue", json.Text(INSERT_ISSUE)),
+        ("insert_label", json.Text(INSERT_LABEL)),
+        ("insert_history", json.Text(INSERT_HISTORY)),
+        ("checksum", json.Text(CHECKSUM)),
+        ("indexes", json.Array(INDEXES.map(fn(s) { json.Text(s) }))),
+        ("index_sql", json.Text(schema.index_sql())),
+        ("labels", json.Array(LABELS.map(fn(s) { json.Text(s) }))),
+        ("queries", json.Array(qs)),
+    ]).pretty()
+}
+
+/// The result of one benchmark run.
+pub struct Report {
+    issues: Int,
+    insert_ms: Int,
+    checksum: Str,
+    /// query name, rows, ms per query with indexes, ms per query without
+    timings: [(Str, Int, Float, Float)],
+}
+
+fn insert_all(clock: Clock, st: store.Store, n: Int, batch: Int) -> Result[(), Str] {
+    let base = time.date(2025, 1, 1).unix_ms()
+    var g = Lcg { s: 42 }
+    var k = 1
+    while k <= n {
+        let end = (k + batch - 1).min(n)
+        // A transaction per batch. The generator is advanced outside the closure (a
+        // closure cannot change a captured variable), so the batch is generated first.
+        var gens: [Gen] = []
+        for j in k..=end {
+            gens.push(generate(&g, j, base))
+        }
+        let _ = store.tx(clock, st, fn(db: sqlite.Db) -> Result[Int, Str] {
+            for x in gens {
+                let _ = db.execute(INSERT_ISSUE, x.params)?
+                let id = db.last_insert_id()
+                for l in x.labels {
+                    let _ = db.execute(INSERT_LABEL, [sqlite.Int(id), sqlite.Int(l)])?
+                }
+                let _ = db.execute(INSERT_HISTORY, [sqlite.Int(id), sqlite.Text(x.created), sqlite.Text(x.title)])?
+            }
+            Ok(0)
+        })?
+        k = end + 1
+    }
+    Ok(())
+}
+
+/// Runs `q` at least `reps` times and until 200 ms have passed (the clock only counts
+/// milliseconds, FINDINGS.md #6); the number of rows and the mean time per run in ms.
+fn time_query(clock: Clock, db: sqlite.Db, q: Query, reps: Int) -> Result[(Int, Float), Str] {
+    let t0 = clock.now_ms()
+    var rows = 0
+    var runs = 0
+    while runs < reps || clock.now_ms() - t0 < 200 {
+        rows = db.query(q.sql, q.params)?.len()
+        runs += 1
+    }
+    let t1 = clock.now_ms()
+    Ok((rows, (t1 - t0).to_float() / runs.to_float()))
+}
+
+/// The whole benchmark on a new database at `path` (removed first if it exists).
+pub fn run(io: Io, path: Str, n: Int, batch: Int, reps: Int) -> Result[Report, Str] {
+    if n < 1 || batch < 1 || reps < 1 {
+        return Err("--issues, --batch and --reps must be positive")
+    }
+    let fs = io.fs()
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        if fs.exists(path + suffix) {
+            fs.remove_file(path + suffix)?
+        }
+    }
+    let clock = io.clock()
+    let st = store.open(fs, path, true)?
+    store.use_wal(st)?
+    let _ = schema.migrate(clock, st, schema.latest(), "2025-01-01T00:00:00.000Z")?
+    let _ = store.tx(clock, st, fn(db: sqlite.Db) -> Result[Int, Str] {
+        for key in ["WEB", "API", "OPS"] {
+            let _ = issues.add_project(db, key, key, "2025-01-01T00:00:00.000Z")?
+        }
+        for l in LABELS {
+            let _ = db.execute("INSERT INTO labels (name) VALUES (?)", [sqlite.Text(l)])?
+        }
+        Ok(0)
+    })?
+    let t0 = clock.now_ms()
+    insert_all(clock, st, n, batch)?
+    let insert_ms = clock.now_ms() - t0
+    let sum = st.db.query(CHECKSUM, [])?.rows()[0].map(fn(v) { value_json(v).stringify() }).join(",")
+    st.db.exec("ANALYZE")?
+    var with_idx: [(Str, Int, Float)] = []
+    for q in queries() {
+        let (rows, ms) = time_query(clock, st.db, q, reps)?
+        with_idx.push((q.name, rows, ms))
+    }
+    for name in INDEXES {
+        st.db.exec("DROP INDEX {name}")?
+    }
+    st.db.exec("ANALYZE")?
+    var timings: [(Str, Int, Float, Float)] = []
+    for (k, q) in queries().enumerate() {
+        let (rows, ms) = time_query(clock, st.db, q, reps)?
+        let (name, rows_idx, ms_idx) = with_idx[k]
+        if rows != rows_idx {
+            return Err("query `{name}` returned {rows_idx} rows with indexes and {rows} without")
+        }
+        timings.push((name, rows, ms_idx, ms))
+    }
+    st.db.exec(schema.index_sql())?
+    store.close(st)
+    Ok(Report { issues: n, insert_ms: insert_ms, checksum: sum, timings: timings })
+}
+
+/// The peak resident set size of this process in KiB (VmHWM), from /proc.
+pub fn peak_rss_kb(fs: Fs) -> Option[Int] {
+    let text = fs.read_file("/proc/self/status").ok()?
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            return line.slice(6, line.len()).trim().replace(" kB", "").trim().parse_int()
+        }
+    }
+    None
+}
+
+test "the generator is deterministic and in range" {
+    var g = Lcg { s: 42 }
+    var h = Lcg { s: 42 }
+    let a = generate(&g, 1, 0)
+    let b = generate(&h, 1, 0)
+    assert(a == b)
+    var l = Lcg { s: 42 }
+    assert(l.next(100) == (42 * 1103515245 + 12345) % 2147483648 % 100)
+    for k in 1..200 {
+        let x = generate(&g, k, 0)
+        assert(x.labels.len() <= 2)
+        for id in x.labels {
+            assert(id >= 1 && id <= 20)
+        }
+        if x.labels.len() == 2 {
+            assert(x.labels[0] != x.labels[1])
+        }
+    }
+}
+
+test "a small run" (io: Io) {
+    let r = run(io, "/tmp/tracker-bench-test.db", 300, 100, 2).unwrap()
+    assert(r.issues == 300)
+    assert(r.checksum.starts_with("300,"))
+    assert(r.timings.len() == queries().len())
+    assert(r.timings[0].1 == 1 || r.timings[0].1 == 0)
+    for suffix in ["", "-wal", "-shm"] {
+        if io.fs().exists("/tmp/tracker-bench-test.db" + suffix) {
+            let _ = io.fs().remove_file("/tmp/tracker-bench-test.db" + suffix)
+        }
+    }
+}
+
+test "workload json parses" {
+    let j = json.parse(workload_json()).unwrap()
+    assert(j.get("queries").unwrap().as_array().unwrap().len() == queries().len())
+}

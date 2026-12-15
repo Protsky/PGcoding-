@@ -1,0 +1,143 @@
+// Walking the tree to back up: every directory and file under a root, depth first, in
+// byte order of the names (as `Fs.list_dir` sorts them), with exclusion patterns.
+//
+// A pattern without `/` is matched against each name at any depth (`*.tmp`, `.cache`);
+// a pattern with `/` against the whole path relative to the root (`build/**`,
+// `docs/*.pdf`). An excluded directory is not entered. Wildcards match names that start
+// with `.` too.
+//
+// `Fs` cannot tell a symbolic link from its target (no `lstat`, FINDINGS.md #11): links
+// are followed, so a link to a directory is backed up as a directory and a link cycle is
+// stopped by a depth limit, with an error.
+
+import fsx
+import glob
+
+pub const MAX_DEPTH: Int = 64
+
+/// One thing found: its path relative to the root and whether it is a directory.
+pub struct Item {
+    rel: Str,
+    is_dir: Bool,
+}
+
+/// Compiled exclusion patterns.
+pub struct Excludes {
+    by_name: [glob.Pattern],
+    by_path: [glob.Pattern],
+}
+
+/// Compiles `patterns`; the error names the first invalid one.
+pub fn excludes(patterns: [Str]) -> Result[Excludes, Str] {
+    let opts = glob.Options { dot: true, ignore_case: false }
+    var by_name: [glob.Pattern] = []
+    var by_path: [glob.Pattern] = []
+    for p in patterns {
+        let c = glob.compile_with(p, opts)?
+        if p.contains("/") {
+            by_path.push(c)
+        } else {
+            by_name.push(c)
+        }
+    }
+    Ok(Excludes { by_name: by_name, by_path: by_path })
+}
+
+/// Whether the entry `rel` (whose last component is `name`) is excluded.
+pub fn excluded(ex: Excludes, rel: Str, name: Str) -> Bool {
+    ex.by_name.any(fn(p) { p.matches(name) }) || ex.by_path.any(fn(p) { p.matches(rel) })
+}
+
+/// Everything under `root` that is not excluded, parents before children, and the
+/// problems met on the way (unreadable directories, link cycles): those entries are
+/// skipped, the walk goes on.
+pub fn walk(fs: Fs, root: Str, ex: Excludes) -> Result[([Item], [Str]), Str] {
+    if !fs.exists(root) {
+        return Err("{root}: no such file or directory")
+    }
+    if !fs.is_dir(root) {
+        return Err("{root}: not a directory")
+    }
+    var items: [Item] = []
+    var problems: [Str] = []
+    // an explicit stack of (relative dir, depth), popped from the back; children are
+    // pushed in reverse so that they come out in order
+    var stack: [(Str, Int)] = [("", 0)]
+    while let [..rest, top] = stack {
+        stack = rest
+        let (dir, depth) = top
+        let full = fsx.join(root, dir)
+        let names = match fs.list_dir(full) {
+            Ok(ns) => ns,
+            Err(e) => {
+                problems.push(e)
+                continue
+            }
+        }
+        var subdirs: [Str] = []
+        for name in names {
+            let rel = fsx.join(dir, name)
+            if excluded(ex, rel, name) {
+                continue
+            }
+            let path = fsx.join(root, rel)
+            if fs.is_dir(path) {
+                if depth + 1 >= MAX_DEPTH {
+                    problems.push("{path}: more than {MAX_DEPTH} levels deep (a symbolic link cycle?), skipped")
+                    continue
+                }
+                items.push(Item { rel: rel, is_dir: true })
+                subdirs.push(rel)
+            } else if fs.exists(path) {
+                items.push(Item { rel: rel, is_dir: false })
+            } else {
+                problems.push("{path}: vanished or a dangling symbolic link, skipped")
+            }
+        }
+        var k = subdirs.len() - 1
+        while k >= 0 {
+            stack.push((subdirs[k], depth + 1))
+            k -= 1
+        }
+    }
+    Ok((sort_tree(items), problems))
+}
+
+// Depth-first order already puts parents first; this makes the order independent of
+// how the stack interleaves siblings: each directory's entries right after it, names
+// in byte order.
+fn sort_tree(items: [Item]) -> [Item] {
+    items.sort_by_key(fn(it) { it.rel.split("/") })
+}
+
+test "exclusion patterns" {
+    let ex = excludes(["*.tmp", ".cache", "build/**", "docs/*.pdf"]).unwrap()
+    assert(excluded(ex, "a/b/x.tmp", "x.tmp"))
+    assert(excluded(ex, ".x.tmp", ".x.tmp"))
+    assert(excluded(ex, "deep/.cache", ".cache"))
+    assert(excluded(ex, "build/a/b", "b"))
+    assert(excluded(ex, "docs/a.pdf", "a.pdf"))
+    assert(!excluded(ex, "docs/sub/a.pdf", "a.pdf"))
+    assert(!excluded(ex, "src/main.pg", "main.pg"))
+    assert(excludes(["[oops"]).is_err())
+}
+
+test "walk a tree" (io: Io) {
+    let fs = io.fs()
+    let base = "/tmp/snap-walk-test-{io.clock().unix_ms()}-{io.rand().int(0, 1000000)}"
+    for d in ["", "/b", "/b/c", "/a", "/a/.cache", "/empty dir", "/ü"] {
+        fsx.mkdir_all(fs, base + d).unwrap()
+    }
+    for f in ["/z.txt", "/a/1", "/a/.cache/junk", "/a/x.tmp", "/b/c/deep", "/ü/naïve file"] {
+        fs.write_file(base + f, "data of " + f).unwrap()
+    }
+    let (items, problems) = walk(fs, base, excludes(["*.tmp", ".cache"]).unwrap()).unwrap()
+    assert(problems == [])
+    let got = items.map(fn(it) { if it.is_dir { it.rel + "/" } else { it.rel } })
+    assert(got == ["a/", "a/1", "b/", "b/c/", "b/c/deep", "empty dir/", "z.txt", "ü/", "ü/naïve file"])
+    assert(walk(fs, base + "/z.txt", excludes([]).unwrap()).unwrap_err().contains("not a directory"))
+    assert(walk(fs, base + "/missing", excludes([]).unwrap()).unwrap_err().contains("no such file"))
+    for f in ["/z.txt", "/a/1", "/a/.cache/junk", "/a/x.tmp", "/b/c/deep", "/ü/naïve file", "/a/.cache", "/a", "/b/c", "/b", "/empty dir", "/ü", ""] {
+        let _ = fs.remove_file(base + f)
+    }
+}

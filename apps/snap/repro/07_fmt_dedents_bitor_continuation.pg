@@ -1,0 +1,20 @@
+// `pg fmt` re-indents the continuation lines of an expression broken after `|` to the
+// statement's own indentation, so they read like separate statements; the same
+// layout broken after `+` keeps its extra indentation.
+// Expected: `pg fmt --check` accepts this file (continuations indented as for `+`).
+// Actual:   `pg fmt` moves `c << 16 |` and `a << 24` four spaces left, level with `let`.
+// Command:  cp repro/07_fmt_dedents_bitor_continuation.pg /tmp/f.pg && pg fmt /tmp/f.pg &&
+//           diff repro/07_fmt_dedents_bitor_continuation.pg /tmp/f.pg
+fn f(a: Int, b: Int, c: Int) -> Int {
+    let v = a | b << 8 |
+        c << 16 |
+        a << 24
+    let w = a + b * 8 +
+        c * 16 +
+        a * 24
+    v + w
+}
+
+fn main(io: Io) {
+    io.println("{f(1, 2, 3)}")
+}

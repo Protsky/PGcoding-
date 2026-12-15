@@ -1,0 +1,23 @@
+// STATUS: partly fixed in the rebuilt compiler (2026-12-15): list_dir now returns a
+// valid Str, replacing the bad byte with U+FFFD (`bad\u{fffd}name Some(...)`). But the
+// replaced name names no file: `read_bytes`/`exists` on it fail, so a file whose name is
+// not UTF-8 cannot be read, backed up or even told apart from a file literally called
+// `bad\u{fffd}name` (snap now skips it with a warning and exits 3). Paths as bytes are
+// still missing.
+// Fs.list_dir returns names that are not valid UTF-8 as `Str` values, although the
+// language promises that every Str is valid UTF-8 (SPEC §2: slices, chr()). Such a
+// string then flows into std.json.stringify, which writes the raw byte, producing a
+// JSON document that is not UTF-8 (python's json.load rejects it).
+// Expected: list_dir refuses or escapes the name (an Err, or a lossy/escaped name, or
+//           names as [UInt8]), and `n.bytes().utf8()` is never None for a Str.
+// Actual:   prints `bad�name None` then `"bad\xffname"` written raw by stringify.
+// Command:  mkdir -p /tmp/nu && python3 -c "open(b'/tmp/nu/bad\xffname','w')" &&
+//           pg run repro/09_list_dir_invalid_utf8.pg
+import std.json
+
+fn main(io: Io) {
+    for n in io.fs().list_dir("/tmp/nu").unwrap() {
+        io.println("{n} {n.bytes().utf8()}")
+        io.println(json.Text(n).stringify())
+    }
+}

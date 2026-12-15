@@ -1,0 +1,308 @@
+// snap: a content-addressed backup tool. See README.md.
+//
+// Exit status: 0 success, 1 error (missing or damaged repository, I/O failure, damage
+// found by verify), 2 usage error, 3 backup saved but some files could not be read.
+
+import binfmt
+import config
+import crypto
+import engine
+import log
+import maint
+import repo
+import std.cli
+import std.time
+
+const USAGE: Str = "snap - content-addressed backups
+
+usage:
+  snap init REPO [--chunker cdc|fixed] [--chunk-size N] [--level N] [--pack-size N] [--exclude GLOB]...
+  snap backup REPO DIR [--tag T]... [--exclude GLOB]...
+  snap list REPO
+  snap ls REPO SNAP
+  snap restore REPO SNAP DEST
+  snap diff REPO SNAP1 SNAP2
+  snap verify REPO [--quick]
+  snap gc REPO [--dry-run]
+  snap forget REPO SNAP
+  snap stats REPO
+  snap rebuild-index REPO
+
+SNAP is `latest`, a snapshot id or a unique prefix of one (4 digits or more).
+Every command takes -v/--verbose (debug logging) and --log-json (JSON log lines).
+Exit status: 0 ok, 1 error, 2 usage error, 3 backup with unreadable files."
+
+const EXIT_ERROR: Int = 1
+const EXIT_USAGE: Int = 2
+const EXIT_PARTIAL: Int = 3
+
+/// The argument spec of `cmd`, or None for an unknown command.
+fn spec_for(cmd: Str) -> Option[cli.Spec] {
+    let base = cli.app("snap " + cmd, "")
+        .flag("verbose", "v", "log what is done, file by file")
+        .flag("log-json", "", "write log lines as JSON")
+    let s = match cmd {
+        "init" => base.positional("repo", "repository directory to create")
+            .option("chunker", "", "cdc or fixed", Some("cdc"))
+            .option("chunk-size", "", "average (cdc) or fixed chunk size in bytes", Some("1048576"))
+            .option("level", "", "zlib level 0-9", Some("6"))
+            .option("pack-size", "", "target pack size in bytes", Some("16777216"))
+            .option("exclude", "e", "glob pattern to exclude (repeatable)", None),
+        "backup" => base.positional("repo", "repository")
+            .positional("dir", "directory to back up")
+            .option("tag", "t", "tag for the snapshot (repeatable)", None)
+            .option("exclude", "e", "glob pattern to exclude (repeatable)", None),
+        "list" | "stats" | "rebuild-index" => base.positional("repo", "repository"),
+        "ls" | "forget" => base.positional("repo", "repository").positional("snap", "snapshot"),
+        "restore" => base.positional("repo", "repository").positional("snap", "snapshot")
+            .positional("dest", "directory to restore into (must not exist or be empty)"),
+        "diff" => base.positional("repo", "repository").positional("a", "old snapshot")
+            .positional("b", "new snapshot"),
+        "verify" => base.positional("repo", "repository")
+            .flag("quick", "q", "check structure and checksums only, not chunk contents"),
+        "gc" => base.positional("repo", "repository")
+            .flag("dry-run", "n", "report what would be deleted"),
+        _ => return None,
+    }
+    Some(s)
+}
+
+/// A byte count for people: `1.5 MiB`.
+pub fn human(n: Int) -> Str {
+    if n < 1024 {
+        return "{n} B"
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    var v = n.to_float() / 1024.0
+    var u = 0
+    while v >= 1024.0 && u < units.len() - 1 {
+        v = v / 1024.0
+        u += 1
+    }
+    "{v.to_fixed(1)} {units[u]}"
+}
+
+fn parse_size(args: cli.Args, name: Str) -> Result[Int, Str] {
+    match args.int(name)? {
+        Some(n) => Ok(n),
+        None => Err("--{name} is required"),
+    }
+}
+
+fn cmd_init(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let path = args.get("repo")
+    let id = binfmt.hex(crypto.random_bytes(io.rand(), 32)?)
+    let now = time.from_unix_ms(io.clock().unix_ms()).iso()
+    var c = config.defaults(id, now)
+    c.mode = args.value("chunker").unwrap_or("cdc")
+    c.chunk_size = parse_size(args, "chunk-size")?
+    c.level = parse_size(args, "level")?
+    c.pack_size = parse_size(args, "pack-size")?
+    c.excludes = args.values("exclude")
+    repo.init(io.fs(), path, c)?
+    io.println("created repository {path} ({c.mode} chunks of {human(c.chunk_size)}, zlib level {c.level})")
+    Ok(0)
+}
+
+fn cmd_backup(io: Io, lg: log.Logger, args: cli.Args) -> Result[Int, Str] {
+    var r = repo.open(io.fs(), args.get("repo"))?
+    let t0 = io.clock().now_ms()
+    let res = engine.backup(io.fs(), io.console(), lg, &r, args.get("dir"), args.values("tag"), args.values("exclude"), io.clock().unix_ms())?
+    let ms = max(1, io.clock().now_ms() - t0)
+    let s = res.summary
+    io.println("snapshot {res.id.slice(0, 8)} saved")
+    io.println("  {s.files} files, {s.dirs} directories, {human(s.bytes)} in {s.chunks} chunks")
+    io.println("  new: {s.new_chunks} chunks, {human(s.new_raw)} -> {human(s.new_stored)} stored")
+    io.println("  took {ms} ms ({human(s.bytes * 1000 / ms)}/s)")
+    if res.problems.len() > 0 {
+        for p in res.problems {
+            io.eprintln("warning: {p}")
+        }
+        io.eprintln("warning: {res.problems.len()} problem(s): the snapshot is incomplete")
+        return Ok(EXIT_PARTIAL)
+    }
+    Ok(0)
+}
+
+fn cmd_list(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let fs = io.fs()
+    let r = repo.open_config(fs, args.get("repo"))?
+    let snaps = repo.load_snapshots(fs, r)?
+    io.println("ID        TIME                      FILES        SIZE  TAGS")
+    for s in snaps {
+        let m = s.manifest
+        io.println("{s.id.slice(0, 8)}  {m.time.pad_right(24)}{m.summary.files.to_str().pad_left(7)}{human(m.summary.bytes).pad_left(12)}  {m.tags.join(",")}")
+    }
+    io.println("{snaps.len()} snapshot(s)")
+    Ok(0)
+}
+
+fn cmd_ls(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let fs = io.fs()
+    let r = repo.open_config(fs, args.get("repo"))?
+    let s = repo.resolve(fs, r, args.get("snap"))?
+    for l in engine.ls_lines(s) {
+        io.println(l)
+    }
+    Ok(0)
+}
+
+fn cmd_restore(io: Io, lg: log.Logger, args: cli.Args) -> Result[Int, Str] {
+    let fs = io.fs()
+    let r = repo.open(fs, args.get("repo"))?
+    let s = repo.resolve(fs, r, args.get("snap"))?
+    let t0 = io.clock().now_ms()
+    let res = engine.restore(fs, io.console(), lg, r, s, args.get("dest"))?
+    let ms = max(1, io.clock().now_ms() - t0)
+    io.println("restored snapshot {s.id.slice(0, 8)}: {res.files} files, {res.dirs} directories, {human(res.bytes)} in {ms} ms ({human(res.bytes * 1000 / ms)}/s)")
+    Ok(0)
+}
+
+fn cmd_diff(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let fs = io.fs()
+    let r = repo.open_config(fs, args.get("repo"))?
+    let a = repo.resolve(fs, r, args.get("a"))?
+    let b = repo.resolve(fs, r, args.get("b"))?
+    let lines = engine.diff_lines(a, b)
+    for l in lines {
+        io.println(l)
+    }
+    io.println("{lines.len()} difference(s)")
+    Ok(0)
+}
+
+fn cmd_verify(io: Io, lg: log.Logger, args: cli.Args) -> Result[Int, Str] {
+    let rep = maint.verify(io.fs(), io.console(), lg, args.get("repo"), args.flag("quick"))?
+    for w in rep.warnings {
+        io.println("warning: {w}")
+    }
+    for e in rep.errors {
+        io.println("error: {e}")
+    }
+    let checked = if args.flag("quick") { "structure only" } else { "{human(rep.data_checked)} of chunk data checked" }
+    io.println("{rep.snapshots} snapshot(s), {rep.indexes} index file(s), {rep.packs} pack(s), {rep.blobs} chunk(s); {checked}")
+    if rep.errors.len() > 0 {
+        io.println("{rep.errors.len()} error(s): the repository is damaged")
+        return Ok(EXIT_ERROR)
+    }
+    io.println("no errors found")
+    Ok(0)
+}
+
+fn cmd_gc(io: Io, lg: log.Logger, args: cli.Args) -> Result[Int, Str] {
+    let dry = args.flag("dry-run")
+    let rep = maint.gc(io.fs(), io.console(), lg, args.get("repo"), dry)?
+    let verb = if dry { "would remove" } else { "removed" }
+    io.println("{verb} {rep.removed_blobs} chunk(s) ({human(rep.removed_bytes)}): {rep.deleted_packs} pack(s) deleted, {rep.repacked_packs} repacked into {rep.new_packs}; {rep.kept_packs} kept, {rep.live_blobs} chunk(s) in use")
+    Ok(0)
+}
+
+fn cmd_forget(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let id = maint.forget(io.fs(), args.get("repo"), args.get("snap"))?
+    io.println("removed snapshot {id.slice(0, 8)} (run `snap gc` to free its data)")
+    Ok(0)
+}
+
+fn cmd_stats(io: Io, args: cli.Args) -> Result[Int, Str] {
+    let s = maint.stats(io.fs(), args.get("repo"))?
+    io.println("snapshots:          {s.snapshots}")
+    io.println("index files:        {s.index_files}")
+    io.println("packs:              {s.packs}")
+    io.println("chunks:             {s.blobs} ({s.unreferenced} unreferenced)")
+    io.println("logical size:       {human(s.logical)} ({s.logical} bytes, all snapshots)")
+    io.println("unique chunk data:  {human(s.unique_raw)} ({s.unique_raw} bytes)")
+    io.println("stored:             {human(s.stored)} ({s.stored} bytes)")
+    io.println("dedup ratio:        {maint.ratio(s.logical, s.unique_raw)}")
+    io.println("compression ratio:  {maint.ratio(s.unique_raw, s.stored)}")
+    io.println("total ratio:        {maint.ratio(s.logical, s.stored)}")
+    Ok(0)
+}
+
+fn cmd_rebuild(io: Io, lg: log.Logger, args: cli.Args) -> Result[Int, Str] {
+    let (n, problems) = maint.rebuild_index(io.fs(), io.console(), lg, args.get("repo"))?
+    for p in problems {
+        io.eprintln("warning: {p}")
+    }
+    io.println("index rebuilt: {n} chunk(s)")
+    if problems.len() > 0 {
+        return Ok(EXIT_ERROR)
+    }
+    Ok(0)
+}
+
+fn run(io: Io, cmd: Str, args: cli.Args) -> Result[Int, Str] {
+    let level = if args.flag("verbose") { log.Debug } else { log.Warn }
+    var lg = log.logger(level).with([log.str("cmd", cmd)])
+    if args.flag("log-json") {
+        lg = lg.json()
+    }
+    match cmd {
+        "init" => cmd_init(io, args),
+        "backup" => cmd_backup(io, lg, args),
+        "list" => cmd_list(io, args),
+        "ls" => cmd_ls(io, args),
+        "restore" => cmd_restore(io, lg, args),
+        "diff" => cmd_diff(io, args),
+        "verify" => cmd_verify(io, lg, args),
+        "gc" => cmd_gc(io, lg, args),
+        "forget" => cmd_forget(io, args),
+        "stats" => cmd_stats(io, args),
+        "rebuild-index" => cmd_rebuild(io, lg, args),
+        _ => Err("unknown command `{cmd}`"),
+    }
+}
+
+fn main(io: Io) {
+    let argv = io.args()
+    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
+        io.println(USAGE)
+        if argv.is_empty() {
+            io.exit(EXIT_USAGE)
+        }
+        return
+    }
+    let cmd = argv[0]
+    let spec = match spec_for(cmd) {
+        Some(s) => s,
+        None => {
+            io.eprintln("snap: unknown command `{cmd}`\n\n{USAGE}")
+            io.exit(EXIT_USAGE)
+        }
+    }
+    let args = match spec.parse(argv.slice(1, argv.len())) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln("snap {cmd}: {msg}")
+            io.exit(EXIT_USAGE)
+        }
+    }
+    if args.flag("help") {
+        io.println(spec.usage())
+        return
+    }
+    match run(io, cmd, args) {
+        Ok(code) => if code != 0 { io.exit(code) },
+        Err(e) => {
+            io.eprintln("snap {cmd}: error: {e}")
+            io.exit(EXIT_ERROR)
+        }
+    }
+}
+
+test "human sizes" {
+    assert(human(0) == "0 B")
+    assert(human(1023) == "1023 B")
+    assert(human(1536) == "1.5 KiB")
+    assert(human(5 * 1024 * 1024) == "5.0 MiB")
+    assert(human(3 * 1024 * 1024 * 1024 * 1024 * 1024) == "3072.0 TiB")
+}
+
+test "every command has a spec" {
+    for c in ["init", "backup", "list", "ls", "restore", "diff", "verify", "gc", "forget", "stats", "rebuild-index"] {
+        assert(spec_for(c).is_some())
+    }
+    assert(spec_for("nope").is_none())
+    let a = spec_for("backup").unwrap().parse(["r", "d", "--tag", "x", "-t", "y", "-v"]).unwrap()
+    assert(a.values("tag") == ["x", "y"] && a.flag("verbose") && a.get("dir") == "d")
+    assert(spec_for("restore").unwrap().parse(["r", "s"]).unwrap_err().contains("missing argument <dest>"))
+}

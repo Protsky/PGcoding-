@@ -1,0 +1,10 @@
+// The prelude has `sorted()` (a sorted copy) but `sort_by_key` (also a sorted copy, by
+// a key); writing the natural `sorted_by_key` gets no "did you mean" although the
+// diagnostics offer one for other misspellings with a single close match.
+// Expected: error[E0333] ... help: did you mean `sort_by_key`?
+// Actual:   error[E0333]: no method `sorted_by_key` on type `[Str]` (no help, no fix)
+// Command:  pg check repro/12_no_did_you_mean_sorted_by_key.pg
+fn main(io: Io) {
+    let xs = ["bb", "a"]
+    io.println("{xs.sorted_by_key(fn(s) { s.len() })}")
+}

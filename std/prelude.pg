@@ -790,7 +790,7 @@ pub struct ProcOutput {
 /// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
 pub struct Net {}
 
-/// Time: `now_ms()` (monotonic milliseconds), `sleep_ms(ms)`. Obtained with `io.clock()`.
+/// Time: `now_ms()` (monotonic milliseconds), `now_ns()` (monotonic nanoseconds), `unix_ms()`, `sleep_ms(ms)`. Obtained with `io.clock()`.
 pub struct Clock {}
 
 /// Randomness: `int(lo, hi)` (inclusive), `float()` in [0, 1). Obtained with `io.rand()`.

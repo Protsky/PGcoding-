@@ -1,0 +1,75 @@
+// health: `tracker check`, which looks for damage SQLite can see (integrity_check,
+// foreign keys) and for broken invariants of the tracker's own data.
+import sqlite
+import store
+import schema
+
+/// One check: its name and the problems found (none means it passed).
+pub struct Finding {
+    name: Str,
+    problems: [Str],
+}
+
+fn rows_as_text(r: sqlite.Rows) -> [Str] {
+    r.rows().map(fn(row) { row.map(fn(v) { show_value(v) }).join(" ") })
+}
+
+fn show_value(v: sqlite.Value) -> Str {
+    match v {
+        sqlite.Null => "NULL",
+        sqlite.Int(n) => n.to_str(),
+        sqlite.Float(x) => x.to_str(),
+        sqlite.Text(s) => s,
+    }
+}
+
+// Each invariant is a query that returns the offending rows.
+const INVARIANTS: [(Str, Str)] = [
+    ("finished issues have closed_at", "SELECT id FROM issues WHERE (status IN ('closed', 'wontfix')) != (closed_at IS NOT NULL) LIMIT 20"),
+    ("issues in progress have started_at", "SELECT id FROM issues WHERE status = 'in_progress' AND started_at IS NULL LIMIT 20"),
+    ("issues are not updated before they are created", "SELECT id FROM issues WHERE updated_at < created_at LIMIT 20"),
+    ("every issue has a create or import history row", "SELECT i.id FROM issues i WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.issue_id = i.id AND h.action IN ('create', 'import')) LIMIT 20"),
+    ("every comment has a history row", "SELECT c.id FROM comments c WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.issue_id = c.issue_id AND h.action = 'comment' AND h.new_value = CAST(c.id AS TEXT)) LIMIT 20"),
+]
+
+/// Runs every check. A database too damaged to query gives an error instead.
+pub fn check(db: sqlite.Db) -> Result[[Finding], Str] {
+    var out: [Finding] = []
+    let integrity = rows_as_text(db.query("PRAGMA integrity_check(20)", [])?)
+    out.push(Finding { name: "SQLite integrity_check", problems: integrity.filter(fn(s) { s != "ok" }) })
+    let fk = rows_as_text(db.query("PRAGMA foreign_key_check", [])?)
+    out.push(Finding { name: "foreign keys", problems: fk })
+    let v = schema.version(db)?
+    out.push(Finding { name: "schema version {v} of {schema.latest()}", problems: if v == schema.latest() { [] } else { ["run `tracker migrate`"] } })
+    if v == schema.latest() {
+        for (name, sql) in INVARIANTS {
+            out.push(Finding { name: name, problems: rows_as_text(db.query(sql, [])?).map(fn(id) { "row {id}" }) })
+        }
+    }
+    Ok(out)
+}
+
+/// Whether every check passed.
+pub fn all_ok(fs: [Finding]) -> Bool {
+    fs.all(fn(f) { f.problems.is_empty() })
+}
+
+test "a fresh database is healthy; broken invariants are found" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), "t").unwrap()
+    assert(all_ok(check(st.db).unwrap()))
+    st.db.exec("INSERT INTO projects (key, name, created_at) VALUES ('WEB', 'w', 't'); INSERT INTO issues (project_id, title, status, created_at, updated_at) VALUES (1, 'x', 'closed', 't', 't')").unwrap()
+    let fs = check(st.db).unwrap()
+    assert(!all_ok(fs))
+    let bad = fs.filter(fn(f) { !f.problems.is_empty() }).map(fn(f) { f.name })
+    assert(bad == ["finished issues have closed_at", "every issue has a create or import history row"])
+    store.close(st)
+}
+
+test "an old schema is reported" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, 3, "t").unwrap()
+    let fs = check(st.db).unwrap()
+    assert(fs.len() == 3 && !all_ok(fs))
+    store.close(st)
+}

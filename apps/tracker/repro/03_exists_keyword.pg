@@ -1,0 +1,16 @@
+// Finding: `exists` (and `forall`) are reserved words, but the diagnostics never say so.
+// The std library itself has a method `Fs.exists`, so the name looks available.
+//
+//   pg check repro/03_exists_keyword.pg
+//
+// Expected: "`exists` is a reserved keyword (used in contracts); choose another name".
+// Actual:   at a call site:  error[E0100]: expected bound variable, found `(`
+//           at a definition: error[E0100]: expected function name, found `exists`
+// (In a file that both calls and defines it, only the first is reported.)
+fn main(io: Io) {
+    io.println(exists(1))
+}
+
+fn exists(x: Int) -> Bool {
+    x > 0
+}

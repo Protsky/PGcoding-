@@ -639,7 +639,7 @@ struct Net {
 
 ## struct `Clock`
 
-Time: `now_ms()` (monotonic milliseconds), `sleep_ms(ms)`. Obtained with `io.clock()`.
+Time: `now_ms()` (monotonic milliseconds), `now_ns()` (monotonic nanoseconds), `unix_ms()`, `sleep_ms(ms)`. Obtained with `io.clock()`.
 
 ```pg
 struct Clock {

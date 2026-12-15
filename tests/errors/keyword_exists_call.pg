@@ -1,0 +1,5 @@
+// error: E0100
+// help: is a reserved word in PG (a contract quantifier
+fn main(io: Io) {
+    io.println("{exists(1)}")
+}

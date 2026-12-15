@@ -1,0 +1,18 @@
+// Finding (tooling, low): coverage can only be collected by `pg test --coverage` or by
+// one `pg run --coverage` invocation (which recompiles each time and reports that run
+// alone). `pg build --coverage` is refused, so the coverage of an integration script
+// that runs a built binary 100+ times (run_tests.sh) cannot be measured or merged.
+//
+//   pg build --coverage repro/11_no_coverage_for_built_cli.pg -o /tmp/c
+//
+// Expected: an instrumented binary whose runs add up into pg-coverage.lcov (gcov's .gcda
+//           files already accumulate across runs).
+// Actual:   error: --coverage works with `pg test` and `pg run` on native debug builds
+fn main(io: Io) {
+    let args = io.args()
+    if args.len() > 0 {
+        io.println("with arguments")
+    } else {
+        io.println("without")
+    }
+}

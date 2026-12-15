@@ -1,0 +1,14 @@
+// std.cli has no subcommands: a tool shaped like `snap backup REPO DIR --tag T` must
+// dispatch on args[0] by hand and build one Spec per command, and `--help` of the
+// whole program cannot list the commands (snap keeps a hand-written USAGE text).
+// Expected: something like cli.app("snap", "...").command(cli.app("backup", "...")...)
+//           with per-command usage and an error naming the unknown command.
+// Actual:   no such API: error[E0333]: no method `command` on type `std_cli.Spec` (note the
+//           internal module name `std_cli`, where other messages say `std.Fs`).
+// Command:  pg check repro/13_cli_no_subcommands.pg
+import std.cli
+
+fn main(io: Io) {
+    let spec = cli.app("snap", "backups").command(cli.app("backup", "make a snapshot"))
+    io.println(spec.usage())
+}

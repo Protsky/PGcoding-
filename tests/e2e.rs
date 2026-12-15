@@ -4,6 +4,7 @@
 //!   With `PG_ASAN=1` programs are also built with AddressSanitizer and
 //!   UndefinedBehaviorSanitizer (leaks, use-after-free and overflows fail the test).
 //! - `tests/errors/NAME.pg` must fail to compile; its first line is `// error: CODE`.
+//!   An optional second line `// help: TEXT` requires the diagnostic to contain TEXT.
 //! - `tests/test/NAME.pg` is run with `pg test` and must pass.
 
 use std::path::Path;
@@ -118,7 +119,12 @@ fn compile_errors() {
             .to_string();
         let out = pg().arg("check").arg("--json").arg(&f).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() || !stdout.contains(&format!("\"code\":\"{}\"", code)) {
+        // an optional second line `// help: TEXT`: the diagnostic must say TEXT
+        let help = src.lines().nth(1).and_then(|l| l.strip_prefix("// help: "));
+        if out.status.success()
+            || !stdout.contains(&format!("\"code\":\"{}\"", code))
+            || help.is_some_and(|h| !stdout.contains(h.trim()))
+        {
             failures.push(format!(
                 "{}: expected {}, got:\n{}",
                 f.display(),
@@ -3232,4 +3238,27 @@ fn const_table_emitted_once() {
         .stdout
         .len();
     assert!(n < base + 60_000, "generated C grew by {} bytes", n - base);
+}
+
+/// a crash in one `test` block (a stack overflow, a segfault in C code) fails that
+/// test only: the tests after it run and the summary is printed
+#[test]
+fn test_crash_isolated() {
+    if cfg!(windows) {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-testcrash-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("t.pg"),
+        "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }\ntest \"first\" { assert(1 + 1 == 2) }\ntest \"overflow\" { assert(deep(100000000) > 0) }\ntest \"panics\" { let xs = [1]; assert(xs[3] == 1) }\ntest \"last\" { assert(true) }\n",
+    )
+    .unwrap();
+    let o = pg().args(["test", "t.pg"]).current_dir(&d).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(!o.status.success());
+    assert!(out.contains("test overflow ... FAILED"), "{}", out);
+    assert!(out.contains("test last ... ok"), "{}", out);
+    assert!(out.contains("2 passed, 2 failed"), "{}", out);
 }

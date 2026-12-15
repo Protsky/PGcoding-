@@ -1,0 +1,28 @@
+// Finding (tooling, medium): `pg test` promises that "each test runs in isolation; a
+// panic fails that test only", but a crash (SIGSEGV) in one test ends the whole run: the
+// tests after it never run and there is no "N passed, M failed" summary. Here the crash
+// comes from an `unsafe extern` call given a null pointer; during this session the same
+// happened with the compiler bug of finding #4 (a segfault inside safe code), which
+// silently hid every later test of the module.
+// (With the compiler built before 05:00 on 2026-12-15 the message also said "most likely
+// a stack overflow from too deep recursion" for a null dereference; the rebuilt compiler
+// says "segmentation fault, not a stack overflow ...", so that part is fixed.)
+//
+//   pg test repro/10_crash_aborts_test_run.pg; echo $?
+//
+// Expected: test crashes ... FAILED (signal 11); test fine ... ok; 1 passed, 1 failed
+// Actual:   test crashes ... fatal: segmentation fault, not a stack overflow: ...
+//           and nothing else: "fine" never runs, no summary; exit status 101.
+unsafe extern fn c_strlen(p: CPtr) -> Int = "strlen"
+
+fn main(io: Io) {
+    io.println(c_strlen(CPtr {}))
+}
+
+test "crashes" {
+    assert(c_strlen(CPtr {}) == 0)
+}
+
+test "fine" {
+    assert(1 + 1 == 2)
+}

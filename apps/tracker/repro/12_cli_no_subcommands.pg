@@ -1,0 +1,19 @@
+// Finding (missing API, low): std.cli has no subcommands and no options shared by all
+// of them, so `tracker [--db F] [--actor U] COMMAND [ARGS]` needs a hand-written loop for
+// the global options (src/main.pg `globals`) and one `cli.app` per command; `--help`
+// cannot list the commands. Parsing the whole line with one spec fails as soon as a
+// command's own option appears:
+//
+//   pg run repro/12_cli_no_subcommands.pg --db x.db list --status open
+//
+// Expected: something like `cli.app(...).option("db", ...).command("list", spec)`.
+// Actual:   error: unknown option `--status` (followed by the usage)
+import std.cli
+
+fn main(io: Io) {
+    let spec = cli.app("tracker", "issues").option("db", "", "database file", Some("tracker.db")).positional("command", "what to do").rest("args", "the command's arguments")
+    match spec.parse(io.args()) {
+        Ok(a) => io.println("command {a.get("command")} with {a.rest()}"),
+        Err(e) => io.println(e),
+    }
+}

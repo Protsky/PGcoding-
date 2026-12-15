@@ -1,0 +1,541 @@
+// Maintenance: verify, gc, forget, stats and rebuild-index.
+
+import config
+import crypto
+import engine
+import log
+import pack
+import repo
+import snapshot
+import testkit
+
+/// What `verify` found. `errors` mean damage (exit status 1); `warnings` mean waste or
+/// something to repair that loses no data.
+pub struct VerifyReport {
+    errors: [Str],
+    warnings: [Str],
+    indexes: Int,
+    packs: Int,
+    blobs: Int,
+    snapshots: Int,
+    data_checked: Int,
+}
+
+const MAX_PER_SNAPSHOT: Int = 5
+
+/// Checks the whole repository: every index and pack checksum, every record, and (unless
+/// `quick`) every chunk's content against its hash; that the index points at real
+/// records; that every snapshot is intact and all its chunks are indexed.
+pub fn verify(fs: Fs, con: Console, lg: log.Logger, path: Str, quick: Bool) -> Result[VerifyReport, Str] {
+    var r = repo.open_config(fs, path)?
+    var rep = VerifyReport { errors: [], warnings: [], indexes: 0, packs: 0, blobs: 0, snapshots: 0, data_checked: 0 }
+    var all_locs: [(Str, pack.Loc)] = []
+    for id in repo.list_ids(fs, r, "index", ".idx")? {
+        match repo.read_index(fs, r, id) {
+            Ok(es) => {
+                rep.indexes += 1
+                for (bid, loc) in es {
+                    r.blobs.set(bid, loc)
+                }
+                all_locs = all_locs + es
+            }
+            Err(e) => rep.errors.push(e),
+        }
+    }
+    // pack id -> (offset -> (blob id, length)) for the records found
+    var found: HashMap[Str, HashMap[Int, (Str, Int)]] = HashMap.new()
+    var in_packs: Set[Str] = Set.new()
+    for name in fs.list_dir(path + "/packs")? {
+        if !name.ends_with(".pack") || name.len() != 69 {
+            rep.warnings.push("packs/{name}: not a pack file (left over from an interrupted write?)")
+        }
+    }
+    for pid in repo.list_ids(fs, r, "packs", ".pack")? {
+        let what = "pack {pid.slice(0, 8)}"
+        let data = match fs.read_bytes(repo.pack_path(r, pid)) {
+            Ok(d) => d,
+            Err(e) => {
+                rep.errors.push("{what}: {e}")
+                continue
+            }
+        }
+        lg.debug(con, "checking pack", [log.str("pack", pid.slice(0, 12)), log.int("bytes", data.len())])
+        if crypto.sha256_hex(data) != pid {
+            rep.errors.push("{what}: content does not match its name (corrupt or truncated)")
+        }
+        let res = pack.scan_lenient(data, what)
+        rep.errors = rep.errors + res.problems
+        rep.packs += 1
+        var offs: HashMap[Int, (Str, Int)] = HashMap.new()
+        for rec in res.records {
+            rep.blobs += 1
+            if !quick {
+                let checked = match pack.read_record(data, rec.offset, rec.length, what) {
+                    Ok(b) => pack.decode_blob(b, what),
+                    Err(e) => Err(e),
+                }
+                match checked {
+                    Ok(d) => rep.data_checked += d.len(),
+                    Err(e) => {
+                        rep.errors.push(e)
+                        continue
+                    }
+                }
+            }
+            offs.set(rec.offset, (rec.id, rec.length))
+            in_packs.insert(rec.id)
+        }
+        found.set(pid, offs)
+    }
+    // the index must point at intact records: one line per pack
+    var bad_refs: HashMap[Str, Int] = HashMap.new()
+    for (bid, loc) in all_locs {
+        let ok = match found.get(loc.pack) {
+            None => false,
+            Some(offs) => match offs.get(loc.offset) {
+                Some((rid, len)) => rid == bid && len == loc.length,
+                None => false,
+            },
+        }
+        if !ok {
+            bad_refs.update(loc.pack, 0, fn(n) { n + 1 })
+        }
+    }
+    for (pid, n) in bad_refs {
+        let state = if found.contains(pid) { "damaged or not where the index says" } else { "in a missing pack" }
+        rep.errors.push("index: {n} chunk(s) of pack {pid.slice(0, 8)} are {state}")
+    }
+    var unindexed = 0
+    for id in in_packs.to_array() {
+        if !r.blobs.contains(id) {
+            unindexed += 1
+        }
+    }
+    if unindexed > 0 {
+        rep.warnings.push("{unindexed} chunk(s) in packs are not in any index (lost index file? run `snap rebuild-index`; or unreferenced data: run `snap gc`)")
+    }
+    for sid in repo.list_ids(fs, r, "snapshots", ".json")? {
+        match repo.load_snapshot(fs, r, sid) {
+            Err(e) => rep.errors.push(e),
+            Ok(s) => {
+                rep.snapshots += 1
+                var missing = 0
+                for e in s.manifest.entries {
+                    for c in e.chunks {
+                        if !r.blobs.contains(c) {
+                            missing += 1
+                            if missing <= MAX_PER_SNAPSHOT {
+                                rep.errors.push("snapshot {sid.slice(0, 8)}: {e.path}: chunk {c.slice(0, 12)} is not in the index")
+                            }
+                        } else if !in_packs.contains(c) {
+                            missing += 1
+                            if missing <= MAX_PER_SNAPSHOT {
+                                rep.errors.push("snapshot {sid.slice(0, 8)}: {e.path}: chunk {c.slice(0, 12)} is not in any readable pack")
+                            }
+                        }
+                    }
+                }
+                if missing > MAX_PER_SNAPSHOT {
+                    rep.errors.push("snapshot {sid.slice(0, 8)}: {missing - MAX_PER_SNAPSHOT} more missing chunk(s)")
+                }
+            }
+        }
+    }
+    Ok(rep)
+}
+
+/// What `gc` did (or would do with `dry_run`).
+pub struct GcReport {
+    live_blobs: Int,
+    removed_blobs: Int,
+    removed_bytes: Int,
+    deleted_packs: Int,
+    repacked_packs: Int,
+    new_packs: Int,
+    kept_packs: Int,
+}
+
+/// Deletes the chunks no snapshot references: packs with no live chunk are deleted,
+/// packs with some are rewritten with only those. Refuses to run (and changes nothing)
+/// if any snapshot cannot be read or references a chunk missing from the index.
+pub fn gc(fs: Fs, con: Console, lg: log.Logger, path: Str, dry_run: Bool) -> Result[GcReport, Str] {
+    let r = repo.open(fs, path).map_err(fn(e) { "gc refused: {e}" })?
+    let snaps = repo.load_snapshots(fs, r).map_err(fn(e) { "gc refused: {e}" })?
+    var live: Set[Str] = Set.new()
+    for s in snaps {
+        for e in s.manifest.entries {
+            for c in e.chunks {
+                if !r.blobs.contains(c) {
+                    return Err("gc refused: snapshot {s.id.slice(0, 8)} needs chunk {c.slice(0, 12)}, which is not in the index (run `snap verify`)")
+                }
+                live.insert(c)
+            }
+        }
+    }
+    // pack -> its indexed blobs
+    var by_pack: HashMap[Str, [(Str, pack.Loc)]] = HashMap.new()
+    for (id, loc) in r.blobs {
+        by_pack.update(loc.pack, [], fn(xs) {
+            var a = xs
+            a.push((id, loc))
+            a
+        })
+    }
+    var rep = GcReport { live_blobs: live.len(), removed_blobs: 0, removed_bytes: 0, deleted_packs: 0, repacked_packs: 0, new_packs: 0, kept_packs: 0 }
+    var keep_locs: [(Str, pack.Loc)] = []
+    var doomed: [Str] = []
+    var w = pack.writer()
+    var new_packs: [([UInt8], Str, [(Str, pack.Loc)])] = []
+    for pid in repo.list_ids(fs, r, "packs", ".pack")? {
+        let entries = by_pack.get_or(pid, [])
+        let alive = entries.filter(fn(p) { live.contains(p.0) })
+        let dead = entries.filter(fn(p) { !live.contains(p.0) })
+        for (_, loc) in dead {
+            rep.removed_blobs += 1
+            rep.removed_bytes += loc.length
+        }
+        if alive.is_empty() {
+            doomed.push(pid)
+            rep.deleted_packs += 1
+            lg.debug(con, "pack unreferenced", [log.str("pack", pid.slice(0, 12))])
+        } else if dead.is_empty() {
+            keep_locs = keep_locs + alive
+            rep.kept_packs += 1
+        } else {
+            let data = fs.read_bytes(repo.pack_path(r, pid))?
+            for (id, loc) in alive {
+                // check each record before copying it, so gc never spreads damage
+                let blob = pack.read_record(data, loc.offset, loc.length, "pack {pid.slice(0, 8)}")?
+                let _ = pack.decode_blob(blob, "pack {pid.slice(0, 8)}")?
+                w.add_record(id, loc.raw_len, pack.record_bytes(data, loc.offset, loc.length))
+                if w.size() >= r.config.pack_size {
+                    new_packs.push(w.finish())
+                    w = pack.writer()
+                }
+            }
+            doomed.push(pid)
+            rep.repacked_packs += 1
+            lg.debug(con, "pack repacked", [log.str("pack", pid.slice(0, 12)), log.int("live", alive.len()), log.int("dead", dead.len())])
+        }
+    }
+    if w.count() > 0 {
+        new_packs.push(w.finish())
+    }
+    rep.new_packs = new_packs.len()
+    if dry_run || doomed.is_empty() {
+        return Ok(rep)
+    }
+    // new packs, then the new index, then delete the old index files and packs
+    for (bytes, pid, locs) in new_packs {
+        repo.save_pack(fs, r, bytes, pid)?
+        keep_locs = keep_locs + locs
+    }
+    let new_index = repo.save_index(fs, r, keep_locs)?
+    for id in r.index_files {
+        if id != new_index {
+            fs.remove_file(repo.index_path(r, id))?
+        }
+    }
+    for pid in doomed {
+        fs.remove_file(repo.pack_path(r, pid))?
+    }
+    Ok(rep)
+}
+
+/// Deletes one snapshot (its data stays until `gc`). Returns its id.
+pub fn forget(fs: Fs, path: Str, which: Str) -> Result[Str, Str] {
+    let r = repo.open_config(fs, path)?
+    let s = repo.resolve(fs, r, which)?
+    fs.remove_file(repo.snapshot_path(r, s.id))?
+    Ok(s.id)
+}
+
+/// Rewrites the index from the packs alone (after an index file was lost or damaged).
+/// Damaged packs are skipped and reported. Returns (chunks indexed, problems).
+pub fn rebuild_index(fs: Fs, con: Console, lg: log.Logger, path: Str) -> Result[(Int, [Str]), Str] {
+    let r = repo.open_config(fs, path)?
+    var locs: [(Str, pack.Loc)] = []
+    var seen: Set[Str] = Set.new()
+    var problems: [Str] = []
+    for pid in repo.list_ids(fs, r, "packs", ".pack")? {
+        let what = "pack {pid.slice(0, 8)}"
+        let data = fs.read_bytes(repo.pack_path(r, pid))?
+        if crypto.sha256_hex(data) != pid {
+            problems.push("{what}: content does not match its name; keeping its intact records")
+        }
+        let res = pack.scan_lenient(data, what)
+        problems = problems + res.problems
+        for rec in res.records {
+            if !seen.contains(rec.id) {
+                seen.insert(rec.id)
+                locs.push((rec.id, pack.Loc { pack: pid, offset: rec.offset, length: rec.length, raw_len: rec.raw_len }))
+            }
+        }
+    }
+    let new_index = repo.save_index(fs, r, locs)?
+    lg.info(con, "index rebuilt", [log.str("index", new_index.slice(0, 12)), log.int("chunks", locs.len())])
+    for id in repo.list_ids(fs, r, "index", ".idx")? {
+        if id != new_index {
+            fs.remove_file(repo.index_path(r, id))?
+        }
+    }
+    Ok((locs.len(), problems))
+}
+
+/// Repository statistics.
+pub struct Stats {
+    snapshots: Int,
+    index_files: Int,
+    packs: Int,
+    blobs: Int,
+    /// bytes of the files of every snapshot, added up
+    logical: Int,
+    /// bytes of the distinct chunks those files are made of
+    unique_raw: Int,
+    /// bytes of those chunks as stored (compressed, with record headers)
+    stored: Int,
+    /// chunks indexed but referenced by no snapshot
+    unreferenced: Int,
+}
+
+/// Counts what the repository holds.
+pub fn stats(fs: Fs, path: Str) -> Result[Stats, Str] {
+    let r = repo.open(fs, path)?
+    let snaps = repo.load_snapshots(fs, r)?
+    var live: Set[Str] = Set.new()
+    var logical = 0
+    for s in snaps {
+        for e in s.manifest.entries {
+            logical += e.size
+            for c in e.chunks {
+                live.insert(c)
+            }
+        }
+    }
+    var unique_raw = 0
+    var stored = 0
+    var unref = 0
+    var packs: Set[Str] = Set.new()
+    for (id, loc) in r.blobs {
+        packs.insert(loc.pack)
+        if live.contains(id) {
+            unique_raw += loc.raw_len
+            stored += loc.length
+        } else {
+            unref += 1
+        }
+    }
+    Ok(Stats {
+        snapshots: snaps.len(),
+        index_files: r.index_files.len(),
+        packs: repo.list_ids(fs, r, "packs", ".pack")?.len(),
+        blobs: r.blobs.len(),
+        logical: logical,
+        unique_raw: unique_raw,
+        stored: stored,
+        unreferenced: unref,
+    })
+}
+
+/// `a / b` with two decimals, or "-" when `b` is 0.
+pub fn ratio(a: Int, b: Int) -> Str {
+    if b == 0 {
+        "-"
+    } else {
+        (a.to_float() / b.to_float()).to_fixed(2)
+    }
+}
+
+test "ratio" {
+    assert(ratio(3, 2) == "1.50")
+    assert(ratio(1, 0) == "-")
+    assert(ratio(0, 5) == "0.00")
+}
+
+fn quiet() -> log.Logger {
+    log.logger(log.Error)
+}
+
+// A repository with two snapshots of slightly different trees; returns (base, path,
+// first id, second id).
+fn setup(io: Io) -> (Str, Str, Str, Str) {
+    let fs = io.fs()
+    let base = testkit.temp_dir(io, "maint")
+    let path = base + "/repo"
+    var c = config.defaults("cd".repeat(32), "now")
+    c.chunk_size = 2048
+    c.pack_size = 32768
+    repo.init(fs, path, c).unwrap()
+    var r = repo.open(fs, path).unwrap()
+    testkit.make_tree(fs, base + "/src", 11)
+    let a = engine.backup(fs, io.console(), quiet(), &r, base + "/src", [], [], 1000).unwrap()
+    fs.write_bytes(base + "/src/only-in-second.bin", testkit.random_bytes(50000, 99)).unwrap()
+    let _ = fs.remove_file(base + "/src/copy.bin")
+    fs.write_file(base + "/src/text file.txt", "changed text\n".repeat(4000)).unwrap()
+    let b = engine.backup(fs, io.console(), quiet(), &r, base + "/src", [], [], 2000).unwrap()
+    (base, path, a.id, b.id)
+}
+
+fn restores(io: Io, path: Str, id: Str, dest: Str) -> Result[engine.RestoreResult, Str] {
+    let r = repo.open(io.fs(), path)?
+    let s = repo.resolve(io.fs(), r, id)?
+    engine.restore(io.fs(), io.console(), quiet(), r, s, dest)
+}
+
+test "verify a healthy repository" (io: Io) {
+    let (base, path, _, _) = setup(io)
+    let rep = verify(io.fs(), io.console(), quiet(), path, false).unwrap()
+    assert(rep.errors == [] && rep.warnings == [])
+    assert(rep.snapshots == 2 && rep.indexes == 2 && rep.packs > 2 && rep.data_checked > 100000)
+    let q = verify(io.fs(), io.console(), quiet(), path, true).unwrap()
+    assert(q.errors == [] && q.data_checked == 0)
+    testkit.remove_tree(io.fs(), base)
+}
+
+test "verify finds flipped bytes, truncation and lost files" (io: Io) {
+    let fs = io.fs()
+    let (base, path, a, _) = setup(io)
+    let r = repo.open_config(fs, path).unwrap()
+    let packs = repo.list_ids(fs, r, "packs", ".pack").unwrap()
+    // a flipped byte in a pack
+    testkit.flip_byte(fs, repo.pack_path(r, packs[0]), 40)
+    let rep = verify(fs, io.console(), quiet(), path, true).unwrap()
+    assert(rep.errors.any(fn(e) { e.contains("record checksum mismatch") }))
+    assert(rep.errors.any(fn(e) { e.contains("does not match its name") }))
+    // a truncated pack
+    let p1 = repo.pack_path(r, packs[1])
+    let d = fs.read_bytes(p1).unwrap()
+    fs.write_bytes(p1, d.slice(0, d.len() / 2)).unwrap()
+    let rep2 = verify(fs, io.console(), quiet(), path, false).unwrap()
+    assert(rep2.errors.any(fn(e) { e.contains("truncated") || e.contains("cannot find the next record") }))
+    // a lost index file
+    let idx = repo.list_ids(fs, r, "index", ".idx").unwrap()
+    fs.remove_file(repo.index_path(r, idx[0])).unwrap()
+    let rep3 = verify(fs, io.console(), quiet(), path, true).unwrap()
+    assert(rep3.errors.any(fn(e) { e.contains("is not in the index") }))
+    assert(rep3.warnings.any(fn(w) { w.contains("rebuild-index") }))
+    // an edited snapshot
+    let sp = repo.snapshot_path(r, a)
+    fs.write_file(sp, fs.read_file(sp).unwrap().replace("\"format\"", "\"formatx\"")).unwrap()
+    let rep4 = verify(fs, io.console(), quiet(), path, true).unwrap()
+    assert(rep4.errors.any(fn(e) { e.contains("content does not match its id") }))
+    // restore and gc refuse a damaged repository
+    assert(restores(io, path, "latest", base + "/out").is_err())
+    assert(gc(fs, io.console(), quiet(), path, false).unwrap_err().starts_with("gc refused"))
+    testkit.remove_tree(fs, base)
+}
+
+test "rebuild-index repairs a lost index" (io: Io) {
+    let fs = io.fs()
+    let (base, path, _, b) = setup(io)
+    let r = repo.open_config(fs, path).unwrap()
+    for id in repo.list_ids(fs, r, "index", ".idx").unwrap() {
+        fs.remove_file(repo.index_path(r, id)).unwrap()
+    }
+    assert(restores(io, path, b, base + "/out").unwrap_err().contains("not in the index"))
+    let (n, problems) = rebuild_index(fs, io.console(), quiet(), path).unwrap()
+    assert(problems == [] && n > 10)
+    assert(verify(fs, io.console(), quiet(), path, false).unwrap().errors == [])
+    testkit.remove_tree(fs, base + "/out")
+    let _ = restores(io, path, b, base + "/out").unwrap()
+    assert(testkit.same_tree(fs, base + "/src", base + "/out"))
+    testkit.remove_tree(fs, base)
+}
+
+test "gc keeps what snapshots need and deletes the rest" (io: Io) {
+    let fs = io.fs()
+    let (base, path, a, b) = setup(io)
+    // nothing to collect yet
+    let g0 = gc(fs, io.console(), quiet(), path, false).unwrap()
+    assert(g0.removed_blobs == 0 && g0.deleted_packs == 0 && g0.repacked_packs == 0)
+    let before = stats(fs, path).unwrap()
+    // forget the second snapshot: its new file's chunks become garbage
+    assert(forget(fs, path, b.slice(0, 8)).unwrap() == b)
+    assert(forget(fs, path, b).is_err())
+    let dry = gc(fs, io.console(), quiet(), path, true).unwrap()
+    assert(dry.removed_blobs > 0)
+    assert(stats(fs, path).unwrap().blobs == before.blobs)
+    let g = gc(fs, io.console(), quiet(), path, false).unwrap()
+    assert(g.removed_blobs == dry.removed_blobs && g.removed_blobs > 0)
+    let after = stats(fs, path).unwrap()
+    assert(after.blobs < before.blobs && after.unreferenced == 0 && after.index_files == 1)
+    assert(verify(fs, io.console(), quiet(), path, false).unwrap().errors == [])
+    // the first snapshot is intact: rebuild its tree and compare
+    testkit.remove_tree(fs, base + "/src")
+    testkit.make_tree(fs, base + "/src", 11)
+    let _ = restores(io, path, a, base + "/out").unwrap()
+    assert(testkit.same_tree(fs, base + "/src", base + "/out"))
+    // forget everything: gc empties the repository
+    assert(forget(fs, path, "latest").unwrap() == a)
+    let g2 = gc(fs, io.console(), quiet(), path, false).unwrap()
+    assert(g2.live_blobs == 0)
+    let empty = stats(fs, path).unwrap()
+    assert(empty.blobs == 0 && empty.packs == 0 && empty.snapshots == 0)
+    testkit.remove_tree(fs, base)
+}
+
+test "gc rewrites packs that are partly garbage" (io: Io) {
+    let fs = io.fs()
+    let (base, path, a, b) = setup(io)
+    // the first snapshot's text file is garbage once it is forgotten; its chunks share
+    // packs with chunks the second snapshot still uses
+    assert(forget(fs, path, a).unwrap() == a)
+    let g = gc(fs, io.console(), quiet(), path, false).unwrap()
+    assert(g.repacked_packs > 0 && g.new_packs > 0 && g.removed_blobs > 0)
+    let v = verify(fs, io.console(), quiet(), path, false).unwrap()
+    assert(v.errors == [] && v.warnings == [])
+    let _ = restores(io, path, b, base + "/out").unwrap()
+    assert(testkit.same_tree(fs, base + "/src", base + "/out"))
+    // a second gc finds nothing more
+    let g2 = gc(fs, io.console(), quiet(), path, false).unwrap()
+    assert(g2.removed_blobs == 0 && g2.repacked_packs == 0 && g2.deleted_packs == 0)
+    testkit.remove_tree(fs, base)
+}
+
+test "stats" (io: Io) {
+    let (base, path, _, _) = setup(io)
+    let s = stats(io.fs(), path).unwrap()
+    assert(s.snapshots == 2 && s.unreferenced == 0)
+    // two snapshots of a similar tree, one with a duplicated file: dedup ratio > 1.5
+    assert(s.logical * 2 > s.unique_raw * 3)
+    assert(s.stored > 0 && s.stored < s.unique_raw)
+    testkit.remove_tree(io.fs(), base)
+}
+
+test "opening bad repositories" (io: Io) {
+    let fs = io.fs()
+    let base = testkit.temp_dir(io, "open")
+    assert(repo.open(fs, base + "/none").unwrap_err().contains("does not exist"))
+    assert(repo.open(fs, base).unwrap_err().contains("not a snap repository"))
+    fs.write_file(base + "/config.toml", "[repository]\nversion = 1\n").unwrap()
+    assert(repo.open(fs, base).unwrap_err().contains("repository.id is missing"))
+    fs.write_file(base + "/config.toml", "garbage = = =").unwrap()
+    assert(repo.open(fs, base).unwrap_err().contains("config.toml"))
+    fs.remove_file(base + "/config.toml").unwrap()
+    let c = config.defaults("ef".repeat(32), "now")
+    assert(repo.init(fs, base, c).is_ok())
+    assert(repo.init(fs, base, c).unwrap_err().contains("already a snap repository"))
+    fs.remove_file(base + "/index").unwrap()
+    assert(repo.open(fs, base).unwrap_err().contains("index/ directory is missing"))
+    assert(repo.init(fs, base + "/config.toml", c).unwrap_err().contains("not a directory"))
+    var bad = c
+    bad.level = 99
+    assert(repo.init(fs, base + "/new", bad).unwrap_err().contains("compression.level"))
+    testkit.remove_tree(fs, base)
+}
+
+test "resolving snapshot names" (io: Io) {
+    let fs = io.fs()
+    let (base, path, a, b) = setup(io)
+    let r = repo.open_config(fs, path).unwrap()
+    assert(repo.resolve(fs, r, "latest").unwrap().id == b)
+    assert(repo.resolve(fs, r, a.slice(0, 6)).unwrap().id == a)
+    assert(repo.resolve(fs, r, "abc").unwrap_err().contains("too short"))
+    assert(repo.resolve(fs, r, "0000000").is_err() || a.starts_with("0000000") || b.starts_with("0000000"))
+    let empty = testkit.temp_dir(io, "empty")
+    repo.init(fs, empty + "/r", config.defaults("12".repeat(32), "now")).unwrap()
+    let er = repo.open(fs, empty + "/r").unwrap()
+    assert(repo.resolve(fs, er, "latest").unwrap_err().contains("no snapshots"))
+    testkit.remove_tree(fs, base)
+    testkit.remove_tree(fs, empty)
+}

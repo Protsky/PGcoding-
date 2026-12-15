@@ -1,0 +1,933 @@
+// tracker: an issue tracker on SQLite.
+//
+//   tracker [--db FILE] [--actor USER] [--now TIME] COMMAND [ARGS]
+//
+// The database is FILE, else $TRACKER_DB, else tracker.db. Changes are recorded in the
+// history as --actor (else $TRACKER_USER, else "cli"), at --now (else $TRACKER_NOW, else
+// the clock). `tracker help` lists the commands.
+import sqlite
+import std.cli
+import std.json
+import std.text
+import std.time
+import store
+import schema
+import model
+import issues
+import search
+import report
+import transfer
+import bulk
+import health
+import stress
+import bench
+
+const HELP: Str = "tracker: an issue tracker on SQLite
+
+usage: tracker [--db FILE] [--actor USER] [--now TIME] COMMAND [ARGS]
+
+commands:
+  migrate [--to N] [--status]       create or upgrade the database schema
+  project add KEY NAME              add a project (KEY: 2-10 of A-Z, 0-9)
+  project list                      list the projects
+  new --project KEY --title TEXT    create an issue; also --body, --body-file, --priority,
+                                    --assignee, --due YYYY-MM-DD, --label (repeatable)
+  show ID [--json]                  an issue with its comments
+  edit ID                           change --title, --body, --priority, --assignee,
+                                    --unassign, --due, --no-due
+  move ID STATUS                    open -> in_progress -> closed | wontfix (reopen: open)
+  label ID [--add L]... [--remove L]...
+  comment ID TEXT [--author USER]
+  delete ID
+  list [FILTERS] [--json]           search: --project, --status (repeatable), --label
+                                    (repeatable, all must match), --assignee (or `none`),
+                                    --text, --min-priority, --created-from/--created-to,
+                                    --due-from/--due-to, --sort id|created|updated|due|
+                                    priority|title|status, --desc, --limit, --offset
+  history ID [--json]
+  report status|assignee|overdue|cycle [--project KEY] [--as-of DATE] [--json]
+  export [--format json|csv] [--out FILE]
+  import FILE [--format json|csv]   one transaction: all rows or none
+  bulk FILE.json                    apply a list of operations in one transaction
+  check                             integrity and invariants of the database
+  stress comments ID --count N [--threads T] [--worker NAME]
+  stress verify ID                  checks that no comment sequence number was lost
+  bench [--issues N] [--batch B] [--reps R] [--workload FILE]
+
+exit status: 0 success, 1 error, 2 bad command line"
+
+/// A bad command line (exit status 2).
+struct Usage {
+    msg: Str,
+}
+
+enum Failure {
+    BadUsage(Usage),
+    Error(Str),
+}
+
+fn usage[T](msg: Str) -> Result[T, Failure] {
+    Err(BadUsage(Usage { msg: msg }))
+}
+
+/// Everything a command needs besides its own arguments.
+struct Ctx {
+    db_path: Str,
+    actor: Str,
+    now: Str,
+    args: [Str],
+}
+
+// ---- argument helpers ----
+
+fn parse_args(spec: cli.Spec, argv: [Str]) -> Result[cli.Args, Failure] {
+    match spec.parse(argv) {
+        Ok(a) => Ok(a),
+        Err(e) => usage(e),
+    }
+}
+
+fn arg_id(s: Str) -> Result[Int, Failure] {
+    match model.parse_id(s) {
+        Ok(n) => Ok(n),
+        Err(e) => usage(e),
+    }
+}
+
+fn int_opt(a: cli.Args, name: Str) -> Result[Option[Int], Failure] {
+    match a.int(name) {
+        Ok(v) => Ok(v),
+        Err(e) => usage(e),
+    }
+}
+
+fn open_db(io: Io, c: Ctx) -> Result[store.Store, Str] {
+    let st = store.open(io.fs(), c.db_path, false)?
+    match schema.require_current(st.db) {
+        Ok(_) => Ok(st),
+        Err(e) => {
+            store.close(st)
+            Err(store.explain(c.db_path, e))
+        },
+    }
+}
+
+/// Runs `f` in a write transaction on the database and closes it.
+fn write[T](io: Io, c: Ctx, f: fn(sqlite.Db) -> Result[T, Str]) -> Result[T, Str] {
+    let st = open_db(io, c)?
+    let r = store.tx(io.clock(), st, f)
+    store.close(st)
+    r
+}
+
+/// Runs `f` on the database (read only, no transaction) and closes it.
+fn read[T](io: Io, c: Ctx, f: fn(sqlite.Db) -> Result[T, Str]) -> Result[T, Str] {
+    let st = open_db(io, c)?
+    let r = f(st.db)
+    store.close(st)
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(store.explain(c.db_path, e)),
+    }
+}
+
+// ---- output ----
+
+fn opt_json(o: Option[Str]) -> json.Json {
+    match o {
+        Some(s) => json.Text(s),
+        None => json.Null,
+    }
+}
+
+fn issue_json(i: model.Issue) -> json.Json {
+    json.object([
+        ("id", json.Integer(i.id)),
+        ("project", json.Text(i.project)),
+        ("title", json.Text(i.title)),
+        ("body", json.Text(i.body)),
+        ("status", json.Text(i.status)),
+        ("priority", json.Text(model.priority_name(i.priority))),
+        ("assignee", opt_json(i.assignee)),
+        ("due", opt_json(i.due)),
+        ("labels", json.Array(i.labels.map(fn(l) { json.Text(l) }))),
+        ("created_at", json.Text(i.created_at)),
+        ("updated_at", json.Text(i.updated_at)),
+        ("started_at", opt_json(i.started_at)),
+        ("closed_at", opt_json(i.closed_at)),
+    ])
+}
+
+/// One line per issue: id, status, priority, assignee, due, labels, title.
+fn issue_table(list: [model.Issue]) -> Str {
+    var b = StrBuilder.new()
+    b.push_line("{"ID".pad_left(6)}  {"STATUS".pad_right(11)}  {"PRIORITY".pad_right(8)}  {"ASSIGNEE".pad_right(12)}  {"DUE".pad_right(10)}  {"LABELS".pad_right(16)}  TITLE")
+    for i in list {
+        let labels = text.truncate(i.labels.join(","), 16)
+        b.push_line("{("#" + i.id.to_str()).pad_left(6)}  {i.status.pad_right(11)}  {model.priority_name(i.priority).pad_right(8)}  {text.truncate(i.assignee.unwrap_or("-"), 12).pad_right(12)}  {i.due.unwrap_or("-").pad_right(10)}  {labels.pad_right(16)}  {text.truncate(i.title, 60)}")
+    }
+    b.to_str()
+}
+
+// ---- commands ----
+
+fn cmd_migrate(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker migrate", "create or upgrade the schema").option("to", "", "stop at this version", None).flag("status", "", "only show the applied migrations"), c.args)?
+    let st = store.open(io.fs(), c.db_path, !a.flag("status"))?
+    let r = migrate_on(io, c, st, a)
+    store.close(st)
+    r
+}
+
+fn migrate_on(io: Io, c: Ctx, st: store.Store, a: cli.Args) -> Result[(), Failure] {
+    if a.flag("status") {
+        let v = schema.version(st.db)?
+        io.println("schema version {v} (this tracker knows {schema.latest()})")
+        for (ver, name, at) in schema.applied(st.db)? {
+            io.println("  {ver}  {at}  {name}")
+        }
+        return Ok(())
+    }
+    let target = int_opt(a, "to")?.unwrap_or(schema.latest())
+    store.use_wal(st)?
+    let done = schema.migrate(io.clock(), st, target, c.now)?
+    if done.is_empty() {
+        io.println("{c.db_path}: schema is up to date (version {schema.version(st.db)?})")
+    } else {
+        io.println("{c.db_path}: applied migration(s) {done.map(fn(v) { v.to_str() }).join(", ")}; schema version {done.last().unwrap()}")
+    }
+    Ok(())
+}
+
+fn cmd_project(io: Io, c: Ctx) -> Result[(), Failure] {
+    if c.args.is_empty() {
+        return usage("project: expected `add KEY NAME` or `list`")
+    }
+    let sub = c.args[0]
+    if sub == "add" {
+        if c.args.len() != 3 {
+            return usage("project add: expected KEY NAME")
+        }
+        let key = c.args[1]
+        let name = c.args[2]
+        let now = c.now
+        let id = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { issues.add_project(db, key, name, now) })?
+        io.println("created project {key} ({id})")
+        Ok(())
+    } else if sub == "list" {
+        let ps = read(io, c, fn(db: sqlite.Db) -> Result[[issues.Project], Str] { issues.projects(db) })?
+        for p in ps {
+            io.println("{p.key.pad_right(10)}  {p.open_issues.to_str().pad_left(6)} open  {p.name}")
+        }
+        Ok(())
+    } else {
+        usage("project: unknown subcommand `{sub}` (expected add or list)")
+    }
+}
+
+fn cmd_new(io: Io, c: Ctx) -> Result[(), Failure] {
+    let spec = cli.app("tracker new", "create an issue")
+        .option("project", "p", "project key", None)
+        .option("title", "t", "title", None)
+        .option("body", "b", "description", None)
+        .option("body-file", "", "read the description from a file", None)
+        .option("priority", "", "low, normal, high, critical", Some("normal"))
+        .option("assignee", "a", "user name", None)
+        .option("due", "", "due date YYYY-MM-DD", None)
+        .option("label", "l", "a label (repeatable)", None)
+    let a = parse_args(spec, c.args)?
+    let project = match a.value("project") {
+        Some(p) => p,
+        None => return usage("new: --project is required"),
+    }
+    let title = match a.value("title") {
+        Some(t) => t,
+        None => return usage("new: --title is required"),
+    }
+    let body = match (a.value("body"), a.value("body-file")) {
+        (Some(_), Some(_)) => return usage("new: give --body or --body-file, not both"),
+        (Some(b), None) => b,
+        (None, Some(f)) => io.fs().read_file(f)?,
+        (None, None) => "",
+    }
+    let n = model.NewIssue {
+        project: project,
+        title: title,
+        body: body,
+        priority: model.parse_priority(a.value("priority").unwrap_or("normal"))?,
+        assignee: a.value("assignee"),
+        due: a.value("due"),
+        labels: a.values("label"),
+    }
+    let checked = model.check_new(n)?
+    let actor = c.actor
+    let now = c.now
+    let id = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { issues.create(db, checked, actor, now) })?
+    io.println("created #{id}")
+    Ok(())
+}
+
+fn cmd_show(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker show", "show an issue").positional("id", "issue id").flag("json", "", "print JSON"), c.args)?
+    let id = arg_id(a.get("id"))?
+    let (i, cs) = read(io, c, fn(db: sqlite.Db) -> Result[(model.Issue, [issues.Comment]), Str] { Ok((issues.get(db, id)?, issues.comments(db, id)?)) })?
+    if a.flag("json") {
+        let comments = cs.map(fn(x) { json.object([("id", json.Integer(x.id)), ("author", json.Text(x.author)), ("body", json.Text(x.body)), ("created_at", json.Text(x.created_at))]) })
+        io.println(issue_json(i).with("comments", json.Array(comments)).stringify())
+        return Ok(())
+    }
+    io.println("#{i.id} [{i.project}] {i.title}")
+    io.println("status:   {i.status}")
+    io.println("priority: {model.priority_name(i.priority)}")
+    io.println("assignee: {i.assignee.unwrap_or("-")}")
+    io.println("due:      {i.due.unwrap_or("-")}")
+    io.println("labels:   {if i.labels.is_empty() { "-" } else { i.labels.join(", ") }}")
+    io.println("created:  {i.created_at}   updated: {i.updated_at}")
+    if i.started_at.is_some() || i.closed_at.is_some() {
+        io.println("started:  {i.started_at.unwrap_or("-")}   closed: {i.closed_at.unwrap_or("-")}")
+    }
+    if i.body != "" {
+        io.println("")
+        io.println(text.indent(i.body, "    "))
+    }
+    for x in cs {
+        io.println("")
+        io.println("--- comment {x.id} by {x.author} at {x.created_at}")
+        io.println(text.indent(x.body, "    "))
+    }
+    Ok(())
+}
+
+fn cmd_edit(io: Io, c: Ctx) -> Result[(), Failure] {
+    let spec = cli.app("tracker edit", "change an issue")
+        .positional("id", "issue id")
+        .option("title", "t", "new title", None)
+        .option("body", "b", "new description", None)
+        .option("priority", "", "low, normal, high, critical", None)
+        .option("assignee", "a", "user name", None)
+        .flag("unassign", "", "remove the assignee")
+        .option("due", "", "due date YYYY-MM-DD", None)
+        .flag("no-due", "", "remove the due date")
+    let a = parse_args(spec, c.args)?
+    let id = arg_id(a.get("id"))?
+    if a.value("assignee").is_some() && a.flag("unassign") {
+        return usage("edit: give --assignee or --unassign, not both")
+    }
+    if a.value("due").is_some() && a.flag("no-due") {
+        return usage("edit: give --due or --no-due, not both")
+    }
+    let priority = match a.value("priority") {
+        Some(p) => Some(model.parse_priority(p)?),
+        None => None,
+    }
+    let e = issues.Edit {
+        title: a.value("title"),
+        body: a.value("body"),
+        priority: priority,
+        assignee: if a.flag("unassign") { Some(None) } else { a.value("assignee").map(fn(u) { Some(u) }) },
+        due: if a.flag("no-due") { Some(None) } else { a.value("due").map(fn(d) { Some(d) }) },
+    }
+    if e == issues.no_edit() {
+        return usage("edit: nothing to change (see `tracker help`)")
+    }
+    let actor = c.actor
+    let now = c.now
+    let n = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { issues.edit(db, id, e, actor, now) })?
+    io.println("#{id}: {n} field(s) changed")
+    Ok(())
+}
+
+fn cmd_move(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker move", "change the status").positional("id", "issue id").positional("status", "open, in_progress, closed or wontfix"), c.args)?
+    let id = arg_id(a.get("id"))?
+    let to = model.parse_status(a.get("status"))?
+    let actor = c.actor
+    let now = c.now
+    let from = write(io, c, fn(db: sqlite.Db) -> Result[model.Status, Str] { issues.set_status(db, id, to, actor, now) })?
+    io.println("#{id}: {from.name()} -> {to.name()}")
+    Ok(())
+}
+
+fn cmd_label(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker label", "add or remove labels").positional("id", "issue id").option("add", "", "label to add (repeatable)", None).option("remove", "", "label to remove (repeatable)", None), c.args)?
+    let id = arg_id(a.get("id"))?
+    let add = a.values("add")
+    let remove = a.values("remove")
+    if add.is_empty() && remove.is_empty() {
+        return usage("label: give --add or --remove")
+    }
+    let actor = c.actor
+    let now = c.now
+    let ls = write(io, c, fn(db: sqlite.Db) -> Result[[Str], Str] { issues.relabel(db, id, add, remove, actor, now) })?
+    io.println("#{id}: labels {if ls.is_empty() { "(none)" } else { ls.join(", ") }}")
+    Ok(())
+}
+
+fn cmd_comment(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker comment", "comment on an issue").positional("id", "issue id").positional("text", "the comment").option("author", "", "user name (default: the actor)", None), c.args)?
+    let id = arg_id(a.get("id"))?
+    let body = a.get("text")
+    let author = a.value("author").unwrap_or(c.actor)
+    let now = c.now
+    let cid = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { issues.comment(db, id, author, body, now) })?
+    io.println("#{id}: comment {cid} added")
+    Ok(())
+}
+
+fn cmd_delete(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker delete", "delete an issue").positional("id", "issue id"), c.args)?
+    let id = arg_id(a.get("id"))?
+    let actor = c.actor
+    let now = c.now
+    let _ = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] {
+        issues.delete(db, id, actor, now)?
+        Ok(id)
+    })?
+    io.println("#{id} deleted")
+    Ok(())
+}
+
+fn filter_from(a: cli.Args) -> Result[search.Filter, Failure] {
+    var statuses: [model.Status] = []
+    for s in a.values("status") {
+        for part in s.split(",") {
+            statuses.push(model.parse_status(part)?)
+        }
+    }
+    let assignee = match a.value("assignee") {
+        Some("none") => Some(None),
+        Some(u) => Some(Some(u)),
+        None => None,
+    }
+    let min_priority = match a.value("min-priority") {
+        Some(p) => Some(model.parse_priority(p)?),
+        None => None,
+    }
+    Ok(search.Filter {
+        project: a.value("project"),
+        statuses: statuses,
+        labels: a.values("label"),
+        assignee: assignee,
+        text: a.value("text"),
+        min_priority: min_priority,
+        created_from: a.value("created-from"),
+        created_to: a.value("created-to"),
+        due_from: a.value("due-from"),
+        due_to: a.value("due-to"),
+        sort: a.value("sort").unwrap_or("id"),
+        desc: a.flag("desc"),
+        limit: int_opt(a, "limit")?.unwrap_or(50),
+        offset: int_opt(a, "offset")?.unwrap_or(0),
+    })
+}
+
+fn cmd_list(io: Io, c: Ctx) -> Result[(), Failure] {
+    let spec = cli.app("tracker list", "search issues")
+        .option("project", "p", "project key", None)
+        .option("status", "s", "status (repeatable, or comma separated)", None)
+        .option("label", "l", "label (repeatable; all must match)", None)
+        .option("assignee", "a", "user name, or `none`", None)
+        .option("text", "q", "text in the title or body", None)
+        .option("min-priority", "", "lowest priority to show", None)
+        .option("created-from", "", "created on or after YYYY-MM-DD", None)
+        .option("created-to", "", "created on or before YYYY-MM-DD", None)
+        .option("due-from", "", "due on or after YYYY-MM-DD", None)
+        .option("due-to", "", "due on or before YYYY-MM-DD", None)
+        .option("sort", "", "id, created, updated, due, priority, title, status", None)
+        .flag("desc", "", "sort in descending order")
+        .option("limit", "n", "issues per page (1-1000)", None)
+        .option("offset", "", "issues to skip", None)
+        .flag("json", "", "print JSON")
+    let a = parse_args(spec, c.args)?
+    let f = filter_from(a)?
+    let page = read(io, c, fn(db: sqlite.Db) -> Result[search.Page, Str] { search.search(db, f) })?
+    if a.flag("json") {
+        let doc = json.object([("total", json.Integer(page.total)), ("offset", json.Integer(f.offset)), ("issues", json.Array(page.issues.map(issue_json)))])
+        io.println(doc.stringify())
+        return Ok(())
+    }
+    io.print(issue_table(page.issues))
+    let last = f.offset + page.issues.len()
+    io.println("{page.issues.len()} of {page.total} issue(s){if page.issues.is_empty() { "" } else { ", " + (f.offset + 1).to_str() + "-" + last.to_str() }}")
+    Ok(())
+}
+
+fn cmd_history(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker history", "the changes to an issue").positional("id", "issue id").flag("json", "", "print JSON"), c.args)?
+    let id = arg_id(a.get("id"))?
+    let evs = read(io, c, fn(db: sqlite.Db) -> Result[[issues.Event], Str] { issues.history(db, id) })?
+    if evs.is_empty() {
+        return Err(Error("issue {id} has no history (it never existed)"))
+    }
+    if a.flag("json") {
+        let items = evs.map(fn(e) { json.object([("id", json.Integer(e.id)), ("at", json.Text(e.at)), ("actor", json.Text(e.actor)), ("action", json.Text(e.action)), ("field", opt_json(e.field)), ("old", opt_json(e.old_value)), ("new", opt_json(e.new_value))]) })
+        io.println(json.Array(items).stringify())
+        return Ok(())
+    }
+    for e in evs {
+        let what = match e.field {
+            Some(f) => "{f}: {e.old_value.unwrap_or("-")} -> {e.new_value.unwrap_or("-")}",
+            None => "{e.action} {e.old_value.unwrap_or(e.new_value.unwrap_or(""))}",
+        }
+        io.println("{e.at}  {e.actor.pad_right(12)}  {what}")
+    }
+    Ok(())
+}
+
+fn counts_json(x: report.Counts) -> json.Json {
+    json.object([("name", json.Text(x.name)), ("open", json.Integer(x.open)), ("in_progress", json.Integer(x.in_progress)), ("closed", json.Integer(x.closed)), ("wontfix", json.Integer(x.wontfix)), ("total", json.Integer(x.total()))])
+}
+
+fn counts_line(x: report.Counts) -> Str {
+    "{x.name.pad_right(14)} {x.open.to_str().pad_left(7)} {x.in_progress.to_str().pad_left(12)} {x.closed.to_str().pad_left(7)} {x.wontfix.to_str().pad_left(8)} {x.total().to_str().pad_left(7)}"
+}
+
+fn durations_json(d: report.Durations) -> json.Json {
+    json.object([("count", json.Integer(d.count)), ("mean_h", json.Number(d.mean)), ("median_h", json.Number(d.median)), ("p90_h", json.Number(d.p90)), ("min_h", json.Number(d.min)), ("max_h", json.Number(d.max))])
+}
+
+fn durations_line(name: Str, d: report.Durations) -> Str {
+    "{name.pad_right(6)} {d.count.to_str().pad_left(6)} {d.mean.to_fixed(1).pad_left(9)} {d.median.to_fixed(1).pad_left(9)} {d.p90.to_fixed(1).pad_left(9)} {d.min.to_fixed(1).pad_left(9)} {d.max.to_fixed(1).pad_left(9)}"
+}
+
+fn cmd_report(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker report", "reports").positional("kind", "status, assignee, overdue or cycle").option("project", "p", "only this project", None).option("as-of", "", "date for overdue (default: today)", None).flag("json", "", "print JSON"), c.args)?
+    let kind = a.get("kind")
+    let project = a.value("project")
+    let as_json = a.flag("json")
+    if kind == "status" {
+        let x = read(io, c, fn(db: sqlite.Db) -> Result[report.Counts, Str] { report.by_status(db, project) })?
+        if as_json {
+            io.println(counts_json(x).stringify())
+        } else {
+            io.println("{"".pad_right(14)} {"open".pad_left(7)} {"in_progress".pad_left(12)} {"closed".pad_left(7)} {"wontfix".pad_left(8)} {"total".pad_left(7)}")
+            io.println(counts_line(x))
+        }
+    } else if kind == "assignee" {
+        let xs = read(io, c, fn(db: sqlite.Db) -> Result[[report.Counts], Str] { report.by_assignee(db, project) })?
+        if as_json {
+            io.println(json.Array(xs.map(counts_json)).stringify())
+        } else {
+            io.println("{"assignee".pad_right(14)} {"open".pad_left(7)} {"in_progress".pad_left(12)} {"closed".pad_left(7)} {"wontfix".pad_left(8)} {"total".pad_left(7)}")
+            for x in xs {
+                io.println(counts_line(x))
+            }
+        }
+    } else if kind == "overdue" {
+        let as_of = a.value("as-of").unwrap_or(c.now.slice(0, 10))
+        let xs = read(io, c, fn(db: sqlite.Db) -> Result[[report.Overdue], Str] { report.overdue(db, as_of, project) })?
+        if as_json {
+            io.println(json.Array(xs.map(fn(x) { issue_json(x.issue).with("days_overdue", json.Integer(x.days)) })).stringify())
+        } else {
+            for x in xs {
+                io.println("#{x.issue.id.to_str().pad_right(6)} due {x.issue.due.unwrap_or("-")}  {x.days.to_str().pad_left(4)} day(s) late  {x.issue.assignee.unwrap_or("-").pad_right(12)}  {text.truncate(x.issue.title, 60)}")
+            }
+            io.println("{xs.len()} overdue issue(s) as of {as_of}")
+        }
+    } else if kind == "cycle" {
+        let x = read(io, c, fn(db: sqlite.Db) -> Result[report.Cycle, Str] { report.cycle(db, project) })?
+        if as_json {
+            io.println(json.object([("lead", durations_json(x.lead)), ("cycle", durations_json(x.cycle))]).stringify())
+        } else {
+            io.println("hours  {"count".pad_left(6)} {"mean".pad_left(9)} {"median".pad_left(9)} {"p90".pad_left(9)} {"min".pad_left(9)} {"max".pad_left(9)}")
+            io.println(durations_line("lead", x.lead))
+            io.println(durations_line("cycle", x.cycle))
+        }
+    } else {
+        return usage("report: unknown report `{kind}` (expected status, assignee, overdue or cycle)")
+    }
+    Ok(())
+}
+
+fn format_of(a: cli.Args, file: Str) -> Result[Str, Failure] {
+    let f = match a.value("format") {
+        Some(f) => f,
+        None => if file.ends_with(".csv") { "csv" } else { "json" },
+    }
+    if f != "json" && f != "csv" {
+        return usage("unknown format `{f}` (expected json or csv)")
+    }
+    Ok(f)
+}
+
+fn cmd_export(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker export", "write everything as JSON or the issues as CSV").option("format", "f", "json or csv", None).option("out", "o", "file to write (default: standard output)", None), c.args)?
+    let out = a.value("out")
+    let fmt = format_of(a, out.unwrap_or(""))?
+    let e = read(io, c, fn(db: sqlite.Db) -> Result[transfer.Export, Str] { transfer.collect(db) })?
+    let body = if fmt == "csv" { transfer.to_csv(e) } else { transfer.to_json(e) }
+    match out {
+        Some(path) => {
+            io.fs().write_file(path, body)?
+            io.eprintln("exported {e.issues.len()} issue(s) to {path}")
+        },
+        None => io.print(body),
+    }
+    Ok(())
+}
+
+fn cmd_import(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker import", "import a JSON export or a CSV of issues").positional("file", "the file").option("format", "f", "json or csv (default: from the extension)", None), c.args)?
+    let file = a.get("file")
+    let fmt = format_of(a, file)?
+    let content = io.fs().read_file(file)?
+    let actor = c.actor
+    let now = c.now
+    let n = if fmt == "csv" {
+        let rows = transfer.parse_csv(content, now)?
+        write(io, c, fn(db: sqlite.Db) -> Result[transfer.Imported, Str] { transfer.import_csv_rows(db, rows, actor, now) })?
+    } else {
+        let e = transfer.parse_json(content)?
+        write(io, c, fn(db: sqlite.Db) -> Result[transfer.Imported, Str] { transfer.import_export(db, e) })?
+    }
+    io.println("imported {n.issues} issue(s), {n.comments} comment(s), {n.history} history row(s), {n.projects} new project(s)")
+    Ok(())
+}
+
+fn cmd_bulk(io: Io, c: Ctx) -> Result[(), Failure] {
+    let a = parse_args(cli.app("tracker bulk", "apply operations from a JSON file in one transaction").positional("file", "the JSON file"), c.args)?
+    let ops = bulk.parse(io.fs().read_file(a.get("file"))?)?
+    let actor = c.actor
+    let now = c.now
+    let n = write(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { bulk.apply(db, ops, actor, now) })?
+    io.println("applied {n} operation(s)")
+    Ok(())
+}
+
+fn cmd_check(io: Io, c: Ctx) -> Result[(), Failure] {
+    let _ = parse_args(cli.app("tracker check", "check the database"), c.args)?
+    let st = store.open(io.fs(), c.db_path, false)?
+    let r = health.check(st.db)
+    store.close(st)
+    let fs = match r {
+        Ok(f) => f,
+        Err(e) => return Err(Error(store.explain(c.db_path, e))),
+    }
+    for f in fs {
+        if f.problems.is_empty() {
+            io.println("ok    {f.name}")
+        } else {
+            io.println("FAIL  {f.name}: {f.problems.join("; ")}")
+        }
+    }
+    if !health.all_ok(fs) {
+        return Err(Error("{c.db_path}: the check found problems"))
+    }
+    Ok(())
+}
+
+fn cmd_stress(io: Io, c: Ctx) -> Result[(), Failure] {
+    let spec = cli.app("tracker stress", "concurrent writers")
+        .positional("what", "comments or verify")
+        .positional("id", "issue id")
+        .option("count", "n", "comments per worker", Some("100"))
+        .option("threads", "t", "threads in this process", Some("1"))
+        .option("worker", "w", "worker name (a user name)", Some("w"))
+    let a = parse_args(spec, c.args)?
+    let id = arg_id(a.get("id"))?
+    let what = a.get("what")
+    if what == "verify" {
+        let n = read(io, c, fn(db: sqlite.Db) -> Result[Int, Str] { stress.verify(db, id) })?
+        io.println("#{id}: {n} comments, sequence 1..{n} complete")
+        return Ok(())
+    }
+    if what != "comments" {
+        return usage("stress: expected `comments` or `verify`, got `{what}`")
+    }
+    let count = int_opt(a, "count")?.unwrap_or(100)
+    let threads = int_opt(a, "threads")?.unwrap_or(1)
+    let worker = a.value("worker").unwrap_or("w")
+    if count < 1 || threads < 1 || threads > 64 {
+        return usage("stress: --count must be positive and --threads 1-64")
+    }
+    let _ = model.check_user(worker)?
+    let st = open_db(io, c)?
+    store.close(st)
+    let n = if threads == 1 {
+        let s = open_db(io, c)?
+        let r = stress.add_comments(io.clock(), s, id, count, worker, c.now)
+        store.close(s)
+        r?
+    } else {
+        stress.add_comments_threads(io, c.db_path, id, count, threads, worker, c.now)?
+    }
+    io.println("{worker}: added {n} comment(s) to #{id}")
+    Ok(())
+}
+
+fn cmd_bench(io: Io, c: Ctx) -> Result[(), Failure] {
+    let spec = cli.app("tracker bench", "insert generated issues and time searches")
+        .option("issues", "n", "issues to insert", Some("100000"))
+        .option("batch", "b", "issues per transaction", Some("1000"))
+        .option("reps", "r", "runs of each query", Some("20"))
+        .option("workload", "", "write the benchmark's SQL as JSON to this file and stop", None)
+    let a = parse_args(spec, c.args)?
+    match a.value("workload") {
+        Some(f) => {
+            io.fs().write_file(f, bench.workload_json() + "\n")?
+            io.println("wrote {f}")
+            return Ok(())
+        },
+        None => {},
+    }
+    let n = int_opt(a, "issues")?.unwrap_or(100000)
+    let batch = int_opt(a, "batch")?.unwrap_or(1000)
+    let reps = int_opt(a, "reps")?.unwrap_or(20)
+    let r = bench.run(io, c.db_path, n, batch, reps)?
+    io.println("insert {r.issues} issues: {r.insert_ms} ms ({(r.issues * 1000 / r.insert_ms.max(1))} issues/s)")
+    io.println("checksum {r.checksum}")
+    io.println("{"query".pad_right(34)} {"rows".pad_left(6)} {"indexed ms".pad_left(11)} {"no index ms".pad_left(12)}")
+    for (name, rows, with_idx, without) in r.timings {
+        io.println("{name.pad_right(34)} {rows.to_str().pad_left(6)} {with_idx.to_fixed(3).pad_left(11)} {without.to_fixed(3).pad_left(12)}")
+    }
+    match bench.peak_rss_kb(io.fs()) {
+        Some(kb) => io.println("peak RSS {kb} KiB"),
+        None => {},
+    }
+    Ok(())
+}
+
+// ---- entry ----
+
+/// Splits the global options off the front of the command line.
+fn globals(io: Io, argv: [Str]) -> Result[(Ctx, Str), Failure] {
+    let env = io.env()
+    var db = env.get("TRACKER_DB").unwrap_or("tracker.db")
+    var actor = env.get("TRACKER_USER").unwrap_or("cli")
+    var now_text = env.get("TRACKER_NOW")
+    var i = 0
+    while i < argv.len() && argv[i].starts_with("--") {
+        let opt = argv[i]
+        if opt == "--help" {
+            return Ok((Ctx { db_path: db, actor: actor, now: "", args: [] }, "help"))
+        }
+        if i + 1 >= argv.len() {
+            return usage("{opt} needs a value")
+        }
+        let v = argv[i + 1]
+        if opt == "--db" {
+            db = v
+        } else if opt == "--actor" {
+            actor = v
+        } else if opt == "--now" {
+            now_text = Some(v)
+        } else {
+            return usage("unknown option {opt} (global options: --db, --actor, --now)")
+        }
+        i += 2
+    }
+    if i >= argv.len() {
+        return usage("no command given (try `tracker help`)")
+    }
+    let actor_ok = match model.check_user(actor) {
+        Ok(u) => u,
+        Err(e) => return usage("--actor: {e}"),
+    }
+    let now = match now_text {
+        Some(t) => match model.check_time(t) {
+            Ok(v) => v,
+            Err(e) => return usage("--now: {e}"),
+        },
+        None => model.stamp(time.from_unix_ms(io.clock().unix_ms())),
+    }
+    Ok((Ctx { db_path: db, actor: actor_ok, now: now, args: argv.slice(i + 1, argv.len()) }, argv[i]))
+}
+
+const COMMANDS: [Str] = ["migrate", "project", "new", "show", "edit", "move", "label", "comment", "delete", "list", "history", "report", "export", "import", "bulk", "check", "stress", "bench", "help"]
+
+fn dispatch(io: Io, c: Ctx, cmd: Str) -> Result[(), Failure] {
+    if c.args.contains("--help") || c.args.contains("-h") {
+        io.println(HELP)
+        return Ok(())
+    }
+    if cmd == "migrate" {
+        cmd_migrate(io, c)
+    } else if cmd == "project" {
+        cmd_project(io, c)
+    } else if cmd == "new" {
+        cmd_new(io, c)
+    } else if cmd == "show" {
+        cmd_show(io, c)
+    } else if cmd == "edit" {
+        cmd_edit(io, c)
+    } else if cmd == "move" {
+        cmd_move(io, c)
+    } else if cmd == "label" {
+        cmd_label(io, c)
+    } else if cmd == "comment" {
+        cmd_comment(io, c)
+    } else if cmd == "delete" {
+        cmd_delete(io, c)
+    } else if cmd == "list" {
+        cmd_list(io, c)
+    } else if cmd == "history" {
+        cmd_history(io, c)
+    } else if cmd == "report" {
+        cmd_report(io, c)
+    } else if cmd == "export" {
+        cmd_export(io, c)
+    } else if cmd == "import" {
+        cmd_import(io, c)
+    } else if cmd == "bulk" {
+        cmd_bulk(io, c)
+    } else if cmd == "check" {
+        cmd_check(io, c)
+    } else if cmd == "stress" {
+        cmd_stress(io, c)
+    } else if cmd == "bench" {
+        cmd_bench(io, c)
+    } else if cmd == "help" {
+        io.println(HELP)
+        Ok(())
+    } else {
+        let hint = match text.closest(cmd, COMMANDS, 2) {
+            Some(s) => " (did you mean `{s}`?)",
+            None => "",
+        }
+        usage("unknown command `{cmd}`{hint}; `tracker help` lists the commands")
+    }
+}
+
+fn main(io: Io) {
+    let r = match globals(io, io.args()) {
+        Ok((c, cmd)) => dispatch(io, c, cmd),
+        Err(e) => Err(e),
+    }
+    match r {
+        Ok(_) => {},
+        Err(BadUsage(u)) => {
+            io.eprintln("tracker: {u.msg}")
+            io.exit(2)
+        },
+        Err(Error(e)) => {
+            io.eprintln("tracker: {e}")
+            io.exit(1)
+        },
+    }
+}
+
+test "global options" (io: Io) {
+    match globals(io, ["--db", "x.db", "--actor", "ann", "--now", "2026-12-01T10:00:00Z", "list", "--json"]) {
+        Ok((c, cmd)) => {
+            assert(cmd == "list" && c.db_path == "x.db" && c.actor == "ann")
+            assert(c.now == "2026-12-01T10:00:00.000Z" && c.args == ["--json"])
+        },
+        Err(_) => assert(false),
+    }
+    assert(globals(io, ["--db"]).is_err())
+    assert(globals(io, ["--colour", "red", "list"]).is_err())
+    assert(globals(io, ["--actor", "Not Valid", "list"]).is_err())
+    assert(globals(io, ["--now", "yesterday", "list"]).is_err())
+    assert(globals(io, []).is_err())
+}
+
+test "issue table and json" {
+    let i = model.Issue {
+        id: 7,
+        project: "WEB",
+        title: "x",
+        body: "",
+        status: "open",
+        priority: 3,
+        assignee: None,
+        due: Some("2027-01-01"),
+        labels: ["a", "b"],
+        created_at: "c",
+        updated_at: "u",
+        started_at: None,
+        closed_at: None,
+    }
+    let t = issue_table([i])
+    assert(t.contains("    #7  open         high      -             2027-01-01  a,b               x"))
+    let j = issue_json(i).stringify()
+    assert(j.contains("\"priority\":\"high\"") && j.contains("\"assignee\":null"))
+}
+
+fn run_cmd(io: Io, db: Str, cmd: Str, args: [Str]) -> Result[(), Failure] {
+    dispatch(io, Ctx { db_path: db, actor: "tester", now: "2026-12-15T10:00:00.000Z", args: args }, cmd)
+}
+
+fn is_usage(r: Result[(), Failure]) -> Bool {
+    match r {
+        Err(BadUsage(_)) => true,
+        _ => false,
+    }
+}
+
+fn is_error(r: Result[(), Failure], part: Str) -> Bool {
+    match r {
+        Err(Error(e)) => e.contains(part),
+        _ => false,
+    }
+}
+
+test "commands end to end" (io: Io) {
+    let db = "/tmp/tracker-main-test.db"
+    for suffix in ["", "-wal", "-shm"] {
+        if io.fs().exists(db + suffix) {
+            let _ = io.fs().remove_file(db + suffix)
+        }
+    }
+    assert(is_error(run_cmd(io, db, "list", []), "no database"))
+    assert(run_cmd(io, db, "migrate", []).is_ok())
+    assert(run_cmd(io, db, "migrate", ["--status"]).is_ok())
+    assert(run_cmd(io, db, "project", ["add", "WEB", "Web"]).is_ok())
+    assert(run_cmd(io, db, "project", ["list"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "project", ["rename"])))
+    assert(is_usage(run_cmd(io, db, "project", [])))
+    assert(run_cmd(io, db, "new", ["-p", "WEB", "-t", "first", "-l", "bug", "-a", "ann", "--due", "2026-12-01"]).is_ok())
+    assert(run_cmd(io, db, "new", ["-p", "WEB", "-t", "second", "-b", "text\nmore"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "new", ["-t", "x"])))
+    assert(is_usage(run_cmd(io, db, "new", ["-p", "WEB", "-t", "x", "-b", "a", "--body-file", "f"])))
+    assert(is_error(run_cmd(io, db, "new", ["-p", "WEB", "-t", "x", "--body-file", "/nonexistent"]), ""))
+    assert(run_cmd(io, db, "show", ["1"]).is_ok())
+    assert(run_cmd(io, db, "show", ["2", "--json"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "show", ["x"])))
+    assert(run_cmd(io, db, "edit", ["1", "--priority", "high", "--unassign", "--no-due"]).is_ok())
+    assert(run_cmd(io, db, "edit", ["1", "--assignee", "bob", "--due", "2027-01-01", "-t", "renamed"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "edit", ["1"])))
+    assert(is_usage(run_cmd(io, db, "edit", ["1", "--assignee", "a", "--unassign"])))
+    assert(run_cmd(io, db, "move", ["1", "in_progress"]).is_ok())
+    assert(run_cmd(io, db, "move", ["1", "closed"]).is_ok())
+    assert(is_error(run_cmd(io, db, "move", ["2", "closed"]), "cannot move"))
+    assert(run_cmd(io, db, "label", ["2", "--add", "ui"]).is_ok())
+    assert(run_cmd(io, db, "label", ["2", "--remove", "ui"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "label", ["2"])))
+    assert(run_cmd(io, db, "comment", ["1", "done", "--author", "bob"]).is_ok())
+    assert(run_cmd(io, db, "history", ["1"]).is_ok())
+    assert(run_cmd(io, db, "history", ["1", "--json"]).is_ok())
+    assert(is_error(run_cmd(io, db, "history", ["77"]), "no history"))
+    assert(run_cmd(io, db, "list", []).is_ok())
+    assert(run_cmd(io, db, "list", ["--status", "open,closed", "--assignee", "none", "--min-priority", "low", "--sort", "due", "--desc", "--json"]).is_ok())
+    assert(run_cmd(io, db, "list", ["--text", "zzz"]).is_ok())
+    assert(is_error(run_cmd(io, db, "list", ["--status", "done"]), "unknown status"))
+    assert(is_usage(run_cmd(io, db, "list", ["--limit", "x"])))
+    for kind in ["status", "assignee", "overdue", "cycle"] {
+        assert(run_cmd(io, db, "report", [kind]).is_ok())
+        assert(run_cmd(io, db, "report", [kind, "--json", "--project", "WEB"]).is_ok())
+    }
+    assert(is_usage(run_cmd(io, db, "report", ["weekly"])))
+    assert(run_cmd(io, db, "export", ["--out", db + ".json"]).is_ok())
+    assert(run_cmd(io, db, "export", ["--format", "csv", "--out", db + ".csv"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "export", ["--format", "xml"])))
+    assert(is_error(run_cmd(io, db, "import", [db + ".json"]), "already exists"))
+    io.fs().write_file(db + ".bulk.json", "[\{\"op\":\"comment\",\"id\":2,\"author\":\"ann\",\"body\":\"b\"\}]").unwrap()
+    assert(run_cmd(io, db, "bulk", [db + ".bulk.json"]).is_ok())
+    assert(run_cmd(io, db, "stress", ["comments", "2", "--count", "3", "--threads", "2"]).is_ok())
+    assert(run_cmd(io, db, "stress", ["comments", "2", "--count", "2"]).is_ok())
+    assert(is_error(run_cmd(io, db, "stress", ["verify", "2"]), "lost update"))
+    assert(is_usage(run_cmd(io, db, "stress", ["fly", "2"])))
+    assert(is_usage(run_cmd(io, db, "stress", ["comments", "2", "--threads", "0"])))
+    assert(run_cmd(io, db, "check", []).is_ok())
+    assert(run_cmd(io, db, "delete", ["2"]).is_ok())
+    assert(run_cmd(io, db, "bench", ["--workload", db + ".workload.json"]).is_ok())
+    assert(run_cmd(io, db, "help", []).is_ok())
+    assert(run_cmd(io, db, "list", ["--help"]).is_ok())
+    assert(is_usage(run_cmd(io, db, "lsit", [])))
+    assert(is_usage(run_cmd(io, db, "zzzzzz", [])))
+    for suffix in ["", "-wal", "-shm", ".json", ".csv", ".bulk.json", ".workload.json"] {
+        if io.fs().exists(db + suffix) {
+            let _ = io.fs().remove_file(db + suffix)
+        }
+    }
+}

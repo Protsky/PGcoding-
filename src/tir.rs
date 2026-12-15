@@ -328,6 +328,8 @@ pub enum Builtin {
     Args,
     Exit,
     ClockMs,
+    /// `clock.now_ns()`: monotonic nanoseconds
+    ClockNs,
     /// wall-clock time: milliseconds since 1970-01-01 UTC
     ClockUnixMs,
     RandomInt,

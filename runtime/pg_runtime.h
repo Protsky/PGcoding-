@@ -399,6 +399,53 @@ static int pg_test_chosen(const char *name, const char *filters) {
     }
 }
 PG_STATE(jmp_buf pg_test_jmp, );
+PG_STATE(int pg_test_child, = 0);
+/* `pg test`: each test runs in a child process, so a crash (a segfault, a stack
+ * overflow, an abort in C code) fails that test and the run goes on. Returns -1
+ * where the test is to run (the child, or this process where there is no fork:
+ * Windows, WASI, PG_TEST_NOFORK=1); otherwise, in the parent, 0 when the test
+ * passed and 1 when it failed, after printing why if the child could not. */
+static int pg_test_spawn(void) {
+#if defined(PG_WASI) || defined(PG_WIN)
+    return -1;
+#else
+    const char *nf = getenv("PG_TEST_NOFORK");
+    if (nf && *nf && strcmp(nf, "0") != 0) return -1;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        pg_test_child = 1;
+        return -1;
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return 1;
+    if (WIFEXITED(st)) {
+        int c = WEXITSTATUS(st);
+        if (c == 0 || c == 1) return c;
+        if (c == 101) { printf("FAILED\n"); return 2; } /* a fatal error, already reported */
+        printf("FAILED (the test exited with code %d)\n", c);
+        return 2;
+    }
+    if (WIFSIGNALED(st)) {
+        int sig = WTERMSIG(st);
+        printf("FAILED (crashed: %s)\n", sig == SIGSEGV ? "segmentation fault or stack overflow" : strsignal(sig));
+        return 2;
+    }
+    return 1;
+#endif
+}
+/* the end of a test where it ran: 0 passed, 1 failed; a child reports by exit code */
+static int pg_test_end(int failed) {
+    if (pg_test_child) {
+        fflush(stdout);
+        fflush(stderr);
+        exit(failed);
+    }
+    return failed;
+}
 /* `black_box(x)`: the compiler must assume the value at `p` is read */
 static inline void pg_black_box(void *p) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -1964,6 +2011,11 @@ static int64_t pg_io_clock_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static int64_t pg_io_clock_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 static int64_t pg_unix_ms(void) {
     struct timespec ts;

@@ -1,0 +1,16 @@
+// STATUS: fixed in the rebuilt compiler (coordinator, 2026-12-15); re-checked: the program now
+// behaves as expected.
+// Binding a libc function whose C prototype is already visible in the generated C
+// (the runtime includes <sys/stat.h>) with a parameter type that is not exactly the C
+// one is accepted by `pg check` but fails in the C compiler.
+// Expected: a PG diagnostic (or the extern declared without clashing, e.g. through a
+//           cast or a differently named wrapper), since mode_t has no exact PG type
+//           guidance.
+// Actual:   pg check: ok; pg run: "error: conflicting types for 'mkdir'; have
+//           'int32_t(const char *, int32_t)'" from cc. Writing `mode: UInt32` works.
+// Command:  pg run repro/04_extern_libc_conflict.pg
+unsafe extern fn c_mkdir(path: Str, mode: Int32) -> Int32 = "mkdir"
+
+fn main(io: Io) {
+    io.println("{c_mkdir("/tmp/pg_repro_mkdir", 493.to_int32())}")
+}

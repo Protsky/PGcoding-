@@ -1,0 +1,515 @@
+// issues: creating, reading and changing projects, issues, labels and comments. Every
+// change also writes rows to `history` in the same transaction, so the history is never
+// out of step with the data. Functions take the `sqlite.Db` of an open transaction
+// (`store.tx`); they never commit themselves.
+import sqlite
+import store
+import model
+import schema
+
+/// The columns `issue_from_row` reads, in order.
+pub const ISSUE_COLS: Str = "i.id, p.key, i.title, i.body, i.status, i.priority, i.assignee, i.due, i.created_at, i.updated_at, i.started_at, i.closed_at"
+
+pub const ISSUE_FROM: Str = "issues i JOIN projects p ON p.id = i.project_id"
+
+/// A project and how many of its issues are not finished.
+pub struct Project {
+    id: Int,
+    key: Str,
+    name: Str,
+    created_at: Str,
+    open_issues: Int,
+}
+
+/// A comment on an issue.
+pub struct Comment {
+    id: Int,
+    issue_id: Int,
+    author: Str,
+    body: Str,
+    created_at: Str,
+}
+
+/// One row of an issue's history.
+pub struct Event {
+    id: Int,
+    issue_id: Int,
+    at: Str,
+    actor: Str,
+    action: Str,
+    field: Option[Str],
+    old_value: Option[Str],
+    new_value: Option[Str],
+}
+
+/// The changes `edit` makes; `None` leaves a field as it is. For `assignee` and `due`,
+/// `Some(None)` clears the field.
+pub struct Edit {
+    title: Option[Str],
+    body: Option[Str],
+    priority: Option[Int],
+    assignee: Option[Option[Str]],
+    due: Option[Option[Str]],
+}
+
+/// An edit that changes nothing.
+pub fn no_edit() -> Edit {
+    Edit { title: None, body: None, priority: None, assignee: None, due: None }
+}
+
+/// Records one history row.
+pub fn record(db: sqlite.Db, issue: Int, actor: Str, now: Str, action: Str, field: Option[Str], old: Option[Str], new: Option[Str]) -> Result[(), Str] {
+    let _ = db.execute("INSERT INTO history (issue_id, at, actor, action, field, old_value, new_value) VALUES (?, ?, ?, ?, ?, ?, ?)", [sqlite.Int(issue), sqlite.Text(now), sqlite.Text(actor), sqlite.Text(action), store.opt(field), store.opt(old), store.opt(new)])?
+    Ok(())
+}
+
+// ---- projects ----
+
+/// Adds a project; its key must be new.
+pub fn add_project(db: sqlite.Db, key: Str, name: Str, now: Str) -> Result[Int, Str] {
+    let k = model.check_key(key)?
+    let n = model.check_project_name(name)?
+    let existing = db.query("SELECT id FROM projects WHERE key = ?", [sqlite.Text(k)])?
+    if existing.len() > 0 {
+        return Err("project {k} already exists")
+    }
+    let _ = db.execute("INSERT INTO projects (key, name, created_at) VALUES (?, ?, ?)", [sqlite.Text(k), sqlite.Text(n), sqlite.Text(now)])?
+    Ok(db.last_insert_id())
+}
+
+/// The id of the project with key `key`.
+pub fn project_id(db: sqlite.Db, key: Str) -> Result[Int, Str] {
+    let r = db.query("SELECT id FROM projects WHERE key = ?", [sqlite.Text(key)])?
+    if r.len() == 0 {
+        return Err("no project with key `{key}` (create it with `tracker project add {key} NAME`)")
+    }
+    store.int_at(r.rows()[0], 0)
+}
+
+/// Every project, by key.
+pub fn projects(db: sqlite.Db) -> Result[[Project], Str] {
+    let r = db.query("SELECT p.id, p.key, p.name, p.created_at, (SELECT count(*) FROM issues i WHERE i.project_id = p.id AND i.status IN ('open', 'in_progress')) FROM projects p ORDER BY p.key", [])?
+    var out: [Project] = []
+    for row in r.rows() {
+        out.push(Project {
+            id: store.int_at(row, 0)?,
+            key: store.text_at(row, 1)?,
+            name: store.text_at(row, 2)?,
+            created_at: store.text_at(row, 3)?,
+            open_issues: store.int_at(row, 4)?,
+        })
+    }
+    Ok(out)
+}
+
+// ---- labels ----
+
+/// The id of label `name`, created if it does not exist yet.
+fn label_id(db: sqlite.Db, name: Str) -> Result[Int, Str] {
+    let _ = db.execute("INSERT OR IGNORE INTO labels (name) VALUES (?)", [sqlite.Text(name)])?
+    let r = db.query("SELECT id FROM labels WHERE name = ?", [sqlite.Text(name)])?
+    store.scalar_int(r)
+}
+
+/// The labels of issue `id`, sorted.
+pub fn labels_of(db: sqlite.Db, id: Int) -> Result[[Str], Str] {
+    let r = db.query("SELECT l.name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = ? ORDER BY l.name", [sqlite.Int(id)])?
+    var out: [Str] = []
+    for row in r.rows() {
+        out.push(store.text_at(row, 0)?)
+    }
+    Ok(out)
+}
+
+/// The labels of many issues at once (for listings), keyed by issue id.
+pub fn labels_of_many(db: sqlite.Db, ids: [Int]) -> Result[HashMap[Int, [Str]], Str] {
+    var out: HashMap[Int, [Str]] = HashMap.new()
+    var start = 0
+    // SQLite allows at most 32766 parameters per statement; stay well below.
+    while start < ids.len() {
+        let end = (start + 500).min(ids.len())
+        let chunk = ids.slice(start, end)
+        let sql = "SELECT il.issue_id, l.name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id IN ({store.placeholders(chunk.len())}) ORDER BY il.issue_id, l.name"
+        let r = db.query(sql, chunk.map(fn(i) { sqlite.Int(i) }))?
+        for row in r.rows() {
+            let id = store.int_at(row, 0)?
+            let name = store.text_at(row, 1)?
+            out.update(id, [], fn(g) {
+                var a = g
+                a.push(name)
+                a
+            })
+        }
+        start = end
+    }
+    Ok(out)
+}
+
+fn set_labels_raw(db: sqlite.Db, id: Int, labels: [Str]) -> Result[(), Str] {
+    let _ = db.execute("DELETE FROM issue_labels WHERE issue_id = ?", [sqlite.Int(id)])?
+    for l in labels {
+        let lid = label_id(db, l)?
+        let _ = db.execute("INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)", [sqlite.Int(id), sqlite.Int(lid)])?
+    }
+    Ok(())
+}
+
+/// Adds and removes labels of issue `id`; returns the new set.
+pub fn relabel(db: sqlite.Db, id: Int, add: [Str], remove: [Str], actor: Str, now: Str) -> Result[[Str], Str] {
+    let old = labels_of(db, issue_exists(db, id)?)?
+    let adds = model.check_labels(add)?
+    let removes = model.check_labels(remove)?
+    for r in removes {
+        if !old.contains(r) {
+            return Err("issue {id} has no label `{r}`")
+        }
+    }
+    var new = old.filter(fn(l) { !removes.contains(l) })
+    for a in adds {
+        if !new.contains(a) {
+            new.push(a)
+        }
+    }
+    let labels = model.check_labels(new)?
+    if labels == old {
+        return Ok(old)
+    }
+    set_labels_raw(db, id, labels)?
+    record(db, id, actor, now, "update", Some("labels"), Some(old.join(",")), Some(labels.join(",")))?
+    touch(db, id, now)?
+    Ok(labels)
+}
+
+// ---- issues ----
+
+/// `id` if the issue exists, otherwise a "not found" error.
+pub fn issue_exists(db: sqlite.Db, id: Int) -> Result[Int, Str] {
+    let r = db.query("SELECT count(*) FROM issues WHERE id = ?", [sqlite.Int(id)])?
+    if store.scalar_int(r)? == 0 {
+        return Err("issue {id} not found")
+    }
+    Ok(id)
+}
+
+fn touch(db: sqlite.Db, id: Int, now: Str) -> Result[(), Str] {
+    let _ = db.execute("UPDATE issues SET updated_at = ? WHERE id = ?", [sqlite.Text(now), sqlite.Int(id)])?
+    Ok(())
+}
+
+/// Creates an issue (validated with `model.check_new`); returns its id.
+pub fn create(db: sqlite.Db, n: model.NewIssue, actor: Str, now: Str) -> Result[Int, Str] {
+    let c = model.check_new(n)?
+    let pid = project_id(db, c.project)?
+    let _ = db.execute("INSERT INTO issues (project_id, title, body, status, priority, assignee, due, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)", [sqlite.Int(pid), sqlite.Text(c.title), sqlite.Text(c.body), sqlite.Int(c.priority), store.opt(c.assignee), store.opt(c.due), sqlite.Text(now), sqlite.Text(now)])?
+    let id = db.last_insert_id()
+    set_labels_raw(db, id, c.labels)?
+    record(db, id, actor, now, "create", None, None, Some(c.title))?
+    Ok(id)
+}
+
+/// An issue from a row of `SELECT {ISSUE_COLS}`, with the labels given.
+pub fn issue_from_row(row: [sqlite.Value], labels: [Str]) -> Result[model.Issue, Str] {
+    Ok(model.Issue {
+        id: store.int_at(row, 0)?,
+        project: store.text_at(row, 1)?,
+        title: store.text_at(row, 2)?,
+        body: store.text_at(row, 3)?,
+        status: store.text_at(row, 4)?,
+        priority: store.int_at(row, 5)?,
+        assignee: store.opt_text_at(row, 6)?,
+        due: store.opt_text_at(row, 7)?,
+        labels: labels,
+        created_at: store.text_at(row, 8)?,
+        updated_at: store.text_at(row, 9)?,
+        started_at: store.opt_text_at(row, 10)?,
+        closed_at: store.opt_text_at(row, 11)?,
+    })
+}
+
+/// The issue with id `id`.
+pub fn get(db: sqlite.Db, id: Int) -> Result[model.Issue, Str] {
+    let r = db.query("SELECT {ISSUE_COLS} FROM {ISSUE_FROM} WHERE i.id = ?", [sqlite.Int(id)])?
+    if r.len() == 0 {
+        return Err("issue {id} not found")
+    }
+    issue_from_row(r.rows()[0], labels_of(db, id)?)
+}
+
+/// Rows of `SELECT {ISSUE_COLS}` as issues, with their labels.
+pub fn issues_from_rows(db: sqlite.Db, rows: [[sqlite.Value]]) -> Result[[model.Issue], Str] {
+    var ids: [Int] = []
+    for row in rows {
+        ids.push(store.int_at(row, 0)?)
+    }
+    let labels = labels_of_many(db, ids)?
+    var out: [model.Issue] = []
+    for (k, row) in rows.enumerate() {
+        out.push(issue_from_row(row, labels.get_or(ids[k], []))?)
+    }
+    Ok(out)
+}
+
+/// Applies an edit; returns how many fields changed (a field set to its current value
+/// is not a change and leaves no history).
+pub fn edit(db: sqlite.Db, id: Int, e: Edit, actor: Str, now: Str) -> Result[Int, Str] {
+    let cur = get(db, id)?
+    var changed = 0
+    match e.title {
+        Some(t) => {
+            let v = model.check_title(t)?
+            if v != cur.title {
+                let _ = db.execute("UPDATE issues SET title = ? WHERE id = ?", [sqlite.Text(v), sqlite.Int(id)])?
+                record(db, id, actor, now, "update", Some("title"), Some(cur.title), Some(v))?
+                changed += 1
+            }
+        },
+        None => {},
+    }
+    match e.body {
+        Some(b) => {
+            let v = model.check_body("the body", b)?
+            if v != cur.body {
+                let _ = db.execute("UPDATE issues SET body = ? WHERE id = ?", [sqlite.Text(v), sqlite.Int(id)])?
+                record(db, id, actor, now, "update", Some("body"), Some(cur.body), Some(v))?
+                changed += 1
+            }
+        },
+        None => {},
+    }
+    match e.priority {
+        Some(p) => {
+            if p < 1 || p > 4 {
+                return Err("priority must be 1-4, got {p}")
+            }
+            if p != cur.priority {
+                let _ = db.execute("UPDATE issues SET priority = ? WHERE id = ?", [sqlite.Int(p), sqlite.Int(id)])?
+                record(db, id, actor, now, "update", Some("priority"), Some(model.priority_name(cur.priority)), Some(model.priority_name(p)))?
+                changed += 1
+            }
+        },
+        None => {},
+    }
+    match e.assignee {
+        Some(a) => {
+            let v = match a {
+                Some(u) => Some(model.check_user(u)?),
+                None => None,
+            }
+            if v != cur.assignee {
+                let _ = db.execute("UPDATE issues SET assignee = ? WHERE id = ?", [store.opt(v), sqlite.Int(id)])?
+                record(db, id, actor, now, "update", Some("assignee"), cur.assignee, v)?
+                changed += 1
+            }
+        },
+        None => {},
+    }
+    match e.due {
+        Some(d) => {
+            let v = match d {
+                Some(s) => Some(model.check_date(s)?),
+                None => None,
+            }
+            if v != cur.due {
+                let _ = db.execute("UPDATE issues SET due = ? WHERE id = ?", [store.opt(v), sqlite.Int(id)])?
+                record(db, id, actor, now, "update", Some("due"), cur.due, v)?
+                changed += 1
+            }
+        },
+        None => {},
+    }
+    if changed > 0 {
+        touch(db, id, now)?
+    }
+    Ok(changed)
+}
+
+/// Moves issue `id` to status `to` if the workflow allows it. The first move to
+/// in_progress sets `started_at`; finishing sets `closed_at`; reopening clears it.
+pub fn set_status(db: sqlite.Db, id: Int, to: model.Status, actor: Str, now: Str) -> Result[model.Status, Str] {
+    let cur = get(db, id)?
+    let from = model.parse_status(cur.status)?
+    model.check_move(id, from, to)?
+    let started = if to == model.InProgress && cur.started_at.is_none() { Some(now) } else { cur.started_at }
+    let closed = if to.is_done() { Some(now) } else { None }
+    let _ = db.execute("UPDATE issues SET status = ?, started_at = ?, closed_at = ?, updated_at = ? WHERE id = ?", [sqlite.Text(to.name()), store.opt(started), store.opt(closed), sqlite.Text(now), sqlite.Int(id)])?
+    record(db, id, actor, now, "update", Some("status"), Some(from.name()), Some(to.name()))?
+    Ok(from)
+}
+
+/// Adds a comment; returns its id.
+pub fn comment(db: sqlite.Db, id: Int, author: Str, body: Str, now: Str) -> Result[Int, Str] {
+    let _ = issue_exists(db, id)?
+    let a = model.check_user(author)?
+    let b = model.check_body("the comment", body)?
+    if b.trim() == "" {
+        return Err("the comment is empty")
+    }
+    let _ = db.execute("INSERT INTO comments (issue_id, author, body, created_at) VALUES (?, ?, ?, ?)", [sqlite.Int(id), sqlite.Text(a), sqlite.Text(b), sqlite.Text(now)])?
+    let cid = db.last_insert_id()
+    record(db, id, a, now, "comment", None, None, Some(cid.to_str()))?
+    touch(db, id, now)?
+    Ok(cid)
+}
+
+/// The comments of issue `id`, oldest first.
+pub fn comments(db: sqlite.Db, id: Int) -> Result[[Comment], Str] {
+    let r = db.query("SELECT id, issue_id, author, body, created_at FROM comments WHERE issue_id = ? ORDER BY id", [sqlite.Int(id)])?
+    var out: [Comment] = []
+    for row in r.rows() {
+        out.push(Comment {
+            id: store.int_at(row, 0)?,
+            issue_id: store.int_at(row, 1)?,
+            author: store.text_at(row, 2)?,
+            body: store.text_at(row, 3)?,
+            created_at: store.text_at(row, 4)?,
+        })
+    }
+    Ok(out)
+}
+
+/// Deletes issue `id` with its comments and labels; the history keeps a `delete` row.
+pub fn delete(db: sqlite.Db, id: Int, actor: Str, now: Str) -> Result[(), Str] {
+    let cur = get(db, id)?
+    let _ = db.execute("DELETE FROM issues WHERE id = ?", [sqlite.Int(id)])?
+    record(db, id, actor, now, "delete", None, Some(cur.title), None)?
+    Ok(())
+}
+
+/// Every history row of issue `id` (also of a deleted one), oldest first.
+pub fn history(db: sqlite.Db, id: Int) -> Result[[Event], Str] {
+    let r = db.query("SELECT id, issue_id, at, actor, action, field, old_value, new_value FROM history WHERE issue_id = ? ORDER BY id", [sqlite.Int(id)])?
+    var out: [Event] = []
+    for row in r.rows() {
+        out.push(event_from_row(row)?)
+    }
+    Ok(out)
+}
+
+/// An event from a row of `SELECT id, issue_id, at, actor, action, field, old_value, new_value`.
+pub fn event_from_row(row: [sqlite.Value]) -> Result[Event, Str] {
+    Ok(Event {
+        id: store.int_at(row, 0)?,
+        issue_id: store.int_at(row, 1)?,
+        at: store.text_at(row, 2)?,
+        actor: store.text_at(row, 3)?,
+        action: store.text_at(row, 4)?,
+        field: store.opt_text_at(row, 5)?,
+        old_value: store.opt_text_at(row, 6)?,
+        new_value: store.opt_text_at(row, 7)?,
+    })
+}
+
+// ---- tests ----
+
+const T0: Str = "2026-12-01T09:00:00.000Z"
+
+fn fresh(io: Io) -> store.Store {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = schema.migrate(io.clock(), st, schema.latest(), T0).unwrap()
+    let _ = add_project(st.db, "WEB", "Web site", T0).unwrap()
+    st
+}
+
+fn sample(title: Str) -> model.NewIssue {
+    model.NewIssue {
+        project: "WEB",
+        title: title,
+        body: "body",
+        priority: 2,
+        assignee: Some("ann"),
+        due: None,
+        labels: ["bug"],
+    }
+}
+
+fn count(db: sqlite.Db, sql: Str) -> Int {
+    store.scalar_int(db.query(sql, []).unwrap()).unwrap()
+}
+
+test "projects" (io: Io) {
+    let st = fresh(io)
+    assert(add_project(st.db, "WEB", "again", T0).unwrap_err().contains("already exists"))
+    assert(add_project(st.db, "bad", "x", T0).is_err())
+    assert(project_id(st.db, "NOPE").unwrap_err().contains("no project"))
+    let ps = projects(st.db).unwrap()
+    assert(ps.len() == 1 && ps[0].key == "WEB" && ps[0].open_issues == 0)
+    store.close(st)
+}
+
+test "create, read, edit with history" (io: Io) {
+    let st = fresh(io)
+    let db = st.db
+    let id = create(db, sample("first"), "ann", T0).unwrap()
+    let i = get(db, id).unwrap()
+    assert(i.title == "first" && i.status == "open" && i.labels == ["bug"] && i.project == "WEB")
+    assert(i.assignee == Some("ann") && i.started_at.is_none())
+    let e = Edit { title: Some("renamed"), priority: Some(4), assignee: Some(None), due: Some(Some("2027-01-02")), ..no_edit() }
+    assert(edit(db, id, e, "bob", "t2") == Ok(4))
+    let j = get(db, id).unwrap()
+    assert(j.title == "renamed" && j.priority == 4 && j.assignee.is_none() && j.due == Some("2027-01-02"))
+    assert(j.updated_at == "t2")
+    // the same values again change nothing
+    assert(edit(db, id, e, "bob", "t3") == Ok(0))
+    assert(get(db, id).unwrap().updated_at == "t2")
+    let h = history(db, id).unwrap()
+    assert(h.map(fn(ev) { ev.field.unwrap_or(ev.action) }) == ["create", "title", "priority", "assignee", "due"])
+    assert(h[2].old_value == Some("normal") && h[2].new_value == Some("critical"))
+    assert(h[3].old_value == Some("ann") && h[3].new_value.is_none())
+    assert(edit(db, id, Edit { title: Some(""), ..no_edit() }, "bob", "t").is_err())
+    assert(edit(db, id, Edit { priority: Some(9), ..no_edit() }, "bob", "t").is_err())
+    assert(edit(db, 999, e, "bob", "t").unwrap_err() == "issue 999 not found")
+    store.close(st)
+}
+
+test "status workflow sets start and close times" (io: Io) {
+    let st = fresh(io)
+    let db = st.db
+    let id = create(db, sample("w"), "ann", T0).unwrap()
+    assert(set_status(db, id, model.Closed, "ann", "t1").unwrap_err().contains("cannot move from open to closed"))
+    assert(set_status(db, id, model.InProgress, "ann", "t1") == Ok(model.Open))
+    assert(set_status(db, id, model.Closed, "ann", "t2") == Ok(model.InProgress))
+    let i = get(db, id).unwrap()
+    assert(i.status == "closed" && i.started_at == Some("t1") && i.closed_at == Some("t2"))
+    let _ = set_status(db, id, model.Open, "ann", "t3").unwrap()
+    let _ = set_status(db, id, model.InProgress, "ann", "t4").unwrap()
+    let j = get(db, id).unwrap()
+    assert(j.closed_at.is_none() && j.started_at == Some("t1"))
+    assert(count(db, "SELECT count(*) FROM history WHERE field = 'status'") == 4)
+    store.close(st)
+}
+
+test "labels and comments" (io: Io) {
+    let st = fresh(io)
+    let db = st.db
+    let id = create(db, sample("l"), "ann", T0).unwrap()
+    assert(relabel(db, id, ["UI", "perf"], ["bug"], "ann", "t1") == Ok(["perf", "ui"]))
+    assert(relabel(db, id, [], ["bug"], "ann", "t1").unwrap_err().contains("no label"))
+    assert(relabel(db, id, ["Bad Label"], [], "ann", "t1").is_err())
+    let many = range(0, 25).map(fn(k) { "l{k}" })
+    assert(relabel(db, id, many, [], "ann", "t1").unwrap_err().contains("at most"))
+    assert(labels_of(db, id) == Ok(["perf", "ui"]))
+    let c = comment(db, id, "bob", "it's \"quoted\" '; DROP TABLE issues; --", "t2").unwrap()
+    assert(comments(db, id).unwrap()[0].body == "it's \"quoted\" '; DROP TABLE issues; --")
+    assert(comment(db, id, "bob", "   ", "t2").unwrap_err() == "the comment is empty")
+    assert(comment(db, 77, "bob", "x", "t2").unwrap_err() == "issue 77 not found")
+    assert(comment(db, id, "Bob!", "x", "t2").is_err())
+    assert(c > 0)
+    let m = labels_of_many(db, [id, 999]).unwrap()
+    assert(m.get(id) == Some(["perf", "ui"]) && m.get(999).is_none())
+    store.close(st)
+}
+
+test "delete keeps the history" (io: Io) {
+    let st = fresh(io)
+    let db = st.db
+    let id = create(db, sample("gone"), "ann", T0).unwrap()
+    let _ = comment(db, id, "bob", "x", "t1").unwrap()
+    delete(db, id, "ann", "t2").unwrap()
+    assert(get(db, id).is_err())
+    assert(count(db, "SELECT count(*) FROM comments") == 0)
+    assert(count(db, "SELECT count(*) FROM issue_labels") == 0)
+    let h = history(db, id).unwrap()
+    assert(h.last().unwrap().action == "delete" && h.last().unwrap().old_value == Some("gone"))
+    assert(delete(db, id, "ann", "t3").is_err())
+    store.close(st)
+}

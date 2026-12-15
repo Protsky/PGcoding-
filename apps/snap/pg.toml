@@ -1,0 +1,9 @@
+[package]
+name = "snap"
+version = "0.1.0"
+entry = "src/main.pg"
+[dependencies]
+zlib = { path = "../../packages/zlib", allow = ["unsafe"] }
+crypto = { path = "../../packages/crypto", allow = ["unsafe", "rand"] }
+glob = { path = "../../packages/glob" }
+log = { path = "../../packages/log", allow = ["console"] }

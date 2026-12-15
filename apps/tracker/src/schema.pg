@@ -1,0 +1,319 @@
+// schema: versioned migrations. Applied migrations are recorded in `schema_migrations`;
+// `migrate` applies the pending ones, all inside one transaction, and refuses to touch a
+// database written by a newer tracker.
+import sqlite
+import store
+
+/// One step of the schema's history. `sql` may hold several statements.
+pub struct Migration {
+    version: Int,
+    name: Str,
+    sql: Str,
+    /// whether the step rebuilds a table that others reference, which needs foreign
+    /// keys switched off around the transaction (SQLite's documented procedure)
+    rebuild: Bool,
+}
+
+const M1: Str = "CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE issues (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    assignee TEXT,
+    due TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE comments (
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);"
+
+const M2: Str = "CREATE TABLE labels (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE issue_labels (
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    label_id INTEGER NOT NULL REFERENCES labels(id),
+    PRIMARY KEY (issue_id, label_id)
+) WITHOUT ROWID;"
+
+// The history keeps no foreign key to `issues`: it must outlive a deleted issue.
+const M3: Str = "CREATE TABLE history (
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    field TEXT,
+    old_value TEXT,
+    new_value TEXT
+);"
+
+// Rebuilds `issues`: priority becomes a number 1-4 (it was text), statuses and priorities
+// get CHECK constraints, and `started_at` / `closed_at` are added and backfilled from the
+// history (or, for issues finished before the history existed, from `updated_at`).
+const M4: Str = "CREATE TABLE issues_new (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'in_progress', 'closed', 'wontfix')),
+    priority INTEGER NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 4),
+    assignee TEXT,
+    due TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    closed_at TEXT
+);
+INSERT INTO issues_new (id, project_id, title, body, status, priority, assignee, due,
+                        created_at, updated_at, started_at, closed_at)
+SELECT i.id, i.project_id, i.title, i.body,
+       CASE WHEN i.status IN ('open', 'in_progress', 'closed', 'wontfix') THEN i.status ELSE 'open' END,
+       CASE lower(i.priority) WHEN 'low' THEN 1 WHEN 'normal' THEN 2 WHEN 'high' THEN 3
+            WHEN 'critical' THEN 4 WHEN 'urgent' THEN 4 ELSE 2 END,
+       i.assignee, i.due, i.created_at, i.updated_at,
+       CASE WHEN i.status = 'open' THEN NULL ELSE
+           (SELECT min(h.at) FROM history h WHERE h.issue_id = i.id AND h.field = 'status'
+                AND h.new_value = 'in_progress') END,
+       CASE WHEN i.status IN ('closed', 'wontfix') THEN
+           coalesce((SELECT max(h.at) FROM history h WHERE h.issue_id = i.id
+                AND h.field = 'status' AND h.new_value = i.status), i.updated_at)
+       ELSE NULL END
+FROM issues i;
+DROP TABLE issues;
+ALTER TABLE issues_new RENAME TO issues;"
+
+const M5: Str = "CREATE INDEX issues_status ON issues(status);
+CREATE INDEX issues_assignee ON issues(assignee);
+CREATE INDEX issues_project ON issues(project_id);
+CREATE INDEX issues_due ON issues(due);
+CREATE INDEX issues_created ON issues(created_at);
+CREATE INDEX issue_labels_label ON issue_labels(label_id);
+CREATE INDEX comments_issue ON comments(issue_id);
+CREATE INDEX history_issue ON history(issue_id);"
+
+/// Every migration this tracker knows, in order.
+pub fn all() -> [Migration] {
+    [
+        Migration { version: 1, name: "projects, issues and comments", sql: M1, rebuild: false },
+        Migration { version: 2, name: "labels", sql: M2, rebuild: false },
+        Migration { version: 3, name: "history", sql: M3, rebuild: false },
+        Migration { version: 4, name: "numeric priorities, start and close times", sql: M4, rebuild: true },
+        Migration { version: 5, name: "indexes", sql: M5, rebuild: false },
+    ]
+}
+
+/// The newest schema version this tracker knows.
+pub fn latest() -> Int {
+    all().len()
+}
+
+/// The names of the indexes created by migration 5 (the benchmark drops and recreates them).
+pub fn index_sql() -> Str {
+    M5
+}
+
+const CREATE_TABLE: Str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+)"
+
+/// The schema version of the database: the highest applied migration, 0 for a database
+/// that has none (a new file).
+pub fn version(db: sqlite.Db) -> Result[Int, Str] {
+    let t = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [])?
+    if store.scalar_int(t)? == 0 {
+        let others = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [])?
+        if store.scalar_int(others)? > 0 {
+            return Err("this database has tables but no schema_migrations table: it was not created by tracker")
+        }
+        return Ok(0)
+    }
+    let r = db.query("SELECT coalesce(max(version), 0) FROM schema_migrations", [])?
+    store.scalar_int(r)
+}
+
+/// Fails unless the database is exactly at the latest version.
+pub fn require_current(db: sqlite.Db) -> Result[(), Str] {
+    let v = version(db)?
+    if v > latest() {
+        return Err(newer_message(v))
+    }
+    if v < latest() {
+        return Err("the database schema is at version {v}, this tracker needs {latest()}: run `tracker migrate`")
+    }
+    Ok(())
+}
+
+fn newer_message(v: Int) -> Str {
+    "the database schema is at version {v}, newer than this tracker knows ({latest()}): use a newer tracker"
+}
+
+/// The migrations still to apply to reach `target`.
+pub fn pending(current: Int, target: Int) -> [Migration] {
+    all().filter(fn(m) { m.version > current && m.version <= target })
+}
+
+/// Applies every pending migration up to `target` in one transaction; returns the
+/// versions applied. Nothing is changed if any of them fails. `now` is the time recorded.
+pub fn migrate(clock: Clock, st: store.Store, target: Int, now: Str) -> Result[[Int], Str] {
+    if target < 0 || target > latest() {
+        return Err("--to must be between 0 and {latest()}, got {target}")
+    }
+    let v0 = version(st.db)?
+    if v0 > latest() {
+        return Err(newer_message(v0))
+    }
+    if target < v0 {
+        return Err("the database is at version {v0}; migrating down to {target} is not supported")
+    }
+    let todo = pending(v0, target)
+    if todo.is_empty() {
+        return Ok([])
+    }
+    let rebuild = todo.any(fn(m) { m.rebuild })
+    // PRAGMA foreign_keys cannot change inside a transaction.
+    if rebuild {
+        st.db.exec("PRAGMA foreign_keys = OFF")?
+    }
+    let r = store.tx(clock, st, fn(db: sqlite.Db) -> Result[[Int], Str] {
+        // Read the version again under the write lock: another process may have
+        // migrated in the meantime.
+        let v = version(db)?
+        if v > latest() {
+            return Err(newer_message(v))
+        }
+        db.exec(CREATE_TABLE)?
+        var done: [Int] = []
+        for m in pending(v, target) {
+            match db.exec(m.sql) {
+                Ok(_) => {},
+                Err(e) => return Err("migration {m.version} ({m.name}) failed: {e}"),
+            }
+            if m.rebuild {
+                let bad = db.query("PRAGMA foreign_key_check", [])?
+                if bad.len() > 0 {
+                    return Err("migration {m.version} ({m.name}) broke {bad.len()} foreign key(s)")
+                }
+            }
+            let _ = db.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)", [sqlite.Int(m.version), sqlite.Text(m.name), sqlite.Text(now)])?
+            done.push(m.version)
+        }
+        Ok(done)
+    })
+    if rebuild {
+        st.db.exec("PRAGMA foreign_keys = ON")?
+    }
+    r
+}
+
+/// The applied migrations: version, name and time.
+pub fn applied(db: sqlite.Db) -> Result[[(Int, Str, Str)], Str] {
+    if version(db)? == 0 {
+        return Ok([])
+    }
+    let r = db.query("SELECT version, name, applied_at FROM schema_migrations ORDER BY version", [])?
+    var out: [(Int, Str, Str)] = []
+    for row in r.rows() {
+        out.push((store.int_at(row, 0)?, store.text_at(row, 1)?, store.text_at(row, 2)?))
+    }
+    Ok(out)
+}
+
+test "the migrations are numbered 1..n" {
+    for (i, m) in all().enumerate() {
+        assert(m.version == i + 1)
+    }
+    assert(latest() == 5)
+    assert(pending(0, 5).len() == 5)
+    assert(pending(3, 5).map(fn(m) { m.version }) == [4, 5])
+    assert(pending(5, 5).is_empty())
+}
+
+test "migrate a new database, then nothing is pending" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    assert(version(st.db) == Ok(0))
+    assert(require_current(st.db).unwrap_err().contains("run `tracker migrate`"))
+    assert(migrate(io.clock(), st, 5, "2026-01-01T00:00:00.000Z") == Ok([1, 2, 3, 4, 5]))
+    assert(version(st.db) == Ok(5))
+    assert(require_current(st.db).is_ok())
+    assert(migrate(io.clock(), st, 5, "x") == Ok([]))
+    assert(applied(st.db).unwrap().len() == 5)
+    assert(migrate(io.clock(), st, 2, "x").unwrap_err().contains("not supported"))
+    assert(migrate(io.clock(), st, 9, "x").unwrap_err().contains("--to"))
+    store.close(st)
+}
+
+test "migration 4 rebuilds issues and backfills" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = migrate(io.clock(), st, 3, "t0").unwrap()
+    let db = st.db
+    db.exec("INSERT INTO projects (id, key, name, created_at) VALUES (1, 'WEB', 'Web', 't0')").unwrap()
+    db.exec("INSERT INTO issues (id, project_id, title, status, priority, created_at, updated_at) VALUES
+        (1, 1, 'a', 'open', 'high', 't1', 't1'),
+        (2, 1, 'b', 'closed', 'low', 't1', 't9'),
+        (3, 1, 'c', 'in_progress', 'URGENT', 't1', 't2'),
+        (4, 1, 'd', 'closed', 'weird', 't1', 't8')").unwrap()
+    db.exec("INSERT INTO comments (issue_id, author, body, created_at) VALUES (3, 'ann', 'x', 't3')").unwrap()
+    db.exec("INSERT INTO history (issue_id, at, actor, action, field, old_value, new_value) VALUES
+        (2, 't4', 'ann', 'update', 'status', 'open', 'in_progress'),
+        (2, 't5', 'ann', 'update', 'status', 'in_progress', 'closed'),
+        (3, 't2', 'ann', 'update', 'status', 'open', 'in_progress')").unwrap()
+    assert(migrate(io.clock(), st, 5, "t10") == Ok([4, 5]))
+    let r = db.query("SELECT id, priority, started_at, closed_at FROM issues ORDER BY id", []).unwrap()
+    let rows = r.rows()
+    assert(rows[0] == [sqlite.Int(1), sqlite.Int(3), sqlite.Null, sqlite.Null])
+    assert(rows[1] == [sqlite.Int(2), sqlite.Int(1), sqlite.Text("t4"), sqlite.Text("t5")])
+    assert(rows[2] == [sqlite.Int(3), sqlite.Int(4), sqlite.Text("t2"), sqlite.Null])
+    assert(rows[3] == [sqlite.Int(4), sqlite.Int(2), sqlite.Null, sqlite.Text("t8")])
+    // the comment still points at its issue, and the new constraints hold
+    assert(store.scalar_int(db.query("SELECT count(*) FROM comments c JOIN issues i ON i.id = c.issue_id", []).unwrap()) == Ok(1))
+    assert(db.execute("UPDATE issues SET status = 'bogus' WHERE id = 1", []).is_err())
+    assert(db.execute("UPDATE issues SET priority = 7 WHERE id = 1", []).is_err())
+    assert(db.query("PRAGMA foreign_key_check", []).unwrap().len() == 0)
+    store.close(st)
+}
+
+test "a newer database is refused" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = migrate(io.clock(), st, 5, "t").unwrap()
+    st.db.exec("INSERT INTO schema_migrations VALUES (6, 'from the future', 't')").unwrap()
+    assert(require_current(st.db).unwrap_err().contains("newer"))
+    assert(migrate(io.clock(), st, 5, "t").unwrap_err().contains("newer"))
+    store.close(st)
+}
+
+test "a foreign database is refused" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    st.db.exec("CREATE TABLE other (x)").unwrap()
+    assert(version(st.db).unwrap_err().contains("not created by tracker"))
+    store.close(st)
+}
+
+test "a failing migration changes nothing" (io: Io) {
+    let st = store.open(io.fs(), ":memory:", true).unwrap()
+    let _ = migrate(io.clock(), st, 1, "t").unwrap()
+    // a table in the way of migration 2 makes it fail; migration 1's state must remain
+    st.db.exec("CREATE TABLE labels (x)").unwrap()
+    let e = migrate(io.clock(), st, 5, "t").unwrap_err()
+    assert(e.contains("migration 2"))
+    assert(version(st.db) == Ok(1))
+    assert(store.scalar_int(st.db.query("SELECT count(*) FROM sqlite_master WHERE name = 'issue_labels'", []).unwrap()) == Ok(0))
+    store.close(st)
+}

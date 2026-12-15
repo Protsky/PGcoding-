@@ -1,0 +1,270 @@
+// store: the database connection, transactions with retry on contention, and helpers
+// that read typed values out of `sqlite.Rows`.
+//
+// Every statement goes through `sqlite.Db.query` / `execute` with `?` parameters; SQL
+// text is only ever built from fixed fragments chosen by the program (see search.pg).
+import sqlite
+
+/// How long SQLite itself waits for a lock before reporting "database is locked".
+pub const BUSY_TIMEOUT_MS: Int = 5000
+
+/// How many times a transaction is retried after SQLite still reports contention.
+pub const MAX_RETRIES: Int = 50
+
+/// An open database and the path it came from (for messages).
+pub struct Store {
+    db: sqlite.Db,
+    path: Str,
+}
+
+/// Whether an error from the sqlite package means another connection holds a lock.
+/// The package returns only SQLite's message text, not its result code, so this
+/// matches on the text (FINDINGS.md #2).
+pub fn is_busy(e: Str) -> Bool {
+    e.contains("database is locked") || e.contains("database table is locked") || e.contains("database is busy")
+}
+
+/// Turns SQLite's message for a damaged or foreign file into one that says what to do.
+pub fn explain(path: Str, e: Str) -> Str {
+    if e.contains("file is not a database") || e.contains("malformed") {
+        "database {path} is corrupt or is not a tracker database ({e})"
+    } else if e.contains("unable to open") {
+        "cannot open database {path} ({e})"
+    } else {
+        e
+    }
+}
+
+/// Opens the database at `path`. With `create` false a missing file is an error rather
+/// than a new empty database (only `migrate` creates one).
+pub fn open(fs: Fs, path: Str, create: Bool) -> Result[Store, Str] {
+    if path == "" {
+        return Err("the database path is empty")
+    }
+    if !create && path != ":memory:" && !fs.exists(path) {
+        return Err("no database at {path}: run `tracker --db {path} migrate` to create it")
+    }
+    if fs.is_dir(path) {
+        return Err("{path} is a directory, not a database file")
+    }
+    let db = if path == ":memory:" { sqlite.open_memory()? } else { sqlite.open(fs, path)? }
+    let st = Store { db: db, path: path }
+    match setup(st) {
+        Ok(_) => Ok(st),
+        Err(e) => {
+            db.close()
+            Err(explain(path, e))
+        },
+    }
+}
+
+fn setup(st: Store) -> Result[(), Str] {
+    st.db.exec("PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")?
+    st.db.exec("PRAGMA foreign_keys = ON")?
+    // Reading the schema is the first thing that touches the file: a file that is not
+    // a database fails here, before any command runs.
+    let _ = st.db.query("SELECT count(*) FROM sqlite_master", [])?
+    Ok(())
+}
+
+/// Closes the connection.
+pub fn close(st: Store) {
+    st.db.close()
+}
+
+/// Switches the database to write-ahead logging, which lets readers run while one
+/// process writes. The mode is stored in the file, so this is done once by `migrate`.
+pub fn use_wal(st: Store) -> Result[(), Str] {
+    if st.path == ":memory:" {
+        return Ok(())
+    }
+    let r = st.db.query("PRAGMA journal_mode = WAL", [])?
+    Ok(())
+}
+
+/// Runs `f` inside `BEGIN IMMEDIATE ... COMMIT`. Any error rolls the whole transaction
+/// back. When the database is locked by another connection beyond the busy timeout, the
+/// transaction is retried from the start, up to MAX_RETRIES times with growing pauses.
+pub fn tx[T](clock: Clock, st: Store, f: fn(sqlite.Db) -> Result[T, Str]) -> Result[T, Str] {
+    var attempt = 0
+    while true {
+        let r = attempt_once(st, f)
+        match r {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !is_busy(e) || attempt >= MAX_RETRIES {
+                    return Err(explain(st.path, e))
+                }
+                attempt += 1
+                clock.sleep_ms(backoff_ms(attempt))
+            },
+        }
+    }
+}
+
+/// A pause that grows with the attempt number and is capped at 200 ms.
+pub fn backoff_ms(attempt: Int) -> Int
+    requires attempt >= 0
+    ensures result >= 1 && result <= 200
+{
+    if attempt >= 8 { 200 } else { (1 << attempt).clamp(1, 200) }
+}
+
+fn attempt_once[T](st: Store, f: fn(sqlite.Db) -> Result[T, Str]) -> Result[T, Str] {
+    st.db.exec("BEGIN IMMEDIATE")?
+    match f(st.db) {
+        Ok(v) => match st.db.exec("COMMIT") {
+            Ok(_) => Ok(v),
+            Err(e) => {
+                let _ = st.db.exec("ROLLBACK")
+                Err(e)
+            },
+        },
+        Err(e) => {
+            let _ = st.db.exec("ROLLBACK")
+            Err(e)
+        },
+    }
+}
+
+/// Runs a read-only query, retrying when the database is locked (which, with WAL, only
+/// happens while another process recovers the log).
+pub fn read(clock: Clock, st: Store, sql: Str, params: [sqlite.Value]) -> Result[sqlite.Rows, Str] {
+    var attempt = 0
+    while true {
+        match st.db.query(sql, params) {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                if !is_busy(e) || attempt >= MAX_RETRIES {
+                    return Err(explain(st.path, e))
+                }
+                attempt += 1
+                clock.sleep_ms(backoff_ms(attempt))
+            },
+        }
+    }
+}
+
+// ---- reading values out of rows ----
+
+/// Column `i` as an integer (an error names the column when it holds something else).
+pub fn int_at(row: [sqlite.Value], i: Int) -> Result[Int, Str] {
+    match row.get(i) {
+        Some(sqlite.Int(n)) => Ok(n),
+        Some(v) => Err("column {i}: expected an integer, found {v}"),
+        None => Err("column {i} is missing"),
+    }
+}
+
+/// Column `i` as text; NULL is an error.
+pub fn text_at(row: [sqlite.Value], i: Int) -> Result[Str, Str] {
+    match row.get(i) {
+        Some(sqlite.Text(s)) => Ok(s),
+        Some(sqlite.Int(n)) => Ok(n.to_str()),
+        Some(v) => Err("column {i}: expected text, found {v}"),
+        None => Err("column {i} is missing"),
+    }
+}
+
+/// Column `i` as optional text: NULL is `None`.
+pub fn opt_text_at(row: [sqlite.Value], i: Int) -> Result[Option[Str], Str] {
+    match row.get(i) {
+        Some(sqlite.Null) => Ok(None),
+        Some(sqlite.Text(s)) => Ok(Some(s)),
+        Some(v) => Err("column {i}: expected text or NULL, found {v}"),
+        None => Err("column {i} is missing"),
+    }
+}
+
+/// The single integer a query like `SELECT count(*)` returns.
+pub fn scalar_int(rows: sqlite.Rows) -> Result[Int, Str] {
+    if rows.len() != 1 {
+        return Err("expected one row, found {rows.len()}")
+    }
+    int_at(rows.rows()[0], 0)
+}
+
+/// `Some(s)` as text, `None` as NULL.
+pub fn opt(s: Option[Str]) -> sqlite.Value {
+    match s {
+        Some(v) => sqlite.Text(v),
+        None => sqlite.Null,
+    }
+}
+
+/// One `?` per element, comma separated: the placeholders of an `IN (...)` list.
+pub fn placeholders(n: Int) -> Str
+    requires n >= 1
+{
+    var sb = StrBuilder.new()
+    for i in 0..n {
+        if i > 0 {
+            sb.push(", ")
+        }
+        sb.push("?")
+    }
+    sb.to_str()
+}
+
+test "busy messages are recognised" {
+    assert(is_busy("sqlite: database is locked"))
+    assert(!is_busy("sqlite: no such table: x"))
+}
+
+test "explain corrupt files" {
+    assert(explain("x.db", "sqlite: file is not a database").contains("corrupt"))
+    assert(explain("x.db", "sqlite: database disk image is malformed").contains("corrupt"))
+    assert(explain("x.db", "other") == "other")
+}
+
+test "backoff grows and is capped" {
+    assert(backoff_ms(0) == 1)
+    assert(backoff_ms(3) == 8)
+    assert(backoff_ms(7) == 128)
+    assert(backoff_ms(100) == 200)
+}
+
+test "placeholders" {
+    assert(placeholders(1) == "?")
+    assert(placeholders(3) == "?, ?, ?")
+}
+
+test "typed column access" {
+    let row = [sqlite.Int(3), sqlite.Text("x"), sqlite.Null, sqlite.Float(1.5)]
+    assert(int_at(row, 0) == Ok(3))
+    assert(int_at(row, 1).is_err())
+    assert(int_at(row, 9).is_err())
+    assert(text_at(row, 1) == Ok("x"))
+    assert(text_at(row, 0) == Ok("3"))
+    assert(text_at(row, 2).is_err())
+    assert(opt_text_at(row, 2) == Ok(None))
+    assert(opt_text_at(row, 1) == Ok(Some("x")))
+    assert(opt_text_at(row, 3).is_err())
+    assert(opt(None) == sqlite.Null)
+    assert(opt(Some("a")) == sqlite.Text("a"))
+}
+
+test "transactions commit or roll back" (io: Io) {
+    let st = open(io.fs(), ":memory:", true).unwrap()
+    st.db.exec("CREATE TABLE t (x INTEGER NOT NULL)").unwrap()
+    let ok = tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Int, Str] {
+        let _ = db.execute("INSERT INTO t VALUES (?)", [sqlite.Int(1)])?
+        Ok(1)
+    })
+    assert(ok == Ok(1))
+    let bad = tx(io.clock(), st, fn(db: sqlite.Db) -> Result[Int, Str] {
+        let _ = db.execute("INSERT INTO t VALUES (?)", [sqlite.Int(2)])?
+        let _ = db.execute("INSERT INTO t VALUES (?)", [sqlite.Null])?
+        Ok(2)
+    })
+    assert(bad.is_err())
+    let n = scalar_int(read(io.clock(), st, "SELECT count(*) FROM t", []).unwrap()).unwrap()
+    assert(n == 1)
+    close(st)
+}
+
+test "open refuses a missing file and a directory" (io: Io) {
+    assert(open(io.fs(), "/nonexistent/dir/x.db", false).unwrap_err().contains("no database"))
+    assert(open(io.fs(), "/tmp", true).unwrap_err().contains("directory"))
+    assert(open(io.fs(), "", true).is_err())
+}

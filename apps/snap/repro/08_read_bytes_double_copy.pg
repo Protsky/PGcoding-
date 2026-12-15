@@ -1,0 +1,17 @@
+// STATUS: fixed in the rebuilt compiler (2026-12-15): re-measured 27 ms, maxrss 68 MiB.
+// Fs.read_bytes needs twice the file's size in memory and is ~2.3x slower than
+// Python's open().read(): the runtime reads the file 8 KiB at a time into a growing
+// string buffer (pg_io_read_file), then copies the whole buffer into a new [UInt8]
+// (pg_io_read_bytes) before freeing the string. A backup tool must read whole files
+// (there is no open/seek/partial read in Fs), so this sets its peak memory.
+// Expected: peak RSS ~ file size; time close to one read(2) of the file.
+// Actual (65 MiB file, --release): 77 ms and maxrss 133 MiB; Python 3: 34 ms, 76 MiB.
+// Command:  head -c 68266666 /dev/urandom > /tmp/big.bin &&
+//           pg build --release repro/08_read_bytes_double_copy.pg -o /tmp/rb &&
+//           /usr/bin/time -v /tmp/rb /tmp/big.bin     (or bench/measure.py)
+fn main(io: Io) {
+    let t0 = io.clock().now_ms()
+    let d = io.fs().read_bytes(io.args()[0]).unwrap()
+    let t1 = io.clock().now_ms()
+    io.println("{d.len()} bytes in {t1 - t0} ms")
+}

@@ -5,8 +5,8 @@
 | [lisp](lisp/) | interpreter | 812 | std, recursion, maps, checked arithmetic | `run_tests.sh` (scheme test files) | maintained |
 | [ledger](ledger/) | double-entry bookkeeping on SQLite | 1654 | C shim, sqlite3, csv | `run_tests.sh N` vs Python model | maintained |
 | [logstat](logstat/) | log analyser | 192 | split, maps, `par_map` | `run_tests.sh N` vs Python | maintained |
-| [snap](snap/) | content-addressed backup tool | | fs, hash, compress, json, toml, glob, log | | phase 1, in progress |
-| [tracker](tracker/) | issue tracker on SQLite | | sqlite package, migrations, transactions, processes | | phase 1, in progress |
+| [snap](snap/) | content-addressed backup tool | 3212 | fs, crypto (SHA-256), zlib, `par_map`, json, toml, glob, log | 73 unit tests, `run_tests.sh [KB]` (23 checks, damage/gc/excludes), ASan, valgrind, 97.9% coverage | done (phase 1) |
+| [tracker](tracker/) | issue tracker on SQLite | 4317 | sqlite package, migrations, transactions, processes + threads, json, csv, stats | 63 unit tests, `run_tests.sh [N]` (120 checks, kill -9, corrupt files), ASan, valgrind, 95.9% coverage | done (phase 1) |
 | [kvd](kvd/) | HTTP/1.1 key-value service + load generator | | net, threads, http, binary buffers | | phase 1, in progress |
 | [colq](colq/) | columnar CSV query engine | | parsing, hashing, external sort, binary formats | | phase 1, in progress |
 

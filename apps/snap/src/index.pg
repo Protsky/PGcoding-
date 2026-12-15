@@ -1,0 +1,114 @@
+// Index files: where each blob lives. A backup writes one index file for the packs it
+// created; `gc` and `rebuild-index` replace them all by one. The format:
+//
+//     index = "SNIX" version:u8 count:varint entry* crc32(every byte before it):u32le
+//     entry = blob_id:32 bytes pack_id:32 bytes offset:varint length:varint raw_len:varint
+//
+// An index file's name is the SHA-256 of its content.
+
+import binfmt
+import crypto
+import pack
+import zlib
+
+pub const VERSION: Int = 1
+
+fn magic() -> [UInt8] {
+    binfmt.ascii("SNIX")
+}
+
+/// The bytes of an index holding `entries`, and its id.
+pub fn encode(entries: [(Str, pack.Loc)]) -> Result[([UInt8], Str), Str] {
+    var b = magic()
+    b.push(VERSION.to_uint8())
+    binfmt.put_varint(&b, entries.len())
+    for (id, loc) in entries {
+        b = b + binfmt.unhex_id(id)?
+        b = b + binfmt.unhex_id(loc.pack)?
+        if loc.offset < 0 || loc.length < 0 || loc.raw_len < 0 {
+            return Err("negative location for blob {id}")
+        }
+        binfmt.put_varint(&b, loc.offset)
+        binfmt.put_varint(&b, loc.length)
+        binfmt.put_varint(&b, loc.raw_len)
+    }
+    let crc = zlib.crc32(b)
+    binfmt.put_u32(&b, crc)
+    Ok((b, crypto.sha256_hex(b)))
+}
+
+/// The entries of an index file, after checking its header and checksum.
+pub fn decode(data: [UInt8], what: Str) -> Result[[(Str, pack.Loc)], Str] {
+    if data.len() < 10 {
+        var r0 = binfmt.reader(data, what)
+        r0.expect(magic(), "snap index")?
+        return Err("{what}: truncated index ({data.len()} bytes)")
+    }
+    let body_end = data.len() - 4
+    var tail = binfmt.reader(data.slice(body_end, data.len()), what)
+    let crc = tail.u32()?
+    var r = binfmt.reader(data.slice(0, body_end), what)
+    r.expect(magic(), "snap index")?
+    if zlib.crc32(data.slice(0, body_end)) != crc {
+        return Err("{what}: index checksum mismatch (corrupt or truncated)")
+    }
+    let v = r.byte()?
+    if v != VERSION {
+        return Err(r.fail("unsupported index version {v}"))
+    }
+    let count = r.varint()?
+    if count > r.remaining() / 67 {
+        return Err(r.fail("index claims {count} entries, too many for its size"))
+    }
+    var out: [(Str, pack.Loc)] = []
+    for i in 0..count {
+        let id = binfmt.hex(r.take(32)?)
+        let pid = binfmt.hex(r.take(32)?)
+        let off = r.varint()?
+        let len = r.varint()?
+        let raw = r.varint()?
+        out.push((id, pack.Loc { pack: pid, offset: off, length: len, raw_len: raw }))
+    }
+    if !r.at_end() {
+        return Err(r.fail("{r.remaining()} unexpected bytes after the last entry"))
+    }
+    Ok(out)
+}
+
+fn sample() -> [(Str, pack.Loc)] {
+    let p1 = crypto.sha256_hex("pack1".bytes())
+    let p2 = crypto.sha256_hex("pack2".bytes())
+    [
+        (crypto.sha256_hex("a".bytes()), pack.Loc { pack: p1, offset: 5, length: 100, raw_len: 1000 }),
+        (crypto.sha256_hex("b".bytes()), pack.Loc { pack: p1, offset: 105, length: 300000, raw_len: 4194304 }),
+        (crypto.sha256_hex("c".bytes()), pack.Loc { pack: p2, offset: 5, length: 40, raw_len: 0 }),
+    ]
+}
+
+test "index round trip" {
+    let es = sample()
+    let (bytes, id) = encode(es).unwrap()
+    assert(id == crypto.sha256_hex(bytes))
+    assert(decode(bytes, "i").unwrap() == es)
+    let (empty, _) = encode([]).unwrap()
+    assert(decode(empty, "i").unwrap() == [])
+}
+
+test "index corruption is detected" {
+    let (bytes, _) = encode(sample()).unwrap()
+    for i in 0..bytes.len() {
+        var bad = bytes
+        bad[i] = (bad[i].to_int() ^ 1).to_uint8()
+        assert(decode(bad, "i").is_err())
+    }
+    for cut in 0..bytes.len() {
+        assert(decode(bytes.slice(0, cut), "i").is_err())
+    }
+    assert(decode("SNIX".bytes(), "i").unwrap_err().contains("truncated"))
+    assert(decode("hello world, not an index".bytes(), "i").unwrap_err().contains("bad magic"))
+}
+
+test "bad ids are refused when encoding" {
+    let bad = [("xyz", pack.Loc { pack: "p", offset: 0, length: 0, raw_len: 0 })]
+    assert(encode(bad).is_err())
+}

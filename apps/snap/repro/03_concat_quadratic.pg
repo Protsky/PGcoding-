@@ -1,0 +1,20 @@
+// STATUS: fixed in the rebuilt compiler (coordinator, 2026-12-15); re-checked: the program now
+// behaves as expected.
+// Appending with `buf = buf.concat(part)` in a loop is quadratic, while the same loop
+// with `buf = buf + part` is linear (in place). 400 appends of 64 KiB (25 MiB):
+// Expected: both forms take about the same time (a few ms).
+// Actual (--release): plus 12 ms, concat ~2000 ms (concat copies the whole buffer on
+//           every call; measured 24 ms vs 7865 ms for 50 MB).
+// Command:  pg run --release repro/03_concat_quadratic.pg
+fn main(io: Io) {
+    let c = io.clock()
+    let part = [7.to_uint8()].repeat(65536)
+    let t0 = c.now_ms()
+    var a: [UInt8] = []
+    for i in 0..400 { a = a + part }
+    let t1 = c.now_ms()
+    var b: [UInt8] = []
+    for i in 0..400 { b = b.concat(part) }
+    let t2 = c.now_ms()
+    io.println("plus {t1 - t0} ms, concat {t2 - t1} ms ({a.len()} {b.len()})")
+}

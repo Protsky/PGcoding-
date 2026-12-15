@@ -1,0 +1,8 @@
+[package]
+name = "tracker"
+version = "0.1.0"
+entry = "src/main.pg"
+
+[dependencies]
+sqlite = { path = "../../packages/sqlite", allow = ["unsafe", "fs"] }
+stats = { path = "../../packages/stats" }

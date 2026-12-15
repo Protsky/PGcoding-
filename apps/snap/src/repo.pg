@@ -1,0 +1,223 @@
+// A repository on disk:
+//
+//     REPO/config.toml           options (config.pg)
+//     REPO/packs/<id>.pack       chunk data (pack.pg)
+//     REPO/index/<id>.idx        where each chunk is (index.pg)
+//     REPO/snapshots/<id>.json   one manifest per backup (snapshot.pg)
+//
+// Every file is named by the SHA-256 of its content and written atomically (a temporary
+// file and a rename), packs first, then the index, then the snapshot, so an interrupted
+// backup leaves at worst unreferenced packs, which `gc` removes.
+
+import binfmt
+import config
+import crypto
+import fsx
+import index
+import pack
+import snapshot
+
+pub struct Repo {
+    path: Str,
+    config: config.Config,
+    /// blob id -> location, from every index file
+    blobs: HashMap[Str, pack.Loc],
+    /// ids of the index files loaded
+    index_files: [Str],
+}
+
+/// A few packs kept in memory while reading blobs (restore reads them in order).
+pub struct PackCache {
+    names: [Str],
+    datas: [[UInt8]],
+    reads: Int,
+}
+
+pub fn pack_cache() -> PackCache {
+    PackCache { names: [], datas: [], reads: 0 }
+}
+
+pub fn config_path(r: Str) -> Str {
+    fsx.join(r, "config.toml")
+}
+
+pub fn pack_path(r: Repo, id: Str) -> Str {
+    fsx.join(r.path, "packs/" + id + ".pack")
+}
+
+pub fn index_path(r: Repo, id: Str) -> Str {
+    fsx.join(r.path, "index/" + id + ".idx")
+}
+
+pub fn snapshot_path(r: Repo, id: Str) -> Str {
+    fsx.join(r.path, "snapshots/" + id + ".json")
+}
+
+/// Creates a repository at `path`, which must not exist or be an empty directory.
+pub fn init(fs: Fs, path: Str, cfg: config.Config) -> Result[(), Str] {
+    let c = config.validate(cfg)?
+    if fs.exists(path) {
+        if !fs.is_dir(path) {
+            return Err("{path} exists and is not a directory")
+        }
+        if fs.exists(config_path(path)) {
+            return Err("{path} is already a snap repository")
+        }
+        if fs.list_dir(path)?.len() > 0 {
+            return Err("{path} exists and is not empty")
+        }
+    }
+    fsx.mkdir_all(fs, path)?
+    for d in ["packs", "index", "snapshots"] {
+        fsx.mkdir(fs, fsx.join(path, d))?
+    }
+    fsx.write_atomic(fs, config_path(path), config.render(c).bytes())
+}
+
+/// Opens the repository at `path` and reads its configuration (not its index).
+pub fn open_config(fs: Fs, path: Str) -> Result[Repo, Str] {
+    if !fs.exists(path) {
+        return Err("repository {path} does not exist (create it with `snap init {path}`)")
+    }
+    if !fs.is_dir(path) {
+        return Err("{path} is not a directory")
+    }
+    let cp = config_path(path)
+    if !fs.exists(cp) {
+        return Err("{path} is not a snap repository (no config.toml)")
+    }
+    let text = fs.read_file(cp)?
+    let c = config.parse(text).map_err(fn(e) { "{cp}: {e}" })?
+    for d in ["packs", "index", "snapshots"] {
+        if !fs.is_dir(fsx.join(path, d)) {
+            return Err("{path} is damaged: the {d}/ directory is missing")
+        }
+    }
+    Ok(Repo { path: path, config: c, blobs: HashMap.new(), index_files: [] })
+}
+
+/// The ids of the files in `dir` ending in `ext` whose names are 64-digit hex ids.
+pub fn list_ids(fs: Fs, r: Repo, dir: Str, ext: Str) -> Result[[Str], Str] {
+    var out: [Str] = []
+    for n in fs.list_dir(fsx.join(r.path, dir))? {
+        if n.ends_with(ext) {
+            let id = n.slice(0, n.len() - ext.len())
+            if binfmt.is_hex_id(id) {
+                out.push(id)
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reads and checks one index file.
+pub fn read_index(fs: Fs, r: Repo, id: Str) -> Result[[(Str, pack.Loc)], Str] {
+    let what = "index {id.slice(0, 8)}"
+    let data = fs.read_bytes(index_path(r, id)).map_err(fn(e) { "{what}: {e}" })?
+    if crypto.sha256_hex(data) != id {
+        return Err("{what}: content does not match its name (corrupt or truncated)")
+    }
+    index.decode(data, what)
+}
+
+/// Opens the repository and loads every index file.
+pub fn open(fs: Fs, path: Str) -> Result[Repo, Str] {
+    var r = open_config(fs, path)?
+    for id in list_ids(fs, r, "index", ".idx")? {
+        for (bid, loc) in read_index(fs, r, id)? {
+            r.blobs.set(bid, loc)
+        }
+        r.index_files.push(id)
+    }
+    Ok(r)
+}
+
+/// Saves a finished pack.
+pub fn save_pack(fs: Fs, r: Repo, bytes: [UInt8], id: Str) -> Result[(), Str] {
+    fsx.write_atomic(fs, pack_path(r, id), bytes)
+}
+
+/// Saves an index file for `entries`; returns its id.
+pub fn save_index(fs: Fs, r: Repo, entries: [(Str, pack.Loc)]) -> Result[Str, Str] {
+    let (bytes, id) = index.encode(entries)?
+    fsx.write_atomic(fs, index_path(r, id), bytes)?
+    Ok(id)
+}
+
+/// Saves a manifest; returns the snapshot id.
+pub fn save_snapshot(fs: Fs, r: Repo, m: snapshot.Manifest) -> Result[Str, Str] {
+    let (text, id) = snapshot.encode(m)
+    fsx.write_atomic(fs, snapshot_path(r, id), text.bytes())?
+    Ok(id)
+}
+
+/// Reads and checks one snapshot.
+pub fn load_snapshot(fs: Fs, r: Repo, id: Str) -> Result[snapshot.Snapshot, Str] {
+    let text = fs.read_file(snapshot_path(r, id))?
+    snapshot.decode(text, id)
+}
+
+/// Every snapshot, oldest first.
+pub fn load_snapshots(fs: Fs, r: Repo) -> Result[[snapshot.Snapshot], Str] {
+    var out: [snapshot.Snapshot] = []
+    for id in list_ids(fs, r, "snapshots", ".json")? {
+        out.push(load_snapshot(fs, r, id)?)
+    }
+    Ok(out.sort_by_key(fn(s) { (s.manifest.unix_ms, s.id) }))
+}
+
+/// The snapshot named by `which`: `latest`, a full id or a unique prefix of at least
+/// four digits.
+pub fn resolve(fs: Fs, r: Repo, which: Str) -> Result[snapshot.Snapshot, Str] {
+    let ids = list_ids(fs, r, "snapshots", ".json")?
+    if which == "latest" {
+        let all = load_snapshots(fs, r)?
+        return all.last().ok_or("the repository has no snapshots")
+    }
+    if which.len() < 4 {
+        return Err("snapshot id `{which}` is too short (give at least 4 hex digits, or `latest`)")
+    }
+    let hits = ids.filter(fn(id) { id.starts_with(which) })
+    if hits.is_empty() {
+        return Err("no snapshot `{which}`")
+    }
+    if hits.len() > 1 {
+        return Err("snapshot id `{which}` is ambiguous ({hits.len()} snapshots start with it)")
+    }
+    load_snapshot(fs, r, hits[0])
+}
+
+/// The bytes of pack `id`, through the cache.
+pub fn pack_data(fs: Fs, r: Repo, inout cache: PackCache, id: Str) -> Result[[UInt8], Str] {
+    if let Some(i) = cache.names.index_of(id) {
+        return Ok(cache.datas[i])
+    }
+    let path = pack_path(r, id)
+    if !fs.exists(path) {
+        return Err("pack {id.slice(0, 8)} is missing")
+    }
+    let data = fs.read_bytes(path)?
+    cache.reads += 1
+    if cache.names.len() >= 4 {
+        cache.names.remove(0)
+        cache.datas.remove(0)
+    }
+    cache.names.push(id)
+    cache.datas.push(data)
+    Ok(data)
+}
+
+/// The original data of blob `id`, checked against its hash.
+pub fn read_blob(fs: Fs, r: Repo, inout cache: PackCache, id: Str) -> Result[[UInt8], Str] {
+    let loc = match r.blobs.get(id) {
+        Some(l) => l,
+        None => return Err("chunk {id.slice(0, 12)} is not in the index (index lost? try `snap rebuild-index`)"),
+    }
+    let data = pack_data(fs, r, &cache, loc.pack)?
+    let what = "pack {loc.pack.slice(0, 8)}"
+    let blob = pack.read_record(data, loc.offset, loc.length, what)?
+    if blob.id != id {
+        return Err("{what}: record at {loc.offset} holds chunk {blob.id.slice(0, 12)}, the index says {id.slice(0, 12)}")
+    }
+    pack.decode_blob(blob, what)
+}

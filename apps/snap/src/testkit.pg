@@ -1,0 +1,94 @@
+// Helpers for the `test` blocks that need a real file system: scratch directories,
+// small trees, recursive removal, byte flips.
+
+import fsx
+import std.random
+
+/// A new empty directory under /tmp.
+pub fn temp_dir(io: Io, tag: Str) -> Str {
+    let p = "/tmp/snap-test-{tag}-{io.clock().unix_ms()}-{io.rand().int(0, 1000000000)}"
+    fsx.mkdir_all(io.fs(), p).unwrap()
+    p
+}
+
+/// Removes `p` and everything under it.
+pub fn remove_tree(fs: Fs, p: Str) {
+    if fs.is_dir(p) {
+        match fs.list_dir(p) {
+            Ok(names) => {
+                for n in names {
+                    remove_tree(fs, fsx.join(p, n))
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = fs.remove_file(p)
+}
+
+/// `n` pseudo-random bytes from `seed`.
+pub fn random_bytes(n: Int, seed: Int) -> [UInt8] {
+    var rng = random.seeded(seed)
+    var out: [UInt8] = []
+    for i in 0..n {
+        out.push(rng.int_in(0, 255).to_uint8())
+    }
+    out
+}
+
+/// Writes a small tree under `root`: nested and empty directories, an empty file, a
+/// binary file, a text file, a duplicate, non-ASCII names.
+pub fn make_tree(fs: Fs, root: Str, seed: Int) {
+    for d in ["sub", "sub/deep", "empty dir", "ünï"] {
+        fsx.mkdir_all(fs, fsx.join(root, d)).unwrap()
+    }
+    let bin = random_bytes(70000, seed)
+    fs.write_bytes(fsx.join(root, "sub/deep/random.bin"), bin).unwrap()
+    fs.write_bytes(fsx.join(root, "copy.bin"), bin).unwrap()
+    fs.write_file(fsx.join(root, "text file.txt"), "line of text\n".repeat(3000)).unwrap()
+    fs.write_file(fsx.join(root, "empty"), "").unwrap()
+    fs.write_file(fsx.join(root, "ünï/ñame ☃.txt"), "snow").unwrap()
+}
+
+/// Whether the trees under `a` and `b` hold the same names, kinds and bytes.
+pub fn same_tree(fs: Fs, a: Str, b: Str) -> Bool {
+    if fs.is_dir(a) != fs.is_dir(b) {
+        return false
+    }
+    if !fs.is_dir(a) {
+        return fs.read_bytes(a) == fs.read_bytes(b)
+    }
+    let na = fs.list_dir(a).unwrap_or([])
+    let nb = fs.list_dir(b).unwrap_or([])
+    if na != nb {
+        return false
+    }
+    for n in na {
+        if !same_tree(fs, fsx.join(a, n), fsx.join(b, n)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Flips the bits of the byte at `at` (from the end when negative) in file `p`.
+pub fn flip_byte(fs: Fs, p: Str, at: Int) {
+    var d = fs.read_bytes(p).unwrap()
+    let i = if at < 0 { d.len() + at } else { at }
+    d[i] = (d[i].to_int() ^ 0xff).to_uint8()
+    fs.write_bytes(p, d).unwrap()
+}
+
+test "trees" (io: Io) {
+    let fs = io.fs()
+    let a = temp_dir(io, "kit-a")
+    let b = temp_dir(io, "kit-b")
+    make_tree(fs, a, 1)
+    make_tree(fs, b, 1)
+    assert(same_tree(fs, a, b))
+    flip_byte(fs, b + "/copy.bin", 10)
+    assert(!same_tree(fs, a, b))
+    remove_tree(fs, a)
+    remove_tree(fs, b)
+    assert(!fs.exists(a) && !fs.exists(b))
+}

@@ -1,0 +1,11 @@
+// Fs.write_bytes / write_file / append_file return Ok(()) although the write failed.
+// Expected: Err("... No space left on device") for each line (writing to /dev/full).
+// Actual:   Ok(()) Ok(()) Ok(())   -- the runtime ignores fwrite()/fclose() results
+//           (runtime/pg_runtime.h: pg_io_write_bytes, pg_io_write_file, pg_fs_append).
+// Command:  pg run repro/01_write_errors_ignored.pg
+fn main(io: Io) {
+    let fs = io.fs()
+    io.println("{fs.write_bytes("/dev/full", [1.to_uint8()].repeat(100000))}")
+    io.println("{fs.write_file("/dev/full", "x".repeat(100000))}")
+    io.println("{fs.append_file("/dev/full", "x".repeat(100000))}")
+}

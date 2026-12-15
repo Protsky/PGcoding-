@@ -1,0 +1,18 @@
+// PG programs report "possibly lost" blocks under valgrind although they free
+// everything: the program's main runs on a separate thread (256 MiB stack) that is
+// still alive when the process exits, so its TLS block (288 bytes, allocate_stack from
+// pg_run_entry) is "possibly lost"; in bigger programs the node allocator's 64 KiB
+// slabs of that thread and of each par_map worker are too (snap: 2 blocks / 65,824
+// bytes single-threaded, 8 blocks / 1.2 MB with par_map on 4 threads).
+// Expected: valgrind --leak-check=full reports 0 errors for a program without leaks.
+// Actual:   this program: "possibly lost: 288 bytes in 1 blocks" (rebuilt compiler:
+//           131,360 bytes in 3 blocks), "ERROR SUMMARY: 1
+//           errors". Harmless, but it makes `valgrind --error-exitcode` fail on every
+//           PG program, hiding real leaks in the noise.
+// Command:  pg build repro/06_valgrind_possibly_lost.pg -o /tmp/v6 &&
+//           valgrind --leak-check=full /tmp/v6
+fn main(io: Io) {
+    let xs = io.args()
+    let ys = range(0, 1000).par_map(fn(x) { [x, x + 1] })
+    io.println("{xs.len()} {ys.len()}")
+}

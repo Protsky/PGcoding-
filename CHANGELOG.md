@@ -35,6 +35,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `pg test` runs each test in a child process (POSIX): a crash such as a stack overflow
+  or a segfault in linked C code fails that test, and the run goes on to the summary.
+  `PG_TEST_NOFORK=1` runs them in one process as before.
+- `Clock.now_ns()` (monotonic nanoseconds) and `DateTime.iso_ms()` (fixed-width ISO
+  text with milliseconds, which sorts in time order).
+- Using a reserved word (`exists`, `forall`, `match`, ...) as a name says so.
+- Package `sqlite`: `Db.error_code()`, `Db.busy_timeout(ms)` and result-code constants;
+  repeated statements are kept prepared (32 per connection), about 4x faster lookups.
 - `TcpConn.read_bytes(max)` and `TcpConn.write_bytes(bs)` for binary protocols;
   `TcpConn.read` keeps a character split between packets whole.
 - `--sanitize` (AddressSanitizer + UBSan) and `--sanitize=thread` for `run`, `test`,
