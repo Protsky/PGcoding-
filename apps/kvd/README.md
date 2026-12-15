@@ -242,6 +242,14 @@ with the same memory as Rust. The rest of the gap is the design (one event loop 
 all connections, a log append per PUT) against a thread per connection with no disk.
 The 1 MiB case is unchanged: compaction on the loop.
 
+Later, two changes for the 1 MiB case, each measured A/B in one session (median of 3
+runs; that machine was slower, Rust at ~1,100 req/s): TCP_NODELAY on every connection
+(`TcpConn.set_nodelay`), 359 -> 425 req/s with p99 64 -> 41 ms; then a compiler that
+drops the overflow checks on loop index arithmetic, which made `hash.crc32` 1.4x faster
+(CRC-32 was 52% of kvd's CPU here, compaction most of the rest), 432 -> 477 req/s. Small
+requests moved within the noise. kvd is still ~2.4x behind the Rust baseline on 1 MiB
+values, which checksums and stores nothing on disk.
+
 What the first table said:
 
 * Small requests: kvd is level with Python's threaded server (and does more: every PUT
