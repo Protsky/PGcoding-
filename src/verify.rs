@@ -394,10 +394,32 @@ fn unsat_all(facts: &[F], lemmas: &[(F, F)]) -> Option<bool> {
         }
         let mut c = conj;
         let mut applied = vec![false; lemmas.len()];
+        // a lemma can only help when its premise is about atoms the case constrains and
+        // its conclusion mentions one of them: the others are skipped unchecked (each
+        // check is a full elimination, and there can be hundreds of lemmas)
+        let lvars: Vec<(BTreeSet<usize>, BTreeSet<usize>)> = lemmas
+            .iter()
+            .map(|(p, q)| {
+                let (mut a, mut b) = (BTreeSet::new(), BTreeSet::new());
+                f_vars(p, &mut a);
+                f_vars(q, &mut b);
+                (a, b)
+            })
+            .collect();
         for _round in 0..2 {
             let mut changed = false;
+            let cv: BTreeSet<usize> = c
+                .iter()
+                .flat_map(|a| match a {
+                    Atom::Ge(l) | Atom::Eq(l) => l.c.keys().copied().collect::<Vec<_>>(),
+                })
+                .collect();
             for (i, (prem, concl)) in lemmas.iter().enumerate() {
                 if applied[i] {
+                    continue;
+                }
+                let (pv, qv) = &lvars[i];
+                if !pv.is_subset(&cv) || qv.is_disjoint(&cv) {
                     continue;
                 }
                 let Some(alts) = prem.not().and_then(|np| dnf(&np)) else {

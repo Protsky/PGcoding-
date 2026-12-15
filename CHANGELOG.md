@@ -100,6 +100,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- The prover tries a lemma only when its premise is about atoms of the case at hand: a
+  SHA-like loop of bit operations is checked in 0.7 s instead of 3.2 s, with the same
+  proofs on the test programs, benchmarks, std and packages.
 - The verifier checks the independent parts of a context apart (facts sharing no atom),
   so unrelated case splits no longer multiply: a 60-function program went from over a
   minute to 2.7 s.
