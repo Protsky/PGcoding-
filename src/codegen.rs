@@ -5812,7 +5812,8 @@ impl<'a> Gen<'a> {
                 owned: false,
             },
             FsListDir | FsSys | FsReadLink | FsReadRange | NetPoll | TcpWriteSome | TcpRead
-            | TcpReadBytes | TcpConnect | TcpListen | TcpAccept | FsOpen | FileRead | FileCtl => {
+            | TcpReadBytes | TcpConnect | TcpListen | TcpAccept | FsOpen | FileRead | FileCtl
+            | TcpListenOn => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5867,9 +5868,13 @@ impl<'a> Gen<'a> {
                         )
                     }
                     TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
+                    TcpListenOn => format!("pg_tcp_listen_on({}, {}, &{})", v(1), v(2), errv),
                     _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),
                 };
-                if matches!(op, TcpConnect | TcpListen | TcpAccept | FsOpen) {
+                if matches!(
+                    op,
+                    TcpConnect | TcpListen | TcpAccept | FsOpen | TcpListenOn
+                ) {
                     self.emit(format!("{okc} {okv} = {{ {call} }};"));
                 } else {
                     self.emit(format!("{okc} {okv} = {call};"));
@@ -5908,6 +5913,7 @@ impl<'a> Gen<'a> {
                 let none = self.mk_option(ty, None);
                 owned_result(self, format!("{} ? {} : {}", sv, some, none))
             }
+            TcpPeer => owned_result(self, format!("pg_tcp_peer(({}).f_fd)", v(0))),
             TcpPort => Val {
                 code: self.materialize(format!("pg_tcp_port(({}).f_fd)", v(0)), &Ty::Int),
                 owned: false,

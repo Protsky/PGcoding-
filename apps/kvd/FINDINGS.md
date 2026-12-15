@@ -148,6 +148,11 @@ close its files on `kill` or Ctrl-C; it dies (exit status 143 in the repro). kvd
 network), no TCP_NODELAY or buffer sizes, and no peer address for logs or per-client
 limits. kvd listens on all interfaces; the README says so.
 
+Fixed upstream (in part): `net.tcp_listen_on(host, port)` (IPv4 or IPv6, backlog 128)
+and `TcpConn.peer()`; kvd now listens on 127.0.0.1 unless `--host` says otherwise. Still
+missing: TCP_NODELAY and buffer sizes. The IPv6 path could not be run here (the
+container's kernel has no IPv6: `Address family not supported`).
+
 ## 12. Millisecond clock only (missing API, medium; fixed in the compiler)
 
 `Clock` offered only `now_ms`, so kvload's latency percentiles were whole milliseconds

@@ -14,6 +14,7 @@ fn spec() -> cli.Spec {
         .option("dir", "d", "data directory (must exist)", None)
         .option("port", "p", "TCP port to listen on (0: any free port)", Some("8080"))
         .option("port-file", "", "write the port to this file once listening", None)
+        .option("host", "", "address to listen on (0.0.0.0 or :: for every interface; kvd has no authentication)", Some("127.0.0.1"))
         .option("max-body", "", "largest request body in bytes", Some("67108864"))
         .option("max-header-bytes", "", "largest request head in bytes", Some("16384"))
         .option("max-headers", "", "most header fields per request", Some("100"))
@@ -47,6 +48,7 @@ fn config_of(a: cli.Args) -> Result[server.Config, Str] {
         return Err("--port must be at most 65535")
     }
     cfg.port_file = a.value("port-file").unwrap_or("")
+    cfg.host = a.value("host").unwrap_or("127.0.0.1")
     cfg.limits = proto.Limits {
         max_request_line: 8192,
         max_header_bytes: int_opt(a, "max-header-bytes", 256)?,
@@ -77,12 +79,12 @@ fn start(io: Io, cfg: server.Config) -> Result[(), Str] {
     for f in rec.removed {
         io.eprintln("kvd: recovery: removed {f}")
     }
-    let l = io.net().tcp_listen(cfg.port)?
+    let l = io.net().tcp_listen_on(cfg.host, cfg.port)?
     let port = l.port()
     if cfg.port_file != "" {
         fs.write_file(cfg.port_file, "{port}\n")?
     }
-    io.eprintln("kvd: listening on port {port}, {st.len()} keys, log generation {w.gen} ({w.bytes} bytes)")
+    io.eprintln("kvd: listening on {cfg.host} port {port}, {st.len()} keys, log generation {w.gen} ({w.bytes} bytes)")
     var srv = server.new_server(cfg, st, w, rec, l, io.clock().now_ms())
     server.run(io, &srv)
     io.eprintln("kvd: shut down after {srv.stats.requests} requests")

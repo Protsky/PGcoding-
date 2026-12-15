@@ -3516,3 +3516,26 @@ fn fmt_check_several_files() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("E0300"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `pg emit-c f.pg | head -1`: when the reader goes away pg stops quietly, without a
+/// "Broken pipe" panic.
+#[cfg(unix)]
+#[test]
+fn closed_stdout_no_panic() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut child = pg()
+        .arg("emit-c")
+        .arg(root.join("tests/run/map_range.pg"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 16];
+    child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{}", err);
+}

@@ -35,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `Net.tcp_listen_on(host, port)` listens on one address (IPv4 or IPv6) and
+  `TcpConn.peer()` gives the other end's address. kvd listens on 127.0.0.1 by default.
 - `pg fmt` and `pg check` take several files and directories (every `.pg` file inside,
   recursively); `check` checks each file in its own project.
 - Bit operations: `Int.wrapping_shl`, `logical_shr`, `count_ones`, `leading_zeros`,
@@ -260,6 +262,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg emit-c f.pg | head` (and `doc`, `guide`, `explain`, `check`, ...) panicked with
+  "Broken pipe" when the reader stopped early; they now end quietly.
 - `pg fmt`: a line ending in `|` or `&` inside an expression is continued one level
   deeper, like other operators (it was pulled back to the statement's column); the body
   of a closure that starts on the line closing the previous one (`}, fn(x) {`) is no

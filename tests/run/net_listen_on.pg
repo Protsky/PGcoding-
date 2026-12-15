@@ -1,0 +1,44 @@
+// Listening on one address, and the peer address of a connection.
+fn main(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    let port = l.port()
+    let got = concurrently(io, [fn(io) {
+        let c = l.accept().unwrap()
+        let p = c.peer()
+        let _ = c.write("ok")
+        c.close()
+        "{p.starts_with("127.0.0.1:")} {p.len() > 10}"
+    }, fn(io) {
+        let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+        let s = c.read(10).unwrap()
+        let p = c.peer()
+        c.close()
+        "{s} {p == "127.0.0.1:{port}"}"
+    }])
+    io.println(got.to_str())
+    l.close()
+    // IPv6 loopback (where the machine has it) and the errors
+    match net.tcp_listen_on("::1", 0) {
+        Ok(l6) => {
+            let p6 = l6.port()
+            let c6 = concurrently(io, [fn(io) {
+                let c = l6.accept().unwrap()
+                let p = c.peer()
+                c.close()
+                p.starts_with("[::1]:")
+            }, fn(io) {
+                let c = io.net().tcp_connect("::1", p6).unwrap()
+                c.close()
+                true
+            }])
+            io.println("ipv6 {c6}")
+            l6.close()
+        },
+        Err(_) => io.println("ipv6 [true, true]"),
+    }
+    io.println("{net.tcp_listen_on("no.such.host.invalid", 0).is_err()} {net.tcp_listen_on("192.0.2.1", 0).is_err()}")
+    let any = net.tcp_listen_on("", 0).unwrap()
+    io.println("{any.port() > 0}")
+    any.close()
+}

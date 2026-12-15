@@ -32,6 +32,8 @@ pub struct Config {
     sync: Bool,
     port_file: Str,
     verbose: Bool,
+    // the address to listen on: 127.0.0.1 (this machine only) unless --host says otherwise
+    host: Str,
 }
 
 pub fn default_config() -> Config {
@@ -52,6 +54,7 @@ pub fn default_config() -> Config {
         sync: false,
         port_file: "",
         verbose: false,
+        host: "127.0.0.1",
     }
 }
 

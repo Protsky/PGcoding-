@@ -1428,6 +1428,12 @@ impl Checker {
                 res_ty(std_ty("TcpConn"), Ty::Str),
             ),
             TcpListen => s(false, vec![Ty::Int], res_ty(std_ty("TcpListener"), Ty::Str)),
+            TcpListenOn => s(
+                false,
+                vec![Ty::Str, Ty::Int],
+                res_ty(std_ty("TcpListener"), Ty::Str),
+            ),
+            TcpPeer => s(false, vec![], Ty::Str),
             TcpAccept => s(false, vec![], res_ty(std_ty("TcpConn"), Ty::Str)),
             TcpPort => s(false, vec![], Ty::Int),
             TcpRead => s(false, vec![Ty::Int], res_ty(Ty::Str, Ty::Str)),
@@ -1572,6 +1578,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             ("Proc", "run_input") => ProcRunInput,
             ("Net", "tcp_connect") => TcpConnect,
             ("Net", "tcp_listen") => TcpListen,
+            ("Net", "tcp_listen_on") => TcpListenOn,
+            ("TcpConn", "peer") => TcpPeer,
             ("Net", "__poll") => NetPoll,
             ("Fs", "__open") => FsOpen,
             ("File", "__read") => FileRead,
@@ -1745,7 +1753,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "std.Rand" => &["int", "float"],
             "std.Env" => &["args", "get"],
             "std.Console" => &["print", "println", "eprintln", "read_line"],
-            "std.Net" => &["tcp_connect", "tcp_listen", "poll"],
+            "std.Net" => &["tcp_connect", "tcp_listen", "tcp_listen_on", "poll"],
             "std.Proc" => &["run", "run_input"],
             "std.TcpListener" => &["accept", "port", "close"],
             "std.TcpConn" => &[
@@ -1755,6 +1763,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
                 "write_bytes",
                 "write_some",
                 "close",
+                "peer",
             ],
             "std.File" => &[
                 "read",

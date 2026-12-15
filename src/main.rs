@@ -200,6 +200,20 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+fn default_sigpipe() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // SIGPIPE is 13 on Linux, macOS and the BSDs; SIG_DFL is 0
+    unsafe {
+        signal(13, 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn default_sigpipe() {}
+
 fn real_main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -207,6 +221,27 @@ fn real_main() -> ExitCode {
         return ExitCode::from(2);
     }
     let mut cmd = args.remove(0);
+    // commands that only print: `pg emit-c f.pg | head` ends quietly when the reader goes
+    // away, instead of a "Broken pipe" panic (Rust ignores SIGPIPE by default). Not for
+    // the servers and commands that write to child processes.
+    if matches!(
+        cmd.as_str(),
+        "emit-c"
+            | "doc"
+            | "guide"
+            | "explain"
+            | "facts"
+            | "audit"
+            | "verify"
+            | "check"
+            | "version"
+            | "help"
+            | "--help"
+            | "-h"
+            | "search"
+    ) {
+        default_sigpipe();
+    }
     // `pg debug` is `pg run` under a debugger
     let debug = cmd == "debug";
     if debug {

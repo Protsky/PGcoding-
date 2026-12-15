@@ -23,6 +23,7 @@ mkdir -p data && ./kvd --dir data --port 8080
 ```
 
 `kvd --help` lists the options: `--dir` (must exist), `--port` (0 = any free port),
+`--host` (127.0.0.1: this machine only; `0.0.0.0` or `::` for every interface),
 `--port-file F` (written once listening), `--max-body` (64 MiB), `--max-header-bytes`
 (16 KiB), `--max-headers` (100), `--max-conns` (256), `--idle-timeout-ms` (30 s),
 `--header-timeout-ms` (10 s), `--body-timeout-ms` (10 s, longest gap while a body
@@ -270,8 +271,8 @@ What the first table said:
 
 * One event loop: a compaction, a 16 MiB request or a client that stops reading delays
   everyone else (the last for at most `--write-timeout-ms`; FINDINGS.md 15).
-* Listens on all interfaces (PG cannot bind an address, FINDINGS.md 11); there is no
-  authentication, so do not expose it.
+* No authentication: it listens on 127.0.0.1 by default (`--host` changes that;
+  FINDINGS.md 11), so do not expose it.
 * No signal handling: `kill` is a crash as far as kvd is concerned (recovered from the
   log); use `POST /admin/shutdown` to stop it cleanly (FINDINGS.md 10).
 * Without `--sync`, acknowledged writes can be lost if the machine (not kvd) crashes.

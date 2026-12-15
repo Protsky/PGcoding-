@@ -3591,6 +3591,8 @@ static PgStr *pg_no_net(void) {
 }
 static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
 static int64_t pg_tcp_listen(int64_t port, PgStr **err) { (void)port; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
+static PgStr *pg_tcp_peer(int64_t fd) { (void)fd; return pg_str_new("", 0); }
 static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
 static int64_t pg_tcp_port(int64_t fd) { (void)fd; return -1; }
 static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
@@ -3709,6 +3711,73 @@ static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
         return -1;
     }
     return fd;
+}
+/* `Net.tcp_listen_on(host, port)`: listen on one address (`127.0.0.1` for this machine
+ * only, `::` for every IPv6 and IPv4 address, `""` as `0.0.0.0`) */
+static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
+    if (host->len == 0) return pg_tcp_listen(port, err);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%lld", (long long)port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    int rc = getaddrinfo(host->data, ps, &hints, &res);
+    if (rc != 0) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "cannot resolve %s: %s", host->data, gai_strerror(rc));
+        *err = pg_str_new(msg, (int64_t)strlen(msg));
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        fd = (int)socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+#ifndef PG_WIN
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#endif
+#ifdef IPV6_V6ONLY
+        /* `::` also accepts IPv4 connections */
+        if (a->ai_family == AF_INET6) {
+            int zero = 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
+        }
+#endif
+        (void)one;
+        if (bind(fd, a->ai_addr, (int)a->ai_addrlen) == 0 && listen(fd, 128) == 0) break;
+        errno = pg_sock_errno();
+        pg_sock_close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) *err = pg_errno_err("cannot listen on", host);
+    return fd;
+}
+/* `TcpConn.peer()`: the other end's address, `1.2.3.4:5678` or `[::1]:5678` ("" if unknown) */
+static PgStr *pg_tcp_peer(int64_t fd) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof ss;
+    char host[64] = "", out[80];
+    int port = 0;
+    if (fd < 0 || getpeername((int)fd, (struct sockaddr *)&ss, &len) != 0) return pg_str_new("", 0);
+    if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &a->sin_addr, host, sizeof host);
+        port = ntohs(a->sin_port);
+        snprintf(out, sizeof out, "%s:%d", host, port);
+    } else if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &a->sin6_addr, host, sizeof host);
+        port = ntohs(a->sin6_port);
+        /* an IPv4 client of a `::` listener: show it as IPv4 */
+        if (!strncmp(host, "::ffff:", 7) && strchr(host + 7, '.')) snprintf(out, sizeof out, "%s:%d", host + 7, port);
+        else snprintf(out, sizeof out, "[%s]:%d", host, port);
+    } else {
+        return pg_str_new("", 0);
+    }
+    return pg_str_new(out, (int64_t)strlen(out));
 }
 static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
     int fd;
