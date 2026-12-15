@@ -35,6 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `std.cli` subcommands: `spec.command(cli.app("add", "...").positional(...))`, nestable,
+  with the program's options shared by every command, `args.command()`, "did you mean"
+  for an unknown command and `spec.help_for(args)`. The program's `about` text is
+  wrapped at 88 columns in the usage.
 - `File` handles: `fs.open`, `create`, `append_to` and `open_rw`, with `read`, `read_at`,
   `read_all`, `write`, `write_str`, `write_at`, `seek`, `seek_end`, `position`, `size`,
   `sync`, `truncate` and `close`. Appending bytes no longer needs Base64 or an open per
@@ -135,6 +139,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Diagnostics name a std module's types as imported (`std.cli.Spec`), not by the
+  internal prefix (`std_cli.Spec`).
 - `Map.iter()` walks the tree lazily instead of collecting every entry first: a loop
   that stops early costs only what it visits, and a full walk is ~1.7x faster.
 - Tasks: finished tasks' stacks are reused (64 per thread) and x86-64 Linux switches with

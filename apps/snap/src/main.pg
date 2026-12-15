@@ -13,58 +13,47 @@ import repo
 import std.cli
 import std.time
 
-const USAGE: Str = "snap - content-addressed backups
-
-usage:
-  snap init REPO [--chunker cdc|fixed] [--chunk-size N] [--level N] [--pack-size N] [--exclude GLOB]...
-  snap backup REPO DIR [--tag T]... [--exclude GLOB]...
-  snap list REPO
-  snap ls REPO SNAP
-  snap restore REPO SNAP DEST
-  snap diff REPO SNAP1 SNAP2
-  snap verify REPO [--quick]
-  snap gc REPO [--dry-run]
-  snap forget REPO SNAP
-  snap stats REPO
-  snap rebuild-index REPO
-
-SNAP is `latest`, a snapshot id or a unique prefix of one (4 digits or more).
-Every command takes -v/--verbose (debug logging) and --log-json (JSON log lines).
-Exit status: 0 ok, 1 error, 2 usage error, 3 backup with unreadable files."
-
 const EXIT_ERROR: Int = 1
 const EXIT_USAGE: Int = 2
 const EXIT_PARTIAL: Int = 3
 
-/// The argument spec of `cmd`, or None for an unknown command.
-fn spec_for(cmd: Str) -> Option[cli.Spec] {
-    let base = cli.app("snap " + cmd, "")
+/// What snap accepts: a command and its arguments; -v and --log-json go with any of them.
+fn spec() -> cli.Spec {
+    let repo = "repository"
+    cli.app("snap", "content-addressed backups. SNAP is `latest`, a snapshot id or a unique prefix of one (4 digits or more). Exit status: 0 ok, 1 error, 2 usage error, 3 backup with unreadable files.")
         .flag("verbose", "v", "log what is done, file by file")
         .flag("log-json", "", "write log lines as JSON")
-    let s = match cmd {
-        "init" => base.positional("repo", "repository directory to create")
+        .command(cli.app("init", "create a repository")
+            .positional("repo", "repository directory to create")
             .option("chunker", "", "cdc or fixed", Some("cdc"))
             .option("chunk-size", "", "average (cdc) or fixed chunk size in bytes", Some("1048576"))
             .option("level", "", "zlib level 0-9", Some("6"))
             .option("pack-size", "", "target pack size in bytes", Some("16777216"))
-            .option("exclude", "e", "glob pattern to exclude (repeatable)", None),
-        "backup" => base.positional("repo", "repository")
+            .option("exclude", "e", "glob pattern to exclude (repeatable)", None))
+        .command(cli.app("backup", "save a snapshot of a directory")
+            .positional("repo", repo)
             .positional("dir", "directory to back up")
             .option("tag", "t", "tag for the snapshot (repeatable)", None)
-            .option("exclude", "e", "glob pattern to exclude (repeatable)", None),
-        "list" | "stats" | "rebuild-index" => base.positional("repo", "repository"),
-        "ls" | "forget" => base.positional("repo", "repository").positional("snap", "snapshot"),
-        "restore" => base.positional("repo", "repository").positional("snap", "snapshot")
-            .positional("dest", "directory to restore into (must not exist or be empty)"),
-        "diff" => base.positional("repo", "repository").positional("a", "old snapshot")
-            .positional("b", "new snapshot"),
-        "verify" => base.positional("repo", "repository")
-            .flag("quick", "q", "check structure and checksums only, not chunk contents"),
-        "gc" => base.positional("repo", "repository")
-            .flag("dry-run", "n", "report what would be deleted"),
-        _ => return None,
-    }
-    Some(s)
+            .option("exclude", "e", "glob pattern to exclude (repeatable)", None))
+        .command(cli.app("list", "list the snapshots").positional("repo", repo))
+        .command(cli.app("ls", "list the files of a snapshot").positional("repo", repo).positional("snap", "snapshot"))
+        .command(cli.app("restore", "restore a snapshot")
+            .positional("repo", repo)
+            .positional("snap", "snapshot")
+            .positional("dest", "directory to restore into (must not exist or be empty)"))
+        .command(cli.app("diff", "compare two snapshots")
+            .positional("repo", repo)
+            .positional("a", "old snapshot")
+            .positional("b", "new snapshot"))
+        .command(cli.app("verify", "check the repository")
+            .positional("repo", repo)
+            .flag("quick", "q", "check structure and checksums only, not chunk contents"))
+        .command(cli.app("gc", "delete data no snapshot uses")
+            .positional("repo", repo)
+            .flag("dry-run", "n", "report what would be deleted"))
+        .command(cli.app("forget", "remove a snapshot").positional("repo", repo).positional("snap", "snapshot"))
+        .command(cli.app("stats", "sizes and counts").positional("repo", repo))
+        .command(cli.app("rebuild-index", "rebuild the index from the packs").positional("repo", repo))
 }
 
 /// A byte count for people: `1.5 MiB`.
@@ -253,33 +242,24 @@ fn run(io: Io, cmd: Str, args: cli.Args) -> Result[Int, Str] {
 }
 
 fn main(io: Io) {
+    let spec = spec()
     let argv = io.args()
-    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
-        io.println(USAGE)
-        if argv.is_empty() {
-            io.exit(EXIT_USAGE)
-        }
+    if argv == ["help"] {
+        io.println(spec.usage())
         return
     }
-    let cmd = argv[0]
-    let spec = match spec_for(cmd) {
-        Some(s) => s,
-        None => {
-            io.eprintln("snap: unknown command `{cmd}`\n\n{USAGE}")
-            io.exit(EXIT_USAGE)
-        }
-    }
-    let args = match spec.parse(argv.slice(1, argv.len())) {
+    let args = match spec.parse(argv) {
         Ok(a) => a,
         Err(msg) => {
-            io.eprintln("snap {cmd}: {msg}")
+            io.eprintln("snap: {msg}")
             io.exit(EXIT_USAGE)
         }
     }
     if args.flag("help") {
-        io.println(spec.usage())
+        io.println(spec.help_for(args))
         return
     }
+    let cmd = args.command()
     match run(io, cmd, args) {
         Ok(code) => if code != 0 { io.exit(code) },
         Err(e) => {
@@ -298,11 +278,14 @@ test "human sizes" {
 }
 
 test "every command has a spec" {
+    let sp = spec()
     for c in ["init", "backup", "list", "ls", "restore", "diff", "verify", "gc", "forget", "stats", "rebuild-index"] {
-        assert(spec_for(c).is_some())
+        assert(sp.parse([c, "--help"]).unwrap().command() == c)
     }
-    assert(spec_for("nope").is_none())
-    let a = spec_for("backup").unwrap().parse(["r", "d", "--tag", "x", "-t", "y", "-v"]).unwrap()
+    assert(sp.parse(["nope"]).unwrap_err().contains("unknown command `nope`"))
+    let a = sp.parse(["backup", "r", "d", "--tag", "x", "-t", "y", "-v"]).unwrap()
     assert(a.values("tag") == ["x", "y"] && a.flag("verbose") && a.get("dir") == "d")
-    assert(spec_for("restore").unwrap().parse(["r", "s"]).unwrap_err().contains("missing argument <dest>"))
+    // the shared flags also go before the command
+    assert(sp.parse(["-v", "list", "r"]).unwrap().flag("verbose"))
+    assert(sp.parse(["restore", "r", "s"]).unwrap_err().contains("missing argument <dest>"))
 }

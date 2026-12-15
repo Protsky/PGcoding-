@@ -211,6 +211,11 @@ snap dispatches on `args[0]` by hand, builds one `cli.Spec` per command and keep
 hand-written top-level usage text. The E0333 message for the missing method names the
 type `std_cli.Spec`, the internal module name, while other messages say `std.Fs`.
 
+Fixed upstream: `spec.command(...)` (shared options, nested commands, "did you mean",
+`help_for`); snap now has one spec with eleven commands and no hand-written usage text.
+Types of std modules are shown as `std.cli.Spec`
+(`tests/errors/std_module_type_name.pg`).
+
 ## 14. `std.toml` cannot write TOML (low)
 
 snap writes `config.toml` with its own TOML string quoting (`config.quote`/`render`)

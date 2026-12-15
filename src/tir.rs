@@ -122,7 +122,11 @@ impl fmt::Display for Ty {
                 write!(f, ")")
             }
             Ty::Adt(n, args) => {
-                write!(f, "{}", n)?;
+                // a std module's internal prefix (`std_cli`) is shown as it is imported
+                match n.strip_prefix("std_") {
+                    Some(rest) => write!(f, "std.{}", rest)?,
+                    None => write!(f, "{}", n)?,
+                }
                 if !args.is_empty() {
                     write!(f, "[")?;
                     for (i, t) in args.iter().enumerate() {

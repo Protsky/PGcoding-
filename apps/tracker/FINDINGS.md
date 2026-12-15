@@ -152,6 +152,9 @@ A `cli.Spec` has flags, options, positionals and a rest list, but no subcommands
 options shared between commands. **Workaround:** `main.globals` parses `--db`, `--actor`
 and `--now` by hand; each command has its own `cli.app` spec.
 
+Fixed upstream: `std.cli` subcommands with shared options and nested commands
+(`tracker user add`); snap uses them. tracker still has its own dispatch (not rewritten).
+
 ## Notes (not counted as findings)
 
 - What worked well: generics with closures (`store.tx[T]`), `@derive(Json)` for the

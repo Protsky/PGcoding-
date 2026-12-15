@@ -13,7 +13,19 @@
 //
 // Accepted forms: `--name`, `--name=value`, `--name value`, `-n`, `-n value`, `-nvalue`,
 // grouped short flags `-abc`, and `--` to end the options. `--help` / `-h` are always
-// accepted: `args.flag("help")` is then true and `spec.usage()` has the text to print.
+// accepted: `args.flag("help")` is then true and `spec.help_for(args)` has the text to
+// print.
+//
+// Subcommands (`git commit -m x`): give the program commands, each a spec of its own.
+// The program's options are shared: they are accepted before and after the command name.
+//
+//     let spec = cli.app("notes", "keep notes")
+//         .option("db", "", "the notes file", Some("notes.db"))
+//         .command(cli.app("add", "add a note").positional("text", "the note"))
+//         .command(cli.app("list", "list the notes").flag("all", "a", "include done ones"))
+//     let args = spec.parse(io.args())?          // e.g. ["--db", "x.db", "add", "hello"]
+//     if args.flag("help") { io.println(spec.help_for(args)) }
+//     else if args.command() == "add" { ... args.get("text") ... args.value("db") ... }
 
 /// One flag or option.
 pub struct Opt {
@@ -32,6 +44,8 @@ pub struct Spec {
     positionals: [(Str, Str)],
     /// name and help of the trailing arguments, if any are accepted
     rest: Option[(Str, Str)],
+    /// subcommands, each with its own arguments (empty: none)
+    commands: [Spec],
 }
 
 /// The parsed command line.
@@ -40,11 +54,12 @@ pub struct Args {
     values: [(Str, Str)],
     positionals: [(Str, Str)],
     rest: [Str],
+    command: Str,
 }
 
 /// A program called `name` that does what `about` says.
 pub fn app(name: Str, about: Str) -> Spec {
-    Spec { name: name, about: about, opts: [], positionals: [], rest: None }
+    Spec { name: name, about: about, opts: [], positionals: [], rest: None, commands: [] }
 }
 
 impl Spec {
@@ -74,12 +89,53 @@ impl Spec {
         Spec { rest: Some((name, help)), ..self }
     }
 
+    /// A subcommand: `cmd` is `app(name, about)` with its own flags, options and
+    /// arguments. The program then needs a command name as its first argument that is not
+    /// an option; its own options are accepted on either side of it.
+    pub fn command(self, cmd: Spec) -> Spec {
+        var cs = self.commands
+        cs.push(cmd)
+        Spec { commands: cs, ..self }
+    }
+
+    /// The help text for what `args` selected: the command's (with the shared options),
+    /// or the program's when no command was given.
+    pub fn help_for(self, args: Args) -> Str {
+        var spec = self
+        if args.command != "" {
+            for name in args.command.split(" ") {
+                match spec.find_command(name) {
+                    Some(c) => spec = spec.merged(c),
+                    None => break,
+                }
+            }
+        }
+        spec.usage()
+    }
+
+    fn find_command(self, name: Str) -> Option[Spec] {
+        for c in self.commands {
+            if c.name == name {
+                return Some(c)
+            }
+        }
+        None
+    }
+
+    /// The spec a command is parsed with: its own options and the program's.
+    fn merged(self, c: Spec) -> Spec {
+        Spec { name: self.name + " " + c.name, opts: c.opts.concat(self.opts), ..c }
+    }
+
     /// The help text.
     pub fn usage(self) -> Str {
         var b = StrBuilder.new()
         var line = "usage: " + self.name
         if self.opts.len() > 0 {
             line = line + " [options]"
+        }
+        if self.commands.len() > 0 {
+            line = line + " <command> [arguments]"
         }
         for (n, _) in self.positionals {
             line = line + " <" + n + ">"
@@ -91,7 +147,17 @@ impl Spec {
         b.push_line(line)
         if self.about != "" {
             b.push_line("")
-            b.push_line(self.about)
+            // wrapped at 88 columns
+            var cur = ""
+            for w in self.about.split(" ") {
+                if cur != "" && cur.char_count() + 1 + w.char_count() > 88 {
+                    b.push_line(cur)
+                    cur = w
+                } else {
+                    cur = if cur == "" { w } else { cur + " " + w }
+                }
+            }
+            b.push_line(cur)
         }
         var rows: [(Str, Str)] = []
         for (n, h) in self.positionals {
@@ -105,6 +171,15 @@ impl Spec {
             b.push_line("")
             b.push_line("arguments:")
             push_rows(&b, rows)
+        }
+        if self.commands.len() > 0 {
+            var crows: [(Str, Str)] = []
+            for c in self.commands {
+                crows.push((c.name, c.about))
+            }
+            b.push_line("")
+            b.push_line("commands:")
+            push_rows(&b, crows)
         }
         var orows: [(Str, Str)] = []
         for o in self.opts {
@@ -122,6 +197,10 @@ impl Spec {
         b.push_line("")
         b.push_line("options:")
         push_rows(&b, orows)
+        if self.commands.len() > 0 {
+            b.push_line("")
+            b.push_line("`" + self.name + " <command> --help` describes a command.")
+        }
         b.to_str()
     }
 
@@ -146,6 +225,62 @@ impl Spec {
     /// The command line `argv` (without the program name, as `io.args()` gives it). The
     /// error says what is wrong and ends with the usage text.
     pub fn parse(self, argv: [Str]) -> Result[Args, Str] {
+        if self.commands.is_empty() {
+            return self.parse_args(argv)
+        }
+        // the command is the first argument that is neither an option nor an option's value
+        var i = 0
+        while i < argv.len() {
+            let a = argv[i]
+            if a == "--" || a == "-" || !a.starts_with("-") {
+                break
+            }
+            i += 1
+            let o = if a.starts_with("--") {
+                if a.contains("=") { None } else { self.find_long(a.slice(2, a.len())) }
+            } else if a.len() == 2 {
+                self.find_short(a.slice(1, 2))
+            } else {
+                None
+            }
+            if let Some(opt) = o {
+                if opt.takes_value {
+                    i += 1
+                }
+            }
+        }
+        let before = argv.slice(0, min(i, argv.len()))
+        if i >= argv.len() || argv[i] == "--" || argv[i] == "-" {
+            // no command: only the program's options and `--help` make sense
+            let a = self.parse_args(before)?
+            if a.flag("help") {
+                return Ok(a)
+            }
+            return Err(self.fail("missing command"))
+        }
+        let name = argv[i]
+        let c = match self.find_command(name) {
+            Some(c) => c,
+            None => {
+                var near = ""
+                var best = 3
+                for c in self.commands {
+                    let d = distance(name, c.name)
+                    if d < best {
+                        best = d
+                        near = c.name
+                    }
+                }
+                let hint = if near == "" { "" } else { " (did you mean `" + near + "`?)" }
+                return Err(self.fail("unknown command `" + name + "`" + hint))
+            },
+        }
+        // a command may have commands of its own: `args.command()` is then "user add"
+        let a = self.merged(c).parse(before.concat(argv.slice(i + 1, argv.len())))?
+        Ok(Args { command: if a.command == "" { name } else { name + " " + a.command }, ..a })
+    }
+
+    fn parse_args(self, argv: [Str]) -> Result[Args, Str] {
         var flags: [Str] = []
         var values: [(Str, Str)] = []
         var free: [Str] = []
@@ -224,7 +359,7 @@ impl Spec {
             }
         }
         if flags.contains("help") {
-            return Ok(Args { flags: flags, values: values, positionals: [], rest: free })
+            return Ok(Args { flags: flags, values: values, positionals: [], rest: free, command: "" })
         }
         let np = self.positionals.len()
         if free.len() < np {
@@ -249,12 +384,31 @@ impl Spec {
                 }
             }
         }
-        Ok(Args { flags: flags, values: values, positionals: pos, rest: free.slice(np, free.len()) })
+        Ok(Args { flags: flags, values: values, positionals: pos, rest: free.slice(np, free.len()), command: "" })
     }
 
     fn fail(self, msg: Str) -> Str {
         "error: " + msg + "\n\n" + self.usage()
     }
+}
+
+/// The edit distance between two short words (for "did you mean").
+fn distance(a: Str, b: Str) -> Int {
+    let x = a.chars()
+    let y = b.chars()
+    var prev: [Int] = []
+    for j in 0..=y.len() {
+        prev.push(j)
+    }
+    for i in 1..=x.len() {
+        var cur = [i]
+        for j in 1..=y.len() {
+            let cost = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            cur.push(min(min(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + cost))
+        }
+        prev = cur
+    }
+    prev[y.len()]
 }
 
 fn push_rows(inout b: StrBuilder, rows: [(Str, Str)]) {
@@ -320,6 +474,11 @@ impl Args {
     pub fn rest(self) -> [Str] {
         self.rest
     }
+
+    /// The subcommand given (`""` when the program has none, or for `--help` without one).
+    pub fn command(self) -> Str {
+        self.command
+    }
 }
 
 test "parse" {
@@ -361,4 +520,56 @@ test "rest and usage" {
         Err(e) => assert(e.starts_with("error: unknown option `--x`\n\nusage: cat")),
         Ok(_) => assert(false),
     }
+}
+
+test "subcommands" {
+    let spec = app("notes", "keep notes")
+        .option("db", "", "the notes file", Some("notes.db"))
+        .flag("quiet", "q", "say less")
+        .command(app("add", "add a note").positional("text", "the note").option("tag", "t", "a tag", None))
+        .command(app("list", "list the notes").flag("all", "a", "include done ones"))
+    let a = spec.parse(["--db", "x.db", "add", "hello", "-t", "work", "-q"]).unwrap()
+    assert(a.command() == "add" && a.get("text") == "hello" && a.value("tag") == Some("work"))
+    assert(a.value("db") == Some("x.db") && a.flag("quiet"))
+    let b = spec.parse(["list", "-a"]).unwrap()
+    assert(b.command() == "list" && b.flag("all") && b.value("db") == Some("notes.db"))
+    // options with a value are skipped while looking for the command
+    assert(spec.parse(["--db", "list", "list"]).unwrap().value("db") == Some("list"))
+    assert(spec.parse(["--db=add", "list"]).unwrap().command() == "list")
+    // help: the program's, or the command's
+    let h = spec.parse(["--help"]).unwrap()
+    assert(h.flag("help") && h.command() == "")
+    let hu = spec.help_for(h)
+    assert(hu.starts_with("usage: notes [options] <command> [arguments]\n"))
+    assert(hu.contains("commands:\n  add   add a note\n  list  list the notes\n"))
+    let ha = spec.parse(["add", "--help"]).unwrap()
+    assert(ha.command() == "add" && ha.flag("help"))
+    let au = spec.help_for(ha)
+    assert(au.starts_with("usage: notes add [options] <text>\n") && au.contains("--db <value>") && au.contains("-t, --tag"))
+    // errors
+    match spec.parse(["lst"]) {
+        Err(e) => assert(e.starts_with("error: unknown command `lst` (did you mean `list`?)\n\nusage: notes")),
+        Ok(_) => assert(false),
+    }
+    match spec.parse(["--db", "x"]) {
+        Err(e) => assert(e.starts_with("error: missing command\n")),
+        Ok(_) => assert(false),
+    }
+    match spec.parse(["add"]) {
+        Err(e) => assert(e.starts_with("error: missing argument <text>\n\nusage: notes add")),
+        Ok(_) => assert(false),
+    }
+    assert(spec.parse(["list", "--tag", "x"]).is_err())
+    assert(spec.parse(["zzzzzz"]).unwrap_err().contains("unknown command `zzzzzz`\n"))
+    // commands of commands
+    let nested = app("tracker", "")
+        .option("db", "", "database", Some("t.db"))
+        .command(app("user", "users").command(app("add", "add a user").positional("name", "")).command(app("list", "")))
+    let n = nested.parse(["user", "add", "ann", "--db", "x"]).unwrap()
+    assert(n.command() == "user add" && n.get("name") == "ann" && n.value("db") == Some("x"))
+    assert(nested.help_for(nested.parse(["user", "add", "-h"]).unwrap()).starts_with("usage: tracker user add [options] <name>\n"))
+    assert(nested.help_for(nested.parse(["user", "-h"]).unwrap()).contains("commands:\n  add   add a user\n"))
+    assert(nested.parse(["user"]).unwrap_err().starts_with("error: missing command\n\nusage: tracker user"))
+    // a program without commands is unchanged
+    assert(app("t", "").flag("x", "", "").parse(["--x"]).unwrap().command() == "")
 }

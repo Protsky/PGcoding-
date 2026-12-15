@@ -1,0 +1,8 @@
+// error: E0333
+// help: no method `subcommand` on type `std.cli.Spec`
+import std.cli
+
+fn main(io: Io) {
+    let s = cli.app("x", "")
+    s.subcommand("a")
+}
