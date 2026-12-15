@@ -2887,11 +2887,38 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
 #if !defined(PG_WIN) && !defined(PG_WASI) && !defined(__SANITIZE_ADDRESS__)
 /* A segmentation fault, nearly always a stack overflow from runaway recursion: say so
  * (on a stack of its own, since the main one is full) instead of dying silently. */
-static void pg_on_segv(int sig) {
+static void pg_on_segv(int sig, siginfo_t *si, void *uc) {
     (void)sig;
+    (void)uc;
     static const char m[] = "fatal: segmentation fault (most likely a stack overflow from too deep recursion)\n";
+    static const char so[] = "fatal: stack overflow (too deep recursion)\n";
+    static const char bad[] =
+        "fatal: segmentation fault, not a stack overflow: a bug in the PG compiler or runtime, or in "
+        "C code linked through `unsafe extern` (run with --sanitize to find it)\n";
+    const char *msg = m;
+    size_t len = sizeof m - 1;
+#if defined(__linux__) && defined(__GLIBC__)
+    /* the fault is an overflow if it hits the guard area just below this thread's stack */
+    pthread_attr_t a;
+    void *lo = NULL;
+    size_t size = 0;
+    if (si && pthread_getattr_np(pthread_self(), &a) == 0) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+        uintptr_t f = (uintptr_t)si->si_addr, b = (uintptr_t)lo;
+        if (lo && f + (1u << 20) >= b && f < b + (64u << 10)) {
+            msg = so;
+            len = sizeof so - 1;
+        } else if (lo) {
+            msg = bad;
+            len = sizeof bad - 1;
+        }
+    }
+#else
+    (void)si;
+#endif
     fflush(stdout);
-    if (write(2, m, sizeof m - 1) < 0) _exit(101);
+    if (write(2, msg, len) < 0) _exit(101);
     pg_print_trace();
     _exit(101);
 }
@@ -2904,8 +2931,8 @@ static void pg_segv_init(void) {
     if (sigaltstack(&ss, NULL) != 0) return;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = pg_on_segv;
-    sa.sa_flags = SA_ONSTACK;
+    sa.sa_sigaction = pg_on_segv;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);

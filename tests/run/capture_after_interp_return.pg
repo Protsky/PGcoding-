@@ -1,0 +1,39 @@
+// A local read in an interpolation on an early-return path, then captured by closures:
+// the read left a pending last-use move behind, and the first capture took the string,
+// leaving the second capture a null pointer (found by apps/snap and apps/tracker).
+fn check(id: Int) -> Str {
+    let at = "item {id}"
+    if id < 1 {
+        return "{at}"
+    }
+    let f = fn(e: Str) -> Str { at + e }
+    let g = fn(e: Str) -> Str { at + e }
+    f("x") + g("y")
+}
+
+fn check_loop(xs: [Int]) -> Str {
+    let at = "n"
+    var out = ""
+    for k in 0..2 {
+        if xs.len() > 5 {
+            return "{at}"
+        }
+        let f = fn(e: Str) -> Str { at + e }
+        out = out + f("{k}")
+    }
+    out
+}
+
+fn wrapped(a: Str) -> Result[Str, Str] {
+    let what = "w{a}"
+    if a.is_empty() {
+        return Err("{what}")
+    }
+    let x = Ok(a).map_err(fn(e: Str) -> Str { what + e })?
+    let y = Ok(a).map_err(fn(e: Str) -> Str { what + e })?
+    Ok(x + y)
+}
+
+fn main(io: Io) {
+    io.println("{check(1)} {check(0)} {check_loop([1])} {wrapped("x")} {wrapped("")}")
+}

@@ -201,6 +201,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- **Memory safety:** a local read in an interpolation on an early-return path and then
+  captured by closures was moved into the first closure, leaving the next one a null
+  string (crash). A pending last-use move no longer outlives its statement, and a
+  capture never consumes one (`tests/run/capture_after_interp_return.pg`).
+- A segmentation fault that is not a stack overflow is reported as such (with a hint to
+  run `--sanitize`), instead of "most likely a stack overflow" (Linux/glibc).
 - `pg run --profile` could crash at exit on deep recursion: the sampler read frames that
   the optimizer had published before filling them, or whose stack slot inlined code had
   reused. Frame pushes and pops are now ordered with compiler fences in profile builds.

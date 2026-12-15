@@ -2672,7 +2672,11 @@ fn profiler() {
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && err.contains("std.MapTree.del"), "{}", err);
+        assert!(
+            out.status.success() && err.contains("std.MapTree.del"),
+            "{}",
+            err
+        );
     }
     let _ = std::fs::remove_file(&folded);
 }
@@ -3132,4 +3136,38 @@ fn sanitize_flag() {
         "{}",
         err
     );
+}
+
+/// A segmentation fault that is not a stack overflow is not reported as one.
+#[test]
+fn segv_message() {
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-segv-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("boom.c"),
+        "long long boom(long long x) { int *p = (int *)(x * 8); return *p; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("t.pg"),
+        "unsafe extern fn boom(x: Int) -> Int = \"boom\"\n\nfn r(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + r(n - 1) }\n}\n\nfn main(io: Io) {\n    if io.args().len() > 0 {\n        io.println(\"{r(1000000000)}\")\n    }\n    io.println(\"{boom(16)}\")\n}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let o = pg()
+            .args(["run", "--link", "boom.c", "t.pg"])
+            .args(args)
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    let wild = run(&[]);
+    let deep = run(&["deep"]);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(wild.contains("not a stack overflow"), "{}", wild);
+    assert!(deep.contains("fatal: stack overflow"), "{}", deep);
 }

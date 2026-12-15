@@ -2754,6 +2754,10 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_stmt(&mut self, s: &TStmt) {
+        // a pending move belongs to the statement whose read made it: one left over by a
+        // read that did not consume the value (`"{x}"`) must not turn a later copy of the
+        // local into a move
+        self.move_cands.clear();
         match s {
             // a loop's condition and body run again after the body: no check made
             // before it holds there
@@ -3692,6 +3696,10 @@ impl<'a> Gen<'a> {
                 for (k, &cid) in captures.iter().enumerate() {
                     let t = self.local_tys[cid].clone();
                     let code = self.local_code(cid);
+                    // a capture copies the reference: it is never a last-use move (the
+                    // analysis does not mark captures), whatever read of the local came
+                    // before
+                    self.move_cands.remove(&code);
                     let o = self.own(Val { code, owned: false }, &t);
                     self.emit(format!("{envv}->c{k} = {o};"));
                 }
