@@ -1,57 +1,20 @@
-// Finding 8: std.hash.crc32 handles one byte per step through a bounds-checked table
-// lookup, and `crc32(s: Str)` first copies the string into a `[UInt8]`. A slice-by-8
-// version written in PG is 3x faster; zlib (Python's zlib.crc32) is 7x faster.
+// Finding 8 (FIXED, BUGS.md 57): std.hash.crc32 handled one byte per step and
+// `crc32(s: Str)` first copied the string into a `[UInt8]`; a slice-by-8 version written
+// in PG was 3x faster. std.hash now does slice-by-8 itself and reads the string in place.
 //
 // run:      pg build --release repro/06_crc32_slow.pg -o /tmp/r6 && /tmp/r6
 //           python3 -c "import zlib,time; s=b'abcdefghij'*1600000; t=time.time(); zlib.crc32(s); print(time.time()-t)"
-// expected: within 2x of zlib
-// actual (current compiler, quiet): std.hash.crc32 36 ms, slice-by-8 12 ms, zlib ~5.6 ms
-// actual (4-core VM, loaded): std.hash.crc32 84-95 ms, slice-by-8 in PG 18-25 ms,
-//           zlib 5.6 ms (16 MB; an earlier, quieter run gave 40 / 13 ms)
+// before:   std.hash.crc32 36 ms, slice-by-8 in PG 12 ms, zlib ~5.6 ms (16 MB)
+// now:      std.hash.crc32 11-12 ms, std.hash.crc32_bytes 10-13 ms, zlib 5-7 ms
 import std.hash
-
-fn tables() -> [Int] {
-    var t: [Int] = []
-    for n in 0..256 {
-        var c = n
-        for _ in 0..8 {
-            c = if c & 1 == 1 { 3988292384 ^ (c >> 1) } else { c >> 1 }
-        }
-        t.push(c)
-    }
-    for k in 1..8 {
-        for n in 0..256 {
-            let prev = t[(k - 1) * 256 + n]
-            t.push((prev >> 8) ^ t[prev & 255])
-        }
-    }
-    t
-}
-
-fn crc8(t: [Int], s: [UInt8]) -> Int {
-    var c = 4294967295
-    var i = 0
-    let n = s.len()
-    while i + 8 <= n {
-        let a = c ^ (s[i].to_int() | (s[i + 1].to_int() << 8) | (s[i + 2].to_int() << 16) | (s[i + 3].to_int() << 24))
-        c = t[1792 + (a & 255)] ^ t[1536 + ((a >> 8) & 255)] ^ t[1280 + ((a >> 16) & 255)] ^ t[1024 + ((a >> 24) & 255)] ^ t[768 + s[i + 4].to_int()] ^ t[512 + s[i + 5].to_int()] ^ t[256 + s[i + 6].to_int()] ^ t[s[i + 7].to_int()]
-        i += 8
-    }
-    while i < n {
-        c = t[(c ^ s[i].to_int()) & 255] ^ (c >> 8)
-        i += 1
-    }
-    c ^ 4294967295
-}
 
 fn main(io: Io) {
     let s = "abcdefghij".repeat(1600000)
     let bs = s.bytes()
-    let t = tables()
-    let t0 = io.clock().now_ms()
+    let t0 = io.clock().now_ns()
     let a = hash.crc32(s)
-    let t1 = io.clock().now_ms()
-    let b = crc8(t, bs)
-    let t2 = io.clock().now_ms()
-    io.println("std.hash.crc32: {t1 - t0} ms; slice-by-8 in PG: {t2 - t1} ms; equal: {a == b}")
+    let t1 = io.clock().now_ns()
+    let b = hash.crc32_bytes(bs)
+    let t2 = io.clock().now_ns()
+    io.println("std.hash.crc32: {(t1 - t0) / 1000000} ms; crc32_bytes: {(t2 - t1) / 1000000} ms; equal: {a == b}")
 }

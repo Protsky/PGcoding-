@@ -3127,6 +3127,55 @@ fn sanitize_flag() {
     };
     let good = run(&[]);
     let bad = run(&["a", "b"]);
+    // `io.exit` releases what the exiting function owns, so LeakSanitizer finds no leak
+    // (it used to report a string held only in a register as a direct leak)
+    std::fs::write(
+        d.join("exit.pg"),
+        r#"fn fail(io: Io, code: Int) -> Int {
+    let msg = "failing with code {code} and a long message".repeat(3)
+    io.eprintln(msg.slice(0, 4))
+    io.exit(code)
+}
+
+fn main(io: Io) {
+    let mode = io.args()[0]
+    let keep = "caller value ".repeat(20)
+    let xs = [keep, keep + "!"]
+    if let Err(e) = (if mode == "err" { Err("bad thing, and some more text {mode}") } else { Ok(()) }) {
+        io.eprintln(e)
+        io.exit(2)
+    }
+    if mode == "caller" {
+        let _ = fail(io, 3)
+    }
+    for x in xs {
+        let y = x + mode
+        if mode == "loop" && y.len() > 10 {
+            io.exit(4)
+        }
+    }
+    let n = xs.len() + (if mode == "expr" { fail(io, 5) } else { 0 })
+    io.println("{n}")
+}
+"#,
+    )
+    .unwrap();
+    for (mode, code) in [
+        ("err", 2),
+        ("caller", 3),
+        ("loop", 4),
+        ("expr", 5),
+        ("none", 0),
+    ] {
+        let o = pg()
+            .args(["run", "--sanitize", "exit.pg", mode])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(code), "{}: {}", mode, err);
+        assert!(!err.contains("Sanitizer"), "{}: {}", mode, err);
+    }
     let _ = std::fs::remove_dir_all(&d);
     let text = String::from_utf8_lossy(&good.stdout).to_string();
     assert!(

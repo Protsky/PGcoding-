@@ -24,8 +24,8 @@
 // end is just another torn record.
 
 import std.encoding
+import std.hash
 import bytes
-import crc
 import store
 
 pub const MAGIC: Str = "KVDLOG 2\n"
@@ -92,7 +92,7 @@ fn hex8(n: Int) -> Str {
 fn crc_of(fields: Str, key: Str, value: [UInt8]) -> Int {
     let head = (fields + "\n").bytes()
     let k = key.bytes()
-    crc.update(crc.update(crc.update(0, head, 0, head.len()), k, 0, k.len()), value, 0, value.len())
+    hash.crc32_update(hash.crc32_update(hash.crc32_update(0, head), k), value)
 }
 
 /// One record, as log bytes.

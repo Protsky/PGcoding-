@@ -1,13 +1,12 @@
-// Finding 16: `io.exit` ends the process without releasing the values that are still
-// live, and a `--sanitize` build then reports them as leaks. LeakSanitizer finds no
-// pointer to the string bound by `if let Err(e)` (it lives only in registers by the
-// time `exit` runs), so it is reported as a *direct* leak, the kind that normally means
-// a real bug. The memory is returned to the OS at exit, so this is noise, but it makes
-// "the sanitizer run reports nothing" fail for any program that exits with an error.
+// Finding 16 (FIXED, BUGS.md 58): `io.exit` ended the process without releasing the
+// values that were still live, and a `--sanitize` build reported them as leaks.
+// LeakSanitizer found no pointer to the string bound by `if let Err(e)` (it lived only in
+// registers by the time `exit` ran), so it was reported as a *direct* leak. `io.exit` now
+// releases what the exiting function owns first, as a `return` would.
 //
 // run:      pg build --sanitize repro/08_exit_leak_report.pg -o /tmp/r08 && /tmp/r08
 // expected: "x: bad thing ..." and exit status 1, no sanitizer report
-// actual:   "ERROR: LeakSanitizer: detected memory leaks ... Direct leak of 88 byte(s)
+// before:   "ERROR: LeakSanitizer: detected memory leaks ... Direct leak of 88 byte(s)
 //           ... in pg_main__f repro/08_exit_leak_report.pg:..."
 fn f(n: Int) -> Result[(), Str] {
     Err("bad thing number {n}, and some more text to make it longer")

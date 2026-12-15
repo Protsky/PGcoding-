@@ -5717,7 +5717,13 @@ impl<'a> Gen<'a> {
                 }
             }
             Exit => {
-                self.emit(format!("fflush(stdout); exit((int){});", v(1)));
+                // release what this function owns first, as a `return` would: the values are
+                // freed at exit anyway, but a leak checker (`--sanitize`) that finds no pointer
+                // to one (held only in a register) reports it as a real leak
+                let code = self.fresh();
+                self.emit(format!("int {} = (int)({});", code, v(1)));
+                self.release_all();
+                self.emit(format!("fflush(stdout); exit({});", code));
                 Val {
                     code: "0".into(),
                     owned: false,

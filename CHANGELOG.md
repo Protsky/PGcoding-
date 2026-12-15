@@ -265,6 +265,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `io.exit` releases what the calling function owns first, so `--sanitize` builds no
+  longer report a value held by the exiting function as a direct leak.
+- `std.hash.crc32` and `crc32_bytes` are about 3x faster (eight bytes per step; `crc32`
+  no longer copies the string); `crc32_update_range` hashes part of an array in place.
 - Output printed before a program blocks (in `net.poll`, `sleep_ms`, a read or an
   accept) is flushed first: a server's "listening on ..." written to a pipe or a log file
   used to appear only when the buffer filled or the program ended.

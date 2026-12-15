@@ -32,7 +32,7 @@ for f in src/*.pg; do
 done
 
 echo "== unit tests"
-for f in src/bytes.pg src/proto.pg src/store.pg src/crc.pg src/wal.pg src/server.pg src/client.pg src/kvload.pg; do
+for f in src/bytes.pg src/proto.pg src/store.pg src/wal.pg src/server.pg src/client.pg src/kvload.pg; do
     out=$("$PG" test "$f" 2>&1) || { echo "$out"; echo "unit tests failed: $f" >&2; exit 1; }
     echo "$f: $(echo "$out" | tail -n 1)"
 done

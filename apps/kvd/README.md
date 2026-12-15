@@ -108,7 +108,6 @@ in-process kvd.
 |---|---|
 | bytes.pg | 56/56 (100%) |
 | client.pg | 65/65 (100%) |
-| crc.pg | 21/21 (100%) |
 | store.pg | 136/136 (100%) |
 | wal.pg | 363/377 (96.3%) |
 | proto.pg | 625/653 (95.7%) |
@@ -146,7 +145,6 @@ src/proto.pg   incremental HTTP/1.1 request parser, response serializer,
                client-side request builder and response parser
 src/store.pg   Map[Str, Entry] with versions, expiry and ordered prefix listing
 src/wal.pg     the append-only log: record format, replay, compaction, recovery
-src/crc.pg     slice-by-8 CRC-32 (std.hash.crc32 was too slow, FINDINGS.md 8)
 src/bytes.pg   byte-buffer helpers (CRLF search, slices as UTF-8)
 src/client.pg  one keep-alive client connection (used by kvload and the tests)
 src/kvload.pg  the load generator
