@@ -159,3 +159,39 @@ suite green (10 test binaries). tracker 120/120 and snap 24/24 after the sqlite 
 runtime changes; kvd, colq, lisp, ledger, logstat and every package's tests re-run (see
 the commit). `tests/run/proc_exec.pg` passes under tcc, gcc -O0, `--release` and
 `--sanitize`; the runtime compiles with mingw-w64.
+
+## Iteration 4 (2026-12-15): phase 3, F1 `kite` (a compiler in PG)
+
+**Built.** `kite` (3,463 lines): a small statically typed language with a lexer, parser,
+type checker, tree-walking interpreter, constant folder, bytecode compiler (fused
+compare-and-jump, increment, constant-operand and append instructions), a VM, a
+formatter and a random well-typed program generator. The fuzzer runs every generated
+program on the interpreter, the plain VM and the optimised VM (and again with a step
+limit) and compares output, errors and exit codes; it also checks that printing and
+re-parsing is a fixpoint.
+
+**Found (PG, BUGS #84-#89).** A silent trap: `["{", "}"]`-style arrays where a string
+literal's `{...}` interpolated another literal (#84, now E0004). Two codegen performance
+bugs: the overflow-checked arithmetic of the prelude was an out-of-line call per use
+(#87, now inline), and `let t = s + x` copied `s` even at its last use (#88, now in
+place: 0.44 s -> 0.0065 s on the regression test). Plus `truncate` (#85), an E0300 hint
+(#86) and the `-o DIR` message (#89). Two by-design notes went to KNOWN_LIMITATIONS
+(match scrutinee lifetime, `pg fmt` writes in place).
+
+**Found (kite itself).** K1 (fuzzer seed 4490: a fused compare assumed ints), K2 (string
+doubling exhausted memory: 1 MiB string limit), K3 (mutation testing: the two engines
+counted loop steps at different points, which hid differences near the step limit).
+
+**Process failure, recorded.** A formatting loop written as `pg fmt f > tmp && cp tmp f`
+emptied every kite source (pg fmt writes in place and prints nothing). The sources were
+rebuilt by replaying the commands that wrote them and verified byte-for-byte against a
+saved copy and by identical fuzz statistics.
+
+**Measured.** kite's VM against CPython 3 on the same programs: fib 0.12 s vs 0.12 s,
+loop 0.27 vs 0.52-0.65, sieve 0.53-0.70 vs 0.36-0.50, strings 0.044 vs 0.05-0.06
+(noisy shared VM). Before #87/#88 and the VM work: fib 0.19, loop 1.2-1.5, sieve 2.0,
+strings 0.23.
+
+**Gates.** `run_tests.sh 3000` and `SANITIZE=1 run_tests.sh 1000` pass; 200,000 fuzz
+programs with 0 disagreements; every mutant in kite/FINDINGS.md caught. Full Rust suite
+re-run after the compiler changes; earlier apps re-run (see the commit).

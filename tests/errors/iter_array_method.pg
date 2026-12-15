@@ -1,0 +1,6 @@
+// error: E0300
+fn main(io: Io) {
+    let xs = ["a", "b"]
+    let k = xs.iter().position(fn(s: Str) -> Bool { s == "b" })
+    io.println("{k}")
+}

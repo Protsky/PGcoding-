@@ -1,0 +1,6 @@
+3
+1
+2
+3
+tests/rt_index.kt:6: runtime error: index 3 out of range for an array of length 3
+[exit 2]

@@ -1,0 +1,8 @@
+7
+ab12
+5
+9223372036854775807
+folded branch
+true
+tests/fold.kt:16: runtime error: division by zero
+[exit 2]

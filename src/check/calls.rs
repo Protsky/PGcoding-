@@ -141,6 +141,20 @@ impl Checker {
                     span,
                 ));
             }
+            // the prelude's `checked_add` and the like, unless a local or another
+            // function hides them: compiled inline, with no call and no frame
+            "checked_add" | "checked_sub" | "checked_mul"
+                if self.lookup_var(name).is_none()
+                    && self.resolve_fn(name).as_deref() == Some(&*format!("std.{name}")) =>
+            {
+                let a = self.plain_args(args, &[Ty::Int, Ty::Int], span, name)?;
+                let op = match name {
+                    "checked_add" => Builtin::IntCheckedAdd,
+                    "checked_sub" => Builtin::IntCheckedSub,
+                    _ => Builtin::IntCheckedMul,
+                };
+                return Ok(self.mk(TExprKind::Builtin { op, args: a }, opt_ty(Ty::Int), span));
+            }
             "todo" => {
                 let a = self.plain_args(args, &[], span, "todo")?;
                 return Ok(self.mk(
@@ -686,11 +700,16 @@ impl Checker {
             if !self.unify(&pt, &r.ty) {
                 let e = self.zonk(&pt);
                 let a = self.zonk(&r.ty);
-                return Err(err(
+                let (es, as_) = (e.to_string(), a.to_string());
+                let mut d = err(
                     r.span,
                     "E0300",
-                    format!("method receiver: expected `{}`, found `{}`", e, a),
-                ));
+                    format!("method receiver: expected `{}`, found `{}`", es, as_),
+                );
+                if es.starts_with('[') && as_.starts_with("std.Iter[") {
+                    d = d.help("this method takes an array, not an iterator: call it on the array itself (drop `.iter()`), or collect first with `.to_array()`");
+                }
+                return Err(d);
             }
             if *inout {
                 let p = self.expr_to_place(&r)?;
@@ -1361,6 +1380,9 @@ impl Checker {
                 let t = self.fresh();
                 s(false, vec![t.clone()], t)
             }
+            IntCheckedAdd | IntCheckedSub | IntCheckedMul => {
+                s(false, vec![Ty::Int, Ty::Int], opt_ty(Ty::Int))
+            }
             CatchPanic => s(
                 false,
                 vec![Ty::Fn(vec![], Box::new(Ty::Unit))],
@@ -1448,7 +1470,9 @@ impl Checker {
                 vec![Ty::Array(Box::new(Ty::IntN(IntW::U8))), Ty::Int],
                 res_ty(Ty::Unit, Ty::Str),
             ),
-            FileCtl | TcpCtl | ChildCtl => s(false, vec![Ty::Int, Ty::Int], res_ty(Ty::Int, Ty::Str)),
+            FileCtl | TcpCtl | ChildCtl => {
+                s(false, vec![Ty::Int, Ty::Int], res_ty(Ty::Int, Ty::Str))
+            }
             FsReadRange => s(
                 false,
                 vec![Ty::Str, Ty::Int, Ty::Int],
@@ -1491,6 +1515,7 @@ impl Checker {
             ArrInsert => s(true, vec![Ty::Int, elem.clone()], Ty::Unit),
             ArrRemove => s(true, vec![Ty::Int], elem.clone()),
             ArrClear => s(true, vec![], Ty::Unit),
+            ArrTruncate => s(true, vec![Ty::Int], Ty::Unit),
             ArrSlice => s(false, vec![Ty::Int, Ty::Int], rt.clone()),
             ArrConcat => s(false, vec![rt.clone()], rt.clone()),
             ArrContains => BSig {
@@ -1549,7 +1574,8 @@ impl Checker {
                 ret: Ty::Str,
                 bounds: vec![(rt.clone(), "Show")],
             },
-            Panic | Todo | ParMap | ParMapIo | ThreadsIo | Par2 | TasksAll | TasksRace | Timeout => {
+            Panic | Todo | ParMap | ParMapIo | ThreadsIo | Par2 | TasksAll | TasksRace
+            | Timeout => {
                 unreachable!()
             }
         }
@@ -1647,6 +1673,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "insert" => ArrInsert,
             "remove" => ArrRemove,
             "clear" => ArrClear,
+            "truncate" => ArrTruncate,
             "slice" => ArrSlice,
             "concat" => ArrConcat,
             "contains" => ArrContains,
@@ -1829,8 +1856,8 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             _ => &["to_str"],
         },
         Ty::Array(_) => &[
-            "len", "push", "pop", "insert", "remove", "clear", "slice", "concat", "contains",
-            "reverse", "sort", "repeat", "join",
+            "len", "push", "pop", "insert", "remove", "clear", "truncate", "slice", "concat",
+            "contains", "reverse", "sort", "repeat", "join",
         ],
         Ty::Str => &[
             "len",

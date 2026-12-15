@@ -1,0 +1,416 @@
+// The parser: tokens to a `Program`, by recursive descent with precedence climbing for
+// binary operators. It stops at the first error.
+//
+//     program  = { fn }
+//     fn       = "fn" name "(" [ name ":" type { "," name ":" type } ] ")" [ "->" type ] block
+//     type     = "int" | "bool" | "str" | "[" type "]"
+//     block    = "{" { stmt end } "}"           end: a newline, ";" or the "}"
+//     stmt     = ("let" | "var") name [ ":" type ] "=" expr
+//              | "if" expr block [ "else" ( if-stmt | block ) ]
+//              | "while" expr block | "return" [ expr ] | "break" | "continue"
+//              | "print" expr | expr [ "=" expr ]
+//     expr     = binary operators by precedence (|| && == != < <= > >= + - * / %),
+//                then unary - and !, then calls f(...) and indexing a[i]
+
+import lexer
+import ast
+
+pub struct ParseError {
+    msg: Str,
+    pos: lexer.Pos,
+}
+
+struct P {
+    toks: [lexer.Token],
+    i: Int,
+}
+
+fn peek(p: P) -> lexer.Token {
+    p.toks[p.i]
+}
+
+fn at(p: P, text: Str) -> Bool {
+    let t = peek(p)
+    (t.kind == lexer.Sym || t.kind == lexer.Kw) && t.text == text
+}
+
+fn advance(inout p: P) -> lexer.Token {
+    let t = p.toks[p.i]
+    if p.i + 1 < p.toks.len() {
+        p.i += 1
+    }
+    t
+}
+
+fn describe(t: lexer.Token) -> Str {
+    match t.kind {
+        lexer.Newline => "the end of the line",
+        lexer.End => "the end of the file",
+        lexer.StrLit => "a string",
+        _ => "`{t.text}`",
+    }
+}
+
+fn fail[T](t: lexer.Token, msg: Str) -> Result[T, ParseError] {
+    Err(ParseError { msg: msg, pos: t.pos })
+}
+
+fn expect(inout p: P, text: Str) -> Result[lexer.Token, ParseError] {
+    if at(p, text) {
+        return Ok(advance(&p))
+    }
+    fail(peek(p), "expected `{text}`, found {describe(peek(p))}")
+}
+
+fn name(inout p: P) -> Result[Str, ParseError] {
+    let t = peek(p)
+    if t.kind == lexer.Ident {
+        let _ = advance(&p)
+        return Ok(t.text)
+    }
+    fail(t, "expected a name, found {describe(t)}")
+}
+
+fn skip_newlines(inout p: P) {
+    while peek(p).kind == lexer.Newline || at(p, ";") {
+        let _ = advance(&p)
+    }
+}
+
+fn parse_type(inout p: P) -> Result[ast.Type, ParseError] {
+    if at(p, "[") {
+        let _ = advance(&p)
+        let e = parse_type(&p)?
+        let _ = expect(&p, "]")?
+        return Ok(ast.TArr(e))
+    }
+    let t = peek(p)
+    let n = name(&p)?
+    if n == "int" {
+        Ok(ast.TInt)
+    } else if n == "bool" {
+        Ok(ast.TBool)
+    } else if n == "str" {
+        Ok(ast.TStr)
+    } else {
+        fail(t, "unknown type `{n}` (types: int, bool, str, [T])")
+    }
+}
+
+// binding power of a binary operator, 0 if `t` is not one
+fn prec(t: lexer.Token) -> Int {
+    if t.kind != lexer.Sym {
+        return 0
+    }
+    let s = t.text
+    if s == "||" {
+        1
+    } else if s == "&&" {
+        2
+    } else if s == "==" || s == "!=" {
+        3
+    } else if s == "<" || s == "<=" || s == ">" || s == ">=" {
+        4
+    } else if s == "+" || s == "-" {
+        5
+    } else if s == "*" || s == "/" || s == "%" {
+        6
+    } else {
+        0
+    }
+}
+
+fn parse_expr(inout p: P, min: Int) -> Result[ast.Expr, ParseError] {
+    var left = parse_unary(&p)?
+    while true {
+        let t = peek(p)
+        let bp = prec(t)
+        if bp == 0 || bp < min {
+            break
+        }
+        let _ = advance(&p)
+        // comparisons do not chain: `a < b < c` is an error, not (a < b) < c
+        let right = parse_expr(&p, bp + 1)?
+        if (bp == 3 || bp == 4) && prec(peek(p)) == bp {
+            return fail(peek(p), "comparisons do not chain: use `&&`")
+        }
+        left = ast.Binary(t.text, left, right, t.pos)
+    }
+    Ok(left)
+}
+
+fn parse_unary(inout p: P) -> Result[ast.Expr, ParseError] {
+    if at(p, "-") || at(p, "!") {
+        let t = advance(&p)
+        let x = parse_unary(&p)?
+        return Ok(ast.Unary(t.text, x, t.pos))
+    }
+    parse_postfix(&p)
+}
+
+fn parse_args(inout p: P, close: Str) -> Result[[ast.Expr], ParseError] {
+    var args: [ast.Expr] = []
+    if !at(p, close) {
+        while true {
+            args.push(parse_expr(&p, 1)?)
+            if !at(p, ",") {
+                break
+            }
+            let _ = advance(&p)
+            // a trailing comma
+            if at(p, close) {
+                break
+            }
+        }
+    }
+    let _ = expect(&p, close)?
+    Ok(args)
+}
+
+fn parse_postfix(inout p: P) -> Result[ast.Expr, ParseError] {
+    var e = parse_primary(&p)?
+    while true {
+        if at(p, "[") {
+            let t = advance(&p)
+            let i = parse_expr(&p, 1)?
+            let _ = expect(&p, "]")?
+            e = ast.Index(e, i, t.pos)
+        } else if at(p, "(") {
+            let t = peek(p)
+            let f = match e {
+                ast.VarE(n, _) => n,
+                _ => return fail(t, "only a function name can be called"),
+            }
+            let _ = advance(&p)
+            let args = parse_args(&p, ")")?
+            e = ast.Call(f, args, ast.pos_of(e))
+        } else {
+            break
+        }
+    }
+    Ok(e)
+}
+
+fn parse_primary(inout p: P) -> Result[ast.Expr, ParseError] {
+    let t = peek(p)
+    match t.kind {
+        lexer.IntLit => {
+            let _ = advance(&p)
+            match t.text.parse_int() {
+                Some(n) => Ok(ast.IntE(n, t.pos)),
+                None => fail(t, "the number {t.text} does not fit in 64 bits"),
+            }
+        }
+        lexer.StrLit => {
+            let _ = advance(&p)
+            Ok(ast.StrE(t.text, t.pos))
+        }
+        lexer.Ident => {
+            let _ = advance(&p)
+            Ok(ast.VarE(t.text, t.pos))
+        }
+        lexer.Kw => {
+            if t.text == "true" || t.text == "false" {
+                let _ = advance(&p)
+                Ok(ast.BoolE(t.text == "true", t.pos))
+            } else {
+                fail(t, "expected an expression, found {describe(t)}")
+            }
+        }
+        _ => {
+            if at(p, "(") {
+                let _ = advance(&p)
+                let e = parse_expr(&p, 1)?
+                let _ = expect(&p, ")")?
+                Ok(e)
+            } else if at(p, "[") {
+                let _ = advance(&p)
+                let xs = parse_args(&p, "]")?
+                Ok(ast.ArrayE(xs, t.pos))
+            } else {
+                fail(t, "expected an expression, found {describe(t)}")
+            }
+        }
+    }
+}
+
+fn parse_block(inout p: P) -> Result[[ast.Stmt], ParseError] {
+    let _ = expect(&p, "\{")?
+    var out: [ast.Stmt] = []
+    skip_newlines(&p)
+    while !at(p, "\}") {
+        if peek(p).kind == lexer.End {
+            return fail(peek(p), "expected `\}`, found the end of the file")
+        }
+        out.push(parse_stmt(&p)?)
+        // a statement ends at a newline, `;` or the block's `}`
+        if !at(p, "\}") {
+            let t = peek(p)
+            if t.kind != lexer.Newline && !at(p, ";") {
+                return fail(t, "expected the end of the statement, found {describe(t)}")
+            }
+        }
+        skip_newlines(&p)
+    }
+    let _ = advance(&p)
+    Ok(out)
+}
+
+fn parse_if(inout p: P) -> Result[ast.Stmt, ParseError] {
+    let t = advance(&p)
+    let c = parse_expr(&p, 1)?
+    let then = parse_block(&p)?
+    var els: [ast.Stmt] = []
+    if at(p, "else") {
+        let _ = advance(&p)
+        if at(p, "if") {
+            els.push(parse_if(&p)?)
+        } else {
+            els = parse_block(&p)?
+        }
+    }
+    Ok(ast.If(c, then, els, t.pos))
+}
+
+fn parse_stmt(inout p: P) -> Result[ast.Stmt, ParseError] {
+    let t = peek(p)
+    if at(p, "let") || at(p, "var") {
+        let _ = advance(&p)
+        let n = name(&p)?
+        var ty: Option[ast.Type] = None
+        if at(p, ":") {
+            let _ = advance(&p)
+            ty = Some(parse_type(&p)?)
+        }
+        let _ = expect(&p, "=")?
+        let e = parse_expr(&p, 1)?
+        return Ok(ast.Let(n, t.text == "var", ty, e, t.pos))
+    }
+    if at(p, "if") {
+        return parse_if(&p)
+    }
+    if at(p, "while") {
+        let _ = advance(&p)
+        let c = parse_expr(&p, 1)?
+        let body = parse_block(&p)?
+        return Ok(ast.While(c, body, t.pos))
+    }
+    if at(p, "return") {
+        let _ = advance(&p)
+        if peek(p).kind == lexer.Newline || at(p, ";") || at(p, "\}") {
+            return Ok(ast.Return(None, t.pos))
+        }
+        return Ok(ast.Return(Some(parse_expr(&p, 1)?), t.pos))
+    }
+    if at(p, "break") {
+        let _ = advance(&p)
+        return Ok(ast.Break(t.pos))
+    }
+    if at(p, "continue") {
+        let _ = advance(&p)
+        return Ok(ast.Continue(t.pos))
+    }
+    if at(p, "print") {
+        let _ = advance(&p)
+        return Ok(ast.Print(parse_expr(&p, 1)?, t.pos))
+    }
+    let e = parse_expr(&p, 1)?
+    if at(p, "=") {
+        let eq = advance(&p)
+        let v = parse_expr(&p, 1)?
+        return match e {
+            ast.VarE(n, pos) => Ok(ast.Assign(n, v, pos)),
+            ast.Index(a, i, pos) => Ok(ast.SetIndex(a, i, v, pos)),
+            _ => fail(eq, "only a variable or an element `a[i]` can be assigned to"),
+        }
+    }
+    Ok(ast.ExprS(e, t.pos))
+}
+
+fn parse_fn(inout p: P) -> Result[ast.Func, ParseError] {
+    let t = expect(&p, "fn")?
+    let n = name(&p)?
+    let _ = expect(&p, "(")?
+    var params: [ast.Param] = []
+    if !at(p, ")") {
+        while true {
+            let pn = name(&p)?
+            let _ = expect(&p, ":")?
+            params.push(ast.Param { name: pn, ty: parse_type(&p)? })
+            if !at(p, ",") {
+                break
+            }
+            let _ = advance(&p)
+        }
+    }
+    let _ = expect(&p, ")")?
+    var ret = ast.TVoid
+    if at(p, "->") {
+        let _ = advance(&p)
+        ret = parse_type(&p)?
+    }
+    let body = parse_block(&p)?
+    Ok(ast.Func { name: n, params: params, ret: ret, body: body, pos: t.pos })
+}
+
+/// The program in `src`, or the first lexing or parsing error.
+pub fn parse(src: Str) -> Result[ast.Program, ParseError] {
+    let toks = match lexer.lex(src) {
+        Ok(ts) => ts,
+        Err(e) => return Err(ParseError { msg: e.msg, pos: e.pos }),
+    }
+    var p = P { toks: toks, i: 0 }
+    var funcs: [ast.Func] = []
+    skip_newlines(&p)
+    while peek(p).kind != lexer.End {
+        if !at(p, "fn") {
+            return fail(peek(p), "expected `fn`, found {describe(peek(p))}: statements go inside functions")
+        }
+        funcs.push(parse_fn(&p)?)
+        skip_newlines(&p)
+    }
+    Ok(ast.Program { funcs: funcs })
+}
+
+fn expr_of(src: Str) -> Str {
+    let prog = parse("fn main() \{ print {src} \}").unwrap()
+    match prog.funcs[0].body[0] {
+        ast.Print(e, _) => ast.show_expr(e),
+        _ => "?",
+    }
+}
+
+fn err_of(src: Str) -> Str {
+    let e = parse(src).unwrap_err()
+    "{e.pos.line}:{e.pos.col}: {e.msg}"
+}
+
+test "precedence" {
+    assert(expr_of("1 + 2 * 3") == "(1 + (2 * 3))")
+    assert(expr_of("1 - 2 - 3") == "((1 - 2) - 3)")
+    assert(expr_of("a || b && !c == d") == "(a || (b && ((!c) == d)))")
+    assert(expr_of("-f(x, y)[2] % 3") == "((-f(x, y)[2]) % 3)")
+    assert(expr_of("[1, [2], ]") == "[1, [2]]")
+    assert(expr_of("(1 +\n 2)") == "(1 + 2)")
+}
+
+test "statements round-trip" {
+    let src = "fn f(a: int, xs: [[str]]) -> bool \{\n    var i = 0; let s: str = \"q\"\n    while i < a \{ i = i + 1; if i == 3 \{ break \} else if i == 2 \{ continue \} \}\n    xs[0][1] = s\n    return true\n\}\nfn main() \{ print f(1, [[\"a\"]]); return \}\n"
+    let p1 = parse(src).unwrap()
+    let shown = ast.show_program(p1)
+    let p2 = parse(shown).unwrap()
+    assert(ast.show_program(p2) == shown)
+    assert(shown.contains("if (i == 3) \{\n            break\n        \} else \{\n            if (i == 2)"))
+}
+
+test "parse errors" {
+    assert(err_of("fn main() \{ let x = \}") == "1:21: expected an expression, found `\}`")
+    assert(err_of("fn main() \{ print 1 2 \}") == "1:21: expected the end of the statement, found `2`")
+    assert(err_of("print 1") == "1:1: expected `fn`, found `print`: statements go inside functions")
+    assert(err_of("fn f(x: float) \{\}") == "1:9: unknown type `float` (types: int, bool, str, [T])")
+    assert(err_of("fn main() \{ 1 = 2 \}") == "1:15: only a variable or an element `a[i]` can be assigned to")
+    assert(err_of("fn main() \{ print a < b < c \}") == "1:25: comparisons do not chain: use `&&`")
+    assert(err_of("fn main() \{ print 99999999999999999999 \}") == "1:19: the number 99999999999999999999 does not fit in 64 bits")
+    assert(err_of("fn main() \{\n  print 1\n") == "3:1: expected `\}`, found the end of the file")
+    assert(err_of("fn main() \{ f(1)(2) \}") == "1:17: only a function name can be called")
+}

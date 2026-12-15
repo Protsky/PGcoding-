@@ -1,0 +1,386 @@
+// The virtual machine: runs bytecode from `compile`. One value stack holds every frame's
+// slots (parameters, then locals) followed by its temporaries.
+
+import compile
+import value
+import interp
+
+struct Frame {
+    f: Int,
+    ip: Int,
+    base: Int,
+}
+
+fn fail(msg: Str, line: Int) -> Option[value.RtError] {
+    Some(value.RtError { msg: msg, line: line })
+}
+
+/// Runs `main`; the output and the error that stopped it, as the interpreter reports
+/// them. A loop stops with an error after `max_steps` backward jumps in all.
+pub fn run(b: compile.Bytecode, max_steps: Int) -> interp.Outcome {
+    var heap = value.new_heap()
+    var out = StrBuilder.new()
+    var stack: [value.Value] = []
+    var frames: [Frame] = []
+    let consts = b.consts
+    var f = b.main
+    var code = b.funcs[f].ops
+    var ip = 0
+    var base = 0
+    var sp = b.funcs[f].nslots
+    for _ in 0..sp {
+        stack.push(value.I(0))
+    }
+    var steps = 0
+    var err: Option[value.RtError] = None
+    while true {
+        let op = code[ip]
+        if op == compile.LOAD {
+            let v = stack[base + code[ip + 1]]
+            if sp == stack.len() {
+                stack.push(v)
+            } else {
+                stack[sp] = v
+            }
+            sp += 1
+            ip += 2
+        } else if op == compile.CONST {
+            let v = consts[code[ip + 1]]
+            if sp == stack.len() {
+                stack.push(v)
+            } else {
+                stack[sp] = v
+            }
+            sp += 1
+            ip += 2
+        } else if op == compile.STORE {
+            sp -= 1
+            stack[base + code[ip + 1]] = stack[sp]
+            ip += 2
+        } else if op == compile.INCR {
+            let s = base + code[ip + 1]
+            let k = code[ip + 2]
+            let x = value.as_int(stack[s])
+            let r = if code[ip + 3] == 1 { checked_sub(x, k) } else { checked_add(x, k) }
+            match r {
+                Some(n) => stack[s] = value.I(n),
+                None => {
+                    err = fail("integer overflow in `{if code[ip + 3] == 1 { "-" } else { "+" }}`", b.funcs[f].lines[ip])
+                    break
+                }
+            }
+            ip += 4
+        } else if op == compile.CMPJF {
+            // the compiler fuses `a op b` on two locals without knowing their type: ints
+            // here, strs and bools through the general compare
+            let o = code[ip + 2]
+            let r = match (stack[base + code[ip + 1]], stack[base + code[ip + 3]]) {
+                (value.I(x), value.I(y)) => {
+                    if o == compile.LT {
+                        x < y
+                    } else if o == compile.LE {
+                        x <= y
+                    } else if o == compile.GT {
+                        x > y
+                    } else if o == compile.GE {
+                        x >= y
+                    } else if o == compile.EQ {
+                        x == y
+                    } else {
+                        x != y
+                    }
+                }
+                (x, y) => value.as_bool(value.binop(o, x, y, b.funcs[f].lines[ip]).unwrap()),
+            }
+            if r {
+                ip += 5
+            } else {
+                ip = code[ip + 4]
+            }
+        } else if op == compile.APPEND {
+            let s = base + code[ip + 1]
+            sp -= 1
+            let y = stack[sp]
+            // 2: two ints, added inline; 1: two ints whose sum overflows (`binop` reports
+            // it); 0: two strs
+            let kind = match (stack[s], y) {
+                (value.I(a), value.I(c)) => {
+                    match checked_add(a, c) {
+                        Some(n) => {
+                            stack[s] = value.I(n)
+                            2
+                        }
+                        None => 1,
+                    }
+                }
+                _ => 0,
+            }
+            if kind == 2 {
+                // done
+            } else if kind == 0 {
+                // the slot gives up its reference first: the string then has one holder,
+                // and `+` appends to it in place instead of copying it
+                let cur = value.text(stack[s])
+                stack[s] = value.I(0)
+                let t = value.text(y)
+                if cur.len() + t.len() > value.MAX_STR {
+                    stack[s] = value.S(cur)
+                    err = fail("string too long (over {value.MAX_STR} bytes)", b.funcs[f].lines[ip])
+                    break
+                }
+                stack[s] = value.S(cur + t)
+            } else {
+                match value.binop(compile.ADD, stack[s], y, b.funcs[f].lines[ip]) {
+                    Ok(v) => stack[s] = v,
+                    Err(e) => {
+                        err = Some(e)
+                        break
+                    }
+                }
+            }
+            ip += 2
+        } else if op == compile.CMPKJF {
+            let o = code[ip + 2]
+            // the checker made the local an int: it is compared with an int constant
+            let a = value.as_int(stack[base + code[ip + 1]])
+            let c = value.as_int(consts[code[ip + 3]])
+            let r = if o == compile.LT {
+                a < c
+            } else if o == compile.LE {
+                a <= c
+            } else if o == compile.GT {
+                a > c
+            } else if o == compile.GE {
+                a >= c
+            } else if o == compile.EQ {
+                a == c
+            } else {
+                a != c
+            }
+            if r {
+                ip += 5
+            } else {
+                ip = code[ip + 4]
+            }
+        } else if op == compile.BINK || (op >= compile.ADD && op <= compile.GE && op != compile.NEG && op != compile.NOT) {
+            // `x op y` with both on the stack, or `x op k` with k a constant (BINK)
+            let fused = op == compile.BINK
+            let o = if fused { code[ip + 1] } else { op }
+            let y = if fused { consts[code[ip + 2]] } else { stack[sp - 1] }
+            if !fused {
+                sp -= 1
+            }
+            let x = stack[sp - 1]
+            ip += if fused { 3 } else { 1 }
+            // ints inline, without a call; anything else, and every error, through
+            // `value.binop`
+            var done = false
+            match (x, y) {
+                (value.I(a), value.I(c)) => {
+                    if o == compile.ADD {
+                        match checked_add(a, c) {
+                            Some(n) => {
+                                stack[sp - 1] = value.I(n)
+                                done = true
+                            }
+                            None => {}
+                        }
+                    } else if o == compile.SUB {
+                        match checked_sub(a, c) {
+                            Some(n) => {
+                                stack[sp - 1] = value.I(n)
+                                done = true
+                            }
+                            None => {}
+                        }
+                    } else if o == compile.LT {
+                        stack[sp - 1] = value.B(a < c)
+                        done = true
+                    } else if o == compile.EQ {
+                        stack[sp - 1] = value.B(a == c)
+                        done = true
+                    } else if o == compile.MUL {
+                        match checked_mul(a, c) {
+                            Some(n) => {
+                                stack[sp - 1] = value.I(n)
+                                done = true
+                            }
+                            None => {}
+                        }
+                    } else if o == compile.DIV || o == compile.MOD {
+                        if c != 0 && (a != Int.MIN || c != -1) {
+                            stack[sp - 1] = value.I(if o == compile.DIV { a / c } else { a % c })
+                            done = true
+                        }
+                    } else if o == compile.LE {
+                        stack[sp - 1] = value.B(a <= c)
+                        done = true
+                    } else if o == compile.GT {
+                        stack[sp - 1] = value.B(a > c)
+                        done = true
+                    } else if o == compile.GE {
+                        stack[sp - 1] = value.B(a >= c)
+                        done = true
+                    } else if o == compile.NE {
+                        stack[sp - 1] = value.B(a != c)
+                        done = true
+                    }
+                }
+                _ => {}
+            }
+            if !done {
+                let at = ip - if fused { 3 } else { 1 }
+                match value.binop(o, x, y, b.funcs[f].lines[at]) {
+                    Ok(v) => stack[sp - 1] = v,
+                    Err(e) => {
+                        err = Some(e)
+                        break
+                    }
+                }
+            }
+        } else if op == compile.JF {
+            sp -= 1
+            if value.as_bool(stack[sp]) {
+                ip += 2
+            } else {
+                ip = code[ip + 1]
+            }
+        } else if op == compile.JMP {
+            let t = code[ip + 1]
+            if t <= ip {
+                steps += 1
+                if steps > max_steps {
+                    err = fail("step limit reached", b.funcs[f].lines[ip])
+                    break
+                }
+            }
+            ip = t
+        } else if op == compile.JFK || op == compile.JTK {
+            let v = value.as_bool(stack[sp - 1])
+            if v == (op == compile.JTK) {
+                ip = code[ip + 1]
+            } else {
+                sp -= 1
+                ip += 2
+            }
+        } else if op == compile.CALL {
+            let g = code[ip + 1]
+            let n = code[ip + 2]
+            if frames.len() + 1 >= value.MAX_DEPTH {
+                err = fail("too deep a recursion (more than {value.MAX_DEPTH} calls)", b.funcs[f].lines[ip])
+                break
+            }
+            frames.push(Frame { f: f, ip: ip + 3, base: base })
+            f = g
+            code = b.funcs[g].ops
+            base = sp - n
+            ip = 0
+            let top = base + b.funcs[g].nslots
+            while sp < top {
+                if sp == stack.len() {
+                    stack.push(value.I(0))
+                } else {
+                    stack[sp] = value.I(0)
+                }
+                sp += 1
+            }
+        } else if op == compile.RET {
+            let v = stack[sp - 1]
+            match frames.pop() {
+                Some(fr) => {
+                    sp = base
+                    stack[sp] = v
+                    sp += 1
+                    f = fr.f
+                    code = b.funcs[f].ops
+                    ip = fr.ip
+                    base = fr.base
+                }
+                None => break,
+            }
+        } else if op == compile.POP {
+            sp -= 1
+            ip += 1
+        } else if op == compile.NIL {
+            if sp == stack.len() {
+                stack.push(value.I(0))
+            } else {
+                stack[sp] = value.I(0)
+            }
+            sp += 1
+            ip += 1
+        } else if op == compile.NEG {
+            match value.negate(stack[sp - 1], b.funcs[f].lines[ip]) {
+                Ok(v) => stack[sp - 1] = v,
+                Err(e) => {
+                    err = Some(e)
+                    break
+                }
+            }
+            ip += 1
+        } else if op == compile.NOT {
+            stack[sp - 1] = value.B(!value.as_bool(stack[sp - 1]))
+            ip += 1
+        } else if op == compile.INDEX {
+            match value.index(heap, stack[sp - 2], stack[sp - 1], b.funcs[f].lines[ip]) {
+                Ok(v) => {
+                    sp -= 1
+                    stack[sp - 1] = v
+                }
+                Err(e) => {
+                    err = Some(e)
+                    break
+                }
+            }
+            ip += 1
+        } else if op == compile.SETIDX {
+            match value.set_index(&heap, stack[sp - 3], stack[sp - 2], stack[sp - 1], b.funcs[f].lines[ip]) {
+                Ok(_) => sp -= 3,
+                Err(e) => {
+                    err = Some(e)
+                    break
+                }
+            }
+            ip += 1
+        } else if op == compile.ARR {
+            let n = code[ip + 1]
+            let xs = stack.slice(sp - n, sp)
+            sp -= n
+            let a = value.alloc(&heap, xs)
+            if sp == stack.len() {
+                stack.push(a)
+            } else {
+                stack[sp] = a
+            }
+            sp += 1
+            ip += 2
+        } else if op == compile.LEN {
+            stack[sp - 1] = value.length(heap, stack[sp - 1])
+            ip += 1
+        } else if op == compile.PUSH {
+            value.push(&heap, stack[sp - 2], stack[sp - 1])
+            sp -= 2
+            ip += 1
+        } else if op == compile.POPA {
+            match value.pop(&heap, stack[sp - 1], b.funcs[f].lines[ip]) {
+                Ok(v) => stack[sp - 1] = v,
+                Err(e) => {
+                    err = Some(e)
+                    break
+                }
+            }
+            ip += 1
+        } else if op == compile.STR {
+            stack[sp - 1] = value.to_str(stack[sp - 1])
+            ip += 1
+        } else if op == compile.PRINT {
+            sp -= 1
+            out.push(value.show(heap, stack[sp]))
+            out.push("\n")
+            ip += 1
+        } else {
+            panic("kite: bad opcode {op}")
+        }
+    }
+    interp.Outcome { out: out.to_str(), error: err }
+}

@@ -1,0 +1,2 @@
+tests/err_parse.kt:3:1: error: expected `)`, found `}`
+[exit 1]

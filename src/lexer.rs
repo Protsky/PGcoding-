@@ -741,6 +741,14 @@ impl<'a> Lexer<'a> {
                         return Err(err(brace_span, "E0004", "empty interpolation `{}`")
                             .help("put an expression inside the braces, or write literal braces as `\\{\\}`"));
                     }
+                    if only_string_literal(text.trim()) {
+                        return Err(err(
+                            brace_span,
+                            "E0004",
+                            "this interpolation holds nothing but a string literal",
+                        )
+                        .help("`{` in a string starts an interpolation, so `[\"{\", \"}\"]` is one string, `\", \"`; write a literal brace as `\\{` (and `\\}`)"));
+                    }
                     self.bump(); // closing }
                     if !cur.is_empty() {
                         parts.push(RawPart::Lit(
@@ -759,4 +767,22 @@ impl<'a> Lexer<'a> {
         }
         Ok(Tok::Str(parts))
     }
+}
+
+/// Whether `t` is exactly one string literal (`"..."`): the text between `{` and `}`
+/// when a literal brace was meant, as in `["{", "}"]`.
+fn only_string_literal(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() < 2 || b[0] != b'"' {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return i == b.len() - 1,
+            _ => i += 1,
+        }
+    }
+    false
 }

@@ -4660,8 +4660,11 @@ impl<'a> Gen<'a> {
             (BinOp::Sub, Ty::Float) => format!("({} - {})", a, b),
             (BinOp::Mul, Ty::Float) => format!("({} * {})", a, b),
             (BinOp::Div, Ty::Float) => format!("({} / {})", a, b),
-            (BinOp::Add, Ty::Str) if vals[0].owned => {
-                // the left string is ours: append in place when no one else holds it
+            (BinOp::Add, Ty::Str) if vals[0].owned || self.move_cands.contains(&a) => {
+                // the left string is ours (a temporary, or a local at its last use, whose
+                // reference `own` takes): append in place when no one else holds it, so
+                // `let t = s + x` in a loop is linear, as `s = s + x` is
+                let a = self.own(vals[0].clone(), &lt);
                 let res = self.materialize(format!("pg_str_append({}, {})", a, b), ty);
                 self.drop_val(&vals[1], &lt);
                 return Val {
@@ -4678,8 +4681,10 @@ impl<'a> Gen<'a> {
                     owned: true,
                 };
             }
-            (BinOp::Add, Ty::Array(_)) if vals[0].owned => {
-                // the left array is ours: append in place when no one else holds it
+            (BinOp::Add, Ty::Array(_)) if vals[0].owned || self.move_cands.contains(&a) => {
+                // the left array is ours (as for strings above): append in place when no
+                // one else holds it
+                let a = self.own(vals[0].clone(), &lt);
                 let res = self.materialize(format!("pg_arr_append({}, {})", a, b), ty);
                 self.drop_val(&vals[1], &lt);
                 return Val {
@@ -5964,13 +5969,7 @@ impl<'a> Gen<'a> {
                         )
                     }
                     TcpCtl => {
-                        format!(
-                            "pg_tcp_ctl(({}).f_fd, {}, {}, &{})",
-                            v(0),
-                            v(1),
-                            v(2),
-                            errv
-                        )
+                        format!("pg_tcp_ctl(({}).f_fd, {}, {}, &{})", v(0), v(1), v(2), errv)
                     }
                     ChildCtl => {
                         format!(
@@ -6145,6 +6144,18 @@ impl<'a> Gen<'a> {
                     owned: self.managed(&et),
                 };
             }
+            ArrTruncate => {
+                self.emit(format!(
+                    "pg_arr_truncate({}, {}, {});",
+                    slot_code.clone().unwrap(),
+                    v(0),
+                    loc
+                ));
+                return Val {
+                    code: "0".into(),
+                    owned: false,
+                };
+            }
             ArrClear => {
                 self.emit(format!("pg_arr_clear({});", slot_code.clone().unwrap()));
                 return Val {
@@ -6310,6 +6321,22 @@ impl<'a> Gen<'a> {
                     ),
                     owned: false,
                 }
+            }
+            IntCheckedAdd | IntCheckedSub | IntCheckedMul => {
+                let f = match op {
+                    IntCheckedAdd => "add",
+                    IntCheckedSub => "sub",
+                    _ => "mul",
+                };
+                let r = self.fresh();
+                self.emit(format!(
+                    "int64_t {r}; bool {r}_o = __builtin_{f}_overflow({}, {}, &{r});",
+                    v(0),
+                    v(1)
+                ));
+                let some = self.mk_option(ty, Some(r.clone()));
+                let none = self.mk_option(ty, None);
+                owned_result(self, format!("({r}_o ? {none} : {some})"))
             }
             IntWrapShl | IntLogicalShr => Val {
                 code: format!(

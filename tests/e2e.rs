@@ -3058,6 +3058,32 @@ fn test_coverage() {
 /// `pg coverage DIR` reports them. The `else` branch that did not run is reported as not
 /// run (the function's return used to carry its line, so it counted as run).
 #[test]
+fn build_output_is_a_directory() {
+    // `-o DIR` is the user's mistake, reported as such (it was "a bug in the PG compiler")
+    let d = std::env::temp_dir().join(format!("pg-odir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(
+        d.join("m.pg"),
+        "fn main(io: Io) {\n    io.println(\"hi\")\n}\n",
+    )
+    .unwrap();
+    let o = pg()
+        .args(["build", "m.pg", "-o", "out"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("the output `out` is a directory: give `-o` a file name, such as `out/m`"),
+        "{err}"
+    );
+    assert!(!err.contains("bug in the PG compiler"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn build_coverage() {
     let has = |t: &str| {
         Command::new(t)

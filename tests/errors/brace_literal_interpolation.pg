@@ -1,0 +1,5 @@
+// error: E0004
+fn main(io: Io) {
+    let syms = ["(", "{", "}", ")"]
+    io.println("{syms.len()}")
+}

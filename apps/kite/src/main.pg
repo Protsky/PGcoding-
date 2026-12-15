@@ -1,0 +1,109 @@
+// kite: a small statically typed language, compiled to bytecode for a VM; written in PG.
+//
+//     kite run FILE        check, optimize, compile and run on the VM
+//     kite interp FILE     check and run with the reference interpreter
+//     kite check FILE      report every error
+//     kite dis FILE        show the bytecode
+//     kite fmt FILE        print the program as kite writes it
+//     kite fuzz N [SEED]   compare the VM with the interpreter on N random programs
+//     kite gen SEED        print the random program the fuzzer makes from SEED
+//
+// Exit status: 0 ok, 1 a compile error, 2 a runtime error, 3 usage, 4 fuzz mismatch.
+
+import lexer
+import ast
+import parser
+import check
+import value
+import interp
+import compile
+import vm
+import opt
+import gen
+
+const STEPS: Int = 1000000000
+
+fn usage(io: Io) {
+    io.eprintln("usage: kite run|interp|check|dis|fmt FILE, kite fuzz N [SEED], or kite gen SEED")
+    io.exit(3)
+}
+
+// the checked program, or the errors printed and None
+fn load(io: Io, path: Str) -> Option[ast.Program] {
+    let src = match io.fs().read_file(path) {
+        Ok(s) => s,
+        Err(e) => {
+            io.eprintln("kite: {e}")
+            return None
+        }
+    }
+    let p = match parser.parse(src) {
+        Ok(p) => p,
+        Err(e) => {
+            io.eprintln("{path}:{e.pos.line}:{e.pos.col}: error: {e.msg}")
+            return None
+        }
+    }
+    let errs = check.check(p)
+    for d in errs {
+        io.eprintln("{path}:{d.pos.line}:{d.pos.col}: error: {d.msg}")
+    }
+    if errs.is_empty() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn finish(io: Io, path: Str, o: interp.Outcome) {
+    io.print(o.out)
+    match o.error {
+        Some(e) => {
+            io.eprintln("{path}:{e.line}: runtime error: {e.msg}")
+            io.exit(2)
+        }
+        None => {}
+    }
+}
+
+fn main(io: Io) {
+    let args = io.env().args()
+    if args.len() < 2 {
+        usage(io)
+    }
+    let cmd = args[0]
+    if cmd == "fuzz" {
+        let n = args[1].parse_int().unwrap_or(-1)
+        let seed = if args.len() > 2 { args[2].parse_int().unwrap_or(1) } else { 1 }
+        if n < 0 {
+            usage(io)
+        }
+        let bad = gen.fuzz(io, n, seed)
+        io.exit(if bad == 0 { 0 } else { 4 })
+    }
+    if cmd == "gen" {
+        match args[1].parse_int() {
+            Some(seed) => io.print(ast.show_program(gen.program(seed))),
+            None => usage(io),
+        }
+        return
+    }
+    let path = args[1]
+    let p = match load(io, path) {
+        Some(p) => p,
+        None => io.exit(1),
+    }
+    if cmd == "check" {
+        io.println("ok")
+    } else if cmd == "interp" {
+        finish(io, path, interp.run(p, STEPS))
+    } else if cmd == "run" {
+        finish(io, path, vm.run(compile.compile(opt.optimize(p), true), STEPS))
+    } else if cmd == "dis" {
+        io.print(compile.disassemble(compile.compile(opt.optimize(p), true)))
+    } else if cmd == "fmt" {
+        io.print(ast.show_program(p))
+    } else {
+        usage(io)
+    }
+}

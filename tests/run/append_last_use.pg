@@ -1,0 +1,64 @@
+// `a + b` appends in place when `a` is a string or array local at its last use; any other
+// holder of the value still sees it unchanged
+enum V {
+    I(Int),
+    S(Str),
+}
+
+fn grow(s: Str) -> Str {
+    let t = s + "!"
+    t
+}
+
+fn main(io: Io) {
+    // the local is used again: it keeps its text
+    let s = "ab"
+    let t = s + "cd"
+    io.println("{s} {t}")
+    // the last use, but another local holds the same string
+    let u = t
+    let w = t + "ef"
+    io.println("{u} {w}")
+    // `x + x`: the left one is not the last use
+    let x = "xy"
+    let xx = x + x
+    io.println(xx)
+    // a parameter at its last use
+    let g = "hi"
+    io.println("{grow(g)} {g}")
+    // a loop of `let next = cur + piece`: linear, and the result is right
+    var cur = ""
+    for i in 0..100000 {
+        let next = cur + "{i % 10}"
+        cur = next
+    }
+    io.println("{cur.len()} {cur.slice(0, 12)} {cur.slice(99990, 100000)}")
+    // the same through an enum payload taken out of an array
+    var st: [V] = [S("")]
+    for i in 0..50000 {
+        let held = st[0]
+        st[0] = I(0)
+        let p = match held {
+            S(p) => p,
+            _ => "",
+        }
+        st[0] = S(p + "ab")
+    }
+    match st[0] {
+        S(p) => io.println("{p.len()}"),
+        _ => {}
+    }
+    // arrays
+    let xs = [1, 2]
+    let ys = xs + [3]
+    io.println("{xs} {ys}")
+    let keep = ys
+    let zs = ys + [4]
+    io.println("{keep} {zs}")
+    var acc: [Int] = []
+    for i in 0..20000 {
+        let more = acc + [i]
+        acc = more
+    }
+    io.println("{acc.len()} {acc[19999]}")
+}

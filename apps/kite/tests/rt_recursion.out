@@ -1,0 +1,3 @@
+start
+tests/rt_recursion.kt:2: runtime error: too deep a recursion (more than 2000 calls)
+[exit 2]

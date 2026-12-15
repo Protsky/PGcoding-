@@ -1,0 +1,177 @@
+// The syntax tree. Every node keeps the position of its first token for messages.
+
+import lexer
+
+pub enum Type {
+    TInt,
+    TBool,
+    TStr,
+    TArr(Type),
+    TVoid,
+    // the type of an expression that already has an error: it matches everything, so
+    // one mistake is reported once
+    TErr,
+}
+
+pub fn type_name(t: Type) -> Str {
+    match t {
+        TInt => "int",
+        TBool => "bool",
+        TStr => "str",
+        TArr(e) => "[{type_name(e)}]",
+        TVoid => "nothing",
+        TErr => "?",
+    }
+}
+
+pub enum Expr {
+    IntE(Int, lexer.Pos),
+    StrE(Str, lexer.Pos),
+    BoolE(Bool, lexer.Pos),
+    VarE(Str, lexer.Pos),
+    Unary(Str, Expr, lexer.Pos),
+    Binary(Str, Expr, Expr, lexer.Pos),
+    Call(Str, [Expr], lexer.Pos),
+    Index(Expr, Expr, lexer.Pos),
+    ArrayE([Expr], lexer.Pos),
+}
+
+pub enum Stmt {
+    Let(Str, Bool, Option[Type], Expr, lexer.Pos),
+    Assign(Str, Expr, lexer.Pos),
+    SetIndex(Expr, Expr, Expr, lexer.Pos),
+    If(Expr, [Stmt], [Stmt], lexer.Pos),
+    While(Expr, [Stmt], lexer.Pos),
+    Return(Option[Expr], lexer.Pos),
+    Break(lexer.Pos),
+    Continue(lexer.Pos),
+    Print(Expr, lexer.Pos),
+    ExprS(Expr, lexer.Pos),
+}
+
+pub struct Param {
+    name: Str,
+    ty: Type,
+}
+
+pub struct Func {
+    name: Str,
+    params: [Param],
+    ret: Type,
+    body: [Stmt],
+    pos: lexer.Pos,
+}
+
+pub struct Program {
+    funcs: [Func],
+}
+
+pub fn pos_of(e: Expr) -> lexer.Pos {
+    match e {
+        IntE(_, p) => p,
+        StrE(_, p) => p,
+        BoolE(_, p) => p,
+        VarE(_, p) => p,
+        Unary(_, _, p) => p,
+        Binary(_, _, _, p) => p,
+        Call(_, _, p) => p,
+        Index(_, _, p) => p,
+        ArrayE(_, p) => p,
+    }
+}
+
+/// Kite source for an expression, fully parenthesized (used by tests and the fuzzer's
+/// reports).
+pub fn show_expr(e: Expr) -> Str {
+    match e {
+        IntE(n, _) => if n == Int.MIN { "(0 - 9223372036854775807 - 1)" } else if n < 0 { "(0 - {-n})" } else { "{n}" },
+        StrE(s, _) => quote(s),
+        BoolE(b, _) => if b { "true" } else { "false" },
+        VarE(n, _) => n,
+        Unary(op, x, _) => "({op}{show_expr(x)})",
+        Binary(op, a, b, _) => "({show_expr(a)} {op} {show_expr(b)})",
+        Call(f, args, _) => "{f}({args.iter().map(show_expr).to_array().join(", ")})",
+        Index(a, i, _) => "{show_expr(a)}[{show_expr(i)}]",
+        ArrayE(xs, _) => "[{xs.iter().map(show_expr).to_array().join(", ")}]",
+    }
+}
+
+pub fn quote(s: Str) -> Str {
+    var sb = StrBuilder.new()
+    sb.push("\"")
+    for c in s.chars() {
+        if c == "\n" {
+            sb.push("\\n")
+        } else if c == "\t" {
+            sb.push("\\t")
+        } else if c == "\"" {
+            sb.push("\\\"")
+        } else if c == "\\" {
+            sb.push("\\\\")
+        } else {
+            sb.push(c)
+        }
+    }
+    sb.push("\"")
+    sb.to_str()
+}
+
+fn show_type_opt(t: Option[Type]) -> Str {
+    match t {
+        Some(x) => ": {type_name(x)}",
+        None => "",
+    }
+}
+
+fn show_block(inout sb: StrBuilder, body: [Stmt], indent: Str) {
+    for s in body {
+        show_stmt(&sb, s, indent)
+    }
+}
+
+fn show_stmt(inout sb: StrBuilder, s: Stmt, indent: Str) {
+    sb.push(indent)
+    match s {
+        Let(n, m, t, e, _) => sb.push("{if m { "var" } else { "let" }} {n}{show_type_opt(t)} = {show_expr(e)}\n"),
+        Assign(n, e, _) => sb.push("{n} = {show_expr(e)}\n"),
+        SetIndex(a, i, v, _) => sb.push("{show_expr(a)}[{show_expr(i)}] = {show_expr(v)}\n"),
+        If(c, t, e, _) => {
+            sb.push("if {show_expr(c)} \{\n")
+            show_block(&sb, t, indent + "    ")
+            sb.push("{indent}\} else \{\n")
+            show_block(&sb, e, indent + "    ")
+            sb.push("{indent}\}\n")
+        }
+        While(c, b, _) => {
+            sb.push("while {show_expr(c)} \{\n")
+            show_block(&sb, b, indent + "    ")
+            sb.push("{indent}\}\n")
+        }
+        Return(e, _) => {
+            match e {
+                Some(x) => sb.push("return {show_expr(x)}\n"),
+                None => sb.push("return\n"),
+            }
+        }
+        Break(_) => sb.push("break\n"),
+        Continue(_) => sb.push("continue\n"),
+        Print(e, _) => sb.push("print {show_expr(e)}\n"),
+        ExprS(e, _) => sb.push("{show_expr(e)}\n"),
+    }
+}
+
+/// Kite source for a whole program; parsing it gives the same tree (up to positions).
+pub fn show_program(p: Program) -> Str {
+    var sb = StrBuilder.new()
+    for f in p.funcs {
+        let ps = f.params.iter().map(fn(q: Param) -> Str { "{q.name}: {type_name(q.ty)}" }).to_array().join(", ")
+        let ret = match f.ret {
+            TVoid => "",
+            t => " -> {type_name(t)}",
+        }
+        sb.push("fn {f.name}({ps}){ret} \{\n")
+        show_block(&sb, f.body, "    ")
+        sb.push("\}\n")
+    }
+    sb.to_str()
+}

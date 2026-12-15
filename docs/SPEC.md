@@ -986,7 +986,7 @@ and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;
 `parse_float` takes an optional sign and decimal notation (`"1.5"`, `".5"`, `"5."`,
 `"1e-3"`) or `inf`, `infinity`, `nan` in any letter case. Neither accepts surrounding
 spaces, `_` separators or hex.
-**[T]:** `len push pop insert remove clear slice concat contains reverse sort repeat join`
+**[T]:** `len push pop insert remove clear truncate slice concat contains reverse sort repeat join`
 and `xs[i]` indexing with bounds checks.
 
 **Prelude (written in PG, `std/prelude.pg`; full listing in [`PRELUDE.md`](PRELUDE.md)):** `map filter fold each any all find position

@@ -50,3 +50,13 @@ filter/group-by 1.6-1.7x Rust.
 | jobq | 8 concurrent clients, `POST /jobs` / `GET /jobs/1` | 2,624-2,851 / 3,133-3,344 req/s with 4 HTTP threads; 2,486-2,746 / 3,038-3,280 with 1 | - | - | the Python clients are the limit; the threads remove the stalled-client delay |
 | runtime | resource handle per call (#79) | 1-byte `File.write` 392-430 ns (368-399 before); `position()` 174-188 ns (133-142) | - | - | one lock-free acquire/release pair per call |
 
+
+## Phase 3 (2026-12-15, shared 4-core VM; kite)
+
+| Workload | kite VM (PG) | CPython 3 | Note |
+|---|---|---|---|
+| fib(27), recursive | 0.12 s | 0.12 s | ~2.7 M calls |
+| counting loop with arithmetic | 0.27 s (1.2-1.5 before) | 0.52-0.65 s | BUGS #87 inline `checked_*`, fused instructions |
+| sieve | 0.53-0.70 s (2.0 before) | 0.36-0.50 s | array bounds checks ~14% of instructions |
+| string building | 0.044 s (0.23 before) | 0.05-0.06 s | BUGS #88 in-place append |
+| `tests/run/append_last_use.pg` | 0.0065 s (0.44 s with the previous compiler) | - | `let t = s + x` at the last use of `s` |

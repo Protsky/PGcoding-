@@ -1,0 +1,4 @@
+-9223372036854775808
+-9223372036854775808
+tests/rt_minus_one.kt:5: runtime error: integer overflow in `%`
+[exit 2]

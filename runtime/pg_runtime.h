@@ -1944,6 +1944,21 @@ static void pg_arr_remove(PgArr **slot, int64_t i, void *out, const char *loc) {
     memmove(a->data + (size_t)i * sz, a->data + (size_t)(i + 1) * sz, (size_t)(a->len - i - 1) * sz);
     a->len--;
 }
+static PgArr *pg_arr_slice(PgArr *a, int64_t s, int64_t e, const char *loc);
+/* `xs.truncate(n)`: keep the first n elements (all of them when n >= len) */
+static void pg_arr_truncate(PgArr **slot, int64_t n, const char *loc) {
+    if (n < 0) pg_panic("truncate to a negative length", loc);
+    PgArr *a = *slot;
+    if (n >= a->len) return;
+    if (PG_GET(a->rc) != 1) {
+        *slot = pg_arr_slice(a, 0, n, loc);
+        pg_arr_release(a);
+        return;
+    }
+    if (a->desc->release)
+        for (int64_t i = n; i < a->len; i++) a->desc->release(a->data + (size_t)i * a->desc->size);
+    a->len = n;
+}
 static void pg_arr_clear(PgArr **slot) {
     if (PG_GET((*slot)->rc) != 1) {
         const PgTypeDesc *d = (*slot)->desc;

@@ -1,0 +1,480 @@
+// The compiler: a checked program to bytecode for the VM. Each function becomes a flat
+// `[Int]`: an opcode followed by its operands. Locals live in numbered slots of the
+// function's frame (parameters first); expressions use the stack above them.
+
+import ast
+import value
+import parser
+
+pub const CONST: Int = 0
+pub const LOAD: Int = 1
+pub const STORE: Int = 2
+pub const POP: Int = 3
+pub const ADD: Int = 4
+pub const SUB: Int = 5
+pub const MUL: Int = 6
+pub const DIV: Int = 7
+pub const MOD: Int = 8
+pub const NEG: Int = 9
+pub const NOT: Int = 10
+pub const EQ: Int = 11
+pub const NE: Int = 12
+pub const LT: Int = 13
+pub const LE: Int = 14
+pub const GT: Int = 15
+pub const GE: Int = 16
+pub const JMP: Int = 17
+pub const JF: Int = 18
+pub const JFK: Int = 19
+pub const JTK: Int = 20
+pub const CALL: Int = 21
+pub const RET: Int = 22
+pub const ARR: Int = 23
+pub const INDEX: Int = 24
+pub const SETIDX: Int = 25
+pub const LEN: Int = 26
+pub const PUSH: Int = 27
+pub const POPA: Int = 28
+pub const STR: Int = 29
+pub const PRINT: Int = 30
+pub const NIL: Int = 31
+// fused forms the compiler emits for common shapes
+// `x = x + k` or `x = x - k` with a constant int k: INCR slot k sub (sub: 1 for `-`)
+pub const INCR: Int = 32
+// `a op b` comparing two locals (ints or strs), then a jump if false: CMPJF slot_a op slot_b target
+pub const CMPJF: Int = 33
+// `x op k` with a constant int k on the right: BINK op k (op one of ADD..GE, k a constant)
+pub const BINK: Int = 34
+// `a op k` comparing a local with a constant int, then a jump if false: CMPKJF slot op k target
+pub const CMPKJF: Int = 35
+// `x = x + e` for a local x (an int or a str), after e: APPEND slot. A str grows in place
+pub const APPEND: Int = 36
+
+pub const NAMES: [Str] = [
+    "CONST", "LOAD", "STORE", "POP", "ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "NOT", "EQ", "NE", "LT", "LE", "GT", "GE",
+    "JMP", "JF", "JFK", "JTK", "CALL", "RET", "ARR", "INDEX", "SETIDX", "LEN", "PUSH", "POPA", "STR", "PRINT", "NIL", "INCR",
+    "CMPJF", "BINK", "CMPKJF", "APPEND",
+]
+
+/// How many operands each opcode takes.
+pub const ARGS: [Int] = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 2, 4, 1]
+
+pub struct Code {
+    name: Str,
+    nparams: Int,
+    nslots: Int,
+    ops: [Int],
+    lines: [Int],
+}
+
+pub struct Bytecode {
+    funcs: [Code],
+    consts: [value.Value],
+    main: Int,
+}
+
+struct Local {
+    name: Str,
+    slot: Int,
+}
+
+struct Loop {
+    start: Int,
+    line: Int,
+    breaks: [Int],
+    conts: [Int],
+}
+
+struct Cc {
+    fidx: HashMap[Str, Int],
+    consts: [value.Value],
+    ints: HashMap[Int, Int],
+    strs: HashMap[Str, Int],
+    ops: [Int],
+    lines: [Int],
+    locals: [Local],
+    next: Int,
+    max: Int,
+    loops: [Loop],
+    fuse: Bool,
+}
+
+fn emit(inout c: Cc, line: Int, op: Int) {
+    c.ops.push(op)
+    c.lines.push(line)
+}
+
+fn emit1(inout c: Cc, line: Int, op: Int, a: Int) {
+    emit(&c, line, op)
+    emit(&c, line, a)
+}
+
+// a jump with its target still to fill in: the index of the operand
+fn jump(inout c: Cc, line: Int, op: Int) -> Int {
+    emit1(&c, line, op, -1)
+    c.ops.len() - 1
+}
+
+fn patch(inout c: Cc, at: Int) {
+    c.ops[at] = c.ops.len()
+}
+
+fn konst(inout c: Cc, v: value.Value) -> Int {
+    match v {
+        value.I(n) => {
+            match c.ints.get(n) {
+                Some(k) => return k,
+                None => {
+                    c.ints.set(n, c.consts.len())
+                }
+            }
+        }
+        value.S(s) => {
+            match c.strs.get(s) {
+                Some(k) => return k,
+                None => {
+                    c.strs.set(s, c.consts.len())
+                }
+            }
+        }
+        _ => {}
+    }
+    c.consts.push(v)
+    c.consts.len() - 1
+}
+
+fn slot_of(c: Cc, n: Str) -> Int {
+    var i = c.locals.len() - 1
+    while i >= 0 {
+        if c.locals[i].name == n {
+            return c.locals[i].slot
+        }
+        i -= 1
+    }
+    panic("kite: no slot for {n}")
+}
+
+fn declare(inout c: Cc, n: Str) -> Int {
+    let s = c.next
+    c.locals.push(Local { name: n, slot: s })
+    c.next += 1
+    if c.next > c.max {
+        c.max = c.next
+    }
+    s
+}
+
+const CMPS: [Str] = ["==", "!=", "<", "<=", ">", ">="]
+
+fn expr(inout c: Cc, e: ast.Expr) {
+    match e {
+        ast.IntE(n, p) => {
+            let k = konst(&c, value.I(n))
+            emit1(&c, p.line, CONST, k)
+        }
+        ast.StrE(s, p) => {
+            let k = konst(&c, value.S(s))
+            emit1(&c, p.line, CONST, k)
+        }
+        ast.BoolE(b, p) => {
+            let k = konst(&c, value.B(b))
+            emit1(&c, p.line, CONST, k)
+        }
+        ast.VarE(n, p) => emit1(&c, p.line, LOAD, slot_of(c, n)),
+        ast.Unary(op, x, p) => {
+            expr(&c, x)
+            emit(&c, p.line, if op == "-" { NEG } else { NOT })
+        }
+        ast.Binary(op, a, b, p) => {
+            if op == "&&" || op == "||" {
+                expr(&c, a)
+                let j = jump(&c, p.line, if op == "&&" { JFK } else { JTK })
+                expr(&c, b)
+                patch(&c, j)
+                return
+            }
+            let code = value.code_of(op)
+            expr(&c, a)
+            if c.fuse {
+                match b {
+                    ast.IntE(n, _) => {
+                        let k = konst(&c, value.I(n))
+                        emit(&c, p.line, BINK)
+                        emit(&c, p.line, code)
+                        emit(&c, p.line, k)
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            expr(&c, b)
+            emit(&c, p.line, code)
+        }
+        ast.Index(a, i, p) => {
+            expr(&c, a)
+            expr(&c, i)
+            emit(&c, p.line, INDEX)
+        }
+        ast.ArrayE(xs, p) => {
+            for x in xs {
+                expr(&c, x)
+            }
+            emit1(&c, p.line, ARR, xs.len())
+        }
+        ast.Call(f, args, p) => {
+            for a in args {
+                expr(&c, a)
+            }
+            if f == "len" {
+                emit(&c, p.line, LEN)
+            } else if f == "push" {
+                emit(&c, p.line, PUSH)
+            } else if f == "pop" {
+                emit(&c, p.line, POPA)
+            } else if f == "str" {
+                emit(&c, p.line, STR)
+            } else {
+                emit(&c, p.line, CALL)
+                emit(&c, p.line, c.fidx.get(f).unwrap())
+                emit(&c, p.line, args.len())
+            }
+        }
+    }
+}
+
+fn block(inout c: Cc, body: [ast.Stmt]) {
+    let mark = c.locals.len()
+    let next = c.next
+    for s in body {
+        stmt(&c, s)
+    }
+    c.locals.truncate(mark)
+    c.next = next
+}
+
+// `x = x + k`, `x = k + x` or `x = x - k` with a constant k, for INCR: (k, sub)
+fn increment(n: Str, e: ast.Expr) -> Option[(Int, Int)] {
+    match e {
+        ast.Binary(op, ast.VarE(a, _), ast.IntE(k, _), _) => {
+            if a == n && (op == "+" || op == "-") {
+                return Some((k, if op == "-" { 1 } else { 0 }))
+            }
+            None
+        }
+        ast.Binary("+", ast.IntE(k, _), ast.VarE(a, _), _) => if a == n { Some((k, 0)) } else { None },
+        _ => None,
+    }
+}
+
+// compile a condition and a jump taken when it is false; the operand index to patch
+fn cond_jump(inout c: Cc, cond: ast.Expr) -> Int {
+    if c.fuse {
+        match cond {
+            ast.Binary(op, ast.VarE(a, _), ast.IntE(n, _), p) if CMPS.contains(op) => {
+                let code = value.code_of(op)
+                let k = konst(&c, value.I(n))
+                emit(&c, p.line, CMPKJF)
+                emit(&c, p.line, slot_of(c, a))
+                emit(&c, p.line, code)
+                emit(&c, p.line, k)
+                emit(&c, p.line, -1)
+                return c.ops.len() - 1
+            }
+            ast.Binary(op, ast.VarE(a, _), ast.VarE(b, _), p) if CMPS.contains(op) => {
+                emit(&c, p.line, CMPJF)
+                emit(&c, p.line, slot_of(c, a))
+                emit(&c, p.line, value.code_of(op))
+                emit(&c, p.line, slot_of(c, b))
+                emit(&c, p.line, -1)
+                return c.ops.len() - 1
+            }
+            _ => {}
+        }
+    }
+    expr(&c, cond)
+    jump(&c, ast.pos_of(cond).line, JF)
+}
+
+fn stmt(inout c: Cc, s: ast.Stmt) {
+    match s {
+        ast.Let(n, _, _, e, p) => {
+            expr(&c, e)
+            let slot = declare(&c, n)
+            emit1(&c, p.line, STORE, slot)
+        }
+        ast.Assign(n, e, p) => {
+            if c.fuse {
+                match increment(n, e) {
+                    Some((k, sub)) => {
+                        // the line of the operator, where the interpreter reports an overflow
+                        let line = match e {
+                            ast.Binary(_, _, _, q) => q.line,
+                            _ => p.line,
+                        }
+                        emit(&c, line, INCR)
+                        emit(&c, line, slot_of(c, n))
+                        emit(&c, line, k)
+                        emit(&c, line, sub)
+                        return
+                    }
+                    None => {}
+                }
+            }
+            if c.fuse {
+                match e {
+                    ast.Binary("+", ast.VarE(x, _), r, q) if x == n => {
+                        expr(&c, r)
+                        emit1(&c, q.line, APPEND, slot_of(c, n))
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            expr(&c, e)
+            emit1(&c, p.line, STORE, slot_of(c, n))
+        }
+        ast.SetIndex(a, i, v, p) => {
+            expr(&c, a)
+            expr(&c, i)
+            expr(&c, v)
+            emit(&c, p.line, SETIDX)
+        }
+        ast.If(cond, t, e, p) => {
+            match cond {
+                // the optimizer leaves `if true` for a branch it chose
+                ast.BoolE(true, _) => {
+                    block(&c, t)
+                    return
+                }
+                _ => {}
+            }
+            let jf = cond_jump(&c, cond)
+            block(&c, t)
+            if e.is_empty() {
+                patch(&c, jf)
+            } else {
+                let j = jump(&c, p.line, JMP)
+                patch(&c, jf)
+                block(&c, e)
+                patch(&c, j)
+            }
+        }
+        ast.While(cond, b, _) => {
+            let start = c.ops.len()
+            c.loops.push(Loop { start: start, line: ast.pos_of(cond).line, breaks: [], conts: [] })
+            var exit = -1
+            match cond {
+                ast.BoolE(true, _) => {}
+                _ => exit = cond_jump(&c, cond),
+            }
+            block(&c, b)
+            emit1(&c, ast.pos_of(cond).line, JMP, start)
+            if exit >= 0 {
+                patch(&c, exit)
+            }
+            let lp = c.loops.pop().unwrap()
+            for at in lp.breaks {
+                patch(&c, at)
+            }
+            for at in lp.conts {
+                c.ops[at] = start
+            }
+        }
+        ast.Return(e, p) => {
+            match e {
+                Some(x) => expr(&c, x),
+                None => emit(&c, p.line, NIL),
+            }
+            emit(&c, p.line, RET)
+        }
+        ast.Break(p) => {
+            let at = jump(&c, p.line, JMP)
+            c.loops[c.loops.len() - 1].breaks.push(at)
+        }
+        ast.Continue(_) => {
+            // a jump back: a step limit reached there is reported at the loop's line
+            let line = c.loops[c.loops.len() - 1].line
+            let at = jump(&c, line, JMP)
+            c.loops[c.loops.len() - 1].conts.push(at)
+        }
+        ast.Print(e, p) => {
+            expr(&c, e)
+            emit(&c, p.line, PRINT)
+        }
+        ast.ExprS(e, p) => {
+            expr(&c, e)
+            match e {
+                ast.Call(f, _, _) => {
+                    // push returns no value on the stack; every other call does
+                    if f != "push" {
+                        emit(&c, p.line, POP)
+                    }
+                }
+                _ => emit(&c, p.line, POP),
+            }
+        }
+    }
+}
+
+/// Bytecode for a checked program; `fuse` turns on the fused instructions.
+pub fn compile(p: ast.Program, fuse: Bool) -> Bytecode {
+    var fidx: HashMap[Str, Int] = HashMap.new()
+    for k in 0..p.funcs.len() {
+        fidx.set(p.funcs[k].name, k)
+    }
+    var c = Cc { fidx: fidx, consts: [], ints: HashMap.new(), strs: HashMap.new(), ops: [], lines: [], locals: [], next: 0, max: 0, loops: [], fuse: fuse }
+    var funcs: [Code] = []
+    for f in p.funcs {
+        c.ops = []
+        c.lines = []
+        c.locals = []
+        c.next = 0
+        c.max = 0
+        for q in f.params {
+            let _ = declare(&c, q.name)
+        }
+        block(&c, f.body)
+        // falling off the end returns nothing
+        emit(&c, f.pos.line, NIL)
+        emit(&c, f.pos.line, RET)
+        funcs.push(Code { name: f.name, nparams: f.params.len(), nslots: c.max, ops: c.ops, lines: c.lines })
+    }
+    Bytecode { funcs: funcs, consts: c.consts, main: fidx.get("main").unwrap() }
+}
+
+/// A listing of the bytecode, one instruction per line (`kite dis`).
+pub fn disassemble(b: Bytecode) -> Str {
+    var sb = StrBuilder.new()
+    for f in b.funcs {
+        sb.push("fn {f.name} (params {f.nparams}, slots {f.nslots})\n")
+        var i = 0
+        while i < f.ops.len() {
+            let op = f.ops[i]
+            var line = "{i.to_str().pad_left(5)}  {NAMES[op]}"
+            for k in 1..ARGS[op] + 1 {
+                line = line + " {f.ops[i + k]}"
+            }
+            if op == CONST {
+                line = line + "    ; {value.show(value.new_heap(), b.consts[f.ops[i + 1]])}"
+            }
+            sb.push(line)
+            sb.push("\n")
+            i += 1 + ARGS[op]
+        }
+    }
+    sb.to_str()
+}
+
+test "operator codes are opcodes" {
+    assert(value.ADD == ADD && value.SUB == SUB && value.MUL == MUL && value.DIV == DIV && value.MOD == MOD)
+    assert(value.EQ == EQ && value.NE == NE && value.LT == LT && value.LE == LE && value.GT == GT && value.GE == GE)
+    assert(NAMES.len() == ARGS.len())
+}
+
+test "fused forms" {
+    let p = parser.parse("fn main() \{ var i = 0\n var n = 3\n while i <= n \{ i = i + 1 \}\n if i > 2 \{ print i * 2 \} \}").unwrap()
+    let plain = disassemble(compile(p, false))
+    let fused = disassemble(compile(p, true))
+    assert(!plain.contains("CMPJF") && !plain.contains("INCR") && !plain.contains("BINK"))
+    assert(fused.contains("CMPJF 0 14 1") && fused.contains("INCR 0 1 0") && fused.contains("CMPKJF 0 15") && fused.contains("BINK 6"))
+}

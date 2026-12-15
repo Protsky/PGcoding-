@@ -27,7 +27,7 @@ compiler is fixed at the root, and the program stays as a permanent regression t
 | 0 | lisp (interpreter), ledger (SQLite), logstat (log analysis) | done before this programme: [FINDINGS.md](FINDINGS.md) |
 | 1 | A `snap` (backup tool), B `tracker` (SQLite issue tracker), C `kvd` (HTTP KV service), D `colq` (columnar query engine) | done: 18.5k lines, 51 findings, every critical one fixed ([PROGRESS.md](PROGRESS.md)) |
 | 2 | E `jobq`: an integrated application using A-D's capabilities (HTTP API, SQLite, threads, processes, config, logging, auth, CLI client) | done: 1.7k lines, 10 findings, 6 fixed at the root, 1 partly ([jobq/FINDINGS.md](jobq/FINDINGS.md)) |
-| 3 | F+: a compiler or static analyser written in PG, a concurrent job system, a numerical simulation, a package-manager-like tool | planned, chosen by what phases 1-2 leave untested |
+| 3 | F+: a compiler or static analyser written in PG, a concurrent job system, a numerical simulation, a package-manager-like tool | in progress: F1 `kite` (compiler + bytecode VM + fuzzer, 3.5k lines, 8 findings, 6 fixed: [kite/FINDINGS.md](kite/FINDINGS.md)) done; next a simulation, a package-manager-like tool, a concurrent job system |
 
 Each phase ends with: findings fixed at the root, regression tests, all earlier apps
 rebuilt and re-run, benchmarks re-measured, this journal updated.

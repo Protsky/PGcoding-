@@ -1,0 +1,8 @@
+tests/err_types.kt:1:1: error: `half` can end without returning its int
+tests/err_types.kt:9:5: error: `a` is declared with `let`: declare it with `var` to assign to it
+tests/err_types.kt:10:13: error: `+` needs two ints, found int and str (turn an int into text with `str(n)`)
+tests/err_types.kt:11:11: error: unknown name `missing`
+tests/err_types.kt:12:14: error: cannot tell the type of `[]` here: give the variable a type, `let xs: [int] = []`
+tests/err_types.kt:13:11: error: `half` takes 1 argument, 2 given
+tests/err_types.kt:14:5: error: `continue` outside a loop
+[exit 1]

@@ -1,0 +1,23 @@
+// xs.truncate(n) keeps the first n elements; a copy taken before is unchanged.
+
+fn main(io: Io) {
+    var xs = ["a", "b", "c", "d"]
+    let before = xs
+    xs.truncate(2)
+    io.println("{xs} {before}")
+    xs.truncate(10)
+    io.println("{xs}")
+    var ys = [[1, 2], [3], [4, 5, 6]]
+    ys.truncate(1)
+    io.println("{ys} {ys.len()}")
+    ys.truncate(0)
+    io.println("{ys.is_empty()}")
+    match __catch_panic(fn() {
+        var zs = [1]
+        zs.truncate(-1)
+    }) {
+        // the message without its location, which holds the path the test was run with
+        Some(m) => io.println("negative: {m.split(" (at ")[0]}"),
+        None => io.println("negative: no panic (wrong)"),
+    }
+}

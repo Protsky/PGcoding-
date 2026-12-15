@@ -1,0 +1,26 @@
+// `checked_add`, `checked_sub` and `checked_mul` compile inline (no call, no frame); a
+// local or a function of the same name still hides them
+fn checked_twice(a: Int) -> Option[Int] {
+    match checked_mul(a, 2) {
+        Some(x) => checked_add(x, 0),
+        None => None,
+    }
+}
+
+fn sum_or_none(xs: [Int]) -> Option[Int] {
+    var s = 0
+    for x in xs {
+        s = checked_add(s, x)?
+    }
+    Some(s)
+}
+
+fn main(io: Io) {
+    io.println("{checked_add(Int.MAX, 1)} {checked_add(Int.MAX - 1, 1)} {checked_sub(Int.MIN, 1)} {checked_sub(5, 7)}")
+    io.println("{checked_mul(1 << 62, 2)} {checked_mul(-3, 4)} {checked_twice(Int.MAX / 2)} {checked_twice(Int.MAX)}")
+    io.println("{checked_mul(Int.MIN, -1)} {checked_mul(Int.MIN, 1)} {checked_sub(0, Int.MIN)}")
+    io.println("{Int.MAX.checked_add(1)} {(3).checked_mul(5)}")
+    io.println("{sum_or_none([1, 2, 3])} {sum_or_none([Int.MAX, 1])}")
+    let checked_add = fn(a: Int, b: Int) -> Int { a - b }
+    io.println("{checked_add(5, 2)}")
+}

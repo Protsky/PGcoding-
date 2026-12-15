@@ -1,0 +1,494 @@
+// The type checker: every error of the program, in source order. Types are checked
+// before anything runs, so the interpreters only meet runtime errors (division by zero,
+// an index out of range, overflow, too deep a recursion).
+
+import lexer
+import ast
+import parser
+
+pub struct Diag {
+    msg: Str,
+    pos: lexer.Pos,
+}
+
+pub struct Sig {
+    name: Str,
+    params: [ast.Type],
+    ret: ast.Type,
+}
+
+struct Var {
+    name: Str,
+    ty: ast.Type,
+    mutable: Bool,
+}
+
+struct Ck {
+    sigs: HashMap[Str, Sig],
+    vars: [Var],
+    loops: Int,
+    ret: ast.Type,
+    errors: [Diag],
+}
+
+pub const BUILTINS: [Str] = ["len", "push", "pop", "str"]
+
+fn report(inout c: Ck, pos: lexer.Pos, msg: Str) {
+    c.errors.push(Diag { msg: msg, pos: pos })
+}
+
+fn same(a: ast.Type, b: ast.Type) -> Bool {
+    match (a, b) {
+        (ast.TErr, _) => true,
+        (_, ast.TErr) => true,
+        (ast.TArr(x), ast.TArr(y)) => same(x, y),
+        _ => a == b,
+    }
+}
+
+fn lookup(c: Ck, n: Str) -> Option[Var] {
+    var i = c.vars.len() - 1
+    while i >= 0 {
+        if c.vars[i].name == n {
+            return Some(c.vars[i])
+        }
+        i -= 1
+    }
+    None
+}
+
+// the type of `e`; `want` is the type the context expects (it gives `[]` its type)
+fn expr(inout c: Ck, e: ast.Expr, want: Option[ast.Type]) -> ast.Type {
+    match e {
+        ast.IntE(_, _) => ast.TInt,
+        ast.StrE(_, _) => ast.TStr,
+        ast.BoolE(_, _) => ast.TBool,
+        ast.VarE(n, pos) => {
+            match lookup(c, n) {
+                Some(v) => v.ty,
+                None => {
+                    if c.sigs.contains(n) || BUILTINS.contains(n) {
+                        report(&c, pos, "`{n}` is a function: call it with `{n}(...)`")
+                    } else {
+                        report(&c, pos, "unknown name `{n}`")
+                    }
+                    ast.TErr
+                }
+            }
+        }
+        ast.Unary(op, x, pos) => {
+            let t = expr(&c, x, None)
+            let need = if op == "-" { ast.TInt } else { ast.TBool }
+            if !same(t, need) {
+                report(&c, pos, "`{op}` needs {ast.type_name(need)}, found {ast.type_name(t)}")
+                return ast.TErr
+            }
+            need
+        }
+        ast.Binary(op, a, b, pos) => binary(&c, op, a, b, pos),
+        ast.Call(f, args, pos) => call(&c, f, args, pos),
+        ast.Index(a, i, pos) => {
+            let ta = expr(&c, a, None)
+            let ti = expr(&c, i, Some(ast.TInt))
+            if !same(ti, ast.TInt) {
+                report(&c, ast.pos_of(i), "an index must be int, found {ast.type_name(ti)}")
+            }
+            match ta {
+                ast.TArr(el) => el,
+                ast.TErr => ast.TErr,
+                t => {
+                    report(&c, pos, "only arrays can be indexed, found {ast.type_name(t)}")
+                    ast.TErr
+                }
+            }
+        }
+        ast.ArrayE(xs, pos) => {
+            let el_want = match want {
+                Some(ast.TArr(el)) => Some(el),
+                _ => None,
+            }
+            if xs.is_empty() {
+                return match el_want {
+                    Some(el) => ast.TArr(el),
+                    None => {
+                        report(&c, pos, "cannot tell the type of `[]` here: give the variable a type, `let xs: [int] = []`")
+                        ast.TErr
+                    }
+                }
+            }
+            var el = expr(&c, xs[0], el_want)
+            for k in 1..xs.len() {
+                let t = expr(&c, xs[k], Some(el))
+                if !same(t, el) {
+                    report(&c, ast.pos_of(xs[k]), "array elements must have one type: {ast.type_name(el)} then {ast.type_name(t)}")
+                } else if el == ast.TErr {
+                    el = t
+                }
+            }
+            ast.TArr(el)
+        }
+    }
+}
+
+fn binary(inout c: Ck, op: Str, a: ast.Expr, b: ast.Expr, pos: lexer.Pos) -> ast.Type {
+    let ta = expr(&c, a, None)
+    let tb = expr(&c, b, Some(ta))
+    if ta == ast.TErr || tb == ast.TErr {
+        return if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" { ta } else { ast.TBool }
+    }
+    if op == "&&" || op == "||" {
+        if ta != ast.TBool || tb != ast.TBool {
+            report(&c, pos, "`{op}` needs bool on both sides, found {ast.type_name(ta)} and {ast.type_name(tb)}")
+        }
+        return ast.TBool
+    }
+    if op == "==" || op == "!=" {
+        if !same(ta, tb) {
+            report(&c, pos, "cannot compare {ast.type_name(ta)} with {ast.type_name(tb)}")
+        } else if ta != ast.TInt && ta != ast.TBool && ta != ast.TStr {
+            report(&c, pos, "only int, bool and str can be compared with `{op}`")
+        }
+        return ast.TBool
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if !same(ta, tb) || (ta != ast.TInt && ta != ast.TStr) {
+            report(&c, pos, "`{op}` compares two ints or two strs, found {ast.type_name(ta)} and {ast.type_name(tb)}")
+        }
+        return ast.TBool
+    }
+    if op == "+" && ta == ast.TStr && tb == ast.TStr {
+        return ast.TStr
+    }
+    if ta != ast.TInt || tb != ast.TInt {
+        let hint = if op == "+" && (ta == ast.TStr || tb == ast.TStr) { " (turn an int into text with `str(n)`)" } else { "" }
+        report(&c, pos, "`{op}` needs two ints, found {ast.type_name(ta)} and {ast.type_name(tb)}{hint}")
+        return ast.TErr
+    }
+    ast.TInt
+}
+
+fn arity(inout c: Ck, f: Str, args: [ast.Expr], n: Int, pos: lexer.Pos) -> Bool {
+    if args.len() != n {
+        report(&c, pos, "`{f}` takes {n} argument{if n == 1 { "" } else { "s" }}, {args.len()} given")
+        for a in args {
+            let _ = expr(&c, a, None)
+        }
+        return false
+    }
+    true
+}
+
+fn call(inout c: Ck, f: Str, args: [ast.Expr], pos: lexer.Pos) -> ast.Type {
+    if lookup(c, f).is_some() {
+        report(&c, pos, "`{f}` is a variable, not a function")
+        return ast.TErr
+    }
+    if f == "len" || f == "pop" {
+        if !arity(&c, f, args, 1, pos) {
+            return if f == "len" { ast.TInt } else { ast.TErr }
+        }
+        return match expr(&c, args[0], None) {
+            ast.TArr(el) => if f == "len" { ast.TInt } else { el },
+            ast.TStr => {
+                if f == "len" {
+                    ast.TInt
+                } else {
+                    report(&c, pos, "`pop` needs an array, found str")
+                    ast.TErr
+                }
+            }
+            ast.TErr => if f == "len" { ast.TInt } else { ast.TErr },
+            t => {
+                report(&c, pos, "`{f}` needs an array{if f == "len" { " or a str" } else { "" }}, found {ast.type_name(t)}")
+                if f == "len" { ast.TInt } else { ast.TErr }
+            }
+        }
+    }
+    if f == "push" {
+        if !arity(&c, f, args, 2, pos) {
+            return ast.TVoid
+        }
+        let ta = expr(&c, args[0], None)
+        match ta {
+            ast.TArr(el) => {
+                let tv = expr(&c, args[1], Some(el))
+                if !same(tv, el) {
+                    report(&c, ast.pos_of(args[1]), "cannot push {ast.type_name(tv)} onto {ast.type_name(ta)}")
+                }
+            }
+            ast.TErr => {
+                let _ = expr(&c, args[1], None)
+            }
+            t => report(&c, pos, "`push` needs an array, found {ast.type_name(t)}"),
+        }
+        return ast.TVoid
+    }
+    if f == "str" {
+        if arity(&c, f, args, 1, pos) {
+            let t = expr(&c, args[0], None)
+            if !same(t, ast.TInt) && !same(t, ast.TBool) {
+                report(&c, pos, "`str` turns an int or a bool into text, found {ast.type_name(t)}")
+            }
+        }
+        return ast.TStr
+    }
+    match c.sigs.get(f) {
+        Some(sig) => {
+            if arity(&c, f, args, sig.params.len(), pos) {
+                for k in 0..args.len() {
+                    let t = expr(&c, args[k], Some(sig.params[k]))
+                    if !same(t, sig.params[k]) {
+                        report(&c, ast.pos_of(args[k]), "argument {k + 1} of `{f}` must be {ast.type_name(sig.params[k])}, found {ast.type_name(t)}")
+                    }
+                }
+            }
+            sig.ret
+        }
+        None => {
+            report(&c, pos, "unknown function `{f}`")
+            for a in args {
+                let _ = expr(&c, a, None)
+            }
+            ast.TErr
+        }
+    }
+}
+
+// whether running `body` always ends in a `return` (or a loop that never ends)
+fn returns(body: [ast.Stmt]) -> Bool {
+    for s in body {
+        match s {
+            ast.Return(_, _) => return true,
+            ast.If(_, t, e, _) => {
+                if returns(t) && returns(e) {
+                    return true
+                }
+            }
+            ast.While(ast.BoolE(true, _), b, _) => {
+                if !breaks(b) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// whether `body` has a `break` for the loop it is in (not one of an inner loop)
+fn breaks(body: [ast.Stmt]) -> Bool {
+    for s in body {
+        match s {
+            ast.Break(_) => return true,
+            ast.If(_, t, e, _) => {
+                if breaks(t) || breaks(e) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn not_void(inout c: Ck, t: ast.Type, pos: lexer.Pos, what: Str) {
+    if t == ast.TVoid {
+        report(&c, pos, "{what} has no value: the function returns nothing")
+    }
+}
+
+fn block(inout c: Ck, body: [ast.Stmt]) {
+    let mark = c.vars.len()
+    for s in body {
+        stmt(&c, s)
+    }
+    while c.vars.len() > mark {
+        let _ = c.vars.pop()
+    }
+}
+
+fn stmt(inout c: Ck, s: ast.Stmt) {
+    match s {
+        ast.Let(n, m, ann, e, pos) => {
+            let t = expr(&c, e, ann)
+            not_void(&c, t, ast.pos_of(e), "the value of `{n}`")
+            var ty = t
+            match ann {
+                Some(a) => {
+                    if !same(t, a) {
+                        report(&c, ast.pos_of(e), "`{n}` is declared {ast.type_name(a)} but its value is {ast.type_name(t)}")
+                    }
+                    ty = a
+                }
+                None => {}
+            }
+            if c.sigs.contains(n) || BUILTINS.contains(n) {
+                report(&c, pos, "`{n}` is a function name: choose another variable name")
+            }
+            c.vars.push(Var { name: n, ty: ty, mutable: m })
+        }
+        ast.Assign(n, e, pos) => {
+            match lookup(c, n) {
+                Some(v) => {
+                    let t = expr(&c, e, Some(v.ty))
+                    if !v.mutable {
+                        report(&c, pos, "`{n}` is declared with `let`: declare it with `var` to assign to it")
+                    } else if !same(t, v.ty) {
+                        report(&c, ast.pos_of(e), "`{n}` is {ast.type_name(v.ty)}, cannot assign {ast.type_name(t)}")
+                    }
+                }
+                None => {
+                    report(&c, pos, "unknown name `{n}`: declare it first with `var {n} = ...`")
+                    let _ = expr(&c, e, None)
+                }
+            }
+        }
+        ast.SetIndex(a, i, v, pos) => {
+            let el = expr(&c, ast.Index(a, i, pos), None)
+            let t = expr(&c, v, Some(el))
+            if !same(t, el) {
+                report(&c, ast.pos_of(v), "the element is {ast.type_name(el)}, cannot assign {ast.type_name(t)}")
+            }
+        }
+        ast.If(cond, t, e, _) => {
+            let tc = expr(&c, cond, Some(ast.TBool))
+            if !same(tc, ast.TBool) {
+                report(&c, ast.pos_of(cond), "a condition must be bool, found {ast.type_name(tc)}")
+            }
+            block(&c, t)
+            block(&c, e)
+        }
+        ast.While(cond, b, _) => {
+            let tc = expr(&c, cond, Some(ast.TBool))
+            if !same(tc, ast.TBool) {
+                report(&c, ast.pos_of(cond), "a condition must be bool, found {ast.type_name(tc)}")
+            }
+            c.loops += 1
+            block(&c, b)
+            c.loops -= 1
+        }
+        ast.Return(e, pos) => {
+            match e {
+                Some(x) => {
+                    let t = expr(&c, x, Some(c.ret))
+                    if c.ret == ast.TVoid {
+                        report(&c, pos, "this function returns nothing: `return` takes no value here")
+                    } else if !same(t, c.ret) {
+                        report(&c, ast.pos_of(x), "the function returns {ast.type_name(c.ret)}, found {ast.type_name(t)}")
+                    }
+                }
+                None => {
+                    if c.ret != ast.TVoid {
+                        report(&c, pos, "the function returns {ast.type_name(c.ret)}: `return` needs a value")
+                    }
+                }
+            }
+        }
+        ast.Break(pos) => {
+            if c.loops == 0 {
+                report(&c, pos, "`break` outside a loop")
+            }
+        }
+        ast.Continue(pos) => {
+            if c.loops == 0 {
+                report(&c, pos, "`continue` outside a loop")
+            }
+        }
+        ast.Print(e, _) => {
+            let t = expr(&c, e, None)
+            not_void(&c, t, ast.pos_of(e), "this")
+        }
+        ast.ExprS(e, pos) => {
+            match e {
+                ast.Call(_, _, _) => {
+                    let _ = expr(&c, e, None)
+                }
+                _ => {
+                    let _ = expr(&c, e, None)
+                    report(&c, pos, "this expression does nothing: print it, assign it, or remove it")
+                }
+            }
+        }
+    }
+}
+
+fn before(a: Diag, b: Diag) -> Int {
+    if a.pos.line != b.pos.line {
+        a.pos.line - b.pos.line
+    } else {
+        a.pos.col - b.pos.col
+    }
+}
+
+/// Every type error of `p`, by position; empty when the program is well typed.
+pub fn check(p: ast.Program) -> [Diag] {
+    var c = Ck { sigs: HashMap.new(), vars: [], loops: 0, ret: ast.TVoid, errors: [] }
+    for f in p.funcs {
+        if c.sigs.contains(f.name) {
+            report(&c, f.pos, "function `{f.name}` is defined twice")
+        } else if BUILTINS.contains(f.name) {
+            report(&c, f.pos, "`{f.name}` is a built-in function")
+        }
+        c.sigs.set(f.name, Sig { name: f.name, params: f.params.iter().map(fn(q: ast.Param) -> ast.Type { q.ty }).to_array(), ret: f.ret })
+    }
+    match c.sigs.get("main") {
+        Some(m) => {
+            if !m.params.is_empty() || m.ret != ast.TVoid {
+                let f = p.funcs.iter().find(fn(f: ast.Func) -> Bool { f.name == "main" }).unwrap()
+                report(&c, f.pos, "`main` takes no parameters and returns nothing")
+            }
+        }
+        None => report(&c, lexer.Pos { line: 1, col: 1 }, "no `main` function"),
+    }
+    for f in p.funcs {
+        c.vars = []
+        c.ret = f.ret
+        c.loops = 0
+        var seen: [Str] = []
+        for q in f.params {
+            if seen.contains(q.name) {
+                report(&c, f.pos, "parameter `{q.name}` appears twice in `{f.name}`")
+            }
+            seen.push(q.name)
+            c.vars.push(Var { name: q.name, ty: q.ty, mutable: false })
+        }
+        block(&c, f.body)
+        if f.ret != ast.TVoid && !returns(f.body) {
+            report(&c, f.pos, "`{f.name}` can end without returning its {ast.type_name(f.ret)}")
+        }
+    }
+    sort_by(c.errors, before)
+}
+
+fn errs(src: Str) -> [Str] {
+    let p = parser.parse(src).unwrap()
+    check(p).iter().map(fn(d: Diag) -> Str { "{d.pos.line}:{d.pos.col}: {d.msg}" }).to_array()
+}
+
+test "well typed" {
+    let src = "fn f(xs: [int], i: int) -> int \{ if i < len(xs) \{ return xs[i] \} else \{ return 0 \} \}\nfn main() \{\n var a: [[str]] = []\n push(a, [\"x\"])\n a[0][0] = \"y\" + str(1)\n print f([1, 2], 1)\n while true \{ break \}\n\}\n"
+    assert(errs(src) == [])
+}
+
+test "type errors" {
+    let src = "fn g() -> int \{ if true \{ return 1 \} \}\nfn main() \{\n let x = 1\n x = 2\n print y\n print 1 + \"a\"\n let e = []\n print g(1)\n break\n 1 + 2\n print [1, true]\n\}\n"
+    let got = errs(src)
+    assert(got == [
+        "1:1: `g` can end without returning its int",
+        "4:2: `x` is declared with `let`: declare it with `var` to assign to it",
+        "5:8: unknown name `y`",
+        "6:10: `+` needs two ints, found int and str (turn an int into text with `str(n)`)",
+        "7:10: cannot tell the type of `[]` here: give the variable a type, `let xs: [int] = []`",
+        "8:8: `g` takes 0 arguments, 1 given",
+        "9:2: `break` outside a loop",
+        "10:2: this expression does nothing: print it, assign it, or remove it",
+        "11:12: array elements must have one type: int then bool",
+    ])
+}
+
+test "functions and main" {
+    assert(errs("fn f() \{\}") == ["1:1: no `main` function"])
+    assert(errs("fn main(x: int) \{\}") == ["1:1: `main` takes no parameters and returns nothing"])
+    assert(errs("fn f() \{\}\nfn f() \{\}\nfn main() \{ let v = f() \}") == ["2:1: function `f` is defined twice", "3:21: the value of `v` has no value: the function returns nothing"])
+    assert(errs("fn main() \{ let len = 1 \}") == ["1:13: `len` is a function name: choose another variable name"])
+}

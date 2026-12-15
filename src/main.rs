@@ -709,6 +709,14 @@ fn real_main() -> ExitCode {
         ("build", None) => PathBuf::from(&out_name),
         _ => build_dir.join(&out_name),
     };
+    if let ("build", Some(o)) = (&cmd[..], &opts.out) {
+        if Path::new(o).is_dir() {
+            eprintln!(
+                "error: the output `{o}` is a directory: give `-o` a file name, such as `{o}/{out_name}`"
+            );
+            return ExitCode::from(1);
+        }
+    }
     // debug builds of programs without threads use tcc when it is installed: it
     // compiles about twenty times faster than an optimizing compiler
     let uses_threads = units.iter().any(|u| u.contains("#define PG_ATOMIC_RC"));

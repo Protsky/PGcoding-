@@ -416,6 +416,8 @@ pub enum Builtin {
     ArrJoin,
     ArrRepeat,
     ArrClear,
+    /// `xs.truncate(n)`: keep the first n elements
+    ArrTruncate,
     // strings
     StrLen,
     StrSlice,
@@ -465,6 +467,10 @@ pub enum Builtin {
     IntWrapAdd,
     IntWrapSub,
     IntWrapMul,
+    // `checked_add(a, b)` and the like: the prelude's functions, inlined
+    IntCheckedAdd,
+    IntCheckedSub,
+    IntCheckedMul,
     /// `a.wrapping_shl(n)`, `a.logical_shr(n)`: shifts that drop bits / fill with zeros
     IntWrapShl,
     IntLogicalShr,

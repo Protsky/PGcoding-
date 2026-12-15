@@ -1,0 +1,509 @@
+// The differential fuzzer: random well-typed programs, each run three ways (the reference
+// interpreter, the VM on the plain bytecode, the VM on the optimized and fused bytecode);
+// the three must print the same text and stop with the same error at the same line. Each
+// program also goes through the printer and the parser: printing the parsed text again
+// must give the same text.
+
+import std.random
+import lexer
+import ast
+import parser
+import check
+import interp
+import compile
+import vm
+import opt
+
+const STEPS: Int = 20000
+
+struct GVar {
+    name: Str,
+    ty: ast.Type,
+    mutable: Bool,
+}
+
+struct FSig {
+    name: Str,
+    params: [ast.Type],
+    ret: ast.Type,
+}
+
+struct G {
+    r: random.Rng,
+    vars: [GVar],
+    funcs: [FSig],
+    next: Int,
+    loops: Int,
+    ret: ast.Type,
+    // statements still allowed in this program: keeps programs small
+    budget: Int,
+}
+
+const P: lexer.Pos = lexer.Pos { line: 1, col: 1 }
+
+const STRS: [Str] = ["", "a", "kite", "é", "x y", "line\n", "tab\t", "q\"", "\\"]
+
+fn below(inout g: G, n: Int) -> Int {
+    g.r.below(n)
+}
+
+fn fresh(inout g: G, prefix: Str) -> Str {
+    g.next += 1
+    "{prefix}{g.next}"
+}
+
+fn int_lit(inout g: G) -> Int {
+    let k = below(&g, 20)
+    if k == 0 {
+        Int.MAX - below(&g, 3)
+    } else if k == 1 {
+        Int.MIN + below(&g, 3)
+    } else if k == 2 {
+        below(&g, 1000000) * 1000
+    } else {
+        below(&g, 21) - 5
+    }
+}
+
+fn some_type(inout g: G) -> ast.Type {
+    let k = below(&g, 10)
+    if k < 4 {
+        ast.TInt
+    } else if k < 6 {
+        ast.TStr
+    } else if k < 7 {
+        ast.TBool
+    } else if k < 9 {
+        ast.TArr(ast.TInt)
+    } else {
+        ast.TArr(ast.TStr)
+    }
+}
+
+fn vars_of(g: G, t: ast.Type) -> [GVar] {
+    g.vars.iter().filter(fn(v: GVar) -> Bool { v.ty == t }).to_array()
+}
+
+fn var_of(inout g: G, t: ast.Type) -> Option[ast.Expr] {
+    let vs = vars_of(g, t)
+    if vs.is_empty() {
+        None
+    } else {
+        Some(ast.VarE(vs[below(&g, vs.len())].name, P))
+    }
+}
+
+fn array_var(inout g: G) -> Option[(ast.Expr, ast.Type)] {
+    let vs = g.vars.iter().filter(fn(v: GVar) -> Bool {
+        match v.ty {
+            ast.TArr(_) => true,
+            _ => false,
+        }
+    }).to_array()
+    if vs.is_empty() {
+        return None
+    }
+    let v = vs[below(&g, vs.len())]
+    match v.ty {
+        ast.TArr(e) => Some((ast.VarE(v.name, P), e)),
+        _ => None,
+    }
+}
+
+fn calls_to(inout g: G, t: ast.Type, d: Int) -> Option[ast.Expr] {
+    let fs = g.funcs.iter().filter(fn(f: FSig) -> Bool { f.ret == t }).to_array()
+    if fs.is_empty() {
+        return None
+    }
+    let f = fs[below(&g, fs.len())]
+    var args: [ast.Expr] = []
+    for pt in f.params {
+        args.push(expr(&g, pt, d - 1))
+    }
+    Some(ast.Call(f.name, args, P))
+}
+
+// an index: mostly in range for short arrays, sometimes not
+fn index_expr(inout g: G, d: Int) -> ast.Expr {
+    if below(&g, 4) == 0 {
+        expr(&g, ast.TInt, d - 1)
+    } else {
+        ast.IntE(below(&g, 3), P)
+    }
+}
+
+fn leaf(inout g: G, t: ast.Type) -> ast.Expr {
+    if below(&g, 3) > 0 {
+        match var_of(&g, t) {
+            Some(v) => return v,
+            None => {}
+        }
+    }
+    match t {
+        ast.TInt => ast.IntE(int_lit(&g), P),
+        ast.TBool => ast.BoolE(below(&g, 2) == 0, P),
+        ast.TStr => ast.StrE(STRS[below(&g, STRS.len())], P),
+        ast.TArr(e) => {
+            // never empty: `[]` needs a type from its context
+            var xs: [ast.Expr] = []
+            for _ in 0..1 + below(&g, 3) {
+                xs.push(leaf(&g, e))
+            }
+            ast.ArrayE(xs, P)
+        }
+        _ => panic("gen: no value of this type"),
+    }
+}
+
+/// A random expression of type `t`, at most `d` levels deep.
+fn expr(inout g: G, t: ast.Type, d: Int) -> ast.Expr {
+    if d <= 0 || below(&g, 4) == 0 {
+        return leaf(&g, t)
+    }
+    let k = below(&g, 12)
+    if k == 0 {
+        match calls_to(&g, t, d) {
+            Some(c) => return c,
+            None => {}
+        }
+    }
+    if k == 1 {
+        // an element of an array variable
+        match array_var(&g) {
+            Some((a, e)) => {
+                if e == t {
+                    return ast.Index(a, index_expr(&g, d), P)
+                }
+            }
+            None => {}
+        }
+    }
+    match t {
+        ast.TInt => {
+            let j = below(&g, 10)
+            if j < 5 {
+                let ops = ["+", "-", "*", "/", "%"]
+                ast.Binary(ops[below(&g, ops.len())], expr(&g, ast.TInt, d - 1), expr(&g, ast.TInt, d - 1), P)
+            } else if j == 5 {
+                ast.Unary("-", expr(&g, ast.TInt, d - 1), P)
+            } else if j == 6 {
+                ast.Call("len", [expr(&g, ast.TStr, d - 1)], P)
+            } else if j == 7 {
+                match array_var(&g) {
+                    Some((a, _)) => ast.Call("len", [a], P),
+                    None => leaf(&g, t),
+                }
+            } else if j == 8 {
+                match var_of(&g, ast.TArr(ast.TInt)) {
+                    Some(a) => ast.Call("pop", [a], P),
+                    None => leaf(&g, t),
+                }
+            } else {
+                leaf(&g, t)
+            }
+        }
+        ast.TBool => {
+            let j = below(&g, 8)
+            if j < 3 {
+                let ops = ["<", "<=", ">", ">=", "==", "!="]
+                let ct = if below(&g, 3) == 0 { ast.TStr } else { ast.TInt }
+                ast.Binary(ops[below(&g, ops.len())], expr(&g, ct, d - 1), expr(&g, ct, d - 1), P)
+            } else if j < 5 {
+                ast.Binary(if j == 3 { "&&" } else { "||" }, expr(&g, ast.TBool, d - 1), expr(&g, ast.TBool, d - 1), P)
+            } else if j == 5 {
+                ast.Unary("!", expr(&g, ast.TBool, d - 1), P)
+            } else if j == 6 {
+                ast.Binary(if below(&g, 2) == 0 { "==" } else { "!=" }, expr(&g, ast.TBool, d - 1), expr(&g, ast.TBool, d - 1), P)
+            } else {
+                leaf(&g, t)
+            }
+        }
+        ast.TStr => {
+            let j = below(&g, 6)
+            if j < 2 {
+                ast.Binary("+", expr(&g, ast.TStr, d - 1), expr(&g, ast.TStr, d - 1), P)
+            } else if j == 2 {
+                ast.Call("str", [expr(&g, ast.TInt, d - 1)], P)
+            } else if j == 3 {
+                ast.Call("str", [expr(&g, ast.TBool, d - 1)], P)
+            } else if j == 4 {
+                match var_of(&g, ast.TArr(ast.TStr)) {
+                    Some(a) => ast.Call("pop", [a], P),
+                    None => leaf(&g, t),
+                }
+            } else {
+                leaf(&g, t)
+            }
+        }
+        ast.TArr(e) => {
+            var xs: [ast.Expr] = []
+            for _ in 0..1 + below(&g, 3) {
+                xs.push(expr(&g, e, d - 1))
+            }
+            ast.ArrayE(xs, P)
+        }
+        _ => panic("gen: no value of this type"),
+    }
+}
+
+fn block(inout g: G, n: Int) -> [ast.Stmt] {
+    let saved = g.vars.len()
+    var out: [ast.Stmt] = []
+    for _ in 0..n {
+        if g.budget <= 0 {
+            break
+        }
+        g.budget -= 1
+        for s in stmt(&g) {
+            out.push(s)
+        }
+    }
+    g.vars.truncate(saved)
+    out
+}
+
+fn cond(inout g: G) -> ast.Expr {
+    // often an int variable against a small constant: loop counters meet such bounds
+    if below(&g, 3) == 0 {
+        match var_of(&g, ast.TInt) {
+            Some(v) => {
+                let ops = ["<", "<=", ">", ">=", "==", "!="]
+                let o = ops[below(&g, ops.len())]
+                return ast.Binary(o, v, ast.IntE(below(&g, 5), P), P)
+            }
+            None => {}
+        }
+    }
+    expr(&g, ast.TBool, 3)
+}
+
+// one statement, or a few (a loop comes with its counter)
+fn stmt(inout g: G) -> [ast.Stmt] {
+    let k = below(&g, 20)
+    if k < 4 {
+        let t = some_type(&g)
+        let name = fresh(&g, "v")
+        let m = below(&g, 2) == 0
+        let empty = match t {
+            ast.TArr(_) => below(&g, 3) == 0,
+            _ => false,
+        }
+        let e = if empty { ast.ArrayE([], P) } else { expr(&g, t, 3) }
+        let ann = if empty || below(&g, 3) == 0 { Some(t) } else { None }
+        g.vars.push(GVar { name: name, ty: t, mutable: m })
+        return [ast.Let(name, m, ann, e, P)]
+    }
+    if k < 7 {
+        let ms = g.vars.iter().filter(fn(v: GVar) -> Bool { v.mutable }).to_array()
+        if !ms.is_empty() {
+            let v = ms[below(&g, ms.len())]
+            return [ast.Assign(v.name, expr(&g, v.ty, 3), P)]
+        }
+    }
+    if k == 7 {
+        match array_var(&g) {
+            Some((a, e)) => return [ast.SetIndex(a, index_expr(&g, 2), expr(&g, e, 2), P)],
+            None => {}
+        }
+    }
+    if k == 8 {
+        match array_var(&g) {
+            Some((a, e)) => return [ast.ExprS(ast.Call("push", [a, expr(&g, e, 2)], P), P)],
+            None => {}
+        }
+    }
+    if k == 9 {
+        match calls_to(&g, ast.TVoid, 3) {
+            Some(c) => return [ast.ExprS(c, P)],
+            None => {}
+        }
+    }
+    if k < 12 {
+        let c = cond(&g)
+        let nt = 1 + below(&g, 3)
+        let t = block(&g, nt)
+        let ne = below(&g, 3)
+        let e = block(&g, ne)
+        return [ast.If(c, t, e, P)]
+    }
+    if k == 12 && g.loops < 3 {
+        // a bounded loop: the body cannot assign the counter, so it always ends
+        let i = fresh(&g, "i")
+        let n = ast.IntE(below(&g, 6), P)
+        let shape = below(&g, 3)
+        // the bound in a variable (a fused compare of two locals), or a `while true` left
+        // with `break`
+        let lim = fresh(&g, "n")
+        let bound = if shape == 1 { ast.VarE(lim, P) } else { n }
+        let guard = ast.Binary("<", ast.VarE(i, P), bound, P)
+        g.loops += 1
+        var body = [ast.Assign(i, ast.Binary("+", ast.VarE(i, P), ast.IntE(1, P), P), P)]
+        if shape == 2 {
+            body = [ast.If(ast.Unary("!", guard, P), [ast.Break(P)], [], P), body[0]]
+        }
+        // the body reads the counter but never assigns it
+        g.vars.push(GVar { name: i, ty: ast.TInt, mutable: false })
+        let nb = 1 + below(&g, 3)
+        for s in block(&g, nb) {
+            body.push(s)
+        }
+        g.vars.pop()
+        g.loops -= 1
+        let init = ast.Let(i, true, None, ast.IntE(0, P), P)
+        if shape == 1 {
+            return [init, ast.Let(lim, false, None, n, P), ast.While(guard, body, P)]
+        }
+        return [init, ast.While(if shape == 2 { ast.BoolE(true, P) } else { guard }, body, P)]
+    }
+    if k == 13 && g.loops > 0 {
+        let c = cond(&g)
+        let s = if below(&g, 2) == 0 { ast.Break(P) } else { ast.Continue(P) }
+        return [ast.If(c, [s], [], P)]
+    }
+    if k == 14 && below(&g, 3) == 0 {
+        let c = cond(&g)
+        let r = match g.ret {
+            ast.TVoid => ast.Return(None, P),
+            t => ast.Return(Some(expr(&g, t, 2)), P),
+        }
+        return [ast.If(c, [r], [], P)]
+    }
+    let t = if below(&g, 2) == 0 { ast.TInt } else { some_type(&g) }
+    [ast.Print(expr(&g, t, 3), P)]
+}
+
+fn func(inout g: G, name: Str, params: [ast.Type], ret: ast.Type) -> ast.Func {
+    g.vars = []
+    g.ret = ret
+    g.loops = 0
+    var ps: [ast.Param] = []
+    for t in params {
+        let n = fresh(&g, "p")
+        ps.push(ast.Param { name: n, ty: t })
+        g.vars.push(GVar { name: n, ty: t, mutable: false })
+    }
+    let nb = 2 + below(&g, 5)
+    var body = block(&g, nb)
+    match ret {
+        ast.TVoid => {}
+        t => body.push(ast.Return(Some(expr(&g, t, 2)), P)),
+    }
+    ast.Func { name: name, params: ps, ret: ret, body: body, pos: P }
+}
+
+/// A random well-typed program; the same seed gives the same program.
+pub fn program(seed: Int) -> ast.Program {
+    var g = G { r: random.seeded(seed), vars: [], funcs: [], next: 0, loops: 0, ret: ast.TVoid, budget: 40 }
+    var fs: [ast.Func] = []
+    for k in 0..below(&g, 4) {
+        var params: [ast.Type] = []
+        for _ in 0..below(&g, 3) {
+            params.push(some_type(&g))
+        }
+        let rets = [ast.TInt, ast.TStr, ast.TBool, ast.TVoid]
+        let ret = rets[below(&g, rets.len())]
+        let name = "f{k}"
+        // a function may call itself: deep recursion is an error both engines report
+        if below(&g, 4) == 0 {
+            g.funcs.push(FSig { name: name, params: params, ret: ret })
+            fs.push(func(&g, name, params, ret))
+        } else {
+            let f = func(&g, name, params, ret)
+            g.funcs.push(FSig { name: name, params: params, ret: ret })
+            fs.push(f)
+        }
+    }
+    g.budget = 60
+    fs.push(func(&g, "main", [], ast.TVoid))
+    ast.Program { funcs: fs }
+}
+
+fn show(o: interp.Outcome) -> Str {
+    let err = match o.error {
+        Some(e) => "error at line {e.line}: {e.msg}",
+        None => "no error",
+    }
+    "{ast.quote(o.out)}, {err}"
+}
+
+fn limited(o: interp.Outcome) -> Bool {
+    match o.error {
+        Some(e) => e.msg == "step limit reached",
+        None => false,
+    }
+}
+
+fn same(a: interp.Outcome, b: interp.Outcome) -> Bool {
+    if a.out != b.out {
+        return false
+    }
+    match (a.error, b.error) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.msg == y.msg && x.line == y.line,
+        _ => false,
+    }
+}
+
+/// Runs `n` random programs from `seed` on; prints each disagreement, returns their count.
+pub fn fuzz(io: Io, n: Int, seed: Int) -> Int {
+    var bad = 0
+    var errors = 0
+    var limits = 0
+    var small = 0
+    for k in 0..n {
+        let s = seed + k
+        let text = ast.show_program(program(s))
+        let p = match parser.parse(text) {
+            Ok(p) => p,
+            Err(e) => {
+                io.println("seed {s}: the printed program does not parse ({e.pos.line}:{e.pos.col}: {e.msg}):\n{text}")
+                bad += 1
+                continue
+            }
+        }
+        // a negative literal prints as `(0 - n)`, which parses as a subtraction: from the
+        // first parse on, printing and parsing must change nothing
+        let once = ast.show_program(p)
+        let twice = match parser.parse(once) {
+            Ok(q) => ast.show_program(q),
+            Err(e) => "{e.pos.line}:{e.pos.col}: {e.msg}",
+        }
+        if twice != once {
+            io.println("seed {s}: printing the parsed program changes it:\n{once}")
+            bad += 1
+            continue
+        }
+        let diags = check.check(p)
+        if !diags.is_empty() {
+            io.println("seed {s}: the program does not check ({diags[0].pos.line}:{diags[0].pos.col}: {diags[0].msg}):\n{text}")
+            bad += 1
+            continue
+        }
+        let plain = compile.compile(p, false)
+        let fused = compile.compile(opt.optimize(p), true)
+        let a = interp.run(p, STEPS)
+        let b = vm.run(plain, STEPS)
+        let c = vm.run(fused, STEPS)
+        // again with a limit of a few loop steps: the engines must stop at the same point
+        let few = s % 6
+        let a2 = interp.run(p, few)
+        let b2 = vm.run(plain, few)
+        let c2 = vm.run(fused, few)
+        if !same(a, b) || !same(a, c) {
+            io.println("seed {s}: the engines disagree\n  interp: {show(a)}\n  vm:     {show(b)}\n  vm+opt: {show(c)}\n{once}")
+            bad += 1
+        } else if !same(a2, b2) || !same(a2, c2) {
+            io.println("seed {s}: the engines disagree with a limit of {few} steps\n  interp: {show(a2)}\n  vm:     {show(b2)}\n  vm+opt: {show(c2)}\n{once}")
+            bad += 1
+        } else if limited(a) {
+            limits += 1
+        } else if a.error != None {
+            errors += 1
+        }
+        if limited(a2) {
+            small += 1
+        }
+    }
+    io.println("{n} programs: {bad} disagreements, {errors} stopped by a runtime error, {limits} stopped at the step limit ({small} at the small limit)")
+    bad
+}

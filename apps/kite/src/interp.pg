@@ -1,0 +1,246 @@
+// The reference interpreter: walks the checked syntax tree directly, with variables
+// looked up by name. It is slow and simple on purpose: the fuzzer compares the compiler
+// and the VM against it.
+
+import ast
+import value
+
+enum Flow {
+    Next,
+    Brk,
+    Cont,
+    Ret(value.Value),
+}
+
+struct Slot {
+    name: Str,
+    v: value.Value,
+}
+
+struct In {
+    funcs: HashMap[Str, ast.Func],
+    heap: value.Heap,
+    vars: [Slot],
+    base: Int,
+    depth: Int,
+    out: StrBuilder,
+    steps: Int,
+    max_steps: Int,
+}
+
+pub struct Outcome {
+    out: Str,
+    error: Option[value.RtError],
+}
+
+fn rt[T](msg: Str, line: Int) -> Result[T, value.RtError] {
+    Err(value.RtError { msg: msg, line: line })
+}
+
+fn get(st: In, n: Str) -> value.Value {
+    var i = st.vars.len() - 1
+    while i >= st.base {
+        if st.vars[i].name == n {
+            return st.vars[i].v
+        }
+        i -= 1
+    }
+    panic("kite: unknown variable {n} (the checker should have caught this)")
+}
+
+fn put(inout st: In, n: Str, v: value.Value) {
+    var i = st.vars.len() - 1
+    while i >= st.base {
+        if st.vars[i].name == n {
+            st.vars[i].v = v
+            return
+        }
+        i -= 1
+    }
+    panic("kite: unknown variable {n}")
+}
+
+fn eval(inout st: In, e: ast.Expr) -> Result[value.Value, value.RtError] {
+    match e {
+        ast.IntE(n, _) => Ok(value.I(n)),
+        ast.StrE(s, _) => Ok(value.S(s)),
+        ast.BoolE(b, _) => Ok(value.B(b)),
+        ast.VarE(n, _) => Ok(get(st, n)),
+        ast.Unary(op, x, p) => {
+            let v = eval(&st, x)?
+            if op == "-" {
+                value.negate(v, p.line)
+            } else {
+                Ok(value.B(!value.as_bool(v)))
+            }
+        }
+        ast.Binary(op, a, b, p) => {
+            if op == "&&" {
+                if !value.as_bool(eval(&st, a)?) {
+                    return Ok(value.B(false))
+                }
+                return eval(&st, b)
+            }
+            if op == "||" {
+                if value.as_bool(eval(&st, a)?) {
+                    return Ok(value.B(true))
+                }
+                return eval(&st, b)
+            }
+            let x = eval(&st, a)?
+            let y = eval(&st, b)?
+            value.binary(op, x, y, p.line)
+        }
+        ast.Index(a, i, p) => {
+            let av = eval(&st, a)?
+            let iv = eval(&st, i)?
+            value.index(st.heap, av, iv, p.line)
+        }
+        ast.ArrayE(xs, _) => {
+            var vs: [value.Value] = []
+            for x in xs {
+                vs.push(eval(&st, x)?)
+            }
+            Ok(value.alloc(&st.heap, vs))
+        }
+        ast.Call(f, args, p) => {
+            var vs: [value.Value] = []
+            for x in args {
+                vs.push(eval(&st, x)?)
+            }
+            call(&st, f, vs, p.line)
+        }
+    }
+}
+
+fn call(inout st: In, f: Str, args: [value.Value], line: Int) -> Result[value.Value, value.RtError] {
+    if f == "len" {
+        return Ok(value.length(st.heap, args[0]))
+    }
+    if f == "push" {
+        value.push(&st.heap, args[0], args[1])
+        return Ok(value.I(0))
+    }
+    if f == "pop" {
+        return value.pop(&st.heap, args[0], line)
+    }
+    if f == "str" {
+        return Ok(value.to_str(args[0]))
+    }
+    let fd = st.funcs.get(f).unwrap()
+    if st.depth >= value.MAX_DEPTH {
+        return rt("too deep a recursion (more than {value.MAX_DEPTH} calls)", line)
+    }
+    let saved_base = st.base
+    let saved_len = st.vars.len()
+    st.base = saved_len
+    for k in 0..args.len() {
+        st.vars.push(Slot { name: fd.params[k].name, v: args[k] })
+    }
+    st.depth += 1
+    let r = block(&st, fd.body)
+    st.depth -= 1
+    st.vars.truncate(saved_len)
+    st.base = saved_base
+    match r? {
+        Ret(v) => Ok(v),
+        _ => Ok(value.I(0)),
+    }
+}
+
+fn block(inout st: In, body: [ast.Stmt]) -> Result[Flow, value.RtError] {
+    let mark = st.vars.len()
+    for s in body {
+        let f = exec(&st, s)
+        match f {
+            Ok(Next) => {}
+            other => {
+                st.vars.truncate(mark)
+                return other
+            }
+        }
+    }
+    st.vars.truncate(mark)
+    Ok(Next)
+}
+
+fn exec(inout st: In, s: ast.Stmt) -> Result[Flow, value.RtError] {
+    match s {
+        ast.Let(n, _, _, e, _) => {
+            let v = eval(&st, e)?
+            st.vars.push(Slot { name: n, v: v })
+            Ok(Next)
+        }
+        ast.Assign(n, e, _) => {
+            let v = eval(&st, e)?
+            put(&st, n, v)
+            Ok(Next)
+        }
+        ast.SetIndex(a, i, e, p) => {
+            let av = eval(&st, a)?
+            let iv = eval(&st, i)?
+            let v = eval(&st, e)?
+            value.set_index(&st.heap, av, iv, v, p.line)?
+            Ok(Next)
+        }
+        ast.If(c, t, e, _) => {
+            if value.as_bool(eval(&st, c)?) {
+                block(&st, t)
+            } else {
+                block(&st, e)
+            }
+        }
+        ast.While(c, b, _) => {
+            while value.as_bool(eval(&st, c)?) {
+                match block(&st, b)? {
+                    Brk => break,
+                    Ret(v) => return Ok(Ret(v)),
+                    _ => {}
+                }
+                // counted on the way back to the condition, as the VM counts its jumps
+                // back: both stop at the same point, with the line of the condition
+                st.steps += 1
+                if st.steps > st.max_steps {
+                    return rt("step limit reached", ast.pos_of(c).line)
+                }
+            }
+            Ok(Next)
+        }
+        ast.Return(e, _) => {
+            match e {
+                Some(x) => Ok(Ret(eval(&st, x)?)),
+                None => Ok(Ret(value.I(0))),
+            }
+        }
+        ast.Break(_) => Ok(Brk),
+        ast.Continue(_) => Ok(Cont),
+        ast.Print(e, _) => {
+            let v = eval(&st, e)?
+            st.out.push(value.show(st.heap, v))
+            st.out.push("\n")
+            Ok(Next)
+        }
+        ast.ExprS(e, _) => {
+            let _ = eval(&st, e)?
+            Ok(Next)
+        }
+    }
+}
+
+/// Runs `main` of a checked program; the output so far and the error that stopped it, if
+/// any. Loops stop with an error after `max_steps` iterations in all.
+pub fn run(p: ast.Program, max_steps: Int) -> Outcome {
+    var funcs: HashMap[Str, ast.Func] = HashMap.new()
+    for f in p.funcs {
+        funcs.set(f.name, f)
+    }
+    var st = In { funcs: funcs, heap: value.new_heap(), vars: [], base: 0, depth: 0, out: StrBuilder.new(), steps: 0, max_steps: max_steps }
+    let r = call(&st, "main", [], 0)
+    Outcome {
+        out: st.out.to_str(),
+        error: match r {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        },
+    }
+}

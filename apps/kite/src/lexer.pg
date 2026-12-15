@@ -1,0 +1,199 @@
+// The lexer: Kite source text to tokens. A newline ends a statement, except inside
+// parentheses or brackets, where it is skipped; `//` starts a comment.
+
+pub enum Kind {
+    IntLit,
+    StrLit,
+    Ident,
+    Kw,
+    Sym,
+    Newline,
+    End,
+}
+
+pub struct Pos {
+    line: Int,
+    col: Int,
+}
+
+pub struct Token {
+    kind: Kind,
+    text: Str,
+    pos: Pos,
+}
+
+pub struct LexError {
+    msg: Str,
+    pos: Pos,
+}
+
+const KEYWORDS: [Str] = ["fn", "let", "var", "if", "else", "while", "return", "true", "false", "print", "break", "continue"]
+
+// two-character symbols first, so that `<=` is not read as `<` then `=`
+const SYMS2: [Str] = ["==", "!=", "<=", ">=", "&&", "||", "->"]
+const SYMS1: [Str] = ["+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "[", "]", "\{", "\}", ",", ":", ";"]
+
+fn is_digit(b: Int) -> Bool {
+    b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+pub fn kind_name(k: Kind) -> Str {
+    match k {
+        IntLit => "a number",
+        StrLit => "a string",
+        Ident => "a name",
+        Kw => "a keyword",
+        Sym => "a symbol",
+        Newline => "the end of the line",
+        End => "the end of the file",
+    }
+}
+
+/// Every token of `src`, ending with `End`; or the first error.
+pub fn lex(src: Str) -> Result[[Token], LexError] {
+    let bs = src.bytes()
+    let n = bs.len()
+    var out: [Token] = []
+    var i = 0
+    var line = 1
+    var line_start = 0
+    var depth = 0
+    while i < n {
+        let b = bs[i].to_int()
+        let pos = Pos { line: line, col: i - line_start + 1 }
+        if b == 10 {
+            if depth == 0 {
+                out.push(Token { kind: Newline, text: "\\n", pos: pos })
+            }
+            i += 1
+            line += 1
+            line_start = i
+            continue
+        }
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && bs[i + 1].to_int() == 47 {
+            while i < n && bs[i].to_int() != 10 {
+                i += 1
+            }
+            continue
+        }
+        if is_digit(b) {
+            let start = i
+            while i < n && is_digit(bs[i].to_int()) {
+                i += 1
+            }
+            if i < n && is_ident_start(bs[i].to_int()) {
+                return Err(LexError { msg: "a name cannot start with a digit", pos: pos })
+            }
+            out.push(Token { kind: IntLit, text: src.slice(start, i), pos: pos })
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            while i < n && (is_ident_start(bs[i].to_int()) || is_digit(bs[i].to_int())) {
+                i += 1
+            }
+            let word = src.slice(start, i)
+            out.push(Token { kind: if KEYWORDS.contains(word) { Kw } else { Ident }, text: word, pos: pos })
+            continue
+        }
+        if b == 34 {
+            i += 1
+            var sb = StrBuilder.new()
+            var closed = false
+            while i < n {
+                let c = bs[i].to_int()
+                if c == 34 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if c == 10 {
+                    break
+                }
+                if c == 92 {
+                    if i + 1 >= n {
+                        break
+                    }
+                    let e = bs[i + 1].to_int()
+                    if e == 110 {
+                        sb.push("\n")
+                    } else if e == 116 {
+                        sb.push("\t")
+                    } else if e == 34 {
+                        sb.push("\"")
+                    } else if e == 92 {
+                        sb.push("\\")
+                    } else {
+                        return Err(LexError { msg: "unknown escape \\{chr(e)}", pos: Pos { line: line, col: i - line_start + 1 } })
+                    }
+                    i += 2
+                    continue
+                }
+                // copy one UTF-8 character whole
+                let start = i
+                i += 1
+                while i < n && bs[i].to_int() >= 128 && bs[i].to_int() < 192 {
+                    i += 1
+                }
+                sb.push(src.slice(start, i))
+            }
+            if !closed {
+                return Err(LexError { msg: "unterminated string", pos: pos })
+            }
+            out.push(Token { kind: StrLit, text: sb.to_str(), pos: pos })
+            continue
+        }
+        if i + 1 < n {
+            let two = src.slice(i, i + 2)
+            if SYMS2.contains(two) {
+                out.push(Token { kind: Sym, text: two, pos: pos })
+                i += 2
+                continue
+            }
+        }
+        if b < 128 {
+            let one = src.slice(i, i + 1)
+            if SYMS1.contains(one) {
+                if one == "(" || one == "[" {
+                    depth += 1
+                } else if (one == ")" || one == "]") && depth > 0 {
+                    depth -= 1
+                }
+                out.push(Token { kind: Sym, text: one, pos: pos })
+                i += 1
+                continue
+            }
+            return Err(LexError { msg: "unexpected character `{one}`", pos: pos })
+        }
+        return Err(LexError { msg: "unexpected character", pos: pos })
+    }
+    out.push(Token { kind: End, text: "", pos: Pos { line: line, col: i - line_start + 1 } })
+    Ok(out)
+}
+
+fn texts(src: Str) -> [Str] {
+    lex(src).unwrap().iter().map(fn(t: Token) -> Str { t.text }).to_array()
+}
+
+test "tokens" {
+    assert(texts("let x = 10 // c\nx<=y") == ["let", "x", "=", "10", "\\n", "x", "<=", "y", ""])
+    assert(texts("f(a,\n b)") == ["f", "(", "a", ",", "b", ")", ""])
+    assert(texts("\"a\\n\\\"é\"") == ["a\n\"é", ""])
+    let ts = lex("a\n  bb").unwrap()
+    assert(ts[2].pos.line == 2 && ts[2].pos.col == 3 && ts[2].kind == Ident)
+}
+
+test "lex errors" {
+    assert(lex("\"abc").unwrap_err().msg == "unterminated string")
+    assert(lex("x # y").unwrap_err().msg == "unexpected character `#`")
+    assert(lex("1x").unwrap_err().pos.col == 1)
+    assert(lex("\"\\q\"").unwrap_err().msg == "unknown escape \\q")
+}

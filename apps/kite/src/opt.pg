@@ -1,0 +1,177 @@
+// The optimizer, on the checked tree: folds constant expressions (unless folding would
+// hide a runtime error, such as a division by zero), short-circuits `&&` and `||` on a
+// constant left side, keeps only the branch an `if` on a constant takes, drops `while
+// false` loops and statements after a `return`, `break` or `continue`.
+
+import ast
+import value
+import parser
+
+fn lit(v: value.Value, p: ast.Expr) -> Option[ast.Expr] {
+    let pos = ast.pos_of(p)
+    match v {
+        value.I(n) => Some(ast.IntE(n, pos)),
+        value.B(b) => Some(ast.BoolE(b, pos)),
+        value.S(s) => Some(ast.StrE(s, pos)),
+        value.A(_) => None,
+    }
+}
+
+fn const_of(e: ast.Expr) -> Option[value.Value] {
+    match e {
+        ast.IntE(n, _) => Some(value.I(n)),
+        ast.BoolE(b, _) => Some(value.B(b)),
+        ast.StrE(s, _) => Some(value.S(s)),
+        _ => None,
+    }
+}
+
+pub fn fold(e: ast.Expr) -> ast.Expr {
+    match e {
+        ast.Unary(op, x, p) => {
+            let fx = fold(x)
+            match (op, fx) {
+                ("-", ast.IntE(n, _)) => if n != Int.MIN { ast.IntE(-n, p) } else { ast.Unary(op, fx, p) },
+                ("!", ast.BoolE(b, _)) => ast.BoolE(!b, p),
+                // !!x is x
+                ("!", ast.Unary("!", y, _)) => y,
+                _ => ast.Unary(op, fx, p),
+            }
+        }
+        ast.Binary(op, a, b, p) => {
+            let fa = fold(a)
+            let fb = fold(b)
+            if op == "&&" || op == "||" {
+                return match fa {
+                    ast.BoolE(x, _) => {
+                        // true && b is b, false && b is false; the other way for ||
+                        if x == (op == "&&") { fb } else { ast.BoolE(x, p) }
+                    }
+                    _ => ast.Binary(op, fa, fb, p),
+                }
+            }
+            match (const_of(fa), const_of(fb)) {
+                (Some(x), Some(y)) => {
+                    match value.binary(op, x, y, p.line) {
+                        Ok(v) => {
+                            match lit(v, e) {
+                                Some(l) => l,
+                                None => ast.Binary(op, fa, fb, p),
+                            }
+                        }
+                        // the error happens when the program runs
+                        Err(_) => ast.Binary(op, fa, fb, p),
+                    }
+                }
+                _ => ast.Binary(op, fa, fb, p),
+            }
+        }
+        ast.Call(f, args, p) => {
+            let fargs = args.iter().map(fold).to_array()
+            if f == "str" && fargs.len() == 1 {
+                match const_of(fargs[0]) {
+                    Some(value.I(n)) => return ast.StrE("{n}", p),
+                    Some(value.B(b)) => return ast.StrE(if b { "true" } else { "false" }, p),
+                    _ => {}
+                }
+            }
+            if f == "len" && fargs.len() == 1 {
+                match fargs[0] {
+                    ast.StrE(s, _) => return ast.IntE(s.char_count(), p),
+                    _ => {}
+                }
+            }
+            ast.Call(f, fargs, p)
+        }
+        ast.Index(a, i, p) => ast.Index(fold(a), fold(i), p),
+        ast.ArrayE(xs, p) => ast.ArrayE(xs.iter().map(fold).to_array(), p),
+        _ => e,
+    }
+}
+
+fn ends(s: ast.Stmt) -> Bool {
+    match s {
+        ast.Return(_, _) => true,
+        ast.Break(_) => true,
+        ast.Continue(_) => true,
+        _ => false,
+    }
+}
+
+fn block(body: [ast.Stmt]) -> [ast.Stmt] {
+    var out: [ast.Stmt] = []
+    for s in body {
+        match stmt(s) {
+            Some(t) => {
+                let stop = ends(t)
+                out.push(t)
+                if stop {
+                    break
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn stmt(s: ast.Stmt) -> Option[ast.Stmt] {
+    match s {
+        ast.Let(n, m, t, e, p) => Some(ast.Let(n, m, t, fold(e), p)),
+        ast.Assign(n, e, p) => Some(ast.Assign(n, fold(e), p)),
+        ast.SetIndex(a, i, v, p) => Some(ast.SetIndex(fold(a), fold(i), fold(v), p)),
+        ast.If(c, t, e, p) => {
+            let fc = fold(c)
+            match fc {
+                // the compiler runs the block of `if true` without a test; it stays a
+                // block, so its variables still end with it
+                ast.BoolE(b, q) => {
+                    let body = block(if b { t } else { e })
+                    if body.is_empty() {
+                        None
+                    } else {
+                        Some(ast.If(ast.BoolE(true, q), body, [], p))
+                    }
+                }
+                _ => Some(ast.If(fc, block(t), block(e), p)),
+            }
+        }
+        ast.While(c, b, p) => {
+            let fc = fold(c)
+            match fc {
+                ast.BoolE(false, _) => None,
+                _ => Some(ast.While(fc, block(b), p)),
+            }
+        }
+        ast.Return(e, p) => {
+            match e {
+                Some(x) => Some(ast.Return(Some(fold(x)), p)),
+                None => Some(s),
+            }
+        }
+        ast.Print(e, p) => Some(ast.Print(fold(e), p)),
+        ast.ExprS(e, p) => Some(ast.ExprS(fold(e), p)),
+        _ => Some(s),
+    }
+}
+
+/// The optimized program: it prints the same and fails the same way, at the same line.
+pub fn optimize(p: ast.Program) -> ast.Program {
+    ast.Program {
+        funcs: p.funcs.iter().map(fn(f: ast.Func) -> ast.Func { ast.Func { body: block(f.body), ..f } }).to_array(),
+    }
+}
+
+fn opt_src(src: Str) -> Str {
+    ast.show_program(optimize(parser.parse(src).unwrap()))
+}
+
+test "folding" {
+    let got = opt_src("fn main() \{ print 2 * 3 + 1; print \"a\" + \"b\"; print 1 / 0; print true && x; print false && f(); print !!y; print str(4) \}")
+    assert(got == "fn main() \{\n    print 7\n    print \"ab\"\n    print (1 / 0)\n    print x\n    print false\n    print y\n    print \"4\"\n\}\n")
+}
+
+test "branches and dead code" {
+    let got = opt_src("fn main() \{ if 1 < 2 \{ print 1 \} else \{ print 2 \}; while false \{ print 3 \}; if false \{ print 4 \}; return; print 5 \}")
+    assert(got == "fn main() \{\n    if true \{\n        print 1\n    \} else \{\n    \}\n    return\n\}\n")
+}

@@ -50,6 +50,7 @@ jobs:
           apps/colq/run_tests.sh 50000
           apps/kvd/run_tests.sh 500
           apps/jobq/run_tests.sh 400
+          apps/kite/run_tests.sh 20000
       - name: Instruction counts (perfci)
         if: always()
         # Counts depend on the compiler and libc of the runner: the committed baseline was

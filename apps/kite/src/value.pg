@@ -1,0 +1,270 @@
+// Runtime values, shared by the reference interpreter and the VM: ints, bools, strings
+// and arrays. Arrays live in a heap and a value holds an array's index there, so two
+// variables can hold the same array (as in Python): `push` through one is seen through
+// the other.
+
+import ast
+
+pub enum Value {
+    I(Int),
+    B(Bool),
+    S(Str),
+    A(Int),
+}
+
+pub struct Heap {
+    arrs: [[Value]],
+}
+
+pub struct RtError {
+    msg: Str,
+    line: Int,
+}
+
+pub const MAX_DEPTH: Int = 2000
+
+pub fn new_heap() -> Heap {
+    Heap { arrs: [] }
+}
+
+pub fn alloc(inout h: Heap, xs: [Value]) -> Value {
+    h.arrs.push(xs)
+    A(h.arrs.len() - 1)
+}
+
+fn show_in(h: Heap, v: Value, nested: Bool) -> Str {
+    match v {
+        I(n) => "{n}",
+        B(b) => if b { "true" } else { "false" },
+        S(s) => if nested { ast.quote(s) } else { s },
+        A(id) => {
+            let parts = h.arrs[id].iter().map(fn(x: Value) -> Str { show_in(h, x, true) }).to_array()
+            "[{parts.join(", ")}]"
+        }
+    }
+}
+
+/// How `print` writes a value: strings bare, but quoted inside arrays.
+pub fn show(h: Heap, v: Value) -> Str {
+    show_in(h, v, false)
+}
+
+pub fn as_int(v: Value) -> Int {
+    match v {
+        I(n) => n,
+        _ => panic("kite: an int was expected (the checker should have caught this)"),
+    }
+}
+
+pub fn as_bool(v: Value) -> Bool {
+    match v {
+        B(b) => b,
+        _ => panic("kite: a bool was expected (the checker should have caught this)"),
+    }
+}
+
+/// The longest string a program can build.
+pub const MAX_STR: Int = 1048576
+
+fn overflow(op: Str, line: Int) -> Result[Value, RtError] {
+    Err(RtError { msg: "integer overflow in `{op}`", line: line })
+}
+
+// the operator codes, the same numbers as the VM's opcodes (compile.pg checks this)
+pub const ADD: Int = 4
+pub const SUB: Int = 5
+pub const MUL: Int = 6
+pub const DIV: Int = 7
+pub const MOD: Int = 8
+pub const EQ: Int = 11
+pub const NE: Int = 12
+pub const LT: Int = 13
+pub const LE: Int = 14
+pub const GT: Int = 15
+pub const GE: Int = 16
+
+const NAMES: [Str] = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="]
+const CODES: [Int] = [ADD, SUB, MUL, DIV, MOD, EQ, NE, LT, LE, GT, GE]
+
+/// The code of an operator's text: `code_of("+") == ADD`.
+pub fn code_of(op: Str) -> Int {
+    CODES[NAMES.position(fn(o: Str) -> Bool { o == op }).unwrap()]
+}
+
+fn name_of(code: Int) -> Str {
+    NAMES[CODES.position(fn(c: Int) -> Bool { c == code }).unwrap()]
+}
+
+/// `a op b` for the arithmetic and comparison operators (not `&&`, `||`).
+pub fn binary(op: Str, a: Value, b: Value, line: Int) -> Result[Value, RtError] {
+    binop(code_of(op), a, b, line)
+}
+
+fn compare(code: Int, c: Int) -> Bool {
+    if code == LT {
+        c < 0
+    } else if code == LE {
+        c <= 0
+    } else if code == GT {
+        c > 0
+    } else if code == GE {
+        c >= 0
+    } else if code == EQ {
+        c == 0
+    } else {
+        c != 0
+    }
+}
+
+/// `binary` with the operator as a code: the VM's path, no text compared.
+pub fn binop(code: Int, a: Value, b: Value, line: Int) -> Result[Value, RtError] {
+    match (a, b) {
+        (I(x), I(y)) => {
+            if code == ADD {
+                match checked_add(x, y) {
+                    Some(r) => Ok(I(r)),
+                    None => overflow("+", line),
+                }
+            } else if code == SUB {
+                match checked_sub(x, y) {
+                    Some(r) => Ok(I(r)),
+                    None => overflow("-", line),
+                }
+            } else if code == MUL {
+                match checked_mul(x, y) {
+                    Some(r) => Ok(I(r)),
+                    None => overflow("*", line),
+                }
+            } else if code == DIV || code == MOD {
+                if y == 0 {
+                    return Err(RtError { msg: "division by zero", line: line })
+                }
+                if x == Int.MIN && y == -1 {
+                    return overflow(name_of(code), line)
+                }
+                // truncating division, as in C: -7 / 2 == -3, -7 % 2 == -1
+                Ok(I(if code == DIV { x / y } else { x % y }))
+            } else {
+                Ok(B(compare(code, if x < y { -1 } else if x > y { 1 } else { 0 })))
+            }
+        }
+        (S(x), S(y)) => {
+            if code == ADD {
+                // a loop that doubles a string would otherwise use up the memory long
+                // before the step limit
+                if x.len() + y.len() > MAX_STR {
+                    return Err(RtError { msg: "string too long (over {MAX_STR} bytes)", line: line })
+                }
+                Ok(S(x + y))
+            } else if code == EQ || code == NE {
+                Ok(B((x == y) == (code == EQ)))
+            } else {
+                Ok(B(compare(code, if x < y { -1 } else if x > y { 1 } else { 0 })))
+            }
+        }
+        (B(x), B(y)) => Ok(B((x == y) == (code == EQ))),
+        _ => panic("kite: operands of `{name_of(code)}` do not match (the checker should have caught this)"),
+    }
+}
+
+/// The text of a str value (the empty text for any other value).
+pub fn text(v: Value) -> Str {
+    match v {
+        S(s) => s,
+        _ => "",
+    }
+}
+
+pub fn negate(v: Value, line: Int) -> Result[Value, RtError] {
+    let n = as_int(v)
+    if n == Int.MIN {
+        return overflow("-", line)
+    }
+    Ok(I(-n))
+}
+
+pub fn index(h: Heap, a: Value, i: Value, line: Int) -> Result[Value, RtError] {
+    let id = match a {
+        A(id) => id,
+        _ => panic("kite: indexing a non-array"),
+    }
+    let k = as_int(i)
+    let n = h.arrs[id].len()
+    if k < 0 || k >= n {
+        return Err(RtError { msg: "index {k} out of range for an array of length {n}", line: line })
+    }
+    Ok(h.arrs[id][k])
+}
+
+pub fn set_index(inout h: Heap, a: Value, i: Value, v: Value, line: Int) -> Result[(), RtError] {
+    let id = match a {
+        A(id) => id,
+        _ => panic("kite: indexing a non-array"),
+    }
+    let k = as_int(i)
+    let n = h.arrs[id].len()
+    if k < 0 || k >= n {
+        return Err(RtError { msg: "index {k} out of range for an array of length {n}", line: line })
+    }
+    h.arrs[id][k] = v
+    Ok(())
+}
+
+pub fn length(h: Heap, v: Value) -> Value {
+    match v {
+        A(id) => I(h.arrs[id].len()),
+        S(s) => I(s.char_count()),
+        _ => panic("kite: len of a non-array"),
+    }
+}
+
+pub fn push(inout h: Heap, a: Value, v: Value) {
+    match a {
+        A(id) => h.arrs[id].push(v),
+        _ => panic("kite: push onto a non-array"),
+    }
+}
+
+pub fn pop(inout h: Heap, a: Value, line: Int) -> Result[Value, RtError] {
+    match a {
+        A(id) => {
+            match h.arrs[id].pop() {
+                Some(v) => Ok(v),
+                None => Err(RtError { msg: "pop from an empty array", line: line }),
+            }
+        }
+        _ => panic("kite: pop from a non-array"),
+    }
+}
+
+pub fn to_str(v: Value) -> Value {
+    match v {
+        I(n) => S("{n}"),
+        B(b) => S(if b { "true" } else { "false" }),
+        _ => panic("kite: str of a non-int"),
+    }
+}
+
+test "arithmetic" {
+    assert(binary("+", I(2), I(3), 1) == Ok(I(5)))
+    assert(binary("/", I(-7), I(2), 1) == Ok(I(-3)))
+    assert(binary("%", I(-7), I(2), 1) == Ok(I(-1)))
+    assert(binary("/", I(1), I(0), 4).unwrap_err().msg == "division by zero")
+    assert(binary("*", I(Int.MAX), I(2), 1).unwrap_err().msg == "integer overflow in `*`")
+    assert(binary("/", I(Int.MIN), I(-1), 1).is_err())
+    assert(binary("+", S("a"), S("b"), 1) == Ok(S("ab")))
+    assert(binary("<", S("a"), S("b"), 1) == Ok(B(true)))
+    assert(negate(I(Int.MIN), 1).is_err())
+}
+
+test "arrays share" {
+    var h = new_heap()
+    let a = alloc(&h, [I(1), S("x")])
+    let b = a
+    push(&h, b, I(3))
+    assert(show(h, a) == "[1, \"x\", 3]")
+    set_index(&h, a, I(0), I(9), 1).unwrap()
+    assert(index(h, b, I(0), 1) == Ok(I(9)))
+    assert(index(h, b, I(3), 7).unwrap_err().msg == "index 3 out of range for an array of length 3")
+    assert(pop(&h, a, 1) == Ok(I(3)))
+}

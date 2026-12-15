@@ -59,3 +59,12 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   #81 for listeners).
 - `threads_io` is capped at 256 threads; a closure cannot capture any capability, so
   `web` handlers cannot read the clock or log (pass values in, or build per request).
+
+## Open after phase 3, F1 (kite)
+
+- A `match` keeps its scrutinee alive until the arm ends: in `match v { S(x) => x + t }`
+  the string `x` has two holders, so `+` copies it. Take the value out first.
+- `pg fmt FILE` rewrites FILE in place and prints nothing: a script must not read its
+  output as the formatted text (`pg fmt --check` reports without writing).
+- Every PG function pushes a stack-trace frame, which limits inlining of small helpers in
+  hot loops (kite's VM inlines its integer paths by hand).

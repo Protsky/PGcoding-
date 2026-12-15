@@ -38,6 +38,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `[T].truncate(n)`: shrink an array in place (panics on a negative length).
+- E0004 for an interpolation that holds nothing but a string literal (`"{", "}"`), which
+  silently joined two literals.
+- `checked_add`, `checked_sub` and `checked_mul` compile inline (no call, no frame);
+  `let t = s + x` appends in place when `s` is at its last use.
+- `pg build -o DIR` with an existing directory gives a clear error.
 - `TcpListener.accept_now() -> Result[Option[TcpConn], Str]`: take a waiting connection
   without waiting; several threads can share one listener (jobq answers on 4).
 - `Proc.spawn(cmd, args, opts) -> Result[Child, Str]` and the `Child` resource

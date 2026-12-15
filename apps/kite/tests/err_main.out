@@ -1,0 +1,2 @@
+tests/err_main.kt:4:1: error: function `main` is defined twice
+[exit 1]
