@@ -4229,10 +4229,13 @@ static int64_t pg_tcp_ctl_fd(int64_t fd, int64_t op, int64_t n, PgStr **err) {
     return v;
 }
 static int64_t pg_tcp_port_fd(int64_t fd) {
-    struct sockaddr_in addr;
+    /* room for an IPv6 address: Windows refuses a buffer that is too small (Linux cuts the
+     * address short, and the port, at the same place in both, still read right) */
+    struct sockaddr_storage addr;
     socklen_t len = sizeof addr;
     if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) return -1;
-    return ntohs(addr.sin_port);
+    if (addr.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
+    return ntohs(((struct sockaddr_in *)&addr)->sin_port);
 }
 /* receive at most `max` bytes (with `flags`, such as MSG_PEEK): the count, 0 at the end
  * of the stream, or -1 with `*err` set */
