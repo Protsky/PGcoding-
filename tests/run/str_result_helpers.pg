@@ -1,0 +1,7 @@
+fn f(x: Int) -> Result[Int, Str] {
+    if x > 0 { Ok(x) } else { Err("neg") }
+}
+fn main(io: Io) {
+    let s = ""
+    io.println("{s.is_empty()} {"a".is_empty()} {[1].is_empty()} {f(-1).unwrap_err()} {f(2).err()}")
+}

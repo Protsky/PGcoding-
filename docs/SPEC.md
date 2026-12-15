@@ -199,6 +199,7 @@ let x = 1        // immutable
 var y = 2        // mutable
 y += x
 let (a, b) = (1, "one")
+let (n, (name, _)) = (1, ("one", true))   // patterns nest; `_` skips an element
 ```
 
 A compound assignment `p op= v` is `p = p op v` with the place `p` evaluated once: in
@@ -722,6 +723,7 @@ while cond { ... }
 for i in 0..n { ... }               // also 0..=n
 for x in xs { ... }                 // iterates a snapshot of xs
 for (i, x) in xs.enumerate() { ... }
+for (i, (k, v)) in pairs.enumerate() { ... }   // tuple patterns nest
 for x in it { ... }                 // a lazy `Iter[T]`, pulled one element at a time
 for (k, v) in m { ... }             // any value with an `iter()` method (Map, HashMap)
 break / continue / return e
@@ -930,7 +932,7 @@ overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UIn
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars bytes replace repeat lines`; `chr(n)` is the
+parse_int parse_float byte_at chars bytes replace repeat lines is_empty`; `chr(n)` is the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
 Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is). `parse_int` takes an optional sign
 and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;
@@ -944,7 +946,7 @@ and `xs[i]` indexing with bounds checks.
 index_of get first last is_empty sorted reversed swap sort_by_key sort_by take skip zip enumerate flatten range sum
 sum_float minimum maximum`, for strings `words is_digit is_alpha is_alnum is_space` (ASCII) and `char_count pad_left pad_right pad_left_with pad_right_with` (counting code points: `price.to_fixed(2).pad_left(8)` right-aligns a column, `n.to_str().pad_left_with(5, "0")` pads with zeros),
 `Option` / `Result` methods (`is_some is_none is_ok is_err
-unwrap expect unwrap_or map and_then ok_or map_err ok`), the ordered `Map[K: Ord, V]` and
+unwrap expect unwrap_or map and_then ok_or map_err ok`, and for `Result` also `unwrap_err err`), the ordered `Map[K: Ord, V]` and
 the hash map `HashMap[K: Hash, V]` (both: `new get get_or contains set remove len is_empty
 keys values entries iter`; `HashMap` also has `update(k, default, f)`, which sets `k` to
 `f(old)` without moving the key, taking the old value out of the map while `f` runs; `HashMap` iterates in insertion order, except that `remove` moves the last entry into the

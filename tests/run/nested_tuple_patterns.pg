@@ -1,0 +1,11 @@
+fn main(io: Io) {
+    let ps = [("a", 1), ("b", 2)]
+    for (j, (name, n)) in ps.enumerate() {
+        io.println("{j} {name} {n}")
+    }
+    let (x, (y, _), z) = (1, ("q", true), 3.5)
+    io.println("{x} {y} {z}")
+    var (p, (q, r)) = (1, (2, 3))
+    p += q + r
+    io.println("{p}")
+}

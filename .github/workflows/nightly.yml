@@ -15,8 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Tools (tcc, z3, valgrind, sqlite)
-        run: sudo apt-get update && sudo apt-get install -y tcc z3 valgrind libsqlite3-dev
+      - name: Tools (tcc, z3, valgrind, C libraries for packages/)
+        run: sudo apt-get update && sudo apt-get install -y tcc z3 valgrind libsqlite3-dev zlib1g-dev libssl-dev libpng-dev libexpat1-dev libyaml-dev liblzma-dev libbz2-dev
       - name: Build
         run: cargo build --release
       - name: Seed of the day

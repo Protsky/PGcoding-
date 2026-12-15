@@ -709,16 +709,19 @@ impl Parser {
         Ok(Block { stmts, span })
     }
 
-    /// Names in a destructuring pattern `(a, _, c)`.
-    fn tuple_names(&mut self) -> Result<Vec<(String, Span)>> {
+    /// Names in a destructuring pattern `(a, _, (b, c))`.
+    fn tuple_names(&mut self) -> Result<Vec<TuplePat>> {
         self.expect(&Tok::LParen, "`(`")?;
         let mut names = Vec::new();
         while !self.at(&Tok::RParen) {
             let sp = self.span();
             if self.eat(&Tok::Underscore) {
-                names.push(("_".to_string(), sp));
+                names.push(TuplePat::Name("_".to_string(), sp));
+            } else if self.at(&Tok::LParen) {
+                names.push(TuplePat::Nested(self.tuple_names()?, sp));
             } else {
-                names.push(self.ident("name in tuple pattern")?);
+                let (n, sp) = self.ident("name or `(` in tuple pattern")?;
+                names.push(TuplePat::Name(n, sp));
             }
             if !self.eat(&Tok::Comma) {
                 break;
@@ -728,28 +731,46 @@ impl Parser {
         Ok(names)
     }
 
-    fn destructure(&mut self, tmp: &str, names: &[(String, Span)], mutable: bool) -> Vec<Stmt> {
-        names
-            .iter()
-            .enumerate()
-            .filter(|(_, (n, _))| n != "_")
-            .map(|(i, (n, sp))| Stmt::Let {
-                name: n.clone(),
-                mutable,
-                ty: None,
-                value: Expr {
-                    span: *sp,
-                    kind: ExprKind::TupleField {
-                        base: Box::new(Expr {
-                            span: *sp,
-                            kind: ExprKind::Ident(tmp.to_string()),
-                        }),
-                        index: i,
-                    },
+    fn destructure(&mut self, tmp: &str, names: &[TuplePat], mutable: bool) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        for (i, p) in names.iter().enumerate() {
+            let sp = match p {
+                TuplePat::Name(n, _) if n == "_" => continue,
+                TuplePat::Name(_, sp) | TuplePat::Nested(_, sp) => *sp,
+            };
+            let value = Expr {
+                span: sp,
+                kind: ExprKind::TupleField {
+                    base: Box::new(Expr {
+                        span: sp,
+                        kind: ExprKind::Ident(tmp.to_string()),
+                    }),
+                    index: i,
                 },
-                span: *sp,
-            })
-            .collect()
+            };
+            match p {
+                TuplePat::Name(n, _) => out.push(Stmt::Let {
+                    name: n.clone(),
+                    mutable,
+                    ty: None,
+                    value,
+                    span: sp,
+                }),
+                TuplePat::Nested(inner, _) => {
+                    let t = format!("$t{}", self.tmp_counter);
+                    self.tmp_counter += 1;
+                    out.push(Stmt::Let {
+                        name: t.clone(),
+                        mutable: false,
+                        ty: None,
+                        value,
+                        span: sp,
+                    });
+                    out.extend(self.destructure(&t, inner, mutable));
+                }
+            }
+        }
+        out
     }
 
     fn stmt_multi(&mut self) -> Result<Vec<Stmt>> {
@@ -1750,4 +1771,10 @@ impl Parser {
             _ => Err(self.unexpected("pattern")),
         }
     }
+}
+
+/// One element of a destructuring tuple pattern.
+enum TuplePat {
+    Name(String, Span),
+    Nested(Vec<TuplePat>, Span),
 }

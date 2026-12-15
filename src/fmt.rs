@@ -320,6 +320,7 @@ pub fn format(src: &str, file: u32) -> Result<String> {
     let mut stack: Vec<usize> = Vec::new(); // line index where each open bracket was opened
     let mut blank_pending = false;
     let mut last_was_open = true; // suppress blank lines at the start of a block
+    let mut line_indent: Vec<usize> = vec![0; lines.len()];
     for (li, line) in lines.iter().enumerate() {
         if line.is_empty() {
             blank_pending = true;
@@ -335,12 +336,20 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         let mut distinct: Vec<usize> = tmp.clone();
         distinct.dedup();
         let mut indent = distinct.len();
+        // a line that starts by closing a bracket goes no deeper than the line that opened it
+        // (`}, fn(x: Int) -> Int { x * 2 })` after a block argument in the middle of a call)
+        if k > 0 {
+            if let Some(&opener) = stack.get(tmp.len()) {
+                indent = indent.min(line_indent[opener]);
+            }
+        }
         let first = &line[0];
         if (first.k == K::Word && matches!(first.s.as_str(), "requires" | "ensures" | "decreases"))
             || (first.k == K::Punct && first.s == ".")
         {
             indent += 1; // contracts and method-chain continuations
         }
+        line_indent[li] = indent;
         let starts_with_close = k > 0;
         if blank_pending && !last_was_open && !starts_with_close {
             out.push('\n');

@@ -1132,6 +1132,13 @@ impl Checker {
                 return self.call_sig(&fq, Some(r), args, span, expected);
             }
         }
+        // methods of `Str` written in the prelude as `__str_NAME(s: Str, ...)`
+        if rt == Ty::Str {
+            let fq = format!("std.__str_{name}");
+            if self.sigs.contains_key(&fq) {
+                return self.call_sig(&fq, Some(r), args, span, expected);
+            }
+        }
         if let Some(mut fq) = self.resolve_fn(name) {
             // a function of the program whose first parameter cannot take the receiver
             // leaves method syntax to the prelude's function of that name (`xs.get(i)`

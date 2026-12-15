@@ -430,6 +430,96 @@ fn unsat_all(facts: &[F], lemmas: &[(F, F)]) -> Option<bool> {
     Some(true)
 }
 
+/// `unsat_all`, one connected part at a time: facts that share no atom (directly or
+/// through a lemma) are independent, so the conjunction is unsatisfiable exactly when one
+/// part is. Checking the parts apart keeps the normal form from multiplying the cases of
+/// unrelated facts (a function with fifty calls, each with an `if` in its result).
+fn unsat_parts(facts: &[F], lemmas: &[(F, F)]) -> Option<bool> {
+    if facts.len() < 2 {
+        return unsat_all(facts, lemmas);
+    }
+    let vars: Vec<BTreeSet<usize>> = facts
+        .iter()
+        .map(|f| {
+            let mut s = BTreeSet::new();
+            f_vars(f, &mut s);
+            s
+        })
+        .collect();
+    let lvars: Vec<BTreeSet<usize>> = lemmas
+        .iter()
+        .map(|(p, c)| {
+            let mut s = BTreeSet::new();
+            f_vars(p, &mut s);
+            f_vars(c, &mut s);
+            s
+        })
+        .collect();
+    // union-find over atoms; a lemma joins all of its atoms
+    let mut parent: HashMap<usize, usize> = HashMap::new();
+    fn find(p: &mut HashMap<usize, usize>, x: usize) -> usize {
+        let mut r = x;
+        while let Some(&q) = p.get(&r) {
+            if q == r {
+                break;
+            }
+            r = q;
+        }
+        let mut y = x;
+        while let Some(&q) = p.get(&y) {
+            if q == r {
+                break;
+            }
+            p.insert(y, r);
+            y = q;
+        }
+        r
+    }
+    for set in vars.iter().chain(lvars.iter()) {
+        let mut it = set.iter();
+        let Some(&first) = it.next() else { continue };
+        parent.entry(first).or_insert(first);
+        for &v in it {
+            parent.entry(v).or_insert(v);
+            let (a, b) = (find(&mut parent, first), find(&mut parent, v));
+            if a != b {
+                parent.insert(b, a);
+            }
+        }
+    }
+    // facts without atoms (`true`, `false`, constants) form a part of their own
+    let mut parts: Vec<(Option<usize>, Vec<F>)> = Vec::new();
+    for (f, vs) in facts.iter().zip(&vars) {
+        let root = vs.iter().next().map(|&v| find(&mut parent, v));
+        match parts.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, fs)) => fs.push(f.clone()),
+            None => parts.push((root, vec![f.clone()])),
+        }
+    }
+    if parts.len() == 1 {
+        return unsat_all(facts, lemmas);
+    }
+    parts.sort_by_key(|(_, fs)| fs.iter().map(f_size).sum::<usize>());
+    let mut unknown = false;
+    for (root, fs) in parts {
+        let ls: Vec<(F, F)> = match root {
+            None => vec![],
+            Some(r) => lemmas
+                .iter()
+                .zip(&lvars)
+                .filter(|(_, vs)| vs.iter().next().is_some_and(|&v| find(&mut parent, v) == r))
+                .map(|(l, _)| l.clone())
+                .collect(),
+        };
+        match unsat_all(&fs, &ls) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    if unknown { None } else { Some(false) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Proved,
@@ -489,12 +579,12 @@ fn prove(facts: &[F], goal: &F, lemmas: &[(F, F)]) -> Status {
     };
     let mut a = facts.clone();
     a.push(ng);
-    if unsat_all(&a, lemmas) == Some(true) {
+    if unsat_parts(&a, lemmas) == Some(true) {
         return Status::Proved;
     }
     let mut b = facts.clone();
     b.push(goal.clone());
-    if unsat_all(&b, lemmas) == Some(true) && unsat_all(&facts, lemmas) == Some(false) {
+    if unsat_parts(&b, lemmas) == Some(true) && unsat_parts(&facts, lemmas) == Some(false) {
         return Status::Violated;
     }
     smt::prove(original, goal, lemmas).unwrap_or(Status::Unknown)

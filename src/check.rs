@@ -1313,6 +1313,8 @@ impl Checker {
                             },
                         );
                     }
+                    // the tests of an imported std module are the library's, not the program's
+                    Item::Test(_) if m.prefix.starts_with("std_") => {}
                     Item::Test(t) => tests.push((mi, t.clone())),
                     _ => {}
                 }

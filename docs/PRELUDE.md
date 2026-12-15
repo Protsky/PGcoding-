@@ -187,6 +187,22 @@ fn expect(self, msg: Str) -> T
 fn unwrap_or(self, default: T) -> T
 ```
 
+### `Result.unwrap_err`
+
+Returns the error, or panics with the value's text.
+
+```pg
+fn unwrap_err(self) -> E
+```
+
+### `Result.err`
+
+The error, if there is one.
+
+```pg
+fn err(self) -> Option[E]
+```
+
 ### `Result.map`
 
 ```pg

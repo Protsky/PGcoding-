@@ -183,6 +183,22 @@ impl Result[T, E] {
         }
     }
 
+    /// Returns the error, or panics with the value's text.
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(x) => panic("called `unwrap_err` on `Ok`: " + __show_any(x)),
+            Err(e) => e,
+        }
+    }
+
+    /// The error, if there is one.
+    pub fn err(self) -> Option[E] {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
     pub fn map[U](self, f: fn(T) -> U) -> Result[U, E] {
         match self {
             Ok(x) => Ok(f(x)),
@@ -302,6 +318,11 @@ pub fn first[T](xs: [T]) -> Option[T] {
 
 pub fn last[T](xs: [T]) -> Option[T] {
     if xs.len() == 0 { None } else { Some(xs[xs.len() - 1]) }
+}
+
+/// `s.is_empty()`: whether the string has no bytes.
+pub fn __str_is_empty(s: Str) -> Bool {
+    s.len() == 0
 }
 
 pub fn is_empty[T](xs: [T]) -> Bool {
