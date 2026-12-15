@@ -1,0 +1,228 @@
+// sqlite: SQL databases with the system SQLite library. A dependency on this package must
+// be granted `unsafe`, since it calls C, and `fs`, since `open` takes the `Fs` capability
+// (an in-memory database needs none):
+//
+//     [dependencies]
+//     sqlite = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/sqlite", allow = ["unsafe", "fs"] }
+//
+// Queries take their values as parameters (`?` in the SQL), never spliced into the text.
+
+unsafe extern fn pgsq_open(path: Str, inout db: CPtr) -> Int = "pgsq_open"
+unsafe extern fn pgsq_close(db: CPtr) -> Int = "pgsq_close"
+unsafe extern fn pgsq_errmsg(db: CPtr) -> Str = "pgsq_errmsg"
+unsafe extern fn pgsq_exec(db: CPtr, sql: Str) -> Int = "pgsq_exec"
+unsafe extern fn pgsq_prepare(db: CPtr, sql: Str, inout st: CPtr) -> Int = "pgsq_prepare"
+unsafe extern fn pgsq_bind_null(st: CPtr, i: Int) -> Int = "pgsq_bind_null"
+unsafe extern fn pgsq_bind_int(st: CPtr, i: Int, v: Int) -> Int = "pgsq_bind_int"
+unsafe extern fn pgsq_bind_float(st: CPtr, i: Int, v: Float) -> Int = "pgsq_bind_float"
+unsafe extern fn pgsq_bind_text(st: CPtr, i: Int, v: Str) -> Int = "pgsq_bind_text"
+unsafe extern fn pgsq_param_count(st: CPtr) -> Int = "pgsq_param_count"
+unsafe extern fn pgsq_step(st: CPtr) -> Int = "pgsq_step"
+unsafe extern fn pgsq_column_count(st: CPtr) -> Int = "pgsq_column_count"
+unsafe extern fn pgsq_column_type(st: CPtr, i: Int) -> Int = "pgsq_column_type"
+unsafe extern fn pgsq_column_int(st: CPtr, i: Int) -> Int = "pgsq_column_int"
+unsafe extern fn pgsq_column_float(st: CPtr, i: Int) -> Float = "pgsq_column_float"
+unsafe extern fn pgsq_column_text(st: CPtr, i: Int) -> Str = "pgsq_column_text"
+unsafe extern fn pgsq_column_name(st: CPtr, i: Int) -> Str = "pgsq_column_name"
+unsafe extern fn pgsq_finalize(st: CPtr) -> Int = "pgsq_finalize"
+unsafe extern fn pgsq_changes(db: CPtr) -> Int = "pgsq_changes"
+unsafe extern fn pgsq_last_rowid(db: CPtr) -> Int = "pgsq_last_rowid"
+unsafe extern fn pgsq_version() -> Str = "pgsq_version"
+
+/// A value stored in or read from a column.
+pub enum Value {
+    Null,
+    Int(Int),
+    Float(Float),
+    Text(Str),
+}
+
+/// A query result: the column names and one array of values per row.
+pub struct Rows {
+    columns: [Str],
+    rows: [[Value]],
+}
+
+/// An open database. `close` it when done: the handle is not closed for you.
+pub struct Db {
+    handle: CPtr,
+}
+
+/// The version of the SQLite library linked in, such as `"3.45.1"`.
+pub fn version() -> Str {
+    pgsq_version()
+}
+
+fn open_path(path: Str) -> Result[Db, Str] {
+    var h = CPtr {}
+    let rc = pgsq_open(path, &h)
+    if rc != 0 {
+        let msg = pgsq_errmsg(h)
+        if !h.is_null() {
+            let _ = pgsq_close(h)
+        }
+        return Err("sqlite: cannot open {path}: {msg}")
+    }
+    Ok(Db { handle: h })
+}
+
+/// Open (or create) the database file at `path`.
+pub fn open(fs: Fs, path: Str) -> Result[Db, Str] {
+    open_path(path)
+}
+
+/// A new, empty database that lives in memory until it is closed.
+pub fn open_memory() -> Result[Db, Str] {
+    open_path(":memory:")
+}
+
+fn bind_all(st: CPtr, params: [Value]) -> Result[(), Str] {
+    let want = pgsq_param_count(st)
+    if want != params.len() {
+        return Err("sqlite: the statement has {want} parameters, {params.len()} given")
+    }
+    for (i, v) in params.enumerate() {
+        let rc = match v {
+            Null => pgsq_bind_null(st, i + 1),
+            Int(n) => pgsq_bind_int(st, i + 1, n),
+            Float(x) => pgsq_bind_float(st, i + 1, x),
+            Text(s) => pgsq_bind_text(st, i + 1, s),
+        }
+        if rc != 0 {
+            return Err("sqlite: cannot bind parameter {i + 1} (code {rc})")
+        }
+    }
+    Ok(())
+}
+
+impl Db {
+    /// Close the database. The `Db` must not be used afterwards.
+    pub fn close(self) {
+        let _ = pgsq_close(self.handle)
+    }
+
+    /// Run one or more statements separated by `;`, without parameters or results
+    /// (schema changes, transactions).
+    pub fn exec(self, sql: Str) -> Result[(), Str] {
+        if pgsq_exec(self.handle, sql) != 0 {
+            return Err("sqlite: {pgsq_errmsg(self.handle)}")
+        }
+        Ok(())
+    }
+
+    /// Run one statement with `params` bound to its `?` placeholders; the number of
+    /// rows it changed.
+    pub fn execute(self, sql: Str, params: [Value]) -> Result[Int, Str] {
+        let rows = self.query(sql, params)?
+        Ok(pgsq_changes(self.handle))
+    }
+
+    /// Run one statement with `params` bound to its `?` placeholders and collect the rows
+    /// it returns.
+    pub fn query(self, sql: Str, params: [Value]) -> Result[Rows, Str] {
+        var st = CPtr {}
+        if pgsq_prepare(self.handle, sql, &st) != 0 {
+            return Err("sqlite: {pgsq_errmsg(self.handle)}")
+        }
+        if st.is_null() {
+            return Ok(Rows { columns: [], rows: [] })
+        }
+        match bind_all(st, params) {
+            Err(e) => {
+                let _ = pgsq_finalize(st)
+                return Err(e)
+            }
+            Ok(_) => {}
+        }
+        let n = pgsq_column_count(st)
+        var columns: [Str] = []
+        for i in 0..n {
+            columns.push(pgsq_column_name(st, i))
+        }
+        var rows: [[Value]] = []
+        while true {
+            let rc = pgsq_step(st)
+            if rc == 101 {
+                break
+            }
+            if rc != 100 {
+                let msg = pgsq_errmsg(self.handle)
+                let _ = pgsq_finalize(st)
+                return Err("sqlite: {msg}")
+            }
+            var row: [Value] = []
+            for i in 0..n {
+                let t = pgsq_column_type(st, i)
+                let v = if t == 1 {
+                    Int(pgsq_column_int(st, i))
+                } else if t == 2 {
+                    Float(pgsq_column_float(st, i))
+                } else if t == 5 {
+                    Null
+                } else {
+                    Text(pgsq_column_text(st, i))
+                }
+                row.push(v)
+            }
+            rows.push(row)
+        }
+        let _ = pgsq_finalize(st)
+        Ok(Rows { columns: columns, rows: rows })
+    }
+
+    /// The rowid of the last row inserted.
+    pub fn last_insert_id(self) -> Int {
+        pgsq_last_rowid(self.handle)
+    }
+}
+
+impl Rows {
+    /// The column names, in order.
+    pub fn columns(self) -> [Str] {
+        self.columns
+    }
+
+    /// The rows, each an array of values in column order.
+    pub fn rows(self) -> [[Value]] {
+        self.rows
+    }
+
+    /// The number of rows.
+    pub fn len(self) -> Int {
+        self.rows.len()
+    }
+
+    /// The value of column `name` in row `i`, if there are such a row and column.
+    pub fn get(self, i: Int, name: Str) -> Option[Value] {
+        let c = self.columns.index_of(name)?
+        if i < 0 || i >= self.rows.len() {
+            return None
+        }
+        Some(self.rows[i][c])
+    }
+}
+
+test "tables, parameters and types" {
+    let db = open_memory().unwrap()
+    db.exec("create table t (id integer primary key, name text, score real, note text)").unwrap()
+    assert(db.execute("insert into t (name, score, note) values (?, ?, ?)", [Text("ada"), Float(9.5), Null]).unwrap() == 1)
+    assert(db.execute("insert into t (name, score, note) values (?, ?, ?)", [Text("bob'); drop table t; --"), Float(7.0), Text("x")]).unwrap() == 1)
+    assert(db.last_insert_id() == 2)
+    let r = db.query("select id, name, score, note from t where score > ? order by id", [Float(1.0)]).unwrap()
+    assert(r.columns() == ["id", "name", "score", "note"])
+    assert(r.len() == 2)
+    assert(r.get(0, "name") == Some(Text("ada")))
+    assert(r.get(0, "note") == Some(Null))
+    assert(r.get(1, "name") == Some(Text("bob'); drop table t; --")))
+    assert(r.get(1, "id") == Some(Int(2)))
+    assert(r.get(5, "id").is_none())
+    db.close()
+}
+
+test "errors" {
+    let db = open_memory().unwrap()
+    assert(db.exec("not sql").is_err())
+    assert(db.query("select ?", []).is_err())
+    assert(db.query("select * from missing", []).is_err())
+    db.close()
+}

@@ -492,6 +492,8 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
 its sources. Dependencies get **no capabilities by default**: a dependency module that
 mentions `Io` or `unsafe` is rejected (E0600 / E0601) unless the manifest grants it with
 `allow`, and grants only shrink down the dependency tree. `pg audit` shows the result.
+[`packages/`](packages/README.md) holds first-party packages around C libraries
+(`sqlite`, `zlib`), taken from this repository with `dir = "packages/sqlite"`.
 
 ### Editor support
 

@@ -70,7 +70,7 @@ const USAGE: &str = "PG - a small, safe, fast programming language
 
 usage:
   pg new NAME [--lib]         create a project (pg.toml, src/main.pg)
-  pg add NAME --path DIR      add a dependency (or --git URL [--rev REV]);
+  pg add NAME --path DIR      add a dependency (or --git URL [--rev REV] [--dir SUBDIR]);
              [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, proc, unsafe (default: none)
   pg fetch                    resolve dependencies and write pg.lock
   pg update                   re-resolve dependencies to their newest revisions
@@ -1523,7 +1523,7 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    k @ ("--path" | "--git" | "--rev" | "--version" | "--registry" | "--key") => {
+                    k @ ("--path" | "--git" | "--rev" | "--dir" | "--version" | "--registry" | "--key") => {
                         i += 1;
                         let Some(v) = args.get(i) else {
                             return fail(format!("{} needs a value", k));
@@ -1548,7 +1548,7 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             }
             let Some(name) = name else {
                 return fail(
-                    "usage: pg add NAME --path DIR | --git URL [--rev REV] | --version REQ [--registry R] [--allow io,unsafe]"
+                    "usage: pg add NAME --path DIR | --git URL [--rev REV] [--dir SUBDIR] | --version REQ [--registry R] [--allow io,unsafe]"
                         .into(),
                 );
             };

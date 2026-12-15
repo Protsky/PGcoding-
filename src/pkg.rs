@@ -381,6 +381,8 @@ pub enum Source {
     Git {
         url: String,
         rev: Option<String>,
+        /// the package's directory inside the repository (`dir = "packages/sqlite"`)
+        dir: Option<String>,
     },
     /// a signed release from a registry (a local directory or a git URL)
     Registry {
@@ -555,12 +557,23 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
             } else if let Some(p) = spec.get("path").and_then(|v| v.as_str()) {
                 Source::Path(dir.join(p))
             } else if let Some(u) = spec.get("git").and_then(|v| v.as_str()) {
+                let sub = spec.get("dir").and_then(|v| v.as_str()).map(|s| s.to_string());
+                if let Some(d) = &sub
+                    && !valid_subdir(d)
+                {
+                    return Err(format!(
+                        "{}: dependency `{}`: `dir` must be a relative path inside the repository (no `..`)",
+                        path.display(),
+                        dname
+                    ));
+                }
                 Source::Git {
                     url: u.to_string(),
                     rev: spec
                         .get("rev")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                    dir: sub,
                 }
             } else {
                 return Err(format!(
@@ -598,6 +611,15 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
         link,
         libs,
     })
+}
+
+/// A package directory inside a git repository: relative, without `..` or `\\`.
+fn valid_subdir(d: &str) -> bool {
+    !d.is_empty()
+        && !d.starts_with('/')
+        && !d.contains('\\')
+        && !d.contains(':')
+        && d.split('/').all(|c| !c.is_empty() && c != "..")
 }
 
 /// A library name as `cc -l` takes it: no flags, paths or shell characters.
@@ -819,11 +841,15 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                         String::new(),
                     )
                 }
-                Source::Git { url, rev } => {
+                Source::Git { url, rev, dir: sub } => {
                     let dest = root.join(".pg").join("deps").join(&d.name);
+                    let src_id = match sub {
+                        Some(sd) => format!("git+{}?dir={}", url, sd),
+                        None => format!("git+{}", url),
+                    };
                     let pinned = lock
                         .get(&d.name)
-                        .filter(|e| e.source == format!("git+{}", url))
+                        .filter(|e| e.source == src_id)
                         .map(|e| e.commit.clone());
                     if frozen && pinned.is_none() {
                         return Err(format!(
@@ -860,7 +886,11 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                         )?;
                     }
                     let commit = git(&["rev-parse", "HEAD"], Some(&dest))?;
-                    (dest, format!("git+{}", url), commit)
+                    let pkg = match sub {
+                        Some(sd) => dest.join(sd),
+                        None => dest,
+                    };
+                    (pkg, src_id, commit)
                 }
             };
             if let Some((idx, src)) = by_name.get(&d.name) {
@@ -1010,7 +1040,7 @@ pub fn new_project(name: &str, lib: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `pg add NAME (--path P | --git URL [--rev R]) [--allow io,unsafe]`
+/// `pg add NAME (--path P | --git URL [--rev R] [--dir D]) [--allow io,unsafe]`
 pub fn add_dependency(
     root: &Path,
     name: &str,
@@ -1067,6 +1097,8 @@ pub fn add_dependency(
         format!("{}\n[dependencies]\n{}", src.trim_end(), line)
     };
     std::fs::write(&path, new_src).map_err(|e| e.to_string())?;
-    // the new manifest must still parse
-    read_manifest(root).map(|_| ())
+    // the new manifest must still parse; if not, the old one is put back
+    read_manifest(root).map(|_| ()).inspect_err(|_| {
+        let _ = std::fs::write(&path, &src);
+    })
 }

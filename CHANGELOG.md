@@ -28,6 +28,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- First-party packages in `packages/`: `sqlite` (SQL databases with `?` parameters) and
+  `zlib` (compression and checksums), wrapping the system libraries.
+- Git dependencies take `dir = "SUBDIR"` (`pg add --dir`) for a package inside a
+  repository; a `pg add` whose result does not parse leaves `pg.toml` unchanged.
+- `inout` extern parameters may be arrays of fixed-width integers, such as a `[UInt8]`
+  byte buffer that C fills.
 - `checked_add`, `checked_sub`, `checked_mul`, `checked_pow` return `Option[Int]`.
 - `main` runs on a 256 MiB stack (`PG_STACK_MB`): deep recursion no longer overflows
   debug builds first.

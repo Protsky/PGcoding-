@@ -1267,7 +1267,7 @@ impl Checker {
                             let ok = if p.inout {
                                 matches!(&t, Ty::Int | Ty::Float | Ty::Bool)
                                     || matches!(&t, Ty::Adt(n, _) if n == "std.CPtr")
-                                    || matches!(&t, Ty::Array(e) if matches!(**e, Ty::Int | Ty::Float))
+                                    || matches!(&t, Ty::Array(e) if matches!(**e, Ty::Int | Ty::IntN(_) | Ty::Float))
                             } else {
                                 self.ffi_ok(&t, false)
                             };
@@ -1282,7 +1282,7 @@ impl Checker {
                                     ),
                                 )
                                 .help(if p.inout {
-                                    "inout extern parameters may be Int, Float, Bool, CPtr, [Int] or [Float]"
+                                    "inout extern parameters may be Int, Float, Bool, CPtr, or an array of Int, Float or a fixed-width integer type ([UInt8] for a byte buffer)"
                                 } else {
                                     "extern parameters may be Int, Float, Bool, Str, CPtr, [Int], [Float], a struct of Int, Float and Bool fields, or a function of those scalars"
                                 }));

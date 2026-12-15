@@ -1056,6 +1056,9 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
   source, commit and a SHA-256 checksum of its `.pg` files and manifest. `pg fetch`
   restores exactly the locked commits and fails if a checkout's contents no longer match
   the checksum; `pg update` resolves again (honouring `rev`) and rewrites the lock.
+  `dir = "packages/sqlite"` takes the package from a subdirectory of the repository
+  (relative, without `..`), so one repository can hold several packages; the
+  first-party ones in [`packages/`](../packages/README.md) are used this way.
 - **Capability grants.** The main package has every capability. A dependency has none
   unless granted: `allow = ["fs"]` lets its modules use `Fs` (likewise `net` for `Net`,
   `TcpConn` and `TcpListener`, and `clock`, `rand`, `env`, `console`, `proc` for `Proc`); `allow = ["io"]`
@@ -1168,7 +1171,7 @@ in a program. These types may cross the boundary (anything else is E0209):
 | `[Int]`, `[Float]` | two arguments: `const int64_t *` / `const double *` and `int64_t` length | — |
 | struct of `Int`/`Float`/`Bool` fields, or of such structs | the same C struct, by value | same |
 | `inout Int`, `inout Float`, `inout Bool` | `int64_t *`, `double *`, `bool *` into the variable | — |
-| `inout [Int]`, `inout [Float]` | `int64_t *` / `double *` and `int64_t` length; C may change elements, not the length | — |
+| `inout [Int]`, `inout [Float]`, `inout [UInt8]` (any fixed-width element) | `int64_t *` / `double *` / `uint8_t *` and `int64_t` length; C may change elements, not the length | — |
 | `CPtr` (an opaque C pointer; `CPtr {}` is null, `is_null()`, `addr()`) | `void *` | `void *` |
 | `inout CPtr` | `void **`: C hands back a pointer through it | — |
 | `fn(A...) -> R` with `Int`/`Float`/`Bool` parameters and an `Int`/`Float`/`Bool`/`()` result | two arguments: `R (*)(void *ctx, A...)` and `void *ctx`; C calls `f(ctx, ...)` during the call only | — |

@@ -1,0 +1,88 @@
+// zlib: compression with the system zlib (the zlib format, RFC 1950). A dependency on
+// this package must be granted `unsafe`, since it calls C:
+//
+//     [dependencies]
+//     zlib = { git = "https://github.com/Protsky/PGcoding-", dir = "packages/zlib", allow = ["unsafe"] }
+
+unsafe extern fn pgz_bound(n: Int) -> Int = "pgz_bound"
+unsafe extern fn pgz_compress(inout out: [UInt8], data: [UInt8], level: Int) -> Int = "pgz_compress"
+unsafe extern fn pgz_uncompress(inout out: [UInt8], data: [UInt8]) -> Int = "pgz_uncompress"
+unsafe extern fn pgz_crc32(data: [UInt8]) -> Int = "pgz_crc32"
+unsafe extern fn pgz_adler32(data: [UInt8]) -> Int = "pgz_adler32"
+unsafe extern fn pgz_version() -> Str = "pgz_version"
+
+/// The version of the zlib library linked in, such as `"1.3"`.
+pub fn version() -> Str {
+    pgz_version()
+}
+
+/// `data` compressed at the default level (6).
+pub fn compress(data: [UInt8]) -> [UInt8] {
+    compress_level(data, 6)
+}
+
+/// `data` compressed at `level`: 0 stores it, 1 is fastest, 9 smallest.
+pub fn compress_level(data: [UInt8], level: Int) -> [UInt8]
+    requires level >= 0 && level <= 9
+{
+    var out = [0.to_uint8()].repeat(pgz_bound(data.len()))
+    let n = pgz_compress(&out, data, level)
+    if n < 0 {
+        panic("zlib: compress failed ({n})")
+    }
+    out.slice(0, n)
+}
+
+/// The bytes that `compress` packed into `data`, or an error if `data` is not valid
+/// zlib data or would decompress to more than `limit` bytes.
+pub fn decompress_limit(data: [UInt8], limit: Int) -> Result[[UInt8], Str] {
+    var cap = max(64, data.len() * 4)
+    while true {
+        if cap > limit {
+            cap = limit
+        }
+        var out = [0.to_uint8()].repeat(cap)
+        let n = pgz_uncompress(&out, data)
+        if n >= 0 {
+            return Ok(out.slice(0, n))
+        }
+        if n != -5 {
+            return Err(if n == -3 { "zlib: corrupt data" } else { "zlib: error {n}" })
+        }
+        if cap >= limit {
+            return Err("zlib: output larger than {limit} bytes")
+        }
+        cap = if cap > limit / 2 { limit } else { cap * 2 }
+    }
+}
+
+/// `decompress_limit` with a limit of 1 GiB.
+pub fn decompress(data: [UInt8]) -> Result[[UInt8], Str] {
+    decompress_limit(data, 1 << 30)
+}
+
+/// The CRC-32 of `data` (as in gzip and PNG): `crc32("123456789".bytes()) == 0xCBF43926`.
+pub fn crc32(data: [UInt8]) -> Int {
+    pgz_crc32(data)
+}
+
+/// The Adler-32 checksum of `data` (the one zlib streams end with).
+pub fn adler32(data: [UInt8]) -> Int {
+    pgz_adler32(data)
+}
+
+test "round trip" {
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(50)
+    let packed = compress(text.bytes())
+    assert(packed.len() < text.len() / 4)
+    assert(decompress(packed).unwrap().utf8() == Some(text))
+    assert(compress_level([], 9).len() > 0)
+    assert(decompress(compress([])).unwrap().len() == 0)
+}
+
+test "checksums and errors" {
+    assert(crc32("123456789".bytes()) == 3421780262)
+    assert(adler32("Wikipedia".bytes()) == 300286872)
+    assert(decompress("not zlib".bytes()).is_err())
+    assert(decompress_limit(compress([1.to_uint8()].repeat(1000)), 10).is_err())
+}
