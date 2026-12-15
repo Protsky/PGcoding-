@@ -15,19 +15,29 @@ unsafe extern fn pgsq_prepare(db: CPtr, sql: Str, inout st: CPtr) -> Int = "pgsq
 unsafe extern fn pgsq_bind_null(st: CPtr, i: Int) -> Int = "pgsq_bind_null"
 unsafe extern fn pgsq_bind_int(st: CPtr, i: Int, v: Int) -> Int = "pgsq_bind_int"
 unsafe extern fn pgsq_bind_float(st: CPtr, i: Int, v: Float) -> Int = "pgsq_bind_float"
-unsafe extern fn pgsq_bind_text(st: CPtr, i: Int, v: Str) -> Int = "pgsq_bind_text"
+unsafe extern fn pgsq_bind_text(st: CPtr, i: Int, v: [UInt8]) -> Int = "pgsq_bind_text"
 unsafe extern fn pgsq_param_count(st: CPtr) -> Int = "pgsq_param_count"
 unsafe extern fn pgsq_step(st: CPtr) -> Int = "pgsq_step"
 unsafe extern fn pgsq_column_count(st: CPtr) -> Int = "pgsq_column_count"
 unsafe extern fn pgsq_column_type(st: CPtr, i: Int) -> Int = "pgsq_column_type"
 unsafe extern fn pgsq_column_int(st: CPtr, i: Int) -> Int = "pgsq_column_int"
 unsafe extern fn pgsq_column_float(st: CPtr, i: Int) -> Float = "pgsq_column_float"
-unsafe extern fn pgsq_column_text(st: CPtr, i: Int) -> Str = "pgsq_column_text"
+unsafe extern fn pgsq_column_bytes(st: CPtr, i: Int) -> Int = "pgsq_column_bytes"
+unsafe extern fn pgsq_column_copy(st: CPtr, i: Int, inout buf: [UInt8]) = "pgsq_column_copy"
 unsafe extern fn pgsq_column_name(st: CPtr, i: Int) -> Str = "pgsq_column_name"
 unsafe extern fn pgsq_finalize(st: CPtr) -> Int = "pgsq_finalize"
 unsafe extern fn pgsq_changes(db: CPtr) -> Int = "pgsq_changes"
 unsafe extern fn pgsq_last_rowid(db: CPtr) -> Int = "pgsq_last_rowid"
 unsafe extern fn pgsq_version() -> Str = "pgsq_version"
+
+// A text (or blob) column as a string, all its bytes (a U+0000 included); bytes that are
+// not UTF-8 become U+FFFD.
+fn column_text(st: CPtr, i: Int) -> Str {
+    let n = pgsq_column_bytes(st, i)
+    var buf = [0.to_uint8()].repeat(n)
+    pgsq_column_copy(st, i, &buf)
+    buf.utf8_lossy()
+}
 
 /// A value stored in or read from a column.
 pub enum Value {
@@ -86,7 +96,7 @@ fn bind_all(st: CPtr, params: [Value]) -> Result[(), Str] {
             Null => pgsq_bind_null(st, i + 1),
             Int(n) => pgsq_bind_int(st, i + 1, n),
             Float(x) => pgsq_bind_float(st, i + 1, x),
-            Text(s) => pgsq_bind_text(st, i + 1, s),
+            Text(s) => pgsq_bind_text(st, i + 1, s.bytes()),
         }
         if rc != 0 {
             return Err("sqlite: cannot bind parameter {i + 1} (code {rc})")
@@ -160,7 +170,7 @@ impl Db {
                 } else if t == 5 {
                     Null
                 } else {
-                    Text(pgsq_column_text(st, i))
+                    Text(column_text(st, i))
                 }
                 row.push(v)
             }
@@ -224,5 +234,15 @@ test "errors" {
     assert(db.exec("not sql").is_err())
     assert(db.query("select ?", []).is_err())
     assert(db.query("select * from missing", []).is_err())
+    db.close()
+}
+
+test "text keeps every character" {
+    let db = open_memory().unwrap()
+    db.exec("create table t (x text)").unwrap()
+    let s = "a" + chr(0) + "b é"
+    assert(db.execute("insert into t values (?)", [Text(s)]).unwrap() == 1)
+    let r = db.query("select x from t", []).unwrap()
+    assert(r.get(0, "x") == Some(Text(s)))
     db.close()
 }

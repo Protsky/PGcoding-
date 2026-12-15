@@ -212,6 +212,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `write_file`, `write_bytes` and `append_file` reported `Ok` when the write failed (a
+  full disk): every `fwrite`/`fflush`/`fclose` failure is now an `Err`. `read_file` and
+  `read_bytes` on a directory, or after an I/O error, return `Err` instead of a short `Ok`.
+  `read_bytes` reads straight into the array (no second copy).
+- `sqlite` package: text with U+0000 was cut at the NUL when bound and when read; text
+  now crosses with its length.
 - **Memory safety:** a local read in an interpolation on an early-return path and then
   captured by closures was moved into the first closure, leaving the next one a null
   string (crash). A pending last-use move no longer outlives its statement, and a

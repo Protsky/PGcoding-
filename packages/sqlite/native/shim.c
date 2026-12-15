@@ -1,6 +1,7 @@
 /* A thin layer over SQLite with 64-bit integers and `void *` handles, so the PG
  * declarations need no SQLite types. */
 #include <stdint.h>
+#include <string.h>
 #include <sqlite3.h>
 
 int64_t pgsq_open(const char *path, void **db) {
@@ -21,8 +22,10 @@ int64_t pgsq_prepare(void *db, const char *sql, void **st) {
 int64_t pgsq_bind_null(void *st, int64_t i) { return sqlite3_bind_null((sqlite3_stmt *)st, (int)i); }
 int64_t pgsq_bind_int(void *st, int64_t i, int64_t v) { return sqlite3_bind_int64((sqlite3_stmt *)st, (int)i, v); }
 int64_t pgsq_bind_float(void *st, int64_t i, double v) { return sqlite3_bind_double((sqlite3_stmt *)st, (int)i, v); }
-int64_t pgsq_bind_text(void *st, int64_t i, const char *v) {
-    return sqlite3_bind_text((sqlite3_stmt *)st, (int)i, v, -1, SQLITE_TRANSIENT);
+/* text with its length: a PG string may hold U+0000 */
+int64_t pgsq_bind_text(void *st, int64_t i, const uint8_t *v, int64_t n) {
+    return sqlite3_bind_text64((sqlite3_stmt *)st, (int)i, n ? (const char *)v : "", (sqlite3_uint64)n,
+                               SQLITE_TRANSIENT, SQLITE_UTF8);
 }
 int64_t pgsq_param_count(void *st) { return sqlite3_bind_parameter_count((sqlite3_stmt *)st); }
 int64_t pgsq_step(void *st) { return sqlite3_step((sqlite3_stmt *)st); }
@@ -30,9 +33,14 @@ int64_t pgsq_column_count(void *st) { return sqlite3_column_count((sqlite3_stmt 
 int64_t pgsq_column_type(void *st, int64_t i) { return sqlite3_column_type((sqlite3_stmt *)st, (int)i); }
 int64_t pgsq_column_int(void *st, int64_t i) { return sqlite3_column_int64((sqlite3_stmt *)st, (int)i); }
 double pgsq_column_float(void *st, int64_t i) { return sqlite3_column_double((sqlite3_stmt *)st, (int)i); }
-const char *pgsq_column_text(void *st, int64_t i) {
+/* a text column's length in bytes, then its bytes (NUL included) */
+int64_t pgsq_column_bytes(void *st, int64_t i) {
+    sqlite3_column_text((sqlite3_stmt *)st, (int)i);
+    return sqlite3_column_bytes((sqlite3_stmt *)st, (int)i);
+}
+void pgsq_column_copy(void *st, int64_t i, uint8_t *buf, int64_t n) {
     const unsigned char *t = sqlite3_column_text((sqlite3_stmt *)st, (int)i);
-    return t ? (const char *)t : "";
+    if (t && n > 0) memcpy(buf, t, (size_t)n);
 }
 const char *pgsq_column_name(void *st, int64_t i) {
     const char *n = sqlite3_column_name((sqlite3_stmt *)st, (int)i);

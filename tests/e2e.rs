@@ -3171,3 +3171,23 @@ fn segv_message() {
     assert!(wild.contains("not a stack overflow"), "{}", wild);
     assert!(deep.contains("fatal: stack overflow"), "{}", deep);
 }
+
+/// Writes that fail (a full disk) return `Err`, not `Ok` (found by apps/snap).
+#[test]
+fn write_errors_reported() {
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-full-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let f = d.join("t.pg");
+    std::fs::write(
+        &f,
+        "fn main(io: Io) {\n    let fs = io.fs()\n    io.println(\"{fs.write_bytes(\"/dev/full\", [1.to_uint8()].repeat(100000))}\")\n    io.println(\"{fs.write_file(\"/dev/full\", \"x\")}\")\n    io.println(\"{fs.append_file(\"/dev/full\", \"x\")}\")\n}\n",
+    )
+    .unwrap();
+    let out = pg().arg("run").arg(&f).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(text.matches("Err(\"cannot write '/dev/full'").count(), 3, "{}", text);
+}

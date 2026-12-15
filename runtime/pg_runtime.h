@@ -1869,16 +1869,42 @@ static PgStr *pg_cstr_err(const char *what, PgStr *path) {
     pg_buf_cstr(&b, strerror(errno));
     return pg_buf_finish(&b);
 }
-static PgStr *pg_io_read_file(PgStr *path, PgStr **err) {
+/* a whole file into `b`; false (with `*err`) if it cannot be opened or read: a directory,
+ * or an I/O error part way, is an error, not a short read */
+static bool pg_read_all(PgStr *path, PgBuf *b, PgStr **err) {
     FILE *f = fopen(path->data, "rb");
-    if (!f) { *err = pg_cstr_err("cannot open", path); return NULL; }
-    PgBuf b;
-    pg_buf_init(&b);
-    char tmp[8192];
+    if (!f) { *err = pg_cstr_err("cannot open", path); return false; }
+    pg_buf_init(b);
+    char tmp[65536];
     size_t n;
-    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) pg_buf_bytes(&b, tmp, (int64_t)n);
+    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) pg_buf_bytes(b, tmp, (int64_t)n);
+    if (ferror(f)) {
+        *err = pg_cstr_err("cannot read", path);
+        fclose(f);
+        pg_buf_free(b);
+        return false;
+    }
     fclose(f);
+    return true;
+}
+static PgStr *pg_io_read_file(PgStr *path, PgStr **err) {
+    PgBuf b;
+    if (!pg_read_all(path, &b, err)) return NULL;
     return pg_buf_finish(&b);
+}
+/* write (or append) all of `data`: every failure, a full disk included, is an error
+ * (`fwrite` buffers, so `fclose` can be the call that fails) */
+static PgStr *pg_write_all(PgStr *path, const char *mode, const void *data, int64_t len) {
+    FILE *f = fopen(path->data, mode);
+    if (!f) return pg_cstr_err("cannot create", path);
+    size_t w = len ? fwrite(data, 1, (size_t)len, f) : 0;
+    if (w != (size_t)len || fflush(f) != 0) {
+        PgStr *e = pg_cstr_err("cannot write", path);
+        fclose(f);
+        return e;
+    }
+    if (fclose(f) != 0) return pg_cstr_err("cannot write", path);
+    return NULL;
 }
 /* `read_file`: the file as text, an error if it is not valid UTF-8 (`read_bytes` reads any file) */
 static PgStr *pg_io_read_text(PgStr *path, PgStr **err) {
@@ -1898,27 +1924,33 @@ static PgStr *pg_io_read_text(PgStr *path, PgStr **err) {
     return NULL;
 }
 static PgStr *pg_io_write_file(PgStr *path, PgStr *content) {
-    FILE *f = fopen(path->data, "wb");
-    if (!f) return pg_cstr_err("cannot create", path);
-    fwrite(content->data, 1, (size_t)content->len, f);
-    fclose(f);
-    return NULL;
+    return pg_write_all(path, "wb", content->data, content->len);
 }
 static PgArr *pg_io_read_bytes(PgStr *path, PgStr **err) {
-    PgStr *s = pg_io_read_file(path, err);
-    if (!s) return NULL;
-    PgArr *a = pg_arr_new(&pg_desc_u8, s->len);
-    memcpy(a->data, s->data, (size_t)s->len);
-    a->len = s->len;
-    pg_str_release(s);
+    FILE *f = fopen(path->data, "rb");
+    if (!f) { *err = pg_cstr_err("cannot open", path); return NULL; }
+    /* read straight into the array, sized from the file when it says */
+    int64_t cap = 65536;
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) cap = (int64_t)st.st_size + 1;
+    PgArr *a = pg_arr_new(&pg_desc_u8, cap);
+    for (;;) {
+        if (a->len == a->cap) pg_arr_reserve(a, a->cap * 2);
+        size_t n = fread(a->data + a->len, 1, (size_t)(a->cap - a->len), f);
+        if (n == 0) break;
+        a->len += (int64_t)n;
+    }
+    if (ferror(f)) {
+        *err = pg_cstr_err("cannot read", path);
+        fclose(f);
+        pg_arr_release(a);
+        return NULL;
+    }
+    fclose(f);
     return a;
 }
 static PgStr *pg_io_write_bytes(PgStr *path, PgArr *bytes) {
-    FILE *f = fopen(path->data, "wb");
-    if (!f) return pg_cstr_err("cannot create", path);
-    fwrite(bytes->data, 1, (size_t)bytes->len, f);
-    fclose(f);
-    return NULL;
+    return pg_write_all(path, "wb", bytes->data, bytes->len);
 }
 static PgArr *pg_io_args(void) {
     PgArr *a = pg_arr_new(&pg_desc_Str, pg_argc);
@@ -1959,11 +1991,7 @@ static PgStr *pg_errno_err(const char *what, PgStr *subject) {
     return pg_str_new(msg, (int64_t)strlen(msg));
 }
 static PgStr *pg_fs_append(PgStr *path, PgStr *content) {
-    FILE *f = fopen(path->data, "ab");
-    if (!f) return pg_errno_err("cannot open", path);
-    fwrite(content->data, 1, (size_t)content->len, f);
-    fclose(f);
-    return NULL;
+    return pg_write_all(path, "ab", content->data, content->len);
 }
 static bool pg_fs_exists(PgStr *path) {
     struct stat st;

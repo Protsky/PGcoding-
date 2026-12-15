@@ -1219,7 +1219,7 @@ in a program. These types may cross the boundary (anything else is E0209):
 | `Int`, `Float`, `Bool` | `int64_t`, `double`, `bool` | same |
 | `()` | — | `void` |
 | `Str` | `const char *` (NUL-terminated, borrowed for the call) | `const char *`, copied; C keeps ownership |
-| `[Int]`, `[Float]` | two arguments: `const int64_t *` / `const double *` and `int64_t` length | — |
+| `[Int]`, `[Float]`, `[UInt8]` (any fixed-width element) | two arguments: `const int64_t *` / `const double *` / `const uint8_t *` and `int64_t` length | — |
 | struct of `Int`/`Float`/`Bool` fields, or of such structs | the same C struct, by value | same |
 | `inout Int`, `inout Float`, `inout Bool` | `int64_t *`, `double *`, `bool *` into the variable | — |
 | `inout [Int]`, `inout [Float]`, `inout [UInt8]` (any fixed-width element) | `int64_t *` / `double *` / `uint8_t *` and `int64_t` length; C may change elements, not the length | — |

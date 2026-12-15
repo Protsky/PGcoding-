@@ -1,0 +1,9 @@
+// Reading a directory is an error, not an empty file (found by apps/snap).
+fn main(io: Io) {
+    let fs = io.fs()
+    let dir = "/tmp/pg-fs-read-errors-{io.clock().unix_ms()}"
+    fs.write_file(dir + ".txt", "x").unwrap()
+    io.println("{fs.read_bytes(dir + ".txt")} {fs.read_file(dir + ".txt")}")
+    fs.remove_file(dir + ".txt").unwrap()
+    io.println("{fs.read_bytes("/").is_err()} {fs.read_file("/").is_err()}")
+}
