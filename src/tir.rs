@@ -361,6 +361,12 @@ pub enum Builtin {
     /// `net.__poll(fds, events, timeout_ms)`: behind the prelude's `Net.poll`
     NetPoll,
     TcpWriteSome,
+    /// `fs.__open(path, mode)`: behind the prelude's `Fs.open`, `create`, `append_to`, `open_rw`
+    FsOpen,
+    /// `file.__read(max, at)`, `file.__write(bs, at)`, `file.__ctl(op, n)`: behind `File`'s methods
+    FileRead,
+    FileWrite,
+    FileCtl,
     FsReadLink,
     FsReadRange,
     ClockSleep,

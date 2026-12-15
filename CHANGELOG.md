@@ -35,6 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `File` handles: `fs.open`, `create`, `append_to` and `open_rw`, with `read`, `read_at`,
+  `read_all`, `write`, `write_str`, `write_at`, `seek`, `seek_end`, `position`, `size`,
+  `sync`, `truncate` and `close`. Appending bytes no longer needs Base64 or an open per
+  write (kvd's log: small PUTs 1.15x faster).
 - `Map` ordered queries: `first`, `last`, `floor(k)`, `ceil(k)`, `range(lo, hi)` and the
   lazy `iter_from(lo)`, so a prefix listing or "the next 10 keys after k" costs
   O(log n + m) instead of walking the whole map (`Map.iter_from(k).take(10)` on a million
@@ -242,6 +246,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `Fs.read_range(p, offset, len)` returned up to 4 bytes when `len` was below 4.
 - The runtime called `pthread_getattr_np` without a declaration (glibc declares it only
   under `_GNU_SOURCE`): GCC 14, where that is an error, could not build any program.
   An e2e test compiles the generated C with GCC 14's errors.

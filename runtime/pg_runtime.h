@@ -2732,7 +2732,8 @@ static PgArr *pg_fs_read_range(PgStr *path, int64_t offset, int64_t len, PgStr *
     PgArr *a = pg_arr_new(&pg_desc_u8, cap > 0 ? cap : 1);
     while (a->len < len) {
         if (a->len == a->cap) pg_arr_reserve(a, a->cap * 2 < len ? a->cap * 2 : len);
-        size_t want = (size_t)(a->cap - a->len);
+        /* never past `len`: a new array has room for at least 4 elements */
+        size_t want = (size_t)((a->cap < len ? a->cap : len) - a->len);
         size_t got = fread(a->data + a->len, 1, want, f);
         a->len += (int64_t)got;
         if (got < want) break;
@@ -2745,6 +2746,132 @@ static PgArr *pg_fs_read_range(PgStr *path, int64_t offset, int64_t len, PgStr *
     }
     fclose(f);
     return a;
+}
+/* File handles (`Fs.open`, `create`, `append_to`, `open_rw`): a plain descriptor. Reads and
+ * writes go straight to the kernel (no buffering), retrying EINTR and short writes. */
+#include <fcntl.h>
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+static int64_t pg_file_open(PgStr *path, int64_t mode, PgStr **err) {
+    int fl;
+    switch (mode) {
+    case 0: fl = O_RDONLY; break;
+    case 1: fl = O_WRONLY | O_CREAT | O_TRUNC; break;
+    case 2: fl = O_WRONLY | O_CREAT | O_APPEND; break;
+    default: fl = O_RDWR | O_CREAT; break;
+    }
+    int fd = open(path->data, fl | O_BINARY | O_CLOEXEC, 0666);
+    if (fd < 0) { *err = pg_errno_err("cannot open", path); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = EISDIR;
+        *err = pg_errno_err("cannot open", path);
+        return -1;
+    }
+    return fd;
+}
+static PgStr *pg_file_closed(void) { return pg_str_new("the file is closed", 18); }
+/* up to `max` bytes, at the current position (`at` < 0) or at byte `at` (the position is
+ * then unchanged); an empty array at the end of the file */
+static PgArr *pg_file_read(int64_t fd, int64_t max, int64_t at, PgStr **err) {
+    if (fd < 0) { *err = pg_file_closed(); return NULL; }
+    if (max < 0) { errno = EINVAL; *err = pg_errno_err("cannot read", NULL); return NULL; }
+    int64_t cap = max < (1 << 20) ? max : (1 << 20);
+    PgArr *a = pg_arr_new(&pg_desc_u8, cap > 0 ? cap : 1);
+    while (a->len < max) {
+        if (a->len == a->cap) pg_arr_reserve(a, a->cap * 2 < max ? a->cap * 2 : max);
+        /* never past `max`: a new array has room for at least 4 elements */
+        size_t want = (size_t)((a->cap < max ? a->cap : max) - a->len);
+        ssize_t got;
+#ifdef PG_WIN
+        if (at >= 0 && _lseeki64((int)fd, at + a->len, SEEK_SET) < 0) got = -1;
+        else got = read((int)fd, a->data + a->len, (unsigned)(want > 0x40000000 ? 0x40000000 : want));
+#else
+        got = at >= 0 ? pread((int)fd, a->data + a->len, want, (off_t)(at + a->len))
+                      : read((int)fd, a->data + a->len, want);
+#endif
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            *err = pg_errno_err("cannot read", NULL);
+            pg_arr_release(a);
+            return NULL;
+        }
+        if (got == 0) break;
+        a->len += got;
+        /* a read that returns less than asked is all there is for now (a pipe, a tty) */
+        if ((size_t)got < want) break;
+    }
+    return a;
+}
+/* all of `data`, at the current position (`at` < 0; at the end in append mode) or at byte
+ * `at` (the position is then unchanged) */
+static PgStr *pg_file_write(int64_t fd, PgArr *data, int64_t at) {
+    if (fd < 0) return pg_file_closed();
+    int64_t done = 0;
+    while (done < data->len) {
+        size_t want = (size_t)(data->len - done);
+        ssize_t n;
+#ifdef PG_WIN
+        if (at >= 0 && _lseeki64((int)fd, at + done, SEEK_SET) < 0) n = -1;
+        else n = write((int)fd, data->data + done, (unsigned)(want > 0x40000000 ? 0x40000000 : want));
+#else
+        n = at >= 0 ? pwrite((int)fd, data->data + done, want, (off_t)(at + done))
+                    : write((int)fd, data->data + done, want);
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return pg_errno_err("cannot write", NULL);
+        }
+        done += n;
+    }
+    return NULL;
+}
+/* 0 seek(n) from the start, 1 seek(n) from the end, 2 position, 3 size, 4 sync,
+ * 5 truncate(n), 6 close: the new position, the size, or 0 */
+static int64_t pg_file_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
+    if (fd < 0) { *err = pg_file_closed(); return 0; }
+    int64_t r = 0;
+    const char *what = "cannot seek in file";
+    struct stat st;
+    switch (op) {
+    case 0:
+    case 1:
+    case 2:
+        if (op == 0 && n < 0) { errno = EINVAL; r = -1; break; }
+#ifdef PG_WIN
+        r = _lseeki64((int)fd, op == 2 ? 0 : n, op == 0 ? SEEK_SET : op == 1 ? SEEK_END : SEEK_CUR);
+#else
+        r = (int64_t)lseek((int)fd, (off_t)(op == 2 ? 0 : n), op == 0 ? SEEK_SET : op == 1 ? SEEK_END : SEEK_CUR);
+#endif
+        break;
+    case 3: what = "cannot stat file"; r = fstat((int)fd, &st) == 0 ? (int64_t)st.st_size : -1; break;
+    case 4:
+        what = "cannot sync file";
+#ifdef PG_WIN
+        r = _commit((int)fd);
+#else
+        r = fsync((int)fd);
+#endif
+        break;
+    case 5:
+        what = "cannot truncate file";
+        if (n < 0) { errno = EINVAL; r = -1; break; }
+#ifdef PG_WIN
+        r = _chsize_s((int)fd, n);
+#else
+        r = ftruncate((int)fd, (off_t)n);
+#endif
+        break;
+    case 6: what = "cannot close file"; r = close((int)fd); break;
+    default: errno = EINVAL; r = -1;
+    }
+    if (r < 0) { *err = pg_errno_err(what, NULL); return 0; }
+    return r;
 }
 static int pg_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {

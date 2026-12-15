@@ -689,6 +689,167 @@ Cut the file `path` to `len` bytes (or extend it with zero bytes).
 fn truncate(self, path: Str, len: Int) -> Result[(), Str]
 ```
 
+### `Fs.open`
+
+Open the file `path` for reading.
+
+```pg
+fn open(self, path: Str) -> Result[File, Str]
+```
+
+### `Fs.create`
+
+Open the file `path` for writing, creating it or emptying the one there.
+
+```pg
+fn create(self, path: Str) -> Result[File, Str]
+```
+
+### `Fs.append_to`
+
+Open the file `path` for appending, creating it if needed: every `write` goes to the
+end of the file, even with other writers.
+
+```pg
+fn append_to(self, path: Str) -> Result[File, Str]
+```
+
+### `Fs.open_rw`
+
+Open the file `path` for reading and writing at any position (`read_at`,
+`write_at`), creating it if needed; an existing file is kept as it is.
+
+```pg
+fn open_rw(self, path: Str) -> Result[File, Str]
+```
+
+## struct `File`
+
+An open file, from `fs.open`, `create`, `append_to` or `open_rw`. Reads and writes go
+to the operating system directly (there is no buffer to flush: collect small writes in
+a `[UInt8]` or `StrBuilder` first). `read`/`write` use the file's position;
+`read_at`/`write_at` take a byte offset and leave the position alone. Close a file with
+`close()` when done: a closed `File` (that variable) returns `Err` from every method,
+and the operating system's limit on open files is a few thousand. Holding a `File` is
+the authority to use it.
+
+```pg
+struct File {
+    fd: Int,
+}
+```
+
+## impl `File`
+
+### `File.read`
+
+Up to `max` bytes from the position; fewer at the end of the file, and none there.
+
+```pg
+fn read(self, max: Int) -> Result[[UInt8], Str]
+```
+
+### `File.read_at`
+
+Up to `max` bytes from byte `offset`; the position is not used or changed.
+
+```pg
+fn read_at(self, offset: Int, max: Int) -> Result[[UInt8], Str]
+```
+
+### `File.read_all`
+
+Everything from the position to the end of the file.
+
+```pg
+fn read_all(self) -> Result[[UInt8], Str]
+```
+
+### `File.write`
+
+Write all of `bs` at the position (at the end for a file from `append_to`).
+
+```pg
+fn write(self, bs: [UInt8]) -> Result[(), Str]
+```
+
+### `File.write_str`
+
+Write the UTF-8 bytes of `s`, as `write`.
+
+```pg
+fn write_str(self, s: Str) -> Result[(), Str]
+```
+
+### `File.write_at`
+
+Write all of `bs` at byte `offset` (past the end, the gap reads as zero bytes); the
+position is not used or changed.
+
+```pg
+fn write_at(self, offset: Int, bs: [UInt8]) -> Result[(), Str]
+```
+
+### `File.seek`
+
+Move the position to byte `pos` from the start; returns it.
+
+```pg
+fn seek(self, pos: Int) -> Result[Int, Str]
+```
+
+### `File.seek_end`
+
+Move the position to `delta` bytes from the end (0: the end); returns the new
+position.
+
+```pg
+fn seek_end(self, delta: Int) -> Result[Int, Str]
+```
+
+### `File.position`
+
+The position: the offset of the next `read` or `write`.
+
+```pg
+fn position(self) -> Result[Int, Str]
+```
+
+### `File.size`
+
+The file's size in bytes.
+
+```pg
+fn size(self) -> Result[Int, Str]
+```
+
+### `File.sync`
+
+Make what was written durable (fsync): flush it from the operating system's cache to
+the disk.
+
+```pg
+fn sync(self) -> Result[(), Str]
+```
+
+### `File.truncate`
+
+Cut the file to `len` bytes (or extend it with zero bytes); the position is kept.
+
+```pg
+fn truncate(self, len: Int) -> Result[(), Str]
+```
+
+### `File.close`
+
+Close the file. Later calls on this variable return `Err` (copies of it made before
+the close must not be used either: the operating system may give the number to the
+next file opened).
+
+```pg
+fn close(inout self) -> Result[(), Str]
+```
+
 ## struct `Proc`
 
 Running other programs: `run(cmd, args)` and `run_input(cmd, args, stdin)`, each

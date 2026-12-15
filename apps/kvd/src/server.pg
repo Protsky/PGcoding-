@@ -289,7 +289,7 @@ fn handle_put(fs: Fs, inout srv: Server, req: proto.Request, key: Str, now_unix:
     }
     let seq = srv.st.take_seq()
     let op = wal.OpPut(key, req.body, expires, seq)
-    if let Err(e) = wal.append(fs, &srv.w, wal.encode_op(op)) {
+    if let Err(e) = wal.append(&srv.w, wal.encode_op(op)) {
         return error_response(500, "cannot write the log: {e}")
     }
     let fresh = srv.st.put(key, req.body, expires, seq)
@@ -308,7 +308,7 @@ fn handle_delete(fs: Fs, inout srv: Server, req: proto.Request, key: Str, now_un
         return error_response(404, "no such key")
     }
     let seq = srv.st.take_seq()
-    if let Err(e) = wal.append(fs, &srv.w, wal.encode_op(wal.OpDel(key, seq))) {
+    if let Err(e) = wal.append(&srv.w, wal.encode_op(wal.OpDel(key, seq))) {
         return error_response(500, "cannot write the log: {e}")
     }
     let _ = srv.st.delete(key)
@@ -481,7 +481,7 @@ fn handle_batch(fs: Fs, inout srv: Server, req: proto.Request, now_unix: Int) ->
     }
     if logged.len() > 0 {
         let batch_seq = next
-        if let Err(e) = wal.append(fs, &srv.w, wal.encode_batch(logged, batch_seq)) {
+        if let Err(e) = wal.append(&srv.w, wal.encode_batch(logged, batch_seq)) {
             return error_response(500, "cannot write the log: {e}")
         }
         for op in logged {

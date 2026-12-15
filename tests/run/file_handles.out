@@ -1,0 +1,14 @@
+Ok(10) Ok(10)
+Err("the file is closed") Err("the file is closed")
+Ok([0, 1, 2]) Ok(3)
+Some("héllo") Ok([])
+None Ok(11) Ok(1) Ok([1])
+Ok(10) Some("!") Ok(11)
+true
+Ok(19) Ok([9]) Ok([0, 0, 0, 0, 101, 110, 100]) Ok(0)
+Ok([9, 1, 2, 255]) Err("cannot read at a negative offset") Err("cannot write at a negative offset")
+Ok([9, 1, 2, 255])
+Ok([1, 2]) Ok([])
+Ok(4)
+3000000 246 true
+true true true

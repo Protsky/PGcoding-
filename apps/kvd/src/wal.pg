@@ -8,18 +8,18 @@
 //     @<op> <seq> <expires> <klen> <enc> <vlen> <crc32 hex>\n<key><value as stored>\n
 //
 // where op is P (put), D (delete), B (a batch: its value holds P and D records, applied
-// all or none) or S (snapshot end: seq is the next sequence number). `enc` is `t` when the
-// value is stored as it is (it is valid UTF-8) and `b` when it is stored in Base64:
-// `Fs` can append only text (`append_file` takes a `Str`; there is no `append_bytes`,
-// FINDINGS.md), so binary values cost a third more on disk. `vlen` is the stored length.
-// The CRC covers the header fields, the key and the original value bytes.
+// all or none) or S (snapshot end: seq is the next sequence number). `enc` is `r`: the
+// value's bytes as they are. Logs written before `Fs` had file handles also hold `t`
+// (the same, for a UTF-8 value) and `b` (Base64, for any other value: there was no way
+// to append bytes, FINDINGS.md 9); both are still read. `vlen` is the stored length. The
+// CRC covers the header fields, the key and the original value bytes.
 //
 // Compaction never rewrites a file in place: it writes generation g+1, fsyncs it and
 // removes g only after g+1 holds its `S` marker; recovery takes the newest generation
 // whose snapshot is complete. (This was designed when `Fs` had no rename or fsync; it
-// needs no rename, and fsync is now used.) Appends go through `Fs.append_file` (open,
-// write, close; PG has no file handles) and are fsynced only with `kvd --sync`: without
-// it an acknowledged write survives a crash of kvd but not necessarily of the machine.
+// needs no rename, and fsync is now used.) The current generation stays open as a `File`;
+// an append is one write to it, fsynced only with `kvd --sync`: without it an
+// acknowledged write survives a crash of kvd but not necessarily of the machine.
 // Recovery reads files with `read_bytes`, so a torn multi-byte character at the
 // end is just another torn record.
 
@@ -44,6 +44,8 @@ pub struct Wal {
     compactions: Int,
     // fsync after every append (`kvd --sync`); compaction always syncs
     sync: Bool,
+    // the current generation, open for appending (None before the first compaction)
+    file: Option[File],
 }
 
 /// What recovery found.
@@ -93,26 +95,16 @@ fn crc_of(fields: Str, key: Str, value: [UInt8]) -> Int {
     crc.update(crc.update(crc.update(0, head, 0, head.len()), k, 0, k.len()), value, 0, value.len())
 }
 
-/// One record, as log text.
-pub fn encode_record(op: Str, seq: Int, expires: Int, key: Str, value: [UInt8]) -> Str {
-    let (enc, stored) = match value.utf8() {
-        Some(text) => ("t", text),
-        None => ("b", encoding.base64_encode_bytes(value)),
-    }
-    let fields = "{op} {seq} {expires} {key.len()} {enc} {stored.len()}"
-    var out = StrBuilder.new()
-    out.push("@")
-    out.push(fields)
-    out.push(" ")
-    out.push(hex8(crc_of(fields, key, value)))
-    out.push("\n")
-    out.push(key)
-    out.push(stored)
-    out.push("\n")
-    out.to_str()
+/// One record, as log bytes.
+pub fn encode_record(op: Str, seq: Int, expires: Int, key: Str, value: [UInt8]) -> [UInt8] {
+    let fields = "{op} {seq} {expires} {key.len()} r {value.len()}"
+    var out = "@{fields} {hex8(crc_of(fields, key, value))}\n{key}".bytes()
+    out = out.concat(value)
+    out.push(10)
+    out
 }
 
-pub fn encode_op(op: Op) -> Str {
+pub fn encode_op(op: Op) -> [UInt8] {
     match op {
         OpPut(k, v, exp, seq) => encode_record("P", seq, exp, k, v),
         OpDel(k, seq) => encode_record("D", seq, 0, k, []),
@@ -120,12 +112,12 @@ pub fn encode_op(op: Op) -> Str {
 }
 
 /// A batch: all its operations in one record, so a torn write loses all of them.
-pub fn encode_batch(ops: [Op], seq: Int) -> Str {
-    var inner = StrBuilder.new()
+pub fn encode_batch(ops: [Op], seq: Int) -> [UInt8] {
+    var inner: [UInt8] = []
     for op in ops {
-        inner.push(encode_op(op))
+        inner = inner.concat(encode_op(op))
     }
-    encode_record("B", seq, 0, "", inner.to_str().bytes())
+    encode_record("B", seq, 0, "", inner)
 }
 
 /// How decoding a record went.
@@ -163,7 +155,7 @@ pub fn decode_at(b: [UInt8], p: Int) -> Rec {
         return if b.len() - p < 160 { RecTorn("incomplete record header") } else { RecBad("record header too long") }
     }
     let parts = bytes.text(b, p + 1, nl).unwrap_or("").split(" ")
-    if parts.len() != 7 || parts[0].len() != 1 || parts[6].len() != 8 || (parts[4] != "t" && parts[4] != "b") {
+    if parts.len() != 7 || parts[0].len() != 1 || parts[6].len() != 8 || (parts[4] != "r" && parts[4] != "t" && parts[4] != "b") {
         return RecBad("malformed record header")
     }
     let nums = [parts[1].parse_int(), parts[2].parse_int(), parts[3].parse_int(), parts[5].parse_int()]
@@ -191,7 +183,7 @@ pub fn decode_at(b: [UInt8], p: Int) -> Rec {
         None => return bad("key is not UTF-8"),
     }
     let stored = b.slice(kstart + klen, end)
-    let value = if parts[4] == "t" {
+    let value = if parts[4] != "b" {
         stored
     } else {
         match bytes.text(stored, 0, stored.len()) {
@@ -311,25 +303,33 @@ fn join_path(dir: Str, name: Str) -> Str {
     if dir.ends_with("/") { dir + name } else { dir + "/" + name }
 }
 
-/// Writes the live contents of `s` as generation `gen` (the snapshot, then the `S`
-/// marker), in pieces of about 4 MiB.
-fn write_snapshot(fs: Fs, path: Str, s: store.Store, now: Int) -> Result[Int, Str] {
-    fs.write_file(path, MAGIC)?
-    var total = MAGIC.len()
-    var buf = StrBuilder.new()
+/// Writes the live contents of `s` to `f` (the snapshot, then the `S` marker), in
+/// pieces of about 4 MiB; returns the bytes written.
+fn write_snapshot(f: File, s: store.Store, now: Int) -> Result[Int, Str] {
+    var total = 0
+    var buf = MAGIC.bytes()
     for (k, e) in s.entries(now) {
-        buf.push(encode_record("P", e.version, e.expires, k, e.value))
+        buf = buf.concat(encode_record("P", e.version, e.expires, k, e.value))
         if buf.len() >= 4194304 {
-            let piece = buf.to_str()
-            fs.append_file(path, piece)?
-            total += piece.len()
-            buf = StrBuilder.new()
+            f.write(buf)?
+            total += buf.len()
+            buf = []
         }
     }
-    buf.push(encode_record("S", s.next_seq, 0, "", []))
-    let piece = buf.to_str()
-    fs.append_file(path, piece)?
-    Ok(total + piece.len())
+    buf = buf.concat(encode_record("S", s.next_seq, 0, "", []))
+    f.write(buf)?
+    // the new generation must be on disk before the old one goes
+    f.sync()?
+    Ok(total + buf.len())
+}
+
+/// Closes the log's file (kvd exits, or a test is done with it).
+pub fn close_log(inout w: Wal) {
+    if let Some(f) = w.file {
+        var g = f
+        let _ = g.close()
+    }
+    w.file = None
 }
 
 /// Rewrites the log as a new generation holding only the live entries, then removes the
@@ -337,9 +337,17 @@ fn write_snapshot(fs: Fs, path: Str, s: store.Store, now: Int) -> Result[Int, St
 pub fn compact(fs: Fs, inout w: Wal, s: store.Store, now: Int) -> Result[(), Str] {
     let gen = w.gen + 1
     let path = join_path(w.dir, file_name(gen))
-    let size = write_snapshot(fs, path, s, now)?
-    // the new generation must be on disk before the old one goes
-    fs.sync(path)?
+    var f = fs.create(path)?
+    let size = match write_snapshot(f, s, now) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = f.close()
+            return Err(e)
+        },
+    }
+    // appends go to the new generation from now on
+    close_log(&w)
+    w.file = Some(f)
     let old = w.path
     w.gen = gen
     w.path = path
@@ -354,10 +362,15 @@ pub fn compact(fs: Fs, inout w: Wal, s: store.Store, now: Int) -> Result[(), Str
 }
 
 /// Appends records (already encoded) to the log.
-pub fn append(fs: Fs, inout w: Wal, rec: Str) -> Result[(), Str] {
-    fs.append_file(w.path, rec)?
-    if w.sync {
-        fs.sync(w.path)?
+pub fn append(inout w: Wal, rec: [UInt8]) -> Result[(), Str] {
+    match w.file {
+        Some(f) => {
+            f.write(rec)?
+            if w.sync {
+                f.sync()?
+            }
+        },
+        None => return Err("the log is not open"),
     }
     w.bytes += rec.len()
     w.appends += 1
@@ -384,7 +397,7 @@ pub fn open(fs: Fs, dir: Str, repair: Bool, now: Int) -> Result[(Wal, store.Stor
     }
     gens = gens.sorted().reversed()
     var removed: [Str] = []
-    var w = Wal { dir: dir, gen: 0, path: "", bytes: 0, appends: 0, compactions: 0, sync: false }
+    var w = Wal { dir: dir, gen: 0, path: "", bytes: 0, appends: 0, compactions: 0, sync: false, file: None }
     var chosen: Option[Replay] = None
     for (gi, g) in gens.enumerate() {
         let path = join_path(dir, file_name(g))
@@ -438,6 +451,8 @@ pub fn open(fs: Fs, dir: Str, repair: Bool, now: Int) -> Result[(Wal, store.Stor
                 w.compactions = 0
                 rec.compacted = true
                 rec.generation = w.gen
+            } else {
+                w.file = Some(fs.append_to(w.path)?)
             }
             Ok((w, r.store, rec))
         }
@@ -469,7 +484,7 @@ fn put(k: Str, v: Str, exp: Int, seq: Int) -> Op {
 test "records round trip, text and binary" {
     let bin: [UInt8] = [128, 10, 0, 255]
     for v in [bin, "text \u{e9}".bytes(), []] {
-        let r = encode_record("P", 7, 0, "key", v).bytes()
+        let r = encode_record("P", 7, 0, "key", v)
         match decode_at(r, 0) {
             RecOk(op, seq, exp, k, got, next) => {
                 assert(op == "P" && seq == 7 && exp == 0 && k == "key" && got == v && next == r.len())
@@ -486,12 +501,22 @@ test "records round trip, text and binary" {
             }
         }
     }
-    assert(encode_record("P", 1, 0, "k", bin).contains(" b "))
-    assert(encode_record("P", 1, 0, "k", "x".bytes()).contains(" t "))
+    // values are stored as they are
+    assert(encode_record("P", 1, 0, "k", bin).len() == "@P 1 0 1 r 4 00000000\nk".len() + 5)
+    // logs from before file handles: `t` (UTF-8 as it is) and `b` (Base64) still decode
+    for (enc, v, stored) in [("t", "x\u{e9}".bytes(), "x\u{e9}"), ("b", bin, encoding.base64_encode_bytes(bin))] {
+        let fields = "P 3 0 1 {enc} {stored.len()}"
+        let old = "@{fields} {hex8(crc_of(fields, "k", v))}\nk{stored}\n".bytes()
+        match decode_at(old, 0) {
+            RecOk(_, seq, _, k, got, next) => assert(seq == 3 && k == "k" && got == v && next == old.len()),
+            _ => assert(false),
+        }
+    }
     // a changed byte is caught by the checksum
     let r = encode_record("P", 7, 0, "key", "value".bytes())
-    let bad = r.replace("value", "valuf")
-    match decode_at((bad + r).bytes(), 0) {
+    var bad = r
+    bad[bad.len() - 2] = 102
+    match decode_at(bad.concat(r), 0) {
         RecBad(_) => {}
         _ => assert(false),
     }
@@ -505,14 +530,14 @@ test "records round trip, text and binary" {
 test "batches are all or nothing" {
     let ops = [put("a", "1", 0, 5), OpDel("b", 6), OpPut("c", [200, 201], 0, 7)]
     let b = encode_batch(ops, 8)
-    match decode_at(b.bytes(), 0) {
+    match decode_at(b, 0) {
         RecOk(op, _, _, _, v, _) => {
             assert(op == "B")
             assert(decode_batch(v) == Some(ops))
         }
         _ => assert(false),
     }
-    let text = (MAGIC + encode_record("S", 1, 0, "", []) + encode_op(put("b", "old", 0, 2)) + b).bytes()
+    let text = MAGIC.bytes().concat(encode_record("S", 1, 0, "", [])).concat(encode_op(put("b", "old", 0, 2))).concat(b)
     let r = replay(text, 0)
     assert(r.complete && r.problem == "" && r.records == 3)
     assert(r.store.get("a", 0).unwrap().value == "1".bytes() && r.store.get("b", 0).is_none())
@@ -523,8 +548,11 @@ test "batches are all or nothing" {
 }
 
 test "replay applies expiry and deletes" {
-    let text = MAGIC + encode_record("S", 1, 0, "", []) + encode_op(put("x", "1", 500, 1)) + encode_op(put("y", "2", 0, 2)) + encode_op(OpDel("y", 3)) + encode_op(put("z", "3", 2000, 4))
-    let r = replay(text.bytes(), 1000)
+    var text = MAGIC.bytes().concat(encode_record("S", 1, 0, "", []))
+    for op in [put("x", "1", 500, 1), put("y", "2", 0, 2), OpDel("y", 3), put("z", "3", 2000, 4)] {
+        text = text.concat(encode_op(op))
+    }
+    let r = replay(text, 1000)
     assert(r.store.get("x", 1000).is_none() && r.store.get("y", 1000).is_none())
     assert(r.store.get("z", 1000).unwrap().value == "3".bytes())
     assert(r.store.next_seq == 5)
@@ -545,7 +573,7 @@ test "open, append, compact and recover" (io: Io) {
         let seq = s.take_seq()
         let v = if i % 2 == 0 { "value {i}".bytes() } else { [255, (i % 200).to_uint8(), 128] }
         let op = OpPut("k{i % 10}", v, 0, seq)
-        append(fs, &w, encode_op(op)).unwrap()
+        append(&w, encode_op(op)).unwrap()
         apply(&s, op, 0)
     }
     assert(should_compact(w, s, 100))
@@ -568,7 +596,7 @@ test "a torn tail is dropped and a damaged middle is refused" (io: Io) {
     var s = s0
     for i in 0..5 {
         let op = put("k{i}", "v{i}\u{e9}", 0, s.take_seq())
-        append(fs, &w, encode_op(op)).unwrap()
+        append(&w, encode_op(op)).unwrap()
         apply(&s, op, 0)
     }
     let path = w.path
@@ -601,10 +629,10 @@ test "an unfinished compaction falls back to the older generation" (io: Io) {
     var w = w0
     var s = s0
     let op = put("a", "1", 0, s.take_seq())
-    append(fs, &w, encode_op(op)).unwrap()
+    append(&w, encode_op(op)).unwrap()
     apply(&s, op, 0)
     // generation 2 holds a snapshot without its S marker, as if kvd died while compacting
-    fs.write_file(d + "/" + file_name(2), MAGIC + encode_op(op)).unwrap()
+    fs.write_bytes(d + "/" + file_name(2), MAGIC.bytes().concat(encode_op(op))).unwrap()
     let (w1, s1, r1) = open(fs, d, false, 0).unwrap()
     assert(w1.gen == 1 && s1.get("a", 0).unwrap().value == "1".bytes())
     assert(r1.removed == [file_name(2)])
@@ -612,7 +640,10 @@ test "an unfinished compaction falls back to the older generation" (io: Io) {
     // the only generation, damaged in its first record: refused, not silently dropped
     let d2 = temp_dir(io)
     let rec = encode_op(op)
-    fs.write_file(d2 + "/" + file_name(1), MAGIC + rec.replace("1\n", "2\n") + rec).unwrap()
+    // the value "1" changed to "2"
+    var damaged = rec
+    damaged[damaged.len() - 2] = 50
+    fs.write_bytes(d2 + "/" + file_name(1), MAGIC.bytes().concat(damaged).concat(rec)).unwrap()
     assert(open(fs, d2, false, 0).is_err())
     let (_, s2, r2) = open(fs, d2, true, 0).unwrap()
     assert(s2.len() == 0 && r2.problem != "" && r2.compacted)

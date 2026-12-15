@@ -5773,7 +5773,7 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
-            FsAppend | FsRemove | TcpWrite | TcpWriteBytes => {
+            FsAppend | FsRemove | TcpWrite | TcpWriteBytes | FileWrite => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5782,6 +5782,7 @@ impl<'a> Gen<'a> {
                     FsAppend => format!("pg_fs_append({}, {})", v(1), v(2)),
                     FsRemove => format!("pg_fs_remove({})", v(1)),
                     TcpWriteBytes => format!("pg_tcp_write_bytes(({}).f_fd, {})", v(0), v(1)),
+                    FileWrite => format!("pg_file_write(({}).f_fd, {}, {})", v(0), v(1), v(2)),
                     _ => format!("pg_tcp_write(({}).f_fd, {})", v(0), v(1)),
                 };
                 self.emit(format!("PgStr *{} = {};", errv, call));
@@ -5811,7 +5812,7 @@ impl<'a> Gen<'a> {
                 owned: false,
             },
             FsListDir | FsSys | FsReadLink | FsReadRange | NetPoll | TcpWriteSome | TcpRead
-            | TcpReadBytes | TcpConnect | TcpListen | TcpAccept => {
+            | TcpReadBytes | TcpConnect | TcpListen | TcpAccept | FsOpen | FileRead | FileCtl => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5846,10 +5847,17 @@ impl<'a> Gen<'a> {
                         format!("pg_tcp_read_bytes(({}).f_fd, {}, &{})", v(0), v(1), errv)
                     }
                     TcpConnect => format!("pg_tcp_connect({}, {}, &{})", v(1), v(2), errv),
+                    FsOpen => format!("pg_file_open({}, {}, &{})", v(1), v(2), errv),
+                    FileRead => {
+                        format!("pg_file_read(({}).f_fd, {}, {}, &{})", v(0), v(1), v(2), errv)
+                    }
+                    FileCtl => {
+                        format!("pg_file_ctl(({}).f_fd, {}, {}, &{})", v(0), v(1), v(2), errv)
+                    }
                     TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
                     _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),
                 };
-                if matches!(op, TcpConnect | TcpListen | TcpAccept) {
+                if matches!(op, TcpConnect | TcpListen | TcpAccept | FsOpen) {
                     self.emit(format!("{okc} {okv} = {{ {call} }};"));
                 } else {
                     self.emit(format!("{okc} {okv} = {call};"));

@@ -129,6 +129,12 @@ g+1, then remove g) instead of rename. Those were added during the work (CHANGEL
 generation and its directory, offers `--sync` (fsync after every write), and the tests
 create directories with `create_dir_all` instead of running `mkdir`.
 
+Fixed upstream: `File` handles (`fs.open`, `create`, `append_to`, `open_rw`; `read`,
+`read_at`, `write`, `write_at`, `seek`, `size`, `sync`, `truncate`, `close`). kvd keeps
+the current generation open and writes records as bytes with raw values (`enc` `r`; old
+`t`/`b` records are still read): small PUTs went from 34.8k to 40.1k req/s, the 1 MiB mix
+from 437 to 527. Writing these tests found a bug in `Fs.read_range` (BUGS.md 43).
+
 ## 10. No signal handling (missing API, medium)
 
 There is no way to observe SIGTERM or SIGINT, so a server cannot finish its requests and

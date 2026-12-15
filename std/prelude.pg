@@ -835,6 +835,130 @@ impl Fs {
         let _ = self.__sys(9, path, "", len)?
         Ok(())
     }
+
+    /// Open the file `path` for reading.
+    pub fn open(self, path: Str) -> Result[File, Str] {
+        self.__open(path, 0)
+    }
+
+    /// Open the file `path` for writing, creating it or emptying the one there.
+    pub fn create(self, path: Str) -> Result[File, Str] {
+        self.__open(path, 1)
+    }
+
+    /// Open the file `path` for appending, creating it if needed: every `write` goes to the
+    /// end of the file, even with other writers.
+    pub fn append_to(self, path: Str) -> Result[File, Str] {
+        self.__open(path, 2)
+    }
+
+    /// Open the file `path` for reading and writing at any position (`read_at`,
+    /// `write_at`), creating it if needed; an existing file is kept as it is.
+    pub fn open_rw(self, path: Str) -> Result[File, Str] {
+        self.__open(path, 3)
+    }
+}
+
+/// An open file, from `fs.open`, `create`, `append_to` or `open_rw`. Reads and writes go
+/// to the operating system directly (there is no buffer to flush: collect small writes in
+/// a `[UInt8]` or `StrBuilder` first). `read`/`write` use the file's position;
+/// `read_at`/`write_at` take a byte offset and leave the position alone. Close a file with
+/// `close()` when done: a closed `File` (that variable) returns `Err` from every method,
+/// and the operating system's limit on open files is a few thousand. Holding a `File` is
+/// the authority to use it.
+pub struct File {
+    fd: Int,
+}
+
+impl File {
+    /// Up to `max` bytes from the position; fewer at the end of the file, and none there.
+    pub fn read(self, max: Int) -> Result[[UInt8], Str] {
+        self.__read(max, -1)
+    }
+
+    /// Up to `max` bytes from byte `offset`; the position is not used or changed.
+    pub fn read_at(self, offset: Int, max: Int) -> Result[[UInt8], Str] {
+        if offset < 0 {
+            return Err("cannot read at a negative offset")
+        }
+        self.__read(max, offset)
+    }
+
+    /// Everything from the position to the end of the file.
+    pub fn read_all(self) -> Result[[UInt8], Str] {
+        var out: [UInt8] = []
+        while true {
+            let part = self.__read(1048576, -1)?
+            if part.is_empty() {
+                break
+            }
+            out = out.concat(part)
+        }
+        Ok(out)
+    }
+
+    /// Write all of `bs` at the position (at the end for a file from `append_to`).
+    pub fn write(self, bs: [UInt8]) -> Result[(), Str] {
+        self.__write(bs, -1)
+    }
+
+    /// Write the UTF-8 bytes of `s`, as `write`.
+    pub fn write_str(self, s: Str) -> Result[(), Str] {
+        self.__write(s.bytes(), -1)
+    }
+
+    /// Write all of `bs` at byte `offset` (past the end, the gap reads as zero bytes); the
+    /// position is not used or changed.
+    pub fn write_at(self, offset: Int, bs: [UInt8]) -> Result[(), Str] {
+        if offset < 0 {
+            return Err("cannot write at a negative offset")
+        }
+        self.__write(bs, offset)
+    }
+
+    /// Move the position to byte `pos` from the start; returns it.
+    pub fn seek(self, pos: Int) -> Result[Int, Str] {
+        self.__ctl(0, pos)
+    }
+
+    /// Move the position to `delta` bytes from the end (0: the end); returns the new
+    /// position.
+    pub fn seek_end(self, delta: Int) -> Result[Int, Str] {
+        self.__ctl(1, delta)
+    }
+
+    /// The position: the offset of the next `read` or `write`.
+    pub fn position(self) -> Result[Int, Str] {
+        self.__ctl(2, 0)
+    }
+
+    /// The file's size in bytes.
+    pub fn size(self) -> Result[Int, Str] {
+        self.__ctl(3, 0)
+    }
+
+    /// Make what was written durable (fsync): flush it from the operating system's cache to
+    /// the disk.
+    pub fn sync(self) -> Result[(), Str] {
+        let _ = self.__ctl(4, 0)?
+        Ok(())
+    }
+
+    /// Cut the file to `len` bytes (or extend it with zero bytes); the position is kept.
+    pub fn truncate(self, len: Int) -> Result[(), Str] {
+        let _ = self.__ctl(5, len)?
+        Ok(())
+    }
+
+    /// Close the file. Later calls on this variable return `Err` (copies of it made before
+    /// the close must not be used either: the operating system may give the number to the
+    /// next file opened).
+    pub fn close(inout self) -> Result[(), Str] {
+        let r = self.__ctl(6, 0)
+        self.fd = -1
+        let _ = r?
+        Ok(())
+    }
 }
 
 /// Running other programs: `run(cmd, args)` and `run_input(cmd, args, stdin)`, each

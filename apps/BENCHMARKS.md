@@ -22,8 +22,8 @@ the machine (4 cores, Linux 6.18, GCC, release builds).
 | tracker | key lookup (repro 09) | 2.5 us, **0.61 us** after the statement cache | 1.26 us (cached) | - | - |
 | tracker | parse 54 MB JSON | 311 ms | 446 ms | - | - |
 | kvd | small GET, 8 connections | 11,280 req/s (0.22x Rust), **41,928 (0.50x Rust)** after the task fixes | 10,498 / **11,154** | Rust 50,890 / **83,333** | 2.6 MB (Python 18.7) |
-| kvd | small PUT, 8 connections | 10,389 req/s (0.22x Rust), **34,782 (0.50x Rust)** | 10,065 / **9,813** | Rust 46,838 / **69,444** | 2.7 MB |
-| kvd | 1 MiB half GET / half PUT | 379 req/s, **437** | 1,159 / **1,413** | Rust 1,095 / **1,454** | 32.3 MB |
+| kvd | small PUT, 8 connections | 10,389 req/s (0.22x Rust), **34,782 (0.50x Rust)**, **40,080 (0.63x)** with the `File` log | 10,065 / **9,813** / **10,934** | Rust 46,838 / **69,444** / **64,102** | 2.7 MB |
+| kvd | 1 MiB half GET / half PUT | 379 req/s, **437**, **527** with the `File` log | 1,159 / **1,413** / **1,398** | Rust 1,095 / **1,454** / **1,324** | 30.7 MB |
 | kvd | `race` per event over 64 connections (repro 04) | 417 us, **44 us** after the stack pool and context switch | - | - | - |
 | colq | scan + filter, 2M rows | 0.214 s | sqlite 0.144 s | Rust 0.126 s | 6.4 MiB |
 | colq | group by, 100k groups | 0.358 s | sqlite 1.09 s, plain 4.08 s | Rust 0.219 s | 28 MiB (Rust 14) |

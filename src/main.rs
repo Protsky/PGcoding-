@@ -1490,7 +1490,7 @@ fn check_capabilities(src: &str, fid: u32, p: &pkg::Package) -> Result<(), Vec<d
         let cap = match &t.tok {
             lexer::Tok::Ident(n) => match n.as_str() {
                 "Io" => "io",
-                "Fs" => "fs",
+                "Fs" | "File" => "fs",
                 "Net" | "TcpConn" | "TcpListener" => "net",
                 "Clock" => "clock",
                 "Rand" => "rand",

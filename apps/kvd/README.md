@@ -173,8 +173,10 @@ twice the live data.
 
 **Log.** `<dir>/kv-<generation>.log` starts with `KVDLOG 2`, a snapshot of the store as
 put records, an `S` marker, then the records appended since. A record is a text header
-`@<op> <seq> <expires> <klen> <enc> <vlen> <crc32>` and the key and value; values that
-are not UTF-8 are stored in Base64 because `Fs` can only append `Str` (FINDINGS.md 9).
+`@<op> <seq> <expires> <klen> <enc> <vlen> <crc32>` and the key and value bytes as they
+are (`enc` is `r`; logs written before `Fs` had file handles also hold `t` and Base64 `b`
+records, which are still read; FINDINGS.md 9). The current generation stays open as a
+`File`: an append is one `write`.
 Compaction writes generation g+1, fsyncs it and the directory, then removes g. Recovery
 takes the newest generation whose snapshot is complete (an unfinished compaction falls
 back to the older one), replays it, drops a torn or damaged *last* record (a crash during
@@ -217,7 +219,9 @@ localhost; client and server share the CPUs.
 
 Run again after the task-switch fixes (task stack pool, assembly context switch, no
 signal-mask system calls; FINDINGS.md 4-5), same script, same day, lower machine load
-(load average ~1):
+(load average ~1). Then once more after the log moved to a `File` handle with raw
+values (FINDINGS.md 9): small PUT 40,080 req/s (38,759-40,899; Rust 64,102 in that run,
+so 0.63x), 1 MiB mix 527 (486-570; Rust 1,324), `--sync` PUT 9,324; GETs unchanged.
 
 | workload | server | req/s (median, range) | p50 us | p99 us | peak RSS MB |
 |---|---|---|---|---|---|
@@ -271,6 +275,5 @@ What the first table said:
 * No signal handling: `kill` is a crash as far as kvd is concerned (recovered from the
   log); use `POST /admin/shutdown` to stop it cleanly (FINDINGS.md 10).
 * Without `--sync`, acknowledged writes can be lost if the machine (not kvd) crashes.
-* Binary values take a third more space in the log (Base64).
 * `kvload` imports the server module for its in-process unit test, so its binary
   contains server code it never runs.
