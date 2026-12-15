@@ -229,3 +229,72 @@ fn git_dependency_in_a_subdirectory() {
     assert!(lock.contains("?dir=packages/greet"), "{}", lock);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `pg search` lists the package index and `pg add NAME` takes a package from it, as a
+/// git dependency with `dir` and the grants the index lists.
+#[test]
+fn packages_from_the_index() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pg")).arg("search").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("sqlite") && text.contains("zlib"), "{}", text);
+    let git_ok = Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !git_ok {
+        return;
+    }
+    let d = tmp("index");
+    let mono = d.join("mono");
+    pkg(&mono.join("packages/shout"), "shout", "entry = \"src/lib.pg\"\n", "");
+    std::fs::write(
+        mono.join("packages/shout/src/lib.pg"),
+        "pub fn shout(c: Console, s: Str) { c.println(s.to_upper()) }\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(&mono).args(args).status().unwrap().success());
+    }
+    let index = d.join("index.toml");
+    std::fs::write(
+        &index,
+        format!(
+            "repo = \"file://{}\"\n\n[shout]\ndescription = \"loud text\"\nallow = [\"console\"]\n",
+            mono.display()
+        ),
+    )
+    .unwrap();
+    pkg(
+        &d.join("app"),
+        "app",
+        "",
+        "import shout\n\nfn main(io: Io) {\n    shout.shout(io.console(), \"hi\")\n}\n",
+    );
+    let pg = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pg"))
+            .args(args)
+            .env("PG_INDEX", &index)
+            .current_dir(d.join("app"))
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (ok, out) = pg(&["search", "loud"]);
+    assert!(ok && out.contains("shout"), "{}", out);
+    let (ok, out) = pg(&["add", "nosuch"]);
+    assert!(!ok && out.contains("not in the package index"), "{}", out);
+    let (ok, out) = pg(&["add", "shout"]);
+    assert!(ok && out.contains("allowed: console"), "{}", out);
+    let (ok, out) = pg(&["run"]);
+    assert!(ok && out.contains("HI"), "{}", out);
+    let manifest = std::fs::read_to_string(d.join("app/pg.toml")).unwrap();
+    assert!(manifest.contains("dir = \"packages/shout\""), "{}", manifest);
+    let _ = std::fs::remove_dir_all(&d);
+}

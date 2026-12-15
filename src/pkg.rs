@@ -613,6 +613,49 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     })
 }
 
+/// A package of the first-party index (`packages/index.toml`, built into the compiler).
+pub struct IndexEntry {
+    pub name: String,
+    pub description: String,
+    pub repo: String,
+    pub dir: String,
+    pub allow: Vec<String>,
+    /// the system library it needs installed, if any
+    pub system: String,
+}
+
+const INDEX: &str = include_str!("../packages/index.toml");
+
+/// The first-party packages, by name. `PG_INDEX` names another index file to read instead.
+pub fn index() -> Vec<IndexEntry> {
+    let src = std::env::var("PG_INDEX")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| INDEX.to_string());
+    let Ok(t) = parse_toml(&src) else {
+        return vec![];
+    };
+    let repo = t.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut out = vec![];
+    for (name, v) in &t {
+        let Value::Table(e) = v else { continue };
+        let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let allow = match e.get("allow") {
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|x| x.to_string()).collect(),
+            _ => vec![],
+        };
+        out.push(IndexEntry {
+            name: name.clone(),
+            description: s("description"),
+            repo: if s("repo").is_empty() { repo.clone() } else { s("repo") },
+            dir: if s("dir").is_empty() { format!("packages/{}", name) } else { s("dir") },
+            allow,
+            system: s("system"),
+        });
+    }
+    out
+}
+
 /// A package directory inside a git repository: relative, without `..` or `\\`.
 fn valid_subdir(d: &str) -> bool {
     !d.is_empty()
@@ -861,7 +904,21 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                         std::fs::create_dir_all(dest.parent().unwrap())
                             .map_err(|e| e.to_string())?;
                         eprintln!("    fetching {} from {}", d.name, url);
-                        git(&["clone", "--quiet", url, &dest.to_string_lossy()], None)?;
+                        // a package in a subdirectory: fetch only that directory's files
+                        // (a partial, sparse clone), or the whole repository if git
+                        // cannot do that
+                        let sparse = sub.as_ref().is_some_and(|sd| {
+                            git(
+                                &["clone", "--quiet", "--filter=blob:none", "--no-checkout", url, &dest.to_string_lossy()],
+                                None,
+                            )
+                            .is_ok()
+                                && git(&["sparse-checkout", "set", "--no-cone", &format!("/{}/", sd)], Some(&dest)).is_ok()
+                        });
+                        if !sparse {
+                            let _ = std::fs::remove_dir_all(&dest);
+                            git(&["clone", "--quiet", url, &dest.to_string_lossy()], None)?;
+                        }
                     }
                     let target = match (&pinned, rev) {
                         (Some(c), _) => c.clone(),

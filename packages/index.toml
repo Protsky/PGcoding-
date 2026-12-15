@@ -1,0 +1,15 @@
+# The index of first-party packages: `pg search` lists them and `pg add NAME` adds one
+# (as a git dependency on this repository, with `dir` and the grants listed here).
+# Every package here lives in packages/NAME and is tested by tests/pkg_libs.rs.
+
+repo = "https://github.com/Protsky/PGcoding-"
+
+[sqlite]
+description = "SQL databases with the system SQLite: open, exec, execute and query with ? parameters"
+allow = ["unsafe", "fs"]
+system = "SQLite 3 (libsqlite3-dev)"
+
+[zlib]
+description = "zlib compression and decompression, CRC-32 and Adler-32 on byte arrays"
+allow = ["unsafe"]
+system = "zlib (zlib1g-dev)"

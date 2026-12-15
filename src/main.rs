@@ -46,6 +46,13 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("csv", include_str!("../std/csv.pg")),
     ("cli", include_str!("../std/cli.pg")),
     ("math", include_str!("../std/math.pg")),
+    ("encoding", include_str!("../std/encoding.pg")),
+    ("hash", include_str!("../std/hash.pg")),
+    ("random", include_str!("../std/random.pg")),
+    ("collections", include_str!("../std/collections.pg")),
+    ("bigint", include_str!("../std/bigint.pg")),
+    ("toml", include_str!("../std/toml.pg")),
+    ("text", include_str!("../std/text.pg")),
 ];
 
 thread_local! {
@@ -70,6 +77,8 @@ const USAGE: &str = "PG - a small, safe, fast programming language
 
 usage:
   pg new NAME [--lib]         create a project (pg.toml, src/main.pg)
+  pg search [TERM]            list the first-party packages (packages/index.toml)
+  pg add NAME                 add a package from that index, with the grants it lists
   pg add NAME --path DIR      add a dependency (or --git URL [--rev REV] [--dir SUBDIR]);
              [--allow fs,net,...]  grant capabilities: io, fs, net, clock, rand, env, console, proc, unsafe (default: none)
   pg fetch                    resolve dependencies and write pg.lock
@@ -206,7 +215,7 @@ fn real_main() -> ExitCode {
         filter: vec![],
     };
     match cmd.as_str() {
-        "new" | "add" | "fetch" | "update" => return pkg_cmd(&cmd, &args),
+        "new" | "add" | "fetch" | "update" | "search" => return pkg_cmd(&cmd, &args),
         "keygen" | "key" | "publish" | "owner" | "yank" => return registry_cmd(&cmd, &args),
         "lsp" => return lsp::run(),
         "mcp" => return mcp::run(),
@@ -1513,6 +1522,30 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+        "search" => {
+            let term = args.iter().find(|a| !a.starts_with('-')).map(|t| t.to_lowercase()).unwrap_or_default();
+            let hits: Vec<pkg::IndexEntry> = pkg::index()
+                .into_iter()
+                .filter(|e| {
+                    e.name.contains(&term) || e.description.to_lowercase().contains(&term)
+                })
+                .collect();
+            if hits.is_empty() {
+                println!("no package matches `{}`", term);
+                return ExitCode::from(1);
+            }
+            let w = hits.iter().map(|e| e.name.len()).max().unwrap_or(0);
+            for e in &hits {
+                let grants = if e.allow.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [allow: {}]", e.allow.join(", "))
+                };
+                println!("{:w$}  {}{}", e.name, e.description, grants, w = w);
+            }
+            println!("\n`pg add NAME` adds one to this project");
+            ExitCode::SUCCESS
+        }
         "add" => {
             let Some(root) = pkg::find_root(Path::new(".")) else {
                 return fail("no pg.toml here or in a parent directory".into());
@@ -1548,7 +1581,7 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             }
             let Some(name) = name else {
                 return fail(
-                    "usage: pg add NAME --path DIR | --git URL [--rev REV] [--dir SUBDIR] | --version REQ [--registry R] [--allow io,unsafe]"
+                    "usage: pg add NAME [--path DIR | --git URL [--rev REV] [--dir SUBDIR] | --version REQ [--registry R]] [--allow io,unsafe]"
                         .into(),
                 );
             };
@@ -1556,10 +1589,23 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
                 .iter()
                 .any(|(k, _)| k == "path" || k == "git" || k == "version")
             {
-                return fail(
-                    "give the dependency's location with --path DIR, --git URL or --version REQ"
-                        .into(),
-                );
+                // no location: a package of the first-party index, with its grants
+                let Some(e) = pkg::index().into_iter().find(|e| e.name == name) else {
+                    return fail(format!(
+                        "`{}` is not in the package index (`pg search` lists it); give its location with --path DIR, --git URL or --version REQ",
+                        name
+                    ));
+                };
+                spec.push(("git".into(), e.repo.clone()));
+                spec.push(("dir".into(), e.dir.clone()));
+                for a in &e.allow {
+                    if !allow.contains(a) {
+                        allow.push(a.clone());
+                    }
+                }
+                if !e.system.is_empty() {
+                    eprintln!("note: `{}` needs {} installed", name, e.system);
+                }
             }
             if let Err(e) = pkg::add_dependency(&root, &name, &spec, &allow) {
                 return fail(e);

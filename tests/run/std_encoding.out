@@ -1,0 +1,17 @@
+504720c3a9
+Ok([0, 255, 16])
+Ok("PG")
+Err("hex input has an odd length (3)")
+'' Ok("")
+'Zg==' Ok("f")
+'Zm8=' Ok("fo")
+'Zm9v' Ok("foo")
+'TWFueSBoYW5kcyBtYWtlIGxpZ2h0IHdvcmsu' Ok("Many hands make light work.")
++//+AA== -__-AA
+true true
+Ok("subjects?_d")
+Err("Base64 input length 3 is not a multiple of 4")
+Err("invalid Base64 character at index 2")
+name%3DZo%C3%AB%20%26%20co%2F2024%3F
+Ok("name=Zoë & co/2024?")
+Err("incomplete percent escape at index 3")

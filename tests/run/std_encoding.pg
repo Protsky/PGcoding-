@@ -1,0 +1,25 @@
+// std.encoding: hex, Base64 (standard and URL-safe) and percent encoding.
+import std.encoding
+
+fn main(io: Io) {
+    io.println(encoding.hex_encode("PG é"))
+    io.println(encoding.hex_decode("00ff10"))
+    io.println(encoding.hex_decode_str("5047"))
+    io.println(encoding.hex_decode("xyz"))
+    for s in ["", "f", "fo", "foo", "Many hands make light work."] {
+        let b = encoding.base64_encode(s)
+        io.println("'{b}' {encoding.base64_decode_str(b)}")
+    }
+    let bytes: [UInt8] = [0xfb, 0xff, 0xfe, 0x00]
+    let std64 = encoding.base64_encode_bytes(bytes)
+    let url64 = encoding.base64url_encode_bytes(bytes)
+    io.println("{std64} {url64}")
+    io.println("{encoding.base64_decode(std64) == Ok(bytes)} {encoding.base64url_decode(url64) == Ok(bytes)}")
+    io.println(encoding.base64url_decode_str(encoding.base64url_encode("subjects?_d")))
+    io.println(encoding.base64_decode("abc"))
+    io.println(encoding.base64_decode("ab!="))
+    let q = encoding.percent_encode("name=Zoë & co/2024?")
+    io.println(q)
+    io.println(encoding.percent_decode(q))
+    io.println(encoding.percent_decode("100%"))
+}

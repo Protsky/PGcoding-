@@ -223,7 +223,12 @@ in ESC/Java) and uses them only to remove checks; contracts are still judged fro
 own clauses, so a proof never depends on how the rest of the program calls a function.
 Field bounds are object invariants: an `inout` struct parameter may break them between
 writes (it is unpacked, as in Spec#) and must restore them wherever the value is used
-whole, at loop boundaries and on return.
+whole, at loop boundaries and on return. Only the standard-library functions a program
+can reach are verified (nothing else of the library is generated), so importing
+`std.toml` or `std.bigint` costs no verifier time for the parts left unused: checking a
+program that imports three modules went from 0.86 s to 0.04 s. A library function that
+ran without having been reached in this sense would keep all its checks, and so would
+the `requires` of the functions it calls, which also get no inferred bounds.
 
 **Trade-offs.** A built-in verifier (see the roadmap) proves the common cases and
 removes their checks; the rest stay runtime checks rather than proof obligations, so a

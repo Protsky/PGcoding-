@@ -10,14 +10,22 @@ must be installed on the system. Each is an ordinary PG package (a `pg.toml` and
 | [`sqlite`](sqlite/src/lib.pg) | SQL databases: `open`, `open_memory`, `exec`, `execute` and `query` with `?` parameters | SQLite 3 (`libsqlite3-dev`) | `unsafe`, `fs` |
 | [`zlib`](zlib/src/lib.pg) | `compress`, `decompress`, `crc32`, `adler32` on byte arrays | zlib (`zlib1g-dev`) | `unsafe` |
 
-A project takes one straight from this repository with `dir`, the package's directory
-inside it:
+They are listed in [`index.toml`](index.toml), which the compiler carries: `pg search`
+lists them, and
+
+```
+pg add sqlite
+```
+
+adds one, as a git dependency on this repository with `dir`, the package's directory
+inside it (only that directory is fetched), and the grants the index lists. It is the
+same as
 
 ```
 pg add sqlite --git https://github.com/Protsky/PGcoding- --dir packages/sqlite --allow unsafe,fs
 ```
 
-which adds to `pg.toml`
+and adds to `pg.toml`
 
 ```toml
 [dependencies]

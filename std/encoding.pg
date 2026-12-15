@@ -1,0 +1,367 @@
+// std.encoding: hex, Base64 (RFC 4648, standard and URL-safe alphabets) and percent
+// (URL) encoding. Each encoder has a `Str` form and a `_bytes` form for `[UInt8]`; each
+// decoder returns a `Result` whose error says what is wrong and where, and has a `_str`
+// form that also checks that the bytes are UTF-8.
+//
+//     import std.encoding
+//     encoding.base64_encode("hi") == "aGk="
+//     encoding.hex_decode("ff00") == Ok([255, 0])
+//     encoding.percent_encode("a b&c") == "a%20b%26c"
+
+const HEX_DIGITS: Str = "0123456789abcdef"
+const B64_STD: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const B64_URL: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// The bytes in lowercase hexadecimal, two digits each:
+/// `hex_encode_bytes([255, 1]) == "ff01"`.
+pub fn hex_encode_bytes(bs: [UInt8]) -> Str {
+    var out = StrBuilder.new()
+    for b in bs {
+        let v = b.to_int()
+        out.push(chr(HEX_DIGITS.byte_at(v >> 4)))
+        out.push(chr(HEX_DIGITS.byte_at(v & 15)))
+    }
+    out.to_str()
+}
+
+/// The UTF-8 bytes of `s` in lowercase hexadecimal: `hex_encode("hi") == "6869"`.
+pub fn hex_encode(s: Str) -> Str {
+    hex_encode_bytes(s.bytes())
+}
+
+/// The bytes written in hexadecimal by `s` (either letter case, no separators):
+/// `hex_decode("FF00") == Ok([255, 0])`. An odd length or a non-hex character is an error.
+pub fn hex_decode(s: Str) -> Result[[UInt8], Str] {
+    let n = s.len()
+    if n % 2 != 0 {
+        return Err("hex input has an odd length ({n})")
+    }
+    var out: [UInt8] = []
+    var i = 0
+    while i < n {
+        let hi = hex_value(s.byte_at(i))
+        if hi < 0 {
+            return Err("invalid hex digit at index {i}")
+        }
+        let lo = hex_value(s.byte_at(i + 1))
+        if lo < 0 {
+            return Err("invalid hex digit at index {i + 1}")
+        }
+        out.push((hi * 16 + lo).to_uint8())
+        i += 2
+    }
+    Ok(out)
+}
+
+/// The text written in hexadecimal by `s`: `hex_decode_str("6869") == Ok("hi")`.
+pub fn hex_decode_str(s: Str) -> Result[Str, Str] {
+    to_text(hex_decode(s)?)
+}
+
+// The character classes below end in `return` so that the verifier keeps each call
+// opaque instead of unfolding its comparisons into the caller, which makes checking slow.
+
+/// The value of an ASCII hex digit, or -1.
+fn hex_value(c: Int) -> Int {
+    return if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+/// The bytes in standard Base64 with `=` padding: `base64_encode_bytes([0, 255]) == "AP8="`.
+pub fn base64_encode_bytes(bs: [UInt8]) -> Str {
+    b64_encode(bs, B64_STD, true)
+}
+
+/// The UTF-8 bytes of `s` in standard Base64 with `=` padding:
+/// `base64_encode("hello") == "aGVsbG8="`.
+pub fn base64_encode(s: Str) -> Str {
+    b64_encode(s.bytes(), B64_STD, true)
+}
+
+/// The bytes written in standard Base64 by `s`: `base64_decode("AP8=") == Ok([0, 255])`.
+/// The padding is required and no whitespace is allowed.
+pub fn base64_decode(s: Str) -> Result[[UInt8], Str] {
+    b64_decode(s, false)
+}
+
+/// The text written in standard Base64 by `s`: `base64_decode_str("aGk=") == Ok("hi")`.
+pub fn base64_decode_str(s: Str) -> Result[Str, Str] {
+    to_text(b64_decode(s, false)?)
+}
+
+/// The bytes in URL-safe Base64 (`-` and `_` instead of `+` and `/`) without padding:
+/// `base64url_encode_bytes([251, 255]) == "-_8"`.
+pub fn base64url_encode_bytes(bs: [UInt8]) -> Str {
+    b64_encode(bs, B64_URL, false)
+}
+
+/// The UTF-8 bytes of `s` in URL-safe Base64 without padding:
+/// `base64url_encode("hi?") == "aGk_"`.
+pub fn base64url_encode(s: Str) -> Str {
+    b64_encode(s.bytes(), B64_URL, false)
+}
+
+/// The bytes written in URL-safe Base64 by `s`, with or without `=` padding:
+/// `base64url_decode("-_8") == Ok([251, 255])`.
+pub fn base64url_decode(s: Str) -> Result[[UInt8], Str] {
+    b64_decode(s, true)
+}
+
+/// The text written in URL-safe Base64 by `s`: `base64url_decode_str("aGk_") == Ok("hi?")`.
+pub fn base64url_decode_str(s: Str) -> Result[Str, Str] {
+    to_text(b64_decode(s, true)?)
+}
+
+fn b64_encode(bs: [UInt8], alphabet: Str, pad: Bool) -> Str {
+    var out = StrBuilder.new()
+    let n = bs.len()
+    var i = 0
+    while i + 2 < n {
+        let v = (bs[i].to_int() << 16) | (bs[i + 1].to_int() << 8) | bs[i + 2].to_int()
+        out.push(chr(alphabet.byte_at(v >> 18)))
+        out.push(chr(alphabet.byte_at((v >> 12) & 63)))
+        out.push(chr(alphabet.byte_at((v >> 6) & 63)))
+        out.push(chr(alphabet.byte_at(v & 63)))
+        i += 3
+    }
+    let rest = n - i
+    if rest == 1 {
+        let v = bs[i].to_int() << 16
+        out.push(chr(alphabet.byte_at(v >> 18)))
+        out.push(chr(alphabet.byte_at((v >> 12) & 63)))
+        if pad {
+            out.push("==")
+        }
+    } else if rest == 2 {
+        let v = (bs[i].to_int() << 16) | (bs[i + 1].to_int() << 8)
+        out.push(chr(alphabet.byte_at(v >> 18)))
+        out.push(chr(alphabet.byte_at((v >> 12) & 63)))
+        out.push(chr(alphabet.byte_at((v >> 6) & 63)))
+        if pad {
+            out.push("=")
+        }
+    }
+    out.to_str()
+}
+
+fn b64_decode(s: Str, url: Bool) -> Result[[UInt8], Str] {
+    let n = b64_payload(s, url)
+    if n == -1 {
+        return Err("Base64 input length {s.len()} is not a multiple of 4")
+    }
+    if n == -2 {
+        return Err("Base64 input is truncated")
+    }
+    // groups of four characters (the last may have two or three) give 24 bits each
+    var out: [UInt8] = []
+    var i = 0
+    while i < n {
+        let k = if i + 4 <= n { 4 } else { n - i }
+        let v = group_value(s, i, k, url)
+        if v < 0 {
+            return Err("invalid Base64 character at index {-1 - v}")
+        }
+        out.push(byte_at_bit(v, 16))
+        if k >= 3 {
+            out.push(byte_at_bit(v, 8))
+        }
+        if k == 4 {
+            out.push(byte_at_bit(v, 0))
+        }
+        i += 4
+    }
+    Ok(out)
+}
+
+/// The 6-bit value of a Base64 character, or -1.
+fn b64_value(c: Int, url: Bool) -> Int {
+    return if c >= 65 && c <= 90 {
+        c - 65
+    } else if c >= 97 && c <= 122 {
+        c - 71
+    } else if c >= 48 && c <= 57 {
+        c + 4
+    } else if (url && c == 45) || (!url && c == 43) {
+        62
+    } else if (url && c == 95) || (!url && c == 47) {
+        63
+    } else {
+        -1
+    }
+}
+
+/// `s` with every byte other than an ASCII letter, a digit, `-`, `.`, `_` and `~` (the
+/// RFC 3986 unreserved characters) written `%XX`: `percent_encode("a b/é") == "a%20b%2F%C3%A9"`.
+pub fn percent_encode(s: Str) -> Str {
+    let hex = "0123456789ABCDEF"
+    var out = StrBuilder.new()
+    var start = 0
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte_at(i)
+        if !unreserved(c) {
+            if start < i {
+                out.push(s.slice(start, i))
+            }
+            out.push("%" + chr(hex.byte_at(c >> 4)) + chr(hex.byte_at(c & 15)))
+            start = i + 1
+        }
+    }
+    if start == 0 {
+        return s
+    }
+    out.push(s.slice(start, n))
+    out.to_str()
+}
+
+/// `s` with every `%XX` escape replaced by its byte: `percent_decode("a%20b%C3%A9") == Ok("a bé")`.
+/// `+` is left as it is. A malformed escape, or bytes that are not UTF-8, is an error.
+pub fn percent_decode(s: Str) -> Result[Str, Str] {
+    let n = s.len()
+    if s.find("%").is_none() {
+        return Ok(s)
+    }
+    var out: [UInt8] = []
+    var i = 0
+    while i < n {
+        let c = s.byte_at(i)
+        if c == 37 {
+            if i + 2 >= n {
+                return Err("incomplete percent escape at index {i}")
+            }
+            let hi = hex_value(s.byte_at(i + 1))
+            let lo = hex_value(s.byte_at(i + 2))
+            if hi < 0 || lo < 0 {
+                return Err("invalid percent escape at index {i}")
+            }
+            out.push((hi * 16 + lo).to_uint8())
+            i += 3
+        } else {
+            out.push(c.to_uint8())
+            i += 1
+        }
+    }
+    to_text(out)
+}
+
+/// The number of characters of `s` before its `=` padding; -1 if the length is wrong for
+/// the padding, -2 if the last group has a single character.
+fn b64_payload(s: Str, url: Bool) -> Int {
+    var n = s.len()
+    var pad = 0
+    while n > 0 && pad < 2 && s.byte_at(n - 1) == 61 {
+        n -= 1
+        pad += 1
+    }
+    if (!url || pad > 0) && s.len() % 4 != 0 {
+        return -1
+    }
+    return if n % 4 == 1 { -2 } else { n }
+}
+
+/// The 24 bits written by the `k` Base64 characters of `s` at `i` (padded with zero
+/// bits), or `-1 - j` if the character at `j` is not Base64.
+fn group_value(s: Str, i: Int, k: Int, url: Bool) -> Int {
+    var v = 0
+    for j in i..i + k {
+        let d = b64_value(s.byte_at(j), url)
+        if d < 0 {
+            return -1 - j
+        }
+        v = v * 64 + d
+    }
+    for _ in k..4 {
+        v = v * 64
+    }
+    return v
+}
+
+/// The 8 bits of `acc` that start `shift` bits up.
+fn byte_at_bit(acc: Int, shift: Int) -> UInt8 {
+    return ((acc >> shift) & 255).to_uint8()
+}
+
+/// Whether `c` is an RFC 3986 unreserved character: a letter, a digit, `-`, `.`, `_`, `~`.
+fn unreserved(c: Int) -> Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+}
+
+fn to_text(bs: [UInt8]) -> Result[Str, Str] {
+    bs.utf8().ok_or("the decoded bytes are not valid UTF-8")
+}
+
+test "hex" {
+    assert(hex_encode("hi") == "6869")
+    assert(hex_encode("") == "")
+    assert(hex_encode_bytes([0, 15, 16, 255]) == "000f10ff")
+    assert(hex_decode("000f10FF") == Ok([0, 15, 16, 255]))
+    assert(hex_decode("") == Ok([]))
+    assert(hex_decode("abc") == Err("hex input has an odd length (3)"))
+    assert(hex_decode("0g") == Err("invalid hex digit at index 1"))
+    assert(hex_decode_str("c3a9") == Ok("é"))
+    assert(hex_decode_str("ff").is_err())
+    assert(hex_decode_str(hex_encode("añb€")) == Ok("añb€"))
+}
+
+test "base64 vectors" {
+    // RFC 4648 section 10
+    let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    let coded = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    for i in 0..plain.len() {
+        assert(base64_encode(plain[i]) == coded[i])
+        assert(base64_decode_str(coded[i]) == Ok(plain[i]))
+        assert(base64url_encode(plain[i]) == coded[i].replace("=", ""))
+        assert(base64url_decode_str(coded[i]) == Ok(plain[i]))
+        assert(base64url_decode_str(coded[i].replace("=", "")) == Ok(plain[i]))
+    }
+}
+
+test "base64 alphabets and errors" {
+    let bs: [UInt8] = [251, 255, 191]
+    assert(base64_encode_bytes(bs) == "+/+/")
+    assert(base64url_encode_bytes(bs) == "-_-_")
+    assert(base64_decode("+/+/") == Ok(bs))
+    assert(base64url_decode("-_-_") == Ok(bs))
+    assert(base64_decode("-_-_").is_err())
+    assert(base64url_decode("+/+/").is_err())
+    assert(base64_decode("Zg") == Err("Base64 input length 2 is not a multiple of 4"))
+    assert(base64_decode("Zg=") == Err("Base64 input length 3 is not a multiple of 4"))
+    assert(base64_decode("Z===") == Err("invalid Base64 character at index 1"))
+    assert(base64_decode("Zm 9") == Err("invalid Base64 character at index 2"))
+    assert(base64url_decode("Zm9vY") == Err("Base64 input is truncated"))
+    assert(base64_decode_str("/w==").is_err())
+}
+
+test "base64 round trip on every byte" {
+    var all: [UInt8] = []
+    for i in 0..256 {
+        all.push(i.to_uint8())
+    }
+    for k in 0..4 {
+        let part = all.slice(k, all.len())
+        assert(base64_decode(base64_encode_bytes(part)) == Ok(part))
+        assert(base64url_decode(base64url_encode_bytes(part)) == Ok(part))
+        assert(hex_decode(hex_encode_bytes(part)) == Ok(part))
+    }
+}
+
+test "percent" {
+    assert(percent_encode("a b/é") == "a%20b%2F%C3%A9")
+    assert(percent_encode("AZaz09-._~") == "AZaz09-._~")
+    assert(percent_encode("100%") == "100%25")
+    assert(percent_decode("a%20b%2f%C3%A9") == Ok("a b/é"))
+    assert(percent_decode("a+b") == Ok("a+b"))
+    assert(percent_decode("50%") == Err("incomplete percent escape at index 2"))
+    assert(percent_decode("%4") == Err("incomplete percent escape at index 0"))
+    assert(percent_decode("%zz") == Err("invalid percent escape at index 0"))
+    assert(percent_decode("%FF").is_err())
+    let s = "key=value & more/€?"
+    assert(percent_decode(percent_encode(s)) == Ok(s))
+}

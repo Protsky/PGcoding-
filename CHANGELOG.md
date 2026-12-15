@@ -28,10 +28,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- Standard library modules `std.toml` (configuration files), `std.encoding` (hex, Base64,
+  Base64url, percent encoding), `std.hash` (SHA-256, HMAC-SHA-256, CRC-32, FNV-1a),
+  `std.random` (a seeded, platform-independent xoshiro256** generator), `std.collections`
+  (min-heap, bit set, `counts`, `most_common`, `group_by`, `unique`, `chunks`),
+  `std.bigint` (arbitrary-precision integers) and `std.text` (wrapping, dedent, case
+  conversion, Levenshtein distance, grouped number formatting).
 - First-party packages in `packages/`: `sqlite` (SQL databases with `?` parameters) and
   `zlib` (compression and checksums), wrapping the system libraries.
 - Git dependencies take `dir = "SUBDIR"` (`pg add --dir`) for a package inside a
-  repository; a `pg add` whose result does not parse leaves `pg.toml` unchanged.
+  repository, fetched with a partial, sparse clone; a `pg add` whose result does not
+  parse leaves `pg.toml` unchanged.
+- A package index (`packages/index.toml`, built into the compiler): `pg search [TERM]`
+  lists the first-party packages and `pg add NAME` adds one with the grants it lists.
 - `inout` extern parameters may be arrays of fixed-width integers, such as a `[UInt8]`
   byte buffer that C fills.
 - `checked_add`, `checked_sub`, `checked_mul`, `checked_pow` return `Option[Int]`.
@@ -67,6 +76,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Only the standard-library functions a program can reach are verified: `pg check` of a
+  program importing `std.toml`, `std.hash` and `std.bigint` went from 0.86 s to 0.04 s,
+  and of a program with no imports from 0.29 s to 0.02 s (the prelude is no longer
+  verified whole).
 - Lower peak memory: a variable is released right after the last statement that
   mentions it instead of at the end of its block (Perceus-style drop at last use), and
   pooled blocks are carved from 64 KB slabs, so they carry no `malloc` header. binarytrees

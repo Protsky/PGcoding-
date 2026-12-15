@@ -1,0 +1,36 @@
+// std.text: wrapping, indentation, case conversion, edit distance, number formatting.
+import std.text
+
+fn main(io: Io) {
+    let para = "PG is a small, statically typed, memory-safe language that compiles to C, with value semantics and capabilities for I/O."
+    io.println(text.wrap(para, 32))
+    io.println("--")
+    io.println(text.indent(text.wrap(para, 40), "> "))
+    io.println("--")
+    let code = "
+        fn main() \{
+            run()
+        \}
+    "
+    io.println(text.dedent(code).trim())
+    io.println(text.truncate("A rather long headline for a narrow column", 20))
+    for name in ["parseHTTPResponse", "user_id", "Max-Retry count", "XMLHttpRequest2"] {
+        io.println("{text.snake_case(name)} {text.camel_case(name)} {text.pascal_case(name)} {text.kebab_case(name)} {text.constant_case(name)}")
+    }
+    io.println(text.title_case("a tale of two cities"))
+    io.println(text.split_words("getHTMLPage_v2"))
+    io.println("{text.levenshtein("kitten", "sitting")} {text.levenshtein("résumé", "resume")} {text.similarity("color", "colour").to_fixed(3)}")
+    let commands = ["build", "check", "test", "run", "fmt", "doc"]
+    for typo in ["tset", "chekc", "deploy"] {
+        match text.closest(typo, commands, 2) {
+            Some(c) => io.println("{typo}: did you mean `{c}`?"),
+            None => io.println("{typo}: unknown command"),
+        }
+    }
+    io.println(text.common_prefix(["/usr/local/bin", "/usr/local/lib", "/usr/lib"]))
+    io.println(text.common_suffix(["report.final.pdf", "draft.pdf"]))
+    for n in [0, 999, 1000, -45678, 1234567890, Int.MAX] {
+        io.println(text.format_int_grouped(n).pad_left(26))
+    }
+    io.println(text.format_int_with(299792458, " "))
+}

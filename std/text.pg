@@ -1,0 +1,399 @@
+// std.text: everyday string utilities: word wrapping, indentation, case conversion for
+// identifiers, edit distance and similarity, common prefixes, and number formatting.
+// Widths and distances count characters (code points); case conversion changes ASCII
+// letters only.
+//
+//     import std.text
+//     text.snake_case("parseHTTPResponse") == "parse_http_response"
+//     text.levenshtein("kitten", "sitting") == 3
+//     text.format_int_grouped(1234567) == "1,234,567"
+
+/// `s` with each line broken at spaces into lines of at most `width` characters (a word
+/// longer than `width` gets a line of its own). Runs of spaces between words become one
+/// space; existing line breaks and empty lines are kept:
+/// `wrap("the quick brown fox", 10) == "the quick\nbrown fox"`.
+pub fn wrap(s: Str, width: Int) -> Str
+    requires width > 0
+{
+    wrap_lines(s, width).join("\n")
+}
+
+/// The lines `wrap(s, width)` joins.
+pub fn wrap_lines(s: Str, width: Int) -> [Str]
+    requires width > 0
+{
+    var out: [Str] = []
+    for line in s.split("\n") {
+        let ws = line.words()
+        if ws.len() == 0 {
+            out.push("")
+            continue
+        }
+        var cur = StrBuilder.new()
+        var cur_len = 0
+        for w in ws {
+            let n = w.char_count()
+            if cur_len > 0 && cur_len + 1 + n > width {
+                out.push(cur.to_str())
+                cur = StrBuilder.new()
+                cur_len = 0
+            }
+            if cur_len > 0 {
+                cur.push(" ")
+                cur_len += 1
+            }
+            cur.push(w)
+            cur_len += n
+        }
+        out.push(cur.to_str())
+    }
+    out
+}
+
+/// `s` with `prefix` added in front of every line that is not blank:
+/// `indent("a\n\nb", "  ") == "  a\n\n  b"`.
+pub fn indent(s: Str, prefix: Str) -> Str {
+    s.split("\n").map(fn(l) { if l.trim() == "" { l } else { prefix + l } }).join("\n")
+}
+
+/// `s` with the leading spaces and tabs that all its non-blank lines share removed, and
+/// blank lines emptied: `dedent("    a\n      b") == "a\n  b"`.
+pub fn dedent(s: Str) -> Str {
+    let lines = s.split("\n")
+    var common: Option[Str] = None
+    for l in lines {
+        if l.trim() == "" {
+            continue
+        }
+        var k = 0
+        while k < l.len() && (l.byte_at(k) == 32 || l.byte_at(k) == 9) {
+            k += 1
+        }
+        let lead = l.slice(0, k)
+        common = match common {
+            None => Some(lead),
+            Some(c) => Some(common_prefix([c, lead])),
+        }
+    }
+    let cut = common.unwrap_or("").len()
+    lines.map(fn(l) { if l.trim() == "" { "" } else { l.slice(cut, l.len()) } }).join("\n")
+}
+
+/// `s` cut to at most `width` characters, ending with `…` when it was cut:
+/// `truncate("hello world", 8) == "hello w…"`.
+pub fn truncate(s: Str, width: Int) -> Str
+    requires width > 0
+{
+    if s.char_count() <= width {
+        return s
+    }
+    let cs = s.chars()
+    cs.slice(0, width - 1).join("") + "…"
+}
+
+/// The number of single-character insertions, deletions and substitutions that turn `a`
+/// into `b`: `levenshtein("kitten", "sitting") == 3`.
+pub fn levenshtein(a: Str, b: Str) -> Int {
+    if a == b {
+        return 0
+    }
+    let xs = a.chars()
+    let ys = b.chars()
+    let m = ys.len()
+    var prev = range(0, m + 1)
+    var cur = [0].repeat(m + 1)
+    for i in 0..xs.len() {
+        cur[0] = i + 1
+        for j in 0..m {
+            let cost = if xs[i] == ys[j] { 0 } else { 1 }
+            let del = prev[j + 1] + 1
+            let ins = cur[j] + 1
+            let sub = prev[j] + cost
+            cur[j + 1] = min(min(del, ins), sub)
+        }
+        let t = prev
+        prev = cur
+        cur = t
+    }
+    prev[m]
+}
+
+/// How alike `a` and `b` are, from 0.0 (nothing in common) to 1.0 (equal): one minus
+/// their Levenshtein distance divided by the longer length. `similarity("abcd", "abce") == 0.75`.
+pub fn similarity(a: Str, b: Str) -> Float {
+    let n = max(a.char_count(), b.char_count())
+    if n == 0 {
+        return 1.0
+    }
+    1.0 - levenshtein(a, b).to_float() / n.to_float()
+}
+
+/// The candidate closest to `word` by Levenshtein distance, if one is within
+/// `max_distance` (the first wins a tie), for "did you mean ...?" hints:
+/// `closest("lenght", ["len", "length", "last"], 2) == Some("length")`.
+pub fn closest(word: Str, candidates: [Str], max_distance: Int) -> Option[Str] {
+    var best: Option[Str] = None
+    var best_d = max_distance + 1
+    for c in candidates {
+        let d = levenshtein(word, c)
+        if d < best_d {
+            best = Some(c)
+            best_d = d
+        }
+    }
+    best
+}
+
+/// The longest string every element of `xs` starts with (whole characters):
+/// `common_prefix(["interview", "internet", "interval"]) == "inter"`.
+pub fn common_prefix(xs: [Str]) -> Str {
+    if xs.len() == 0 {
+        return ""
+    }
+    var n = xs[0].len()
+    for x in xs {
+        var k = 0
+        while k < n && k < x.len() && x.byte_at(k) == xs[0].byte_at(k) {
+            k += 1
+        }
+        n = k
+    }
+    // back up to the start of a character
+    while n > 0 && n < xs[0].len() && (xs[0].byte_at(n) & 192) == 128 {
+        n -= 1
+    }
+    xs[0].slice(0, n)
+}
+
+/// The longest string every element of `xs` ends with (whole characters):
+/// `common_suffix(["running", "jumping"]) == "ing"`.
+pub fn common_suffix(xs: [Str]) -> Str {
+    if xs.len() == 0 {
+        return ""
+    }
+    let first = xs[0]
+    var n = first.len()
+    for x in xs {
+        var k = 0
+        while k < n && k < x.len() && x.byte_at(x.len() - 1 - k) == first.byte_at(first.len() - 1 - k) {
+            k += 1
+        }
+        n = k
+    }
+    // a suffix starts where a character starts
+    while n > 0 && (first.byte_at(first.len() - n) & 192) == 128 {
+        n -= 1
+    }
+    first.slice(first.len() - n, first.len())
+}
+
+/// The words of an identifier or phrase: split at characters other than letters and
+/// digits, and where the case changes (`"parseHTTPResponse"` gives `["parse", "HTTP",
+/// "Response"]`, `"user_id2"` gives `["user", "id2"]`).
+pub fn split_words(s: Str) -> [Str] {
+    var out: [Str] = []
+    var start = -1
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte_at(i)
+        let word_char = c >= 128 || is_alnum_byte(c)
+        if !word_char {
+            if start >= 0 {
+                out.push(s.slice(start, i))
+                start = -1
+            }
+            continue
+        }
+        if start >= 0 && i > start {
+            let p = s.byte_at(i - 1)
+            let next_lower = i + 1 < n && is_lower(s.byte_at(i + 1))
+            let boundary = is_upper(c) && ((is_lower(p) || is_digit(p)) || (is_upper(p) && next_lower))
+            if boundary {
+                out.push(s.slice(start, i))
+                start = i
+            }
+        }
+        if start < 0 {
+            start = i
+        }
+    }
+    if start >= 0 {
+        out.push(s.slice(start, n))
+    }
+    out
+}
+
+/// `snake_case("Hello World") == "hello_world"`, `snake_case("parseHTTPResponse") ==
+/// "parse_http_response"`.
+pub fn snake_case(s: Str) -> Str {
+    split_words(s).map(fn(w) { w.to_lower() }).join("_")
+}
+
+/// `kebab_case("Hello World") == "hello-world"`.
+pub fn kebab_case(s: Str) -> Str {
+    split_words(s).map(fn(w) { w.to_lower() }).join("-")
+}
+
+/// `constant_case("max value") == "MAX_VALUE"`.
+pub fn constant_case(s: Str) -> Str {
+    split_words(s).map(fn(w) { w.to_upper() }).join("_")
+}
+
+/// `camel_case("user_id") == "userId"`, `camel_case("HTTP server") == "httpServer"`.
+pub fn camel_case(s: Str) -> Str {
+    var out = StrBuilder.new()
+    for (i, w) in split_words(s).enumerate() {
+        out.push(if i == 0 { w.to_lower() } else { capitalize(w.to_lower()) })
+    }
+    out.to_str()
+}
+
+/// `pascal_case("user_id") == "UserId"`.
+pub fn pascal_case(s: Str) -> Str {
+    split_words(s).map(fn(w) { capitalize(w.to_lower()) }).join("")
+}
+
+/// `s` with the first letter of each space-separated word in upper case and the rest
+/// unchanged: `title_case("the old man and the sea") == "The Old Man And The Sea"`.
+pub fn title_case(s: Str) -> Str {
+    var out = StrBuilder.new()
+    var at_start = true
+    var start = 0
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        let space = c == 32 || c == 9 || c == 10 || c == 13
+        if at_start && is_lower(c) {
+            out.push(s.slice(start, i))
+            out.push(chr(c - 32))
+            start = i + 1
+        }
+        at_start = space
+    }
+    out.push(s.slice(start, s.len()))
+    out.to_str()
+}
+
+/// `s` with its first character in upper case (ASCII): `capitalize("hello") == "Hello"`.
+pub fn capitalize(s: Str) -> Str {
+    if s.len() > 0 && is_lower(s.byte_at(0)) {
+        chr(s.byte_at(0) - 32) + s.slice(1, s.len())
+    } else {
+        s
+    }
+}
+
+/// `n` with a comma between each group of three digits: `format_int_grouped(-1234567) ==
+/// "-1,234,567"`.
+pub fn format_int_grouped(n: Int) -> Str {
+    format_int_with(n, ",")
+}
+
+/// `n` with `sep` between each group of three digits: `format_int_with(1234567, "_") ==
+/// "1_234_567"`.
+pub fn format_int_with(n: Int, sep: Str) -> Str {
+    let s = n.to_str()
+    let start = if n < 0 { 1 } else { 0 }
+    let digits = s.len() - start
+    var out = StrBuilder.new()
+    out.push(s.slice(0, start))
+    for i in 0..digits {
+        if i > 0 && (digits - i) % 3 == 0 {
+            out.push(sep)
+        }
+        out.push(s.slice(start + i, start + i + 1))
+    }
+    out.to_str()
+}
+
+fn is_upper(c: Int) -> Bool {
+    c >= 65 && c <= 90
+}
+
+fn is_lower(c: Int) -> Bool {
+    c >= 97 && c <= 122
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+fn is_alnum_byte(c: Int) -> Bool {
+    is_upper(c) || is_lower(c) || is_digit(c)
+}
+
+test "wrap" {
+    assert(wrap("the quick brown fox", 10) == "the quick\nbrown fox")
+    assert(wrap("the quick brown fox", 100) == "the quick brown fox")
+    assert(wrap("a verylongword b", 4) == "a\nverylongword\nb")
+    assert(wrap("one  two\n\nthree four", 7) == "one two\n\nthree\nfour")
+    assert(wrap("", 5) == "")
+    assert(wrap("héllo wörld", 5) == "héllo\nwörld")
+    assert(wrap_lines("a b c d", 3) == ["a b", "c d"])
+}
+
+test "indent and dedent" {
+    assert(indent("a\n\nb", "  ") == "  a\n\n  b")
+    assert(dedent("    a\n      b\n    c") == "a\n  b\nc")
+    assert(dedent("  a\n   \n  b") == "a\n\nb")
+    assert(dedent("\tx\n\ty") == "x\ny")
+    assert(dedent("a\n  b") == "a\n  b")
+    assert(dedent(indent("x\n  y", "    ")) == "x\n  y")
+    assert(truncate("hello world", 8) == "hello w…")
+    assert(truncate("héllo", 5) == "héllo")
+    assert(truncate("héllo", 2) == "h…")
+}
+
+test "distance" {
+    assert(levenshtein("kitten", "sitting") == 3)
+    assert(levenshtein("", "abc") == 3)
+    assert(levenshtein("abc", "") == 3)
+    assert(levenshtein("flaw", "lawn") == 2)
+    assert(levenshtein("café", "cafe") == 1)
+    assert(levenshtein("same", "same") == 0)
+    assert(similarity("abcd", "abce") == 0.75)
+    assert(similarity("", "") == 1.0)
+    assert(similarity("abc", "xyz") == 0.0)
+    assert(closest("lenght", ["len", "length", "last"], 2) == Some("length"))
+    assert(closest("zzz", ["len", "length"], 2) == None)
+}
+
+test "prefixes" {
+    assert(common_prefix(["interview", "internet", "interval"]) == "inter")
+    assert(common_prefix(["a", "b"]) == "")
+    assert(common_prefix(["same"]) == "same")
+    assert(common_prefix([]) == "")
+    assert(common_prefix(["é1", "è2"]) == "")
+    assert(common_prefix(["ab", "abc"]) == "ab")
+    assert(common_suffix(["running", "jumping"]) == "ing")
+    assert(common_suffix(["xé", "yé"]) == "é")
+    assert(common_suffix(["é", "è"]) == "")
+}
+
+test "case" {
+    assert(split_words("parseHTTPResponse") == ["parse", "HTTP", "Response"])
+    assert(split_words("user_id2") == ["user", "id2"])
+    assert(split_words("  --Hello, World!") == ["Hello", "World"])
+    assert(split_words("HTML5Parser") == ["HTML5", "Parser"])
+    assert(snake_case("parseHTTPResponse") == "parse_http_response")
+    assert(snake_case("Hello World") == "hello_world")
+    assert(kebab_case("someValue") == "some-value")
+    assert(constant_case("max value") == "MAX_VALUE")
+    assert(camel_case("user_id") == "userId")
+    assert(camel_case("HTTP server") == "httpServer")
+    assert(pascal_case("user-id") == "UserId")
+    assert(camel_case(snake_case("fooBarBaz")) == "fooBarBaz")
+    assert(title_case("the old man") == "The Old Man")
+    assert(title_case("  ok  NASA x") == "  Ok  NASA X")
+    assert(capitalize("") == "")
+}
+
+test "numbers" {
+    assert(format_int_grouped(1234567) == "1,234,567")
+    assert(format_int_grouped(-1234567) == "-1,234,567")
+    assert(format_int_grouped(123) == "123")
+    assert(format_int_grouped(1000) == "1,000")
+    assert(format_int_grouped(0) == "0")
+    assert(format_int_grouped(-100) == "-100")
+    assert(format_int_grouped(Int.MIN) == "-9,223,372,036,854,775,808")
+    assert(format_int_with(1234567, "_") == "1_234_567")
+}

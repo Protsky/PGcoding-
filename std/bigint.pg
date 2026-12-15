@@ -1,0 +1,488 @@
+// std.bigint: arbitrary-precision signed integers. `BigInt` values are immutable and
+// compare, sort, hash and print like numbers; arithmetic never overflows.
+//
+//     import std.bigint
+//     let a = bigint.parse("123456789012345678901234567890").unwrap()
+//     let b = a.mul(bigint.from_int(1000)).add(bigint.from_int(7))
+//     io.println("{b}")    // 123456789012345678901234567890007
+//     io.println("{bigint.from_int(2).pow(100)}")
+
+// magnitudes are little-endian arrays of base-10^9 limbs without leading (high) zeros
+const BASE: Int = 1000000000
+const BASE_DIGITS: Int = 9
+
+/// An integer of any size. Build one with `from_int` or `parse`.
+pub struct BigInt {
+    neg: Bool,
+    mag: [Int],
+}
+
+/// The `BigInt` equal to `n`: `from_int(-5).to_str() == "-5"`.
+pub fn from_int(n: Int) -> BigInt {
+    var mag: [Int] = []
+    var x = n
+    // works on the negative side so that Int.MIN has a magnitude too
+    if x > 0 {
+        x = -x
+    }
+    while x != 0 {
+        mag.push(-(x % BASE))
+        x = x / BASE
+    }
+    BigInt { neg: n < 0, mag: mag }
+}
+
+/// Zero.
+pub fn zero() -> BigInt {
+    BigInt { neg: false, mag: [] }
+}
+
+/// One.
+pub fn one() -> BigInt {
+    from_int(1)
+}
+
+/// The integer written in decimal by `s`, with an optional `+` or `-` sign and no other
+/// characters: `parse("-00042") == Some(from_int(-42))`, `parse("1e3") == None`.
+pub fn parse(s: Str) -> Option[BigInt] {
+    var start = 0
+    var neg = false
+    if s.starts_with("-") || s.starts_with("+") {
+        neg = s.starts_with("-")
+        start = 1
+    }
+    let n = s.len()
+    if start == n {
+        return None
+    }
+    for i in start..n {
+        let c = s.byte_at(i)
+        if c < 48 || c > 57 {
+            return None
+        }
+    }
+    var mag: [Int] = []
+    var end = n
+    while end > start {
+        let lo = if end - BASE_DIGITS > start { end - BASE_DIGITS } else { start }
+        mag.push(s.slice(lo, end).parse_int().unwrap())
+        end = lo
+    }
+    Some(make(neg, mag))
+}
+
+/// `neg` and `mag` as a normalized `BigInt` (no high zero limbs, zero is not negative).
+fn make(neg: Bool, mag: [Int]) -> BigInt {
+    var k = mag.len()
+    while k > 0 && mag[k - 1] == 0 {
+        k -= 1
+    }
+    let m = if k == mag.len() { mag } else { mag.slice(0, k) }
+    BigInt { neg: neg && k > 0, mag: m }
+}
+
+impl BigInt {
+    /// The decimal digits, with a `-` sign if negative: `from_int(-120).to_str() == "-120"`.
+    pub fn to_str(self) -> Str {
+        if self.mag.len() == 0 {
+            return "0"
+        }
+        var out = StrBuilder.new()
+        if self.neg {
+            out.push("-")
+        }
+        let top = self.mag.len() - 1
+        out.push(self.mag[top].to_str())
+        var i = top - 1
+        while i >= 0 {
+            out.push(self.mag[i].to_str().pad_left_with(BASE_DIGITS, "0"))
+            i -= 1
+        }
+        out.to_str()
+    }
+
+    /// The value as an `Int`, or `None` if it does not fit in 64 bits.
+    pub fn to_int(self) -> Option[Int] {
+        // accumulated as a negative number, which reaches Int.MIN
+        var acc = 0
+        var i = self.mag.len() - 1
+        while i >= 0 {
+            acc = checked_sub(checked_mul(acc, BASE)?, self.mag[i])?
+            i -= 1
+        }
+        if self.neg { Some(acc) } else { checked_sub(0, acc) }
+    }
+
+    /// Whether the value is 0.
+    pub fn is_zero(self) -> Bool {
+        self.mag.len() == 0
+    }
+
+    /// Whether the value is below 0.
+    pub fn is_negative(self) -> Bool {
+        self.neg
+    }
+
+    /// -1, 0 or 1, as the sign of the value.
+    pub fn sign(self) -> Int {
+        if self.mag.len() == 0 {
+            0
+        } else if self.neg {
+            -1
+        } else {
+            1
+        }
+    }
+
+    /// `-self`.
+    pub fn neg(self) -> BigInt {
+        BigInt { neg: !self.neg && self.mag.len() > 0, mag: self.mag }
+    }
+
+    /// The absolute value.
+    pub fn abs(self) -> BigInt {
+        BigInt { neg: false, mag: self.mag }
+    }
+
+    /// `self + other`.
+    pub fn add(self, other: BigInt) -> BigInt {
+        if self.neg == other.neg {
+            return BigInt { neg: self.neg, mag: add_mag(self.mag, other.mag) }
+        }
+        let c = cmp_mag(self.mag, other.mag)
+        if c == 0 {
+            zero()
+        } else if c > 0 {
+            make(self.neg, sub_mag(self.mag, other.mag))
+        } else {
+            make(other.neg, sub_mag(other.mag, self.mag))
+        }
+    }
+
+    /// `self - other`.
+    pub fn sub(self, other: BigInt) -> BigInt {
+        self.add(other.neg())
+    }
+
+    /// `self * other`.
+    pub fn mul(self, other: BigInt) -> BigInt {
+        make(self.neg != other.neg, mul_mag(self.mag, other.mag))
+    }
+
+    /// The quotient and remainder of `self / d`, as `Int`'s `/` and `%` give them: the
+    /// quotient rounds toward zero and the remainder has the sign of `self`, so
+    /// `q * d + r == self`. `None` when `d` is zero:
+    /// `from_int(-7).divmod(from_int(2)) == Some((from_int(-3), from_int(-1)))`.
+    pub fn divmod(self, d: BigInt) -> Option[(BigInt, BigInt)] {
+        if d.mag.len() == 0 {
+            return None
+        }
+        let (q, r) = divmod_mag(self.mag, d.mag)
+        Some((make(self.neg != d.neg, q), make(self.neg, r)))
+    }
+
+    /// The quotient `self / d`, rounded toward zero; panics if `d` is zero.
+    pub fn div(self, d: BigInt) -> BigInt {
+        self.divmod(d).expect("BigInt division by zero").0
+    }
+
+    /// The remainder `self % d`, with the sign of `self`; panics if `d` is zero.
+    pub fn rem(self, d: BigInt) -> BigInt {
+        self.divmod(d).expect("BigInt division by zero").1
+    }
+
+    /// `self` to the power `e`: `from_int(2).pow(100).to_str() == "1267650600228229401496703205376"`.
+    pub fn pow(self, e: Int) -> BigInt
+        requires e >= 0
+    {
+        var result = one()
+        var base = self
+        var k = e
+        while k > 0 {
+            if k % 2 == 1 {
+                result = result.mul(base)
+            }
+            k = k / 2
+            if k > 0 {
+                base = base.mul(base)
+            }
+        }
+        result
+    }
+}
+
+impl Ord for BigInt {
+    /// Numeric order: `from_int(-3) < from_int(2)`.
+    fn cmp(self, other: BigInt) -> Int {
+        if self.neg != other.neg {
+            return if self.neg { -1 } else { 1 }
+        }
+        let c = cmp_mag(self.mag, other.mag)
+        if self.neg { -c } else { c }
+    }
+}
+
+impl Hash for BigInt {
+    /// Equal values hash equally.
+    fn hash(self) -> Int {
+        (self.neg, self.mag).hash()
+    }
+}
+
+impl Show for BigInt {
+    /// The decimal digits, so `"{x}"` prints the number.
+    fn show(self) -> Str {
+        self.to_str()
+    }
+}
+
+fn cmp_mag(a: [Int], b: [Int]) -> Int {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 }
+    }
+    var i = a.len() - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+        i -= 1
+    }
+    0
+}
+
+fn add_mag(a: [Int], b: [Int]) -> [Int] {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    var out: [Int] = []
+    var carry = 0
+    for i in 0..n {
+        let s = a.get(i).unwrap_or(0) + b.get(i).unwrap_or(0) + carry
+        if s >= BASE {
+            out.push(s - BASE)
+            carry = 1
+        } else {
+            out.push(s)
+            carry = 0
+        }
+    }
+    if carry > 0 {
+        out.push(carry)
+    }
+    out
+}
+
+/// `a - b` for magnitudes with `a >= b`, possibly with high zero limbs.
+fn sub_mag(a: [Int], b: [Int]) -> [Int] {
+    var out: [Int] = []
+    var borrow = 0
+    for i in 0..a.len() {
+        var s = a[i] - b.get(i).unwrap_or(0) - borrow
+        if s < 0 {
+            s += BASE
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out.push(s)
+    }
+    out
+}
+
+fn mul_mag(a: [Int], b: [Int]) -> [Int] {
+    if a.len() == 0 || b.len() == 0 {
+        return []
+    }
+    let nb = b.len()
+    var out = [0].repeat(a.len() + nb)
+    for i in 0..a.len() {
+        let x = a[i]
+        if x == 0 {
+            continue
+        }
+        var carry = 0
+        for j in 0..nb {
+            let cur = out[i + j] + x * b[j] + carry
+            out[i + j] = cur % BASE
+            carry = cur / BASE
+        }
+        out[i + nb] = carry
+    }
+    out
+}
+
+/// `a * k` for `0 <= k < BASE`, possibly with a high zero limb.
+fn mul_small(a: [Int], k: Int) -> [Int] {
+    var out: [Int] = []
+    var carry = 0
+    for x in a {
+        let cur = x * k + carry
+        out.push(cur % BASE)
+        carry = cur / BASE
+    }
+    out.push(carry)
+    out
+}
+
+/// The magnitude `m` without its high zero limbs.
+fn trim(m: [Int]) -> [Int] {
+    var k = m.len()
+    while k > 0 && m[k - 1] == 0 {
+        k -= 1
+    }
+    if k == m.len() { m } else { m.slice(0, k) }
+}
+
+/// An approximation of `m` / BASE^shift from its top three limbs.
+fn approx(m: [Int], shift: Int) -> Float {
+    var f = 0.0
+    var i = m.len() - 1
+    let stop = if m.len() > 3 { m.len() - 3 } else { 0 }
+    while i >= stop {
+        f = f * 1000000000.0 + m[i].to_float()
+        i -= 1
+    }
+    var e = stop - shift
+    while e > 0 {
+        f = f * 1000000000.0
+        e -= 1
+    }
+    while e < 0 {
+        f = f / 1000000000.0
+        e += 1
+    }
+    f
+}
+
+/// The quotient and remainder of the magnitude `a` by one limb `d > 0`.
+fn divmod_small(a: [Int], d: Int) -> ([Int], [Int]) {
+    var q = [0].repeat(a.len())
+    var r = 0
+    var i = a.len() - 1
+    while i >= 0 {
+        let cur = r * BASE + a[i]
+        q[i] = cur / d
+        r = cur % d
+        i -= 1
+    }
+    (trim(q), if r == 0 { [] } else { [r] })
+}
+
+/// The quotient and remainder of magnitudes, `b` not zero (schoolbook long division: each
+/// quotient limb is estimated from the leading limbs, then corrected).
+fn divmod_mag(a: [Int], b: [Int]) -> ([Int], [Int]) {
+    if cmp_mag(a, b) < 0 {
+        return ([], a)
+    }
+    if b.len() == 1 {
+        return divmod_small(a, b[0])
+    }
+    var q = [0].repeat(a.len())
+    var rem: [Int] = []
+    let bf = approx(b, b.len() - 1)
+    var i = a.len() - 1
+    while i >= 0 {
+        // rem = rem * BASE + a[i]
+        rem = trim([a[i]].concat(rem))
+        if cmp_mag(rem, b) >= 0 {
+            let est = (approx(rem, b.len() - 1) / bf).floor()
+            var qd = if est < 0.0 { 0 } else if est >= 999999999.0 { BASE - 1 } else { est.to_int() }
+            var prod = trim(mul_small(b, qd))
+            while cmp_mag(prod, rem) > 0 {
+                qd -= 1
+                prod = trim(sub_mag(prod, b))
+            }
+            rem = trim(sub_mag(rem, prod))
+            while cmp_mag(rem, b) >= 0 {
+                qd += 1
+                rem = trim(sub_mag(rem, b))
+            }
+            q[i] = qd
+        }
+        i -= 1
+    }
+    (trim(q), rem)
+}
+
+test "construction and printing" {
+    assert(from_int(0).to_str() == "0")
+    assert(from_int(-5).to_str() == "-5")
+    assert(from_int(1000000000).to_str() == "1000000000")
+    assert(from_int(Int.MAX).to_str() == "9223372036854775807")
+    assert(from_int(Int.MIN).to_str() == "-9223372036854775808")
+    assert(from_int(Int.MIN).to_int() == Some(Int.MIN))
+    assert(from_int(Int.MAX).to_int() == Some(Int.MAX))
+    assert(from_int(Int.MAX).add(one()).to_int() == None)
+    assert(parse("-00042") == Some(from_int(-42)))
+    assert(parse("+7") == Some(from_int(7)))
+    assert(parse("-0") == Some(zero()))
+    assert(parse("") == None)
+    assert(parse("-") == None)
+    assert(parse("1e3") == None)
+    assert(parse(" 1") == None)
+    let big = "123456789012345678901234567890123456789"
+    assert(parse(big).unwrap().to_str() == big)
+    assert(parse("-" + big).unwrap().to_str() == "-" + big)
+    assert("{from_int(-12)}" == "-12")
+}
+
+test "arithmetic" {
+    let a = parse("99999999999999999999").unwrap()
+    assert(a.add(one()).to_str() == "100000000000000000000")
+    assert(a.neg().sub(one()).to_str() == "-100000000000000000000")
+    assert(from_int(5).sub(from_int(8)) == from_int(-3))
+    assert(from_int(-5).add(from_int(5)).is_zero())
+    assert(from_int(-5).add(from_int(5)) == zero())
+    assert(a.mul(a).to_str() == "9999999999999999999800000000000000000001")
+    assert(from_int(-3).mul(from_int(4)) == from_int(-12))
+    assert(from_int(-3).mul(zero()) == zero())
+    assert(from_int(2).pow(200).to_str() == "1606938044258990275541962092341162602522202993782792835301376")
+    assert(from_int(-3).pow(3) == from_int(-27))
+    assert(from_int(7).pow(0) == one())
+    assert(from_int(-4).abs() == from_int(4))
+    assert(from_int(-4).sign() == -1 && zero().sign() == 0 && one().sign() == 1)
+}
+
+test "division" {
+    for (x, y) in [(7, 2), (-7, 2), (7, -2), (-7, -2), (0, 5), (6, 3), (1, 1000000007)] {
+        let (q, r) = from_int(x).divmod(from_int(y)).unwrap()
+        assert(q == from_int(x / y))
+        assert(r == from_int(x % y))
+    }
+    assert(one().divmod(zero()) == None)
+    let a = parse("1606938044258990275541962092341162602522202993782792835301376").unwrap()
+    let b = parse("1267650600228229401496703205376").unwrap()
+    assert(a.div(b) == parse("1267650600228229401496703205376").unwrap())
+    assert(a.rem(b).is_zero())
+    assert(a.add(from_int(5)).rem(b) == from_int(5))
+}
+
+test "division round trip" {
+    var x = 987654321
+    var vals: [BigInt] = []
+    for i in 0..12 {
+        var v = one()
+        for _ in 0..i + 1 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            v = v.mul(from_int(x + 1))
+        }
+        vals.push(if i % 3 == 0 { v.neg() } else { v })
+    }
+    for a in vals {
+        for b in vals {
+            let (q, r) = a.divmod(b).unwrap()
+            assert(q.mul(b).add(r) == a)
+            assert(r.abs() < b.abs())
+            assert(r.is_zero() || r.sign() == a.sign())
+            assert(a.mul(b).div(b) == a)
+        }
+    }
+}
+
+test "order" {
+    let xs = [from_int(3), from_int(-10), parse("100000000000000000000").unwrap(), zero(), from_int(-2)]
+    assert(xs.sorted().map(fn(x) { x.to_str() }) == ["-10", "-2", "0", "3", "100000000000000000000"])
+    assert(from_int(-3) < from_int(2))
+    assert(parse("-100000000000000000000").unwrap() < from_int(Int.MIN))
+    var m: HashMap[BigInt, Str] = HashMap.new()
+    m.set(from_int(10).pow(30), "big")
+    assert(m.get(parse("1000000000000000000000000000000").unwrap()) == Some("big"))
+}

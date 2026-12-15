@@ -1,0 +1,41 @@
+// std.random: a seeded generator gives the same sequence on every platform.
+import std.random
+
+fn main(io: Io) {
+    var rng = random.seeded(42)
+    io.println("{rng.next_int()} {rng.next_int()} {rng.next_int()}")
+    var dice: [Int] = []
+    for _ in 0..12 {
+        dice.push(rng.int_in(1, 6))
+    }
+    io.println(dice)
+    io.println("{rng.below(100)} {rng.bool()} {rng.float().to_fixed(6)} {rng.float_in(10.0, 20.0).to_fixed(3)}")
+    var deck = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+    rng.shuffle(&deck)
+    io.println(deck)
+    io.println("{deck.sorted() == ["10", "2", "3", "4", "5", "6", "7", "8", "9", "A", "J", "K", "Q"]}")
+    io.println("{rng.choice(["rock", "paper", "scissors"])} {rng.sample(range(1, 50), 6)}")
+    let empty: [Int] = []
+    io.println(rng.choice(empty))
+    // the same seed replays the same values; a copy continues independently
+    var a = random.seeded(7)
+    var b = random.seeded(7)
+    var same = true
+    for _ in 0..1000 {
+        if a.int_in(-1000, 1000) != b.int_in(-1000, 1000) {
+            same = false
+        }
+    }
+    io.println(same)
+    // a rough uniformity check: 60000 rolls, each face within 3% of 10000
+    var counts = [0].repeat(6)
+    for _ in 0..60000 {
+        counts[rng.int_in(0, 5)] += 1
+    }
+    io.println(counts.all(fn(c) { c > 9700 && c < 10300 }))
+    var sum = 0.0
+    for _ in 0..10000 {
+        sum += rng.float()
+    }
+    io.println((sum / 10000.0 - 0.5).abs() < 0.01)
+}

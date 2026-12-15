@@ -1,0 +1,238 @@
+// std.random: a seeded pseudo-random number generator (xoshiro256**, seeded with
+// splitmix64). The same seed gives the same sequence on every platform, so simulations,
+// tests and procedural content are reproducible. It needs no capability: the seed is a
+// plain `Int` (`from_rand` takes one from the `Rand` capability). Not for cryptography.
+//
+//     import std.random
+//     var rng = random.seeded(42)
+//     let die = rng.int_in(1, 6)
+//     rng.shuffle(&deck)
+
+/// A pseudo-random generator: 256 bits of state. Copying it copies the state, so the
+/// copy then produces the same numbers as the original.
+pub struct Rng {
+    s0: Int,
+    s1: Int,
+    s2: Int,
+    s3: Int,
+}
+
+/// A generator whose state is derived from `seed` (any value, 0 included):
+/// `seeded(7).next_int() == seeded(7).next_int()`.
+pub fn seeded(seed: Int) -> Rng {
+    var x = seed
+    let a = splitmix(&x)
+    let b = splitmix(&x)
+    let c = splitmix(&x)
+    let d = splitmix(&x)
+    Rng { s0: a, s1: b, s2: c, s3: d }
+}
+
+/// A generator seeded from the `Rand` capability: a different sequence on each run.
+pub fn from_rand(r: Rand) -> Rng {
+    seeded(r.int(Int.MIN, Int.MAX))
+}
+
+impl Rng {
+    /// The next 64 random bits, as any `Int` (negative ones included).
+    pub fn next_int(inout self) -> Int {
+        let result = rotl(self.s1.wrapping_mul(5), 7).wrapping_mul(9)
+        let t = shl(self.s1, 17)
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl(self.s3, 45)
+        result
+    }
+
+    /// A uniformly distributed `Int` from `lo` to `hi`, both included (as `Rand.int`):
+    /// `rng.int_in(1, 6)` rolls a die. Every value is equally likely (no modulo bias).
+    pub fn int_in(inout self, lo: Int, hi: Int) -> Int
+        requires lo <= hi
+    {
+        match checked_sub(hi, lo) {
+            Some(d) if d < Int.MAX => {
+                let span = d + 1
+                // 2^63 mod span: values below it would make the low results more likely
+                let reject = (Int.MAX % span + 1) % span
+                var r = lsr(self.next_int(), 1)
+                while r < reject {
+                    r = lsr(self.next_int(), 1)
+                }
+                lo + r % span
+            }
+            _ => {
+                // the range holds at least half of all 64-bit values
+                var x = self.next_int()
+                while x < lo || x > hi {
+                    x = self.next_int()
+                }
+                x
+            }
+        }
+    }
+
+    /// A uniformly distributed `Int` from 0 to `n - 1`: `rng.below(10)` is one decimal digit.
+    pub fn below(inout self, n: Int) -> Int
+        requires n > 0
+    {
+        self.int_in(0, n - 1)
+    }
+
+    /// A `Float` in [0, 1), a multiple of 2^-53.
+    pub fn float(inout self) -> Float {
+        lsr(self.next_int(), 11).to_float() / 9007199254740992.0
+    }
+
+    /// A `Float` in [lo, hi).
+    pub fn float_in(inout self, lo: Float, hi: Float) -> Float {
+        lo + (hi - lo) * self.float()
+    }
+
+    /// `true` or `false` with equal probability.
+    pub fn bool(inout self) -> Bool {
+        self.next_int() < 0
+    }
+
+    /// `true` with probability `p` (0 never, 1 always).
+    pub fn chance(inout self, p: Float) -> Bool {
+        self.float() < p
+    }
+
+    /// Puts the elements of `xs` in a uniformly random order (Fisher-Yates):
+    /// `rng.shuffle(&cards)`.
+    pub fn shuffle[T](inout self, inout xs: [T]) {
+        var i = xs.len() - 1
+        while i > 0 {
+            let j = self.int_in(0, i)
+            if j != i {
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+            }
+            i -= 1
+        }
+    }
+
+    /// A uniformly chosen element of `xs`, or `None` if it is empty:
+    /// `rng.choice(["rock", "paper", "scissors"])`.
+    pub fn choice[T](inout self, xs: [T]) -> Option[T] {
+        if xs.len() == 0 {
+            return None
+        }
+        Some(xs[self.below(xs.len())])
+    }
+
+    /// `k` distinct elements of `xs` in random order (all of them if `k >= xs.len()`).
+    pub fn sample[T](inout self, xs: [T], k: Int) -> [T] {
+        var ys = xs
+        let n = ys.len()
+        let m = if k < n { k } else { n }
+        for i in 0..m {
+            let j = self.int_in(i, n - 1)
+            if j != i {
+                let t = ys[i]
+                ys[i] = ys[j]
+                ys[j] = t
+            }
+        }
+        ys.slice(0, if m < 0 { 0 } else { m })
+    }
+}
+
+/// splitmix64: the next value of the sequence that starts at `x`.
+fn splitmix(inout x: Int) -> Int {
+    // 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9 and 0x94d049bb133111eb as signed values
+    x = x.wrapping_add(-7046029254386353131)
+    var z = x
+    z = (z ^ lsr(z, 30)).wrapping_mul(-4658895280553007687)
+    z = (z ^ lsr(z, 27)).wrapping_mul(-7723592293110705685)
+    return z ^ lsr(z, 31)
+}
+
+// The bit helpers end in `return` so that the verifier keeps each call opaque instead of
+// unfolding its bit operations into the caller, which makes checking slow.
+
+/// `x` shifted right by `k` (1 to 63) bits, filling with zeros (an unsigned shift).
+fn lsr(x: Int, k: Int) -> Int {
+    return (x >> k) & (Int.MAX >> (k - 1))
+}
+
+/// `x` shifted left by `k` (0 to 62) bits, dropping the bits that leave the 64.
+fn shl(x: Int, k: Int) -> Int {
+    return x.wrapping_mul(1 << k)
+}
+
+/// `x` rotated left by `k` (1 to 62) bits.
+fn rotl(x: Int, k: Int) -> Int {
+    return shl(x, k) | lsr(x, 64 - k)
+}
+
+test "reference sequence" {
+    // the same as the reference C code of xoshiro256** and splitmix64 (0xe220a8397b1dcdaf
+    // is the first splitmix64 output for seed 0)
+    var rng = seeded(42)
+    assert(rng.next_int() == 1546998764402558742)
+    assert(rng.next_int() == 6990951692964543102)
+    assert(rng.next_int() == -5902157311460992607)
+    var z = seeded(0)
+    assert(z.s0 == -2152535657050944081)
+    assert(z.next_int() == -7355399402456485196)
+}
+
+test "ranges" {
+    var rng = seeded(1)
+    var seen = [0].repeat(6)
+    for _ in 0..6000 {
+        let d = rng.int_in(1, 6)
+        assert(d >= 1 && d <= 6)
+        seen[d - 1] += 1
+    }
+    for c in seen {
+        assert(c > 850 && c < 1150)
+    }
+    for _ in 0..1000 {
+        let x = rng.int_in(-3, -3)
+        assert(x == -3)
+        let f = rng.float()
+        assert(f >= 0.0 && f < 1.0)
+        let g = rng.float_in(-2.0, 2.0)
+        assert(g >= -2.0 && g < 2.0)
+        let b = rng.below(1000)
+        assert(b >= 0 && b < 1000)
+    }
+    // full-width ranges take the rejection path without overflowing
+    var r2 = seeded(9)
+    var r3 = seeded(9)
+    assert(r2.int_in(Int.MIN, Int.MAX) == r3.next_int())
+    let half = rng.int_in(-5, Int.MAX)
+    assert(half >= -5)
+    assert(!rng.chance(0.0))
+    assert(rng.chance(1.0))
+}
+
+test "shuffle, choice and sample" {
+    var rng = seeded(2024)
+    var xs = range(0, 50)
+    rng.shuffle(&xs)
+    assert(xs != range(0, 50))
+    assert(xs.sorted() == range(0, 50))
+    var one = [7]
+    rng.shuffle(&one)
+    assert(one == [7])
+    var none: [Int] = []
+    rng.shuffle(&none)
+    assert(rng.choice(none) == None)
+    let c = rng.choice(["a", "b", "c"]).unwrap()
+    assert(c == "a" || c == "b" || c == "c")
+    let s = rng.sample(range(0, 10), 4)
+    assert(s.len() == 4)
+    assert(Set.from(s).len() == 4)
+    assert(rng.sample([1, 2], 5).sorted() == [1, 2])
+    // a copy replays the sequence
+    var a = seeded(5)
+    var b = a
+    assert(a.next_int() == b.next_int())
+}

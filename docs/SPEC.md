@@ -976,6 +976,13 @@ functions that do I/O take the capability as a parameter like any other code.
 | `std.csv` | RFC 4180: `parse(text)`, `parse_with(text, sep)` (quoted fields, `""` escapes, fields spanning lines, `\r\n`), `format(rows)`, `format_row`, `quote_field`; `parse_table(text) -> Table` with a header row: `column get values len to_csv`. Errors name the line |
 | `std.math` | Constants `PI TAU E SQRT_2 LN_2 LN_10`; `inf() nan() degrees radians lerp clamp_f approx_eq(a, b, tol)`; `gcd lcm` on `Int` |
 | `std.cli` | Command-line parsing: `app(name, about)` then `.flag(long, short, help)`, `.option(long, short, help, default)`, `.positional(name, help)`, `.rest(name, help)`; `parse(io.args()) -> Result[Args, Str]` (`--name=v`, `--name v`, `-n v`, `-nv`, `-abc`, `--`; errors end with the usage); `Args.flag value values int get rest`; `usage()`; `--help`/`-h` built in |
+| `std.toml` | `parse(text) -> Result[Toml, Str]` (errors name the line): a `Toml` enum (`Text Integer Number Boolean Datetime Array Table`, tables in document order) from the common subset of TOML 1.0: bare, quoted and dotted keys, `[a.b]` headers, `[[arrays of tables]]`, basic and literal strings (multi-line too) with escapes, `0x`/`0o`/`0b` and `_` in integers, `inf`/`nan`, arrays over several lines, inline tables, comments; dates kept as text. Accessors `get("server.port") get_path key at keys kind as_str as_int as_float as_bool as_datetime as_array as_table` |
+| `std.encoding` | `hex_encode hex_decode`, `base64_encode base64_decode` (RFC 4648, padded), `base64url_encode base64url_decode` (URL-safe, unpadded; decoding accepts both), `percent_encode percent_decode` (RFC 3986 unreserved characters kept); each encoder has a `_bytes` form for `[UInt8]`, each decoder returns `Result` (with a `_str` form that checks UTF-8) and names the offending index |
+| `std.hash` | `sha256(s) -> Str` (hex), `sha256_bytes`, `sha256_digest -> [UInt8]`, `hmac_sha256(key, msg)`, `hmac_sha256_digest`, `crc32` (IEEE, as a non-negative `Int`), `crc32_bytes`, `crc32_update` (streaming), `fnv1a64` (64 bits as an `Int`), `hex64` |
+| `std.random` | `seeded(seed) -> Rng` (xoshiro256** seeded by splitmix64: the same sequence on every platform, no capability needed) or `from_rand(rand)`; `Rng.next_int int_in(lo, hi)` (inclusive, unbiased) `below(n) float float_in bool chance shuffle(&xs) choice(xs) -> Option sample(xs, k)`. Not for cryptography |
+| `std.collections` | `Heap[T: Ord]` (binary min-heap: `heap() heap_of(xs) Heap.new from_array push pop peek len is_empty to_array into_sorted`); `BitSet` (`bitset(size) bitset_of set clear toggle contains count to_array union intersection difference is_subset`); `counts(xs) -> HashMap[T, Int]`, `most_common(xs, k)`, `group_by(xs, key)`, `unique`, `chunks(xs, n)` |
+| `std.bigint` | `BigInt`, arbitrary-precision and signed: `from_int parse(decimal) -> Option zero one`; `add sub mul divmod(d) -> Option` (truncating, like `Int`'s `/` and `%`) `div rem pow neg abs sign is_zero is_negative to_int -> Option to_str`; `Ord`, `Hash`, `Show` (interpolation prints the digits) |
+| `std.text` | `wrap(s, width)` `wrap_lines indent(s, prefix) dedent truncate`; `split_words snake_case camel_case pascal_case kebab_case constant_case title_case capitalize`; `levenshtein similarity closest(word, candidates, max)` ("did you mean"); `common_prefix common_suffix`; `format_int_grouped(1234567) == "1,234,567"`, `format_int_with(n, sep)`. Widths and distances count code points |
 
 In a program, `{` starts interpolation, so a counted regex repeat is written `"a\{2,3}"`.
 
@@ -1058,7 +1065,11 @@ logger = { git = "https://example.com/logger.git", rev = "v1.2.0", allow = ["io"
   the checksum; `pg update` resolves again (honouring `rev`) and rewrites the lock.
   `dir = "packages/sqlite"` takes the package from a subdirectory of the repository
   (relative, without `..`), so one repository can hold several packages; the
-  first-party ones in [`packages/`](../packages/README.md) are used this way.
+  first-party ones in [`packages/`](../packages/README.md) are used this way. They are
+  listed in `packages/index.toml`, which the compiler carries: `pg search [TERM]` lists
+  them and `pg add NAME` adds one with its `git`, `dir` and the grants the index gives
+  it (printed, and written to `pg.toml` for review). Only the package's directory is
+  fetched (a partial, sparse clone) when git supports it.
 - **Capability grants.** The main package has every capability. A dependency has none
   unless granted: `allow = ["fs"]` lets its modules use `Fs` (likewise `net` for `Net`,
   `TcpConn` and `TcpListener`, and `clock`, `rand`, `env`, `console`, `proc` for `Proc`); `allow = ["io"]`

@@ -1,0 +1,72 @@
+// std.toml: reading a configuration file.
+import std.toml
+
+const CONFIG: Str = "# Service configuration
+title = \"Inventory service\"
+version = \"1.4.2\"
+debug = false
+
+[server]
+host = \"0.0.0.0\"
+port = 8_080
+timeout = 2.5   # seconds
+allowed = [\"10.0.0.0/8\", \"192.168.0.0/16\"]
+
+[server.tls]
+cert = 'C:\\certs\\server.pem'
+
+[database]
+url = \"postgres://localhost/inventory\"
+pool = \{ min = 2, max = 16 \}
+started = 2024-03-01T09:30:00Z
+
+[[workers]]
+name = \"importer\"
+threads = 4
+
+[[workers]]
+name = \"mailer\"
+threads = 1
+tags = [
+    \"email\",
+    \"low-priority\",  # trailing comma below
+]
+
+[limits]
+max_upload = 0x10_0000
+ratio = 1e-3
+motd = \"\"\"
+Welcome!
+  Line two.\"\"\"
+"
+
+fn main(io: Io) {
+    let doc = match toml.parse(CONFIG) {
+        Ok(d) => d,
+        Err(e) => {
+            io.println("error: {e}")
+            return
+        }
+    }
+    io.println(doc.keys())
+    io.println(doc.get("title").and_then(fn(v) { v.as_str() }).unwrap_or("?"))
+    let port = doc.get("server.port").and_then(fn(v) { v.as_int() }).unwrap_or(80)
+    let timeout = doc.get("server.timeout").and_then(fn(v) { v.as_float() }).unwrap_or(1.0)
+    io.println("{port} {timeout}")
+    io.println(doc.get("server.allowed"))
+    io.println(doc.get("server.tls.cert"))
+    io.println(doc.get("database.pool.max"))
+    io.println(doc.get("database.started").and_then(fn(v) { v.as_datetime() }))
+    for w in doc.get("workers").and_then(fn(v) { v.as_array() }).unwrap_or([]) {
+        let name = w.key("name").and_then(fn(v) { v.as_str() }).unwrap_or("?")
+        let threads = w.key("threads").and_then(fn(v) { v.as_int() }).unwrap_or(0)
+        let tags = w.key("tags").and_then(fn(v) { v.as_array() }).unwrap_or([]).len()
+        io.println("worker {name}: {threads} threads, {tags} tags")
+    }
+    io.println("{doc.get("limits.max_upload")} {doc.get("limits.ratio")}")
+    io.println(doc.get("limits.motd").and_then(fn(v) { v.as_str() }).unwrap_or(""))
+    io.println("{doc.get("server").unwrap().kind()} {doc.get("debug").unwrap().kind()} {doc.get("nope")}")
+    for bad in ["a = 1\na = 2", "[t]\nx = 1\n[t]", "x = [1, 2", "name = \"unterminated", "n = 1_", "a = 1 # ok\nb = what"] {
+        io.println(toml.parse(bad))
+    }
+}

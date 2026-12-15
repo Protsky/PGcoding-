@@ -1,0 +1,426 @@
+// std.collections: data structures and helpers beyond the prelude's arrays, maps and sets:
+// a binary min-heap (priority queue), a fixed-size bit set, and counting and grouping
+// functions.
+//
+//     import std.collections
+//     var h = collections.heap_of([5, 1, 3])
+//     h.pop() == Some(1)
+//     collections.counts(["a", "b", "a"]).get("a") == Some(2)
+
+/// A binary min-heap: `pop` returns the smallest element first. For the largest first,
+/// push negated keys or pairs such as `(-priority, item)`. Elements that compare equal
+/// come out in no particular order.
+pub struct Heap[T] {
+    items: [T],
+}
+
+/// An empty heap: `var h: collections.Heap[Int] = collections.heap()`.
+pub fn heap[T: Ord]() -> Heap[T] {
+    Heap { items: [] }
+}
+
+/// A heap holding the elements of `xs`, built in O(n): `heap_of([3, 1, 2]).peek() == Some(1)`.
+pub fn heap_of[T: Ord](xs: [T]) -> Heap[T] {
+    Heap.from_array(xs)
+}
+
+impl Heap[T: Ord] {
+    /// An empty heap.
+    pub fn new() -> Heap[T] {
+        Heap { items: [] }
+    }
+
+    /// A heap holding the elements of `xs`, built in O(n).
+    pub fn from_array(xs: [T]) -> Heap[T] {
+        var h = Heap { items: xs }
+        var i = xs.len() / 2 - 1
+        while i >= 0 {
+            h.sift_down(i)
+            i -= 1
+        }
+        h
+    }
+
+    /// Adds `x` in O(log n).
+    pub fn push(inout self, x: T) {
+        self.items.push(x)
+        var i = self.items.len() - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if self.items[i] >= self.items[parent] {
+                break
+            }
+            self.items.swap(i, parent)
+            i = parent
+        }
+    }
+
+    /// Removes and returns the smallest element in O(log n), or `None` if the heap is empty.
+    pub fn pop(inout self) -> Option[T] {
+        let n = self.items.len()
+        if n == 0 {
+            return None
+        }
+        self.items.swap(0, n - 1)
+        let top = self.items.pop()
+        if n > 1 {
+            self.sift_down(0)
+        }
+        top
+    }
+
+    /// The smallest element, without removing it.
+    pub fn peek(self) -> Option[T] {
+        self.items.first()
+    }
+
+    /// The number of elements.
+    pub fn len(self) -> Int {
+        self.items.len()
+    }
+
+    /// Whether the heap has no elements.
+    pub fn is_empty(self) -> Bool {
+        self.items.len() == 0
+    }
+
+    /// The elements in heap order (the smallest first, the rest in no particular order).
+    pub fn to_array(self) -> [T] {
+        self.items
+    }
+
+    /// All the elements, smallest first: `heap_of([3, 1, 2]).into_sorted() == [1, 2, 3]`.
+    pub fn into_sorted(self) -> [T] {
+        var h = self
+        var out: [T] = []
+        while true {
+            match h.pop() {
+                Some(x) => out.push(x),
+                None => break,
+            }
+        }
+        out
+    }
+
+    fn sift_down(inout self, start: Int) {
+        let n = self.items.len()
+        var i = start
+        while true {
+            let l = 2 * i + 1
+            if l >= n {
+                break
+            }
+            let r = l + 1
+            let c = if r < n && self.items[r] < self.items[l] { r } else { l }
+            if self.items[c] >= self.items[i] {
+                break
+            }
+            self.items.swap(i, c)
+            i = c
+        }
+    }
+}
+
+/// A set of the integers from 0 to `size - 1`, one bit each:
+/// `var b = collections.bitset(100)`, then `b.set(42)` and `b.contains(42)`.
+pub struct BitSet {
+    size: Int,
+    words: [Int],
+}
+
+// each word holds 62 bits, so that no operation touches the sign bit
+const WORD_BITS: Int = 62
+
+/// An empty bit set for the integers from 0 to `size - 1`.
+pub fn bitset(size: Int) -> BitSet
+    requires size >= 0
+{
+    BitSet { size: size, words: [0].repeat((size + WORD_BITS - 1) / WORD_BITS) }
+}
+
+/// A bit set of size `size` holding the integers in `xs` (each from 0 to `size - 1`).
+pub fn bitset_of(size: Int, xs: [Int]) -> BitSet {
+    var b = bitset(size)
+    for x in xs {
+        b.set(x)
+    }
+    b
+}
+
+impl BitSet {
+    /// The number of integers the set can hold (its size, not how many it holds).
+    pub fn size(self) -> Int {
+        self.size
+    }
+
+    /// Adds `i`; panics unless `0 <= i < size`.
+    pub fn set(inout self, i: Int) {
+        self.check(i)
+        let w = i / WORD_BITS
+        self.words[w] = self.words[w] | bit(i % WORD_BITS)
+    }
+
+    /// Removes `i`; panics unless `0 <= i < size`.
+    pub fn clear(inout self, i: Int) {
+        self.check(i)
+        let w = i / WORD_BITS
+        self.words[w] = self.words[w] & (bit(i % WORD_BITS) ^ -1)
+    }
+
+    /// Adds `i` if it is absent, removes it if it is present.
+    pub fn toggle(inout self, i: Int) {
+        self.check(i)
+        let w = i / WORD_BITS
+        self.words[w] = self.words[w] ^ bit(i % WORD_BITS)
+    }
+
+    /// Whether `i` is in the set (`false` for an `i` outside `0 .. size`).
+    pub fn contains(self, i: Int) -> Bool {
+        if i < 0 || i >= self.size {
+            return false
+        }
+        (self.words[i / WORD_BITS] & bit(i % WORD_BITS)) != 0
+    }
+
+    /// How many integers the set holds.
+    pub fn count(self) -> Int {
+        var total = 0
+        for w in self.words {
+            total += popcount(w)
+        }
+        total
+    }
+
+    /// Whether the set holds no integer.
+    pub fn is_empty(self) -> Bool {
+        self.words.all(fn(w) { w == 0 })
+    }
+
+    /// The integers in the set, in increasing order.
+    pub fn to_array(self) -> [Int] {
+        var out: [Int] = []
+        for (wi, w) in self.words.enumerate() {
+            if w != 0 {
+                for b in 0..WORD_BITS {
+                    if (w & bit(b)) != 0 {
+                        out.push(wi * WORD_BITS + b)
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The integers in either set; the size is the larger of the two.
+    pub fn union(self, other: BitSet) -> BitSet {
+        combine(self, other, 0)
+    }
+
+    /// The integers in both sets; the size is the larger of the two.
+    pub fn intersection(self, other: BitSet) -> BitSet {
+        combine(self, other, 1)
+    }
+
+    /// The integers in `self` and not in `other`; the size is the larger of the two.
+    pub fn difference(self, other: BitSet) -> BitSet {
+        combine(self, other, 2)
+    }
+
+    /// Whether every integer of `self` is in `other`.
+    pub fn is_subset(self, other: BitSet) -> Bool {
+        self.difference(other).is_empty()
+    }
+
+    fn check(self, i: Int) {
+        if i < 0 || i >= self.size {
+            panic("bit set index {i} out of range for size {self.size}")
+        }
+    }
+}
+
+fn combine(a: BitSet, b: BitSet, op: Int) -> BitSet {
+    let size = if a.size > b.size { a.size } else { b.size }
+    var out = bitset(size)
+    for i in 0..out.words.len() {
+        let x = a.words.get(i).unwrap_or(0)
+        let y = b.words.get(i).unwrap_or(0)
+        out.words[i] = word_op(x, y, op)
+    }
+    out
+}
+
+// The bit helpers end in `return` so that the verifier keeps each call opaque instead of
+// unfolding its bit operations into the caller, which makes checking slow.
+
+fn word_op(x: Int, y: Int, op: Int) -> Int {
+    return if op == 0 {
+        x | y
+    } else if op == 1 {
+        x & y
+    } else {
+        x & (y ^ -1)
+    }
+}
+
+/// The word with only bit `b` (0 to 61) set.
+fn bit(b: Int) -> Int {
+    return 1 << b
+}
+
+/// The number of one bits of a non-negative `w`.
+fn popcount(w: Int) -> Int {
+    var x = w
+    var n = 0
+    while x != 0 {
+        x = x & (x - 1)
+        n += 1
+    }
+    return n
+}
+
+/// How many times each distinct element occurs in `xs`, in order of first occurrence:
+/// `counts(["a", "b", "a"]).get("a") == Some(2)`.
+pub fn counts[T: Hash](xs: [T]) -> HashMap[T, Int] {
+    var m: HashMap[T, Int] = HashMap.new()
+    for x in xs {
+        m.update(x, 0, fn(c) { c + 1 })
+    }
+    m
+}
+
+/// The `k` most frequent elements of `xs` with their counts, most frequent first; ties
+/// go in order of first occurrence: `most_common("abracadabra".chars(), 2) == [("a", 5), ("b", 2)]`.
+pub fn most_common[T: Hash](xs: [T], k: Int) -> [(T, Int)] {
+    let entries = counts(xs).entries()
+    // stable: equal counts keep their first-occurrence order
+    let sorted = entries.sort_by_key(fn(e) { -e.1 })
+    sorted.take(k)
+}
+
+/// The elements of `xs` grouped by `key`, each group in its original order, the groups in
+/// order of first occurrence: `group_by([1, 2, 3, 4], fn(x) { x % 2 }).get(0) == Some([2, 4])`.
+pub fn group_by[T, K: Hash](xs: [T], key: fn(T) -> K) -> HashMap[K, [T]] {
+    var m: HashMap[K, [T]] = HashMap.new()
+    for x in xs {
+        m.update(key(x), [], fn(g) {
+            var g2 = g
+            g2.push(x)
+            g2
+        })
+    }
+    m
+}
+
+/// The distinct elements of `xs`, each where it first occurs:
+/// `unique([3, 1, 3, 2, 1]) == [3, 1, 2]`.
+pub fn unique[T: Hash](xs: [T]) -> [T] {
+    var seen: Set[T] = Set.new()
+    var out: [T] = []
+    for x in xs {
+        if seen.insert(x) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// `xs` cut into pieces of `n` elements (the last may be shorter):
+/// `chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]`.
+pub fn chunks[T](xs: [T], n: Int) -> [[T]]
+    requires n > 0
+{
+    var out: [[T]] = []
+    var i = 0
+    while i < xs.len() {
+        let end = if i + n < xs.len() { i + n } else { xs.len() }
+        out.push(xs.slice(i, end))
+        i = end
+    }
+    out
+}
+
+test "heap" {
+    var h: Heap[Int] = heap()
+    assert(h.pop() == None)
+    assert(h.peek() == None)
+    for x in [5, 3, 8, 1, 9, 1, 4] {
+        h.push(x)
+    }
+    assert(h.len() == 7)
+    assert(h.peek() == Some(1))
+    var out: [Int] = []
+    while !h.is_empty() {
+        out.push(h.pop().unwrap())
+    }
+    assert(out == [1, 1, 3, 4, 5, 8, 9])
+    assert(heap_of([4, 2, 7, 2, 0, -3]).into_sorted() == [-3, 0, 2, 2, 4, 7])
+    assert(heap_of([1]).into_sorted() == [1])
+    let empty: [Int] = []
+    assert(heap_of(empty).len() == 0)
+}
+
+test "heap as a priority queue" {
+    var q: Heap[(Int, Str)] = Heap.new()
+    q.push((-2, "medium"))
+    q.push((-9, "urgent"))
+    q.push((0, "later"))
+    assert(q.pop() == Some((-9, "urgent")))
+    assert(q.pop() == Some((-2, "medium")))
+    assert(q.to_array() == [(0, "later")])
+}
+
+test "heap sorts like sort" {
+    var xs: [Int] = []
+    var v = 12345
+    for _ in 0..500 {
+        v = (v * 1103515245 + 12345) % 2147483648
+        xs.push(v % 1000)
+    }
+    assert(heap_of(xs).into_sorted() == xs.sorted())
+    var h: Heap[Int] = heap()
+    for x in xs {
+        h.push(x)
+    }
+    assert(h.into_sorted() == xs.sorted())
+}
+
+test "bitset" {
+    var b = bitset(200)
+    assert(b.is_empty())
+    b.set(0)
+    b.set(61)
+    b.set(62)
+    b.set(199)
+    b.set(61)
+    assert(b.count() == 4)
+    assert(b.contains(61) && b.contains(62) && !b.contains(63))
+    assert(!b.contains(-1) && !b.contains(200))
+    b.clear(61)
+    b.toggle(5)
+    b.toggle(0)
+    assert(b.to_array() == [5, 62, 199])
+    let c = bitset_of(100, [5, 6, 7])
+    assert(b.union(c).to_array() == [5, 6, 7, 62, 199])
+    assert(b.intersection(c).to_array() == [5])
+    assert(b.difference(c).to_array() == [62, 199])
+    assert(b.union(c).size() == 200)
+    assert(bitset_of(10, [5]).is_subset(c))
+    assert(!c.is_subset(b))
+    assert(bitset(0).count() == 0)
+}
+
+test "counting and grouping" {
+    let m = counts(["a", "b", "a", "c", "a", "b"])
+    assert(m.get("a") == Some(3))
+    assert(m.get("z") == None)
+    assert(m.keys() == ["a", "b", "c"])
+    assert(most_common("abracadabra".chars(), 2) == [("a", 5), ("b", 2)])
+    assert(most_common([3, 1, 1, 3], 5) == [(3, 2), (1, 2)])
+    let g = group_by(["apple", "bean", "avocado", "corn"], fn(s) { s.slice(0, 1) })
+    assert(g.get("a") == Some(["apple", "avocado"]))
+    assert(g.keys() == ["a", "b", "c"])
+    assert(unique([3, 1, 3, 2, 1]) == [3, 1, 2])
+    assert(chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]])
+    let none: [Int] = []
+    assert(chunks(none, 3) == [])
+}

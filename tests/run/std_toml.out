@@ -1,0 +1,19 @@
+["title", "version", "debug", "server", "database", "workers", "limits"]
+Inventory service
+8080 2.5
+Some(Array([Text("10.0.0.0/8"), Text("192.168.0.0/16")]))
+Some(Text("C:\\certs\\server.pem"))
+Some(Integer(16))
+Some("2024-03-01T09:30:00Z")
+worker importer: 4 threads, 0 tags
+worker mailer: 1 threads, 2 tags
+Some(Integer(1048576)) Some(Number(0.001))
+Welcome!
+  Line two.
+table boolean None
+Err("line 2: key `a` is defined twice")
+Err("line 3: table [t] is defined twice")
+Err("line 1: unterminated array")
+Err("line 1: unterminated string")
+Err("line 1: invalid value `1_`")
+Err("line 2: invalid value `what`")

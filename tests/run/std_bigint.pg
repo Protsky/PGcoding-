@@ -1,0 +1,59 @@
+// std.bigint: arbitrary-precision integers.
+import std.bigint
+
+fn factorial(n: Int) -> bigint.BigInt {
+    var acc = bigint.one()
+    for i in 2..=n {
+        acc = acc.mul(bigint.from_int(i))
+    }
+    acc
+}
+
+fn fib(n: Int) -> bigint.BigInt {
+    var a = bigint.zero()
+    var b = bigint.one()
+    for _ in 0..n {
+        let c = a.add(b)
+        a = b
+        b = c
+    }
+    a
+}
+
+fn main(io: Io) {
+    let two = bigint.from_int(2)
+    io.println(two.pow(200))
+    let f100 = factorial(100)
+    io.println(f100)
+    io.println("{f100.to_str().len()} digits")
+    io.println(fib(300))
+    // exact division: 100! / 98! == 9900
+    io.println(f100.div(factorial(98)))
+    let a = bigint.parse("-123456789012345678901234567890").unwrap()
+    let b = bigint.parse("987654321987654321").unwrap()
+    let (q, r) = a.divmod(b).unwrap()
+    io.println("{q} {r}")
+    io.println(q.mul(b).add(r) == a)
+    io.println(a.mul(b))
+    io.println(a.sub(b).abs())
+    io.println("{a < b} {a.neg() > b} {a.sign()} {bigint.zero().is_zero()}")
+    io.println("{bigint.from_int(Int.MIN).to_int()} {bigint.from_int(Int.MAX).add(bigint.one()).to_int()}")
+    io.println("{bigint.parse("12x")} {b.divmod(bigint.zero())}")
+    // (x * y) / y == x on pseudo-random values of growing size
+    var ok = true
+    var seed = 12345
+    var x = bigint.one()
+    for i in 0..40 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        x = x.mul(bigint.from_int(seed + 1))
+        let y = bigint.from_int(seed % 1000 + 1).pow(i % 7 + 1)
+        let xs = if i % 2 == 0 { x } else { x.neg() }
+        let p = xs.mul(y).add(bigint.from_int(i))
+        let (q, r) = p.divmod(y).unwrap()
+        if xs.mul(y).div(y) != xs || q.mul(y).add(r) != p || r.abs() >= y || (r.sign() != 0 && r.sign() != p.sign()) {
+            ok = false
+        }
+    }
+    io.println("round trips {ok}, final size {x.to_str().len()} digits")
+    io.println([bigint.from_int(3), bigint.from_int(-7), two.pow(70), bigint.zero()].sorted())
+}

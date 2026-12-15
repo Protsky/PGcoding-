@@ -1,0 +1,27 @@
+// std.hash: SHA-256, HMAC-SHA-256, CRC-32 and FNV-1a, checked against known vectors.
+import std.hash
+
+fn main(io: Io) {
+    for s in ["", "abc", "The quick brown fox jumps over the lazy dog", "héllo wörld"] {
+        io.println(hash.sha256(s))
+    }
+    io.println(hash.sha256("x".repeat(1000)))
+    let digest = hash.sha256_digest("abc".bytes())
+    io.println("{digest.len()} {digest.slice(0, 4)}")
+    io.println(hash.sha256_bytes([0, 1, 2, 255]))
+    io.println(hash.hmac_sha256("key", "The quick brown fox jumps over the lazy dog"))
+    io.println(hash.crc32("123456789"))
+    io.println(hash.crc32("The quick brown fox jumps over the lazy dog"))
+    var crc = 0
+    for part in ["The quick ", "brown fox ", "jumps over the lazy dog"] {
+        crc = hash.crc32_update(crc, part.bytes())
+    }
+    io.println(crc)
+    io.println("{hash.fnv1a64("")} {hash.hex64(hash.fnv1a64("foobar"))}")
+    var buckets = [0].repeat(8)
+    for i in 0..1000 {
+        let h = hash.fnv1a64("key{i}")
+        buckets[(h % 8 + 8) % 8] += 1
+    }
+    io.println(buckets)
+}

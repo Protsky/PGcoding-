@@ -1,0 +1,34 @@
+PG is a small, statically typed,
+memory-safe language that
+compiles to C, with value
+semantics and capabilities for
+I/O.
+--
+> PG is a small, statically typed,
+> memory-safe language that compiles to C,
+> with value semantics and capabilities
+> for I/O.
+--
+fn main() {
+    run()
+}
+A rather long headl…
+parse_http_response parseHttpResponse ParseHttpResponse parse-http-response PARSE_HTTP_RESPONSE
+user_id userId UserId user-id USER_ID
+max_retry_count maxRetryCount MaxRetryCount max-retry-count MAX_RETRY_COUNT
+xml_http_request2 xmlHttpRequest2 XmlHttpRequest2 xml-http-request2 XML_HTTP_REQUEST2
+A Tale Of Two Cities
+["get", "HTML", "Page", "v2"]
+3 2 0.833
+tset: did you mean `test`?
+chekc: did you mean `check`?
+deploy: unknown command
+/usr/l
+.pdf
+                         0
+                       999
+                     1,000
+                   -45,678
+             1,234,567,890
+ 9,223,372,036,854,775,807
+299 792 458

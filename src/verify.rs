@@ -4930,6 +4930,13 @@ pub fn verify(p: &Program) -> Report {
     let unpacked = unpacked_params(p);
     let (mut fhyp, fsites) = field_candidates(p, &pool);
     let mut rhyp = result_candidates(p, &pool, &lens);
+    // standard-library functions the program cannot reach are not verified: nothing of
+    // theirs is generated. Should one run after all, it keeps every check, and so do the
+    // `requires` of whatever it calls, which also get no inferred bounds.
+    let needed = needed_fns(p);
+    let unchecked_calls = skipped_callees(p, &needed);
+    hyp.retain(|f, _| needed.contains(f) && !unchecked_calls.contains(f));
+    rhyp.retain(|f, _| needed.contains(f) && !unchecked_calls.contains(f));
     let new_v = |hyp: &HashMap<String, Vec<(usize, bool, i128)>>,
                  fhyp: &HashMap<(String, usize), Vec<(bool, i128)>>,
                  rhyp: &HashMap<String, Vec<(bool, i128)>>| Verifier {
@@ -4981,7 +4988,7 @@ pub fn verify(p: &Program) -> Report {
     let user: BTreeSet<&str> = p
         .fns
         .keys()
-        .filter(|n| !n.starts_with("std."))
+        .filter(|n| !n.starts_with("std.") && needed.contains(n.as_str()))
         .map(|n| n.as_str())
         .collect();
     if !hyp.is_empty() || !fhyp.is_empty() || !rhyp.is_empty() {
@@ -4999,6 +5006,7 @@ pub fn verify(p: &Program) -> Report {
             .filter_map(|f| callers.get(f.as_str()))
             .flatten()
             .copied()
+            .filter(|f| needed.contains(*f))
             .collect();
         if !fhyp.is_empty() || !rhyp.is_empty() {
             dirty = user.clone();
@@ -5102,7 +5110,7 @@ pub fn verify(p: &Program) -> Report {
         }
     }
     let mut v = new_v(&hyp, &fhyp, &rhyp);
-    let mut names: Vec<&String> = p.fns.keys().collect();
+    let mut names: Vec<&String> = p.fns.keys().filter(|n| needed.contains(n.as_str())).collect();
     names.sort();
     for name in names {
         let f = &p.fns[name];
@@ -5119,7 +5127,7 @@ pub fn verify(p: &Program) -> Report {
     } else {
         let (h0, f0, r0) = (HashMap::new(), HashMap::new(), HashMap::new());
         let mut pv = new_v(&h0, &f0, &r0);
-        let mut names: Vec<&String> = p.fns.keys().collect();
+        let mut names: Vec<&String> = p.fns.keys().filter(|n| needed.contains(n.as_str())).collect();
         names.sort();
         for name in names {
             pv.function(name, &p.fns[name]);
@@ -5150,7 +5158,7 @@ pub fn verify(p: &Program) -> Report {
         *e &= o.status == Status::Proved;
     }
     for (f, ok) in req_ok {
-        if ok && !escaping.contains(&f) {
+        if ok && !escaping.contains(&f) && !unchecked_calls.contains(&f) {
             rep.requires_proved.insert(f);
         }
     }
@@ -5524,6 +5532,88 @@ fn field_candidates(
     }
     sites.retain(|k, _| out.contains_key(k));
     (out, sites)
+}
+
+/// The functions each function names: calls, function values and closures, in its body
+/// and its contracts. A call of a trait method names every function of that method's
+/// name, whichever type implements it.
+fn named_fns(p: &Program, f: &TFn) -> Vec<String> {
+    let out: std::cell::RefCell<Vec<String>> = Default::default();
+    let mut ve = |e: &TExpr| match &e.kind {
+        TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } | TExprKind::Lambda { func, .. } => {
+            out.borrow_mut().push(func.clone())
+        }
+        _ => {}
+    };
+    walk_block(&f.body, &mut ve, &mut |_| {});
+    for c in f.requires.iter().chain(f.ensures.iter()) {
+        walk_expr(c, &mut ve, &mut |_| {});
+    }
+    let mut v = out.into_inner();
+    let traits: Vec<String> = v
+        .iter()
+        .filter(|n| p.trait_methods.contains(*n))
+        .map(|n| n.rsplit('.').next().unwrap_or("").to_string())
+        .collect();
+    if !traits.is_empty() {
+        for n in p.fns.keys() {
+            if traits.iter().any(|m| n.rsplit('.').next() == Some(m.as_str())) {
+                v.push(n.clone());
+            }
+        }
+    }
+    v
+}
+
+/// Whether `n` is a function of the prelude (`std.`) or of a standard-library module
+/// (`std_json.`).
+fn is_std_fn(n: &str) -> bool {
+    let m = n.split('.').next().unwrap_or("");
+    m == "std"
+        || m.strip_prefix("std_")
+            .is_some_and(|s| crate::STD_MODULES.iter().any(|(name, _)| *name == s))
+}
+
+/// The functions to verify: every function outside the standard library, every trait
+/// method body (the generated code calls those implicitly: `==`, `{x}`, hashing, sorting),
+/// and the standard-library functions these reach.
+fn needed_fns(p: &Program) -> HashSet<String> {
+    let trait_names: HashSet<&str> = p
+        .trait_sigs
+        .values()
+        .flatten()
+        .map(|(m, _, _)| m.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = vec![];
+    for n in p.fns.keys() {
+        let last = n.rsplit('.').next().unwrap_or("");
+        if !is_std_fn(n) || trait_names.contains(last) {
+            seen.insert(n.clone());
+            work.push(n.clone());
+        }
+    }
+    while let Some(n) = work.pop() {
+        let Some(f) = p.fns.get(&n) else { continue };
+        for g in named_fns(p, f) {
+            if p.fns.contains_key(&g) && seen.insert(g.clone()) {
+                work.push(g);
+            }
+        }
+    }
+    seen
+}
+
+/// The functions that some function left unverified calls: their `requires` cannot be
+/// dropped, since those call sites were never checked.
+fn skipped_callees(p: &Program, needed: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (n, f) in &p.fns {
+        if !needed.contains(n) {
+            out.extend(named_fns(p, f));
+        }
+    }
+    out
 }
 
 fn call_sites(p: &Program) -> HashMap<String, Vec<(u32, u32, u32, String)>> {

@@ -46,8 +46,10 @@ and put it in one coherent, deliberately small design:
   factor of hand-written C. Debug builds go through tcc when it is installed, large
   programs are split into C units compiled in parallel, and builds are cached by content.
 - **Batteries included.** `import std.json`, `std.regex` (linear-time, no catastrophic
-  backtracking), `std.http` (client and server), `std.time`, `std.path`, `std.math`, `std.csv` and
-  `std.cli` (argument parsing with generated help) ship inside the compiler; `Set`, `StrBuilder` and lazy iterators are in the prelude; `io.proc()` runs
+  backtracking), `std.http` (client and server), `std.time`, `std.path`, `std.math`, `std.csv`,
+  `std.cli` (argument parsing with generated help), `std.toml`, `std.encoding` (hex, Base64,
+  percent), `std.hash` (SHA-256, HMAC, CRC-32, FNV-1a), `std.random` (seeded, reproducible),
+  `std.collections` (heap, bit set, counting), `std.bigint` and `std.text` ship inside the compiler; `Set`, `StrBuilder` and lazy iterators are in the prelude; `io.proc()` runs
   other programs.
 - **Portable.** Native executables, WASI preview 1 modules, WASI preview 2 components and
   wasi-threads modules whose parallel code runs on threads.

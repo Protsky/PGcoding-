@@ -1,0 +1,909 @@
+// std.toml: reading TOML configuration files (the common subset of TOML 1.0). Supported:
+// key/value pairs with bare, quoted and dotted keys; `[table]` and `[a.b]` headers;
+// `[[array of tables]]`; basic and literal strings, single- and multi-line, with escapes;
+// integers (decimal, `0x`, `0o`, `0b`, `_` separators); floats (`inf`, `nan`); booleans;
+// arrays (over several lines, trailing comma); inline tables; comments. Dates and times
+// are kept as their text (`Datetime`). Errors start with the line number. The parser is
+// lenient in a few corners of the specification: for example, it lets dotted keys add to a
+// table first written inline, and reads out-of-range floats as infinities.
+//
+//     import std.toml
+//     let doc = toml.parse("[server]\nport = 8080\n").unwrap()
+//     doc.get("server.port").and_then(fn(v) { v.as_int() }) == Some(8080)
+
+/// A TOML value. A table keeps its keys in the order of the document.
+pub enum Toml {
+    Text(Str),
+    Integer(Int),
+    Number(Float),
+    Boolean(Bool),
+    /// A date, time or date-time, as written (`1979-05-27T07:32:00Z`).
+    Datetime(Str),
+    Array([Toml]),
+    Table([(Str, Toml)]),
+}
+
+/// Parses a TOML document into its root `Table`; the error names the line:
+/// `parse("a = 1\nb = \"x\"\n")` is `Ok(Table([("a", Integer(1)), ("b", Text("x"))]))`.
+pub fn parse(text: Str) -> Result[Toml, Str] {
+    var p = Parser { s: text, i: 0, line: 1 }
+    var root = Table([])
+    var current: [Str] = []
+    // the headers seen, so that `[a]` cannot be written twice
+    var defined: Set[[Str]] = Set.new()
+    while true {
+        p.skip_ws()
+        let c = p.peek()
+        if c < 0 {
+            break
+        }
+        if c == 91 {
+            let line = p.line
+            if p.peek_at(1) == 91 {
+                p.i += 2
+                p.skip_ws()
+                let key = p.key()?
+                p.skip_ws()
+                if p.peek() != 93 || p.peek_at(1) != 93 {
+                    return Err(p.fail("expected `]]` after the table name"))
+                }
+                p.i += 2
+                root = at_line(line, update(root, key, 0, push_table))?
+                defined.insert(key)
+                current = key
+            } else {
+                p.i += 1
+                p.skip_ws()
+                let key = p.key()?
+                p.skip_ws()
+                if p.peek() != 93 {
+                    return Err(p.fail("expected `]` after the table name"))
+                }
+                p.i += 1
+                if !defined.insert(key) {
+                    return Err("line {line}: table [{key.join(".")}] is defined twice")
+                }
+                root = at_line(line, update(root, key, 0, open_table))?
+                current = key
+            }
+        } else if c != 35 && c != 10 && c != 13 {
+            let line = p.line
+            let key = p.key()?
+            p.skip_ws()
+            if p.peek() != 61 {
+                return Err(p.fail("expected `=` after the key"))
+            }
+            p.i += 1
+            p.skip_ws()
+            let v = p.value(0)?
+            root = at_line(line, update(root, current.concat(key), 0, fn(old: Option[Toml]) -> Result[Toml, Str] { set_new(old, key, v) }))?
+        }
+        p.end_of_line()?
+    }
+    Ok(root)
+}
+
+impl Toml {
+    /// The value at a dotted path of keys, if every step exists: `doc.get("server.port")`.
+    /// Keys that contain a dot need `get_path`. An array of tables on the way is entered at
+    /// its last element only; use `at` for the others.
+    pub fn get(self, path: Str) -> Option[Toml] {
+        self.get_path(path.split("."))
+    }
+
+    /// The value at a path given as separate keys: `doc.get_path(["a", "b.c"])`.
+    pub fn get_path(self, keys: [Str]) -> Option[Toml] {
+        var v = self
+        for k in keys {
+            v = match v {
+                Array(xs) if xs.len() > 0 => xs[xs.len() - 1].key(k)?,
+                _ => v.key(k)?,
+            }
+        }
+        Some(v)
+    }
+
+    /// The value of `key`, if this is a table that has it.
+    pub fn key(self, key: Str) -> Option[Toml] {
+        match self {
+            Table(ps) => {
+                for (k, v) in ps {
+                    if k == key {
+                        return Some(v)
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The element at `i`, if this is an array that long.
+    pub fn at(self, i: Int) -> Option[Toml] {
+        match self {
+            Array(xs) => if i >= 0 && i < xs.len() { Some(xs[i]) } else { None },
+            _ => None,
+        }
+    }
+
+    /// The text of a string.
+    pub fn as_str(self) -> Option[Str] {
+        match self {
+            Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The value of an integer (not of a float).
+    pub fn as_int(self) -> Option[Int] {
+        match self {
+            Integer(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The number, for a float or an integer.
+    pub fn as_float(self) -> Option[Float] {
+        match self {
+            Number(x) => Some(x),
+            Integer(n) => Some(n.to_float()),
+            _ => None,
+        }
+    }
+
+    /// The value of a boolean.
+    pub fn as_bool(self) -> Option[Bool] {
+        match self {
+            Boolean(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The text of a date, time or date-time.
+    pub fn as_datetime(self) -> Option[Str] {
+        match self {
+            Datetime(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The elements of an array (an array of tables included).
+    pub fn as_array(self) -> Option[[Toml]] {
+        match self {
+            Array(xs) => Some(xs),
+            _ => None,
+        }
+    }
+
+    /// The key/value pairs of a table, in document order.
+    pub fn as_table(self) -> Option[[(Str, Toml)]] {
+        match self {
+            Table(ps) => Some(ps),
+            _ => None,
+        }
+    }
+
+    /// The keys of a table, in document order (empty for other values).
+    pub fn keys(self) -> [Str] {
+        match self {
+            Table(ps) => ps.map(fn(p) { p.0 }),
+            _ => [],
+        }
+    }
+
+    /// `"string"`, `"integer"`, `"float"`, `"boolean"`, `"datetime"`, `"array"` or `"table"`.
+    pub fn kind(self) -> Str {
+        match self {
+            Text(_) => "string",
+            Integer(_) => "integer",
+            Number(_) => "float",
+            Boolean(_) => "boolean",
+            Datetime(_) => "datetime",
+            Array(_) => "array",
+            Table(_) => "table",
+        }
+    }
+}
+
+/// `r` with its error prefixed by the line number.
+fn at_line[T](line: Int, r: Result[T, Str]) -> Result[T, Str] {
+    r.map_err(fn(e) { "line {line}: {e}" })
+}
+
+/// `t` (a table) with the value at `path[i..]` replaced by `f` of the old one. Missing
+/// tables on the way are created; an array of tables is entered at its last element.
+fn update(t: Toml, path: [Str], i: Int, f: fn(Option[Toml]) -> Result[Toml, Str]) -> Result[Toml, Str] {
+    let ps = match t {
+        Table(ps) => ps,
+        _ => return Err("key `{path[i - 1]}` is not a table"),
+    }
+    let k = path[i]
+    var pos = -1
+    for (j, pair) in ps.enumerate() {
+        if pair.0 == k {
+            pos = j
+        }
+    }
+    let old = if pos >= 0 { Some(ps[pos].1) } else { None }
+    let new = if i == path.len() - 1 {
+        f(old)?
+    } else {
+        match old {
+            None => update(Table([]), path, i + 1, f)?,
+            Some(Array(xs)) if xs.len() > 0 && xs.all(is_table) => {
+                var ys = xs
+                ys[ys.len() - 1] = update(xs[xs.len() - 1], path, i + 1, f)?
+                Array(ys)
+            }
+            Some(v) => update(v, path, i + 1, f)?,
+        }
+    }
+    var out = ps
+    if pos >= 0 {
+        out[pos] = (k, new)
+    } else {
+        out.push((k, new))
+    }
+    Ok(Table(out))
+}
+
+fn is_table(v: Toml) -> Bool {
+    match v {
+        Table(_) => true,
+        _ => false,
+    }
+}
+
+/// For `[a.b]`: a new table, or the one already made by a deeper header.
+fn open_table(old: Option[Toml]) -> Result[Toml, Str] {
+    match old {
+        None => Ok(Table([])),
+        Some(Table(ps)) => Ok(Table(ps)),
+        Some(v) => Err("the table name already holds a value of type {v.kind()}"),
+    }
+}
+
+/// For `[[a.b]]`: one more table at the end of the array.
+fn push_table(old: Option[Toml]) -> Result[Toml, Str] {
+    match old {
+        None => Ok(Array([Table([])])),
+        Some(Array(xs)) if xs.all(is_table) => Ok(Array(xs.concat([Table([])]))),
+        Some(v) => Err("the array of tables name already holds a value of type {v.kind()}"),
+    }
+}
+
+fn set_new(old: Option[Toml], key: [Str], v: Toml) -> Result[Toml, Str] {
+    match old {
+        None => Ok(v),
+        Some(_) => Err("key `{key.join(".")}` is defined twice"),
+    }
+}
+
+struct Parser {
+    s: Str,
+    i: Int,
+    line: Int,
+}
+
+impl Parser {
+    fn fail(self, msg: Str) -> Str {
+        "line {self.line}: {msg}"
+    }
+
+    fn peek(self) -> Int {
+        self.peek_at(0)
+    }
+
+    fn peek_at(self, k: Int) -> Int {
+        if self.i + k < self.s.len() { self.s.byte_at(self.i + k) } else { -1 }
+    }
+
+    fn starts(self, word: Str) -> Bool {
+        self.i + word.len() <= self.s.len() && self.s.slice(self.i, self.i + word.len()) == word
+    }
+
+    /// Spaces and tabs.
+    fn skip_ws(inout self) {
+        while self.peek() == 32 || self.peek() == 9 {
+            self.i += 1
+        }
+    }
+
+    /// The rest of the line after a statement: spaces, a comment, the line break.
+    fn end_of_line(inout self) -> Result[(), Str] {
+        self.skip_ws()
+        if self.peek() == 35 {
+            while self.peek() >= 0 && self.peek() != 10 {
+                let c = self.peek()
+                if (c < 32 && c != 9 && c != 13) || c == 127 {
+                    return Err(self.fail("control character in a comment"))
+                }
+                self.i += 1
+            }
+        }
+        let c = self.peek()
+        if c == 13 && self.peek_at(1) == 10 {
+            self.i += 1
+        }
+        if self.peek() == 10 {
+            self.i += 1
+            self.line += 1
+            Ok(())
+        } else if self.peek() < 0 {
+            Ok(())
+        } else {
+            Err(self.fail("expected the end of the line"))
+        }
+    }
+
+    /// Whitespace, line breaks and comments (inside arrays).
+    fn skip_blank(inout self) {
+        while true {
+            let c = self.peek()
+            if c == 32 || c == 9 || c == 13 {
+                self.i += 1
+            } else if c == 10 {
+                self.i += 1
+                self.line += 1
+            } else if c == 35 {
+                while self.peek() >= 0 && self.peek() != 10 {
+                    self.i += 1
+                }
+            } else {
+                return
+            }
+        }
+    }
+
+    /// A dotted key: `a`, `a.b`, `"quoted key".c`.
+    fn key(inout self) -> Result[[Str], Str] {
+        var parts = [self.simple_key()?]
+        while true {
+            self.skip_ws()
+            if self.peek() != 46 {
+                break
+            }
+            self.i += 1
+            self.skip_ws()
+            parts.push(self.simple_key()?)
+        }
+        Ok(parts)
+    }
+
+    fn simple_key(inout self) -> Result[Str, Str] {
+        let c = self.peek()
+        if c == 34 {
+            if self.starts("\"\"\"") {
+                return Err(self.fail("a key cannot be a multi-line string"))
+            }
+            return self.basic_string()
+        }
+        if c == 39 {
+            if self.starts("'''") {
+                return Err(self.fail("a key cannot be a multi-line string"))
+            }
+            return self.literal_string()
+        }
+        let start = self.i
+        while is_bare(self.peek()) {
+            self.i += 1
+        }
+        if self.i == start {
+            return Err(self.fail(if c < 0 || c == 10 || c == 13 { "expected a key" } else { "invalid character in a key" }))
+        }
+        Ok(self.s.slice(start, self.i))
+    }
+
+    fn value(inout self, depth: Int) -> Result[Toml, Str] {
+        if depth > 100 {
+            return Err(self.fail("nested too deeply"))
+        }
+        let c = self.peek()
+        if c == 34 {
+            if self.starts("\"\"\"") {
+                Ok(Text(self.ml_basic_string()?))
+            } else {
+                Ok(Text(self.basic_string()?))
+            }
+        } else if c == 39 {
+            if self.starts("'''") {
+                Ok(Text(self.ml_literal_string()?))
+            } else {
+                Ok(Text(self.literal_string()?))
+            }
+        } else if c == 91 {
+            self.array(depth)
+        } else if c == 123 {
+            self.inline_table(depth)
+        } else if self.starts("true") && !is_bare(self.peek_at(4)) {
+            self.i += 4
+            Ok(Boolean(true))
+        } else if self.starts("false") && !is_bare(self.peek_at(5)) {
+            self.i += 5
+            Ok(Boolean(false))
+        } else if c < 0 || c == 10 || c == 13 || c == 35 {
+            Err(self.fail("expected a value"))
+        } else {
+            self.number_or_date()
+        }
+    }
+
+    fn array(inout self, depth: Int) -> Result[Toml, Str] {
+        self.i += 1
+        var xs: [Toml] = []
+        while true {
+            self.skip_blank()
+            if self.peek() == 93 {
+                self.i += 1
+                break
+            }
+            xs.push(self.value(depth + 1)?)
+            self.skip_blank()
+            let c = self.peek()
+            if c == 44 {
+                self.i += 1
+            } else if c == 93 {
+                self.i += 1
+                break
+            } else {
+                return Err(self.fail(if c < 0 { "unterminated array" } else { "expected `,` or `]` in an array" }))
+            }
+        }
+        Ok(Array(xs))
+    }
+
+    fn inline_table(inout self, depth: Int) -> Result[Toml, Str] {
+        self.i += 1
+        var t = Table([])
+        self.skip_ws()
+        if self.peek() == 125 {
+            self.i += 1
+            return Ok(t)
+        }
+        while true {
+            self.skip_ws()
+            let key = self.key()?
+            self.skip_ws()
+            if self.peek() != 61 {
+                return Err(self.fail("expected `=` after the key"))
+            }
+            self.i += 1
+            self.skip_ws()
+            let v = self.value(depth + 1)?
+            let line = self.line
+            t = at_line(line, update(t, key, 0, fn(old: Option[Toml]) -> Result[Toml, Str] { set_new(old, key, v) }))?
+            self.skip_ws()
+            let c = self.peek()
+            if c == 44 {
+                self.i += 1
+            } else if c == 125 {
+                self.i += 1
+                break
+            } else {
+                return Err(self.fail("expected `,` or `}` in an inline table (which must fit on one line)"))
+            }
+        }
+        Ok(t)
+    }
+
+    /// A `"..."` string with escapes; `self.i` is at the opening quote.
+    fn basic_string(inout self) -> Result[Str, Str] {
+        self.i += 1
+        var out = StrBuilder.new()
+        var start = self.i
+        while true {
+            let c = self.peek()
+            if c == 34 {
+                out.push(self.s.slice(start, self.i))
+                self.i += 1
+                return Ok(out.to_str())
+            } else if c == 92 {
+                out.push(self.s.slice(start, self.i))
+                out.push(self.escape()?)
+                start = self.i
+            } else if c < 0 || c == 10 || c == 13 {
+                return Err(self.fail("unterminated string"))
+            } else if (c < 32 && c != 9) || c == 127 {
+                return Err(self.fail("control character in a string (write it as an escape)"))
+            } else {
+                self.i += 1
+            }
+        }
+    }
+
+    /// The character written by the escape at `self.i` (a backslash), which it skips.
+    fn escape(inout self) -> Result[Str, Str] {
+        let c = self.peek_at(1)
+        self.i += 2
+        if c == 110 {
+            Ok("\n")
+        } else if c == 116 {
+            Ok("\t")
+        } else if c == 34 {
+            Ok("\"")
+        } else if c == 92 {
+            Ok("\\")
+        } else if c == 114 {
+            Ok("\r")
+        } else if c == 98 {
+            Ok(chr(8))
+        } else if c == 102 {
+            Ok(chr(12))
+        } else if c == 101 {
+            Ok(chr(27))
+        } else if c == 117 || c == 85 {
+            let n = if c == 117 { 4 } else { 8 }
+            var v = 0
+            for _ in 0..n {
+                let d = hex_digit(self.peek())
+                if d < 0 {
+                    return Err(self.fail("invalid \\u escape (expected {n} hex digits)"))
+                }
+                v = v * 16 + d
+                self.i += 1
+            }
+            if v > 1114111 || (v >= 55296 && v <= 57343) {
+                return Err(self.fail("\\u escape is not a Unicode scalar value"))
+            }
+            Ok(chr(v))
+        } else {
+            Err(self.fail("invalid escape sequence in a string"))
+        }
+    }
+
+    /// A `'...'` string, taken as written.
+    fn literal_string(inout self) -> Result[Str, Str] {
+        self.i += 1
+        let start = self.i
+        while true {
+            let c = self.peek()
+            if c == 39 {
+                self.i += 1
+                return Ok(self.s.slice(start, self.i - 1))
+            } else if c < 0 || c == 10 || c == 13 {
+                return Err(self.fail("unterminated string"))
+            } else if (c < 32 && c != 9) || c == 127 {
+                return Err(self.fail("control character in a string"))
+            }
+            self.i += 1
+        }
+    }
+
+    /// A `"""..."""` string: a line break right after the opening quotes is dropped, and a
+    /// backslash at the end of a line joins it to the next non-blank text.
+    fn ml_basic_string(inout self) -> Result[Str, Str] {
+        self.i += 3
+        self.skip_first_newline()
+        var out = StrBuilder.new()
+        var start = self.i
+        while true {
+            let c = self.peek()
+            if c == 34 && self.starts("\"\"\"") {
+                // up to two more quotes belong to the string
+                var q = 3
+                while q < 5 && self.peek_at(q) == 34 {
+                    q += 1
+                }
+                out.push(self.s.slice(start, self.i + q - 3))
+                self.i += q
+                return Ok(out.to_str())
+            } else if c == 92 {
+                out.push(self.s.slice(start, self.i))
+                // a line-ending backslash
+                var j = self.i + 1
+                while self.peek_at(j - self.i) == 32 || self.peek_at(j - self.i) == 9 {
+                    j += 1
+                }
+                let after = self.peek_at(j - self.i)
+                if after == 10 || after == 13 {
+                    self.i = j
+                    while true {
+                        let d = self.peek()
+                        if d == 10 {
+                            self.line += 1
+                            self.i += 1
+                        } else if d == 32 || d == 9 || d == 13 {
+                            self.i += 1
+                        } else {
+                            break
+                        }
+                    }
+                } else {
+                    out.push(self.escape()?)
+                }
+                start = self.i
+            } else if c < 0 {
+                return Err(self.fail("unterminated multi-line string"))
+            } else if c == 10 {
+                self.line += 1
+                self.i += 1
+            } else if (c < 32 && c != 9 && c != 13) || c == 127 {
+                return Err(self.fail("control character in a string (write it as an escape)"))
+            } else {
+                self.i += 1
+            }
+        }
+    }
+
+    /// A `'''...'''` string, taken as written except for a first line break.
+    fn ml_literal_string(inout self) -> Result[Str, Str] {
+        self.i += 3
+        self.skip_first_newline()
+        let start = self.i
+        while true {
+            let c = self.peek()
+            if c == 39 && self.starts("'''") {
+                var q = 3
+                while q < 5 && self.peek_at(q) == 39 {
+                    q += 1
+                }
+                let text = self.s.slice(start, self.i + q - 3)
+                self.i += q
+                return Ok(text)
+            } else if c < 0 {
+                return Err(self.fail("unterminated multi-line string"))
+            } else if c == 10 {
+                self.line += 1
+            } else if (c < 32 && c != 9 && c != 13) || c == 127 {
+                return Err(self.fail("control character in a string"))
+            }
+            self.i += 1
+        }
+    }
+
+    fn skip_first_newline(inout self) {
+        if self.peek() == 13 && self.peek_at(1) == 10 {
+            self.i += 1
+        }
+        if self.peek() == 10 {
+            self.i += 1
+            self.line += 1
+        }
+    }
+
+    /// An integer, a float, or a date/time, read as one token.
+    fn number_or_date(inout self) -> Result[Toml, Str] {
+        let start = self.i
+        while is_bare(self.peek()) || self.peek() == 43 || self.peek() == 46 || self.peek() == 58 {
+            self.i += 1
+        }
+        // a date and a time separated by a space
+        if self.i - start == 10 && self.peek() == 32 && is_digit(self.peek_at(1)) && is_digit(self.peek_at(2)) && self.peek_at(3) == 58 {
+            self.i += 1
+            while is_bare(self.peek()) || self.peek() == 43 || self.peek() == 46 || self.peek() == 58 {
+                self.i += 1
+            }
+        }
+        let tok = self.s.slice(start, self.i)
+        if tok == "" {
+            return Err(self.fail("expected a value"))
+        }
+        if looks_like_date(tok) {
+            return Ok(Datetime(tok))
+        }
+        match number(tok) {
+            Some(v) => Ok(v),
+            None => Err(self.fail("invalid value `{tok}`")),
+        }
+    }
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+/// A character of a bare key: an ASCII letter, a digit, `_` or `-`.
+fn is_bare(c: Int) -> Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || is_digit(c) || c == 95 || c == 45
+}
+
+fn hex_digit(c: Int) -> Int {
+    if is_digit(c) {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+/// `YYYY-MM-DD...` or `HH:MM...`.
+fn looks_like_date(t: Str) -> Bool {
+    let date = t.len() >= 10 && t.byte_at(4) == 45 && t.byte_at(7) == 45 && [0, 1, 2, 3, 5, 6, 8, 9].all(fn(k) { is_digit(t.byte_at(k)) })
+    let time = t.len() >= 8 && t.byte_at(2) == 58 && t.byte_at(5) == 58 && [0, 1, 3, 4, 6, 7].all(fn(k) { is_digit(t.byte_at(k)) })
+    date || time
+}
+
+/// The integer or float written by `t`, following TOML's rules (underscores only between
+/// digits, no leading zeros, digits on both sides of a decimal point).
+fn number(t: Str) -> Option[Toml] {
+    let body = if t.starts_with("+") || t.starts_with("-") { t.slice(1, t.len()) } else { t }
+    let neg = t.starts_with("-")
+    if body == "inf" {
+        return Some(Number(if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }))
+    }
+    if body == "nan" {
+        return Some(Number(0.0 / 0.0))
+    }
+    if t.len() > 2 && t.byte_at(0) == 48 && (t.byte_at(1) == 120 || t.byte_at(1) == 111 || t.byte_at(1) == 98) {
+        let radix = if t.byte_at(1) == 120 { 16 } else if t.byte_at(1) == 111 { 8 } else { 2 }
+        return radix_int(t.slice(2, t.len()), radix).map(Integer)
+    }
+    // underscores must sit between two digits
+    for i in 0..t.len() {
+        if t.byte_at(i) == 95 && (i == 0 || i == t.len() - 1 || !is_digit(t.byte_at(i - 1)) || !is_digit(t.byte_at(i + 1))) {
+            return None
+        }
+    }
+    let clean = body.replace("_", "")
+    if clean == "" {
+        return None
+    }
+    // the integer part: digits, with no leading zero
+    var i = 0
+    while i < clean.len() && is_digit(clean.byte_at(i)) {
+        i += 1
+    }
+    if i == 0 || (i > 1 && clean.byte_at(0) == 48) {
+        return None
+    }
+    if i == clean.len() {
+        let n = (if neg { "-" } else { "" } + clean).parse_int()?
+        return Some(Integer(n))
+    }
+    var j = i
+    if clean.byte_at(j) == 46 {
+        j += 1
+        let f = j
+        while j < clean.len() && is_digit(clean.byte_at(j)) {
+            j += 1
+        }
+        if j == f {
+            return None
+        }
+    }
+    if j < clean.len() && (clean.byte_at(j) == 101 || clean.byte_at(j) == 69) {
+        j += 1
+        if j < clean.len() && (clean.byte_at(j) == 43 || clean.byte_at(j) == 45) {
+            j += 1
+        }
+        let e = j
+        while j < clean.len() && is_digit(clean.byte_at(j)) {
+            j += 1
+        }
+        if j == e {
+            return None
+        }
+    }
+    if j != clean.len() {
+        return None
+    }
+    let x = clean.parse_float()?
+    Some(Number(if neg { -x } else { x }))
+}
+
+/// A non-negative integer in base `radix`, with `_` between digits.
+fn radix_int(t: Str, radix: Int) -> Option[Int] {
+    if t == "" || t.starts_with("_") || t.ends_with("_") || t.contains("__") {
+        return None
+    }
+    var v = 0
+    for i in 0..t.len() {
+        let c = t.byte_at(i)
+        if c != 95 {
+            let d = hex_digit(c)
+            if d < 0 || d >= radix {
+                return None
+            }
+            v = checked_add(checked_mul(v, radix)?, d)?
+        }
+    }
+    Some(v)
+}
+
+test "values" {
+    let doc = parse("s = \"hi\\tthere \\u00e9\"\nl = 'C:\\path'\ni = -1_000\nh = 0xff\no = 0o17\nb = 0b101\nf = 3.5e2\ng = -0.25\nt = true\nn = false\ninf1 = -inf\nd = 1979-05-27T07:32:00Z\nd2 = 1979-05-27 07:32:00\nday = 1979-05-27\ntm = 07:32:00.5\n").unwrap()
+    assert(doc.get("s") == Some(Text("hi\tthere é")))
+    assert(doc.get("l") == Some(Text("C:\\path")))
+    assert(doc.get("i") == Some(Integer(-1000)))
+    assert(doc.get("h") == Some(Integer(255)))
+    assert(doc.get("o") == Some(Integer(15)))
+    assert(doc.get("b") == Some(Integer(5)))
+    assert(doc.get("f") == Some(Number(350.0)))
+    assert(doc.get("g") == Some(Number(-0.25)))
+    assert(doc.get("t") == Some(Boolean(true)))
+    assert(doc.get("n").and_then(fn(v) { v.as_bool() }) == Some(false))
+    assert(doc.get("inf1").and_then(fn(v) { v.as_float() }) == Some(-1.0 / 0.0))
+    assert(doc.get("d") == Some(Datetime("1979-05-27T07:32:00Z")))
+    assert(doc.get("d2") == Some(Datetime("1979-05-27 07:32:00")))
+    assert(doc.get("day").and_then(fn(v) { v.as_datetime() }) == Some("1979-05-27"))
+    assert(doc.get("tm").unwrap().kind() == "datetime")
+    assert(doc.keys().len() == 15)
+}
+
+test "tables" {
+    let text = "title = \"demo\" # a comment\n\n[server]\nhost = \"localhost\"\nport = 8080\n\n[server.tls]\nenabled = true\n\n[database.pool]\nsize = 5\n\n[database]\nname = \"app\"\n"
+    let doc = parse(text).unwrap()
+    assert(doc.get("title").and_then(fn(v) { v.as_str() }) == Some("demo"))
+    assert(doc.get("server.port").and_then(fn(v) { v.as_int() }) == Some(8080))
+    assert(doc.get("server.tls.enabled") == Some(Boolean(true)))
+    assert(doc.get("database.pool.size") == Some(Integer(5)))
+    assert(doc.get("database.name") == Some(Text("app")))
+    assert(doc.get("database").unwrap().keys() == ["pool", "name"])
+    assert(doc.get("server.missing") == None)
+    assert(doc.get("title.x") == None)
+}
+
+test "dotted keys and inline tables" {
+    let doc = parse("a.b.c = 1\na.b.d = 2\n\"quoted.key\" = 3\nsite.\"google.com\" = true\npoint = \{ x = 1, y = 2, z.w = 3 \}\nempty = \{\}\n").unwrap()
+    assert(doc.get("a.b.c") == Some(Integer(1)))
+    assert(doc.get("a.b").unwrap().keys() == ["c", "d"])
+    assert(doc.get_path(["quoted.key"]) == Some(Integer(3)))
+    assert(doc.get_path(["site", "google.com"]) == Some(Boolean(true)))
+    assert(doc.get("point.z.w") == Some(Integer(3)))
+    assert(doc.get("point").unwrap().keys() == ["x", "y", "z"])
+    assert(doc.get("empty") == Some(Table([])))
+}
+
+test "arrays" {
+    let doc = parse("xs = [1, 2, 3]\nnested = [[1, 2], [\"a\"]]\nmulti = [\n  \"a\", # first\n  \"b\",\n]\nempty = []\npts = [\{ x = 1 \}, \{ x = 2 \}]\n").unwrap()
+    assert(doc.get("xs") == Some(Array([Integer(1), Integer(2), Integer(3)])))
+    assert(doc.get("nested").and_then(fn(v) { v.at(1) }) == Some(Array([Text("a")])))
+    assert(doc.get("multi").and_then(fn(v) { v.as_array() }).unwrap().len() == 2)
+    assert(doc.get("empty") == Some(Array([])))
+    assert(doc.get("pts").and_then(fn(v) { v.at(1) }).and_then(fn(v) { v.key("x") }) == Some(Integer(2)))
+}
+
+test "arrays of tables" {
+    let text = "[[product]]\nname = \"Hammer\"\nsku = 738594937\n\n[[product]]\n\n[[product]]\nname = \"Nail\"\n\n[product.size]\nlength = 3\n"
+    let doc = parse(text).unwrap()
+    let ps = doc.get("product").and_then(fn(v) { v.as_array() }).unwrap()
+    assert(ps.len() == 3)
+    assert(ps[0].key("name") == Some(Text("Hammer")))
+    assert(ps[1] == Table([]))
+    assert(ps[2].get("size.length") == Some(Integer(3)))
+    // a path through an array of tables follows its last element
+    assert(doc.get("product.name") == Some(Text("Nail")))
+}
+
+test "multi-line strings" {
+    let doc = parse("a = \"\"\"\nRoses\nViolets\"\"\"\nb = \"\"\"one \\\n    two\"\"\"\nc = '''\nraw \\n text'''\nd = \"\"\"say \"hi\"\"\"\"\n").unwrap()
+    assert(doc.get("a") == Some(Text("Roses\nViolets")))
+    assert(doc.get("b") == Some(Text("one two")))
+    assert(doc.get("c") == Some(Text("raw \\n text")))
+    assert(doc.get("d") == Some(Text("say \"hi\"")))
+}
+
+test "layout" {
+    assert(parse("a = 1\r\nb = 2\r\n") == Ok(Table([("a", Integer(1)), ("b", Integer(2))])))
+    assert(parse("[ a . \"b c\" ]\nx = 1\n").unwrap().get_path(["a", "b c", "x"]) == Some(Integer(1)))
+    assert(parse("  k = 1\n\t[t]  # note\n  v = 'x'").unwrap().get("t.v") == Some(Text("x")))
+    let doc = parse("[[a]]\nx = 1\n[a.sub]\ny = 2\n[[a]]\nx = 3\n").unwrap()
+    assert(doc.get("a").and_then(fn(v) { v.at(0) }).and_then(fn(v) { v.get("sub.y") }) == Some(Integer(2)))
+    assert(doc.get("a.x") == Some(Integer(3)))
+    assert(parse("s = \"\\U0001F600\"\n").unwrap().get("s") == Some(Text("😀")))
+    assert(parse("x = 9223372036854775807\n").unwrap().get("x") == Some(Integer(Int.MAX)))
+}
+
+test "errors" {
+    assert(parse("a = 1\na = 2\n") == Err("line 2: key `a` is defined twice"))
+    assert(parse("[t]\n[t]\n") == Err("line 2: table [t] is defined twice"))
+    assert(parse("a = 1\n[a]\n") == Err("line 2: the table name already holds a value of type integer"))
+    assert(parse("x = \n") == Err("line 1: expected a value"))
+    assert(parse("x = \"open\n") == Err("line 1: unterminated string"))
+    assert(parse("\n\nx = 01\n") == Err("line 3: invalid value `01`"))
+    assert(parse("x = 1 2\n") == Err("line 1: expected the end of the line"))
+    assert(parse("x = [1, 2\n") == Err("line 2: unterminated array"))
+    assert(parse("= 1\n") == Err("line 1: invalid character in a key"))
+    assert(parse("x = 1__0\n").is_err())
+    assert(parse("x = .5\n").is_err())
+    assert(parse("x = 5.\n").is_err())
+    assert(parse("x = 99999999999999999999\n").is_err())
+    assert(parse("x = \"\\q\"\n") == Err("line 1: invalid escape sequence in a string"))
+    assert(parse("x = \{ a = 1, a = 2 \}\n") == Err("line 1: key `a` is defined twice"))
+    assert(parse("a.b = 1\na.b.c = 2\n").is_err())
+    assert(parse("") == Ok(Table([])))
+    assert(parse("# only a comment") == Ok(Table([])))
+}
