@@ -1,0 +1,75 @@
+// One task serves several connections with `net.poll`: accepts, echoes in upper case,
+// and drops connections that close; `write_some` never blocks.
+fn server(io: Io, l: TcpListener, clients: Int) -> Str {
+    let net = io.net()
+    var conns: [TcpConn] = []
+    var served = 0
+    var closed = 0
+    var log: [Str] = []
+    while closed < clients {
+        let r = net.poll(conns, [l], [], 5000).unwrap()
+        if r.reads.is_empty() && r.accepts.is_empty() {
+            return "timeout"
+        }
+        if !r.accepts.is_empty() {
+            conns.push(l.accept().unwrap())
+        }
+        var keep: [TcpConn] = []
+        for (i, c) in conns.enumerate() {
+            if r.reads.contains(i) {
+                let got = c.read_bytes(100).unwrap()
+                if got.is_empty() {
+                    c.close()
+                    closed += 1
+                    continue
+                }
+                let text = got.utf8().unwrap()
+                log.push(text)
+                let n = c.write_some(text.to_upper().bytes()).unwrap()
+                served += n
+            }
+            keep.push(c)
+        }
+        conns = keep
+    }
+    "{served} {log.len()}"
+}
+
+fn client(io: Io, port: Int, msg: Str) -> Str {
+    let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+    c.write(msg).unwrap()
+    let back = c.read(100).unwrap()
+    c.close()
+    back
+}
+
+fn main(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen(0).unwrap()
+    let port = l.port()
+    let rs = concurrently(io, [
+        fn(io) { server(io, l, 3) },
+        fn(io) { client(io, port, "abc") },
+        fn(io) { client(io, port, "hello") },
+        fn(io) { client(io, port, "x") },
+    ])
+    io.println(rs.to_str())
+    // a timeout with nothing ready gives empty lists
+    let r = net.poll([], [l], [], 30).unwrap()
+    io.println("{r.reads.len()} {r.accepts.len()} {r.writes.len()}")
+    // a connected socket is writable
+    let both = concurrently(io, [fn(io) {
+        let c = l.accept().unwrap()
+        let w = io.net().poll([], [], [c], 1000).unwrap()
+        let n = c.write_some([104.to_uint8(), 105.to_uint8()]).unwrap()
+        c.close()
+        "{w.writes} {n}"
+    }, fn(io) {
+            let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+            let got = c.read(10).unwrap()
+            c.close()
+            got
+    }])
+    io.println(both.to_str())
+    l.close()
+}

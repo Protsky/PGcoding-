@@ -918,10 +918,11 @@ fn main(io: Io) {
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |
 | `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr`; no shell is involved, and the call blocks its thread |
-| `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` |
+| `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]`, `poll(reads, accepts, writes, timeout_ms) -> Result[Ready, Str]` (which connections can be read or written and which listeners accepted, as indices `reads accepts writes`; -1: no time limit; in a task the others run meanwhile) |
 
 `TcpConn` (`read(max) -> Result[Str, Str]`, text, empty at end of stream; `write(s)`;
-`read_bytes(max) -> Result[[UInt8], Str]` and `write_bytes(bs)` for binary data; `close()`)
+`read_bytes(max) -> Result[[UInt8], Str]` and `write_bytes(bs)` for binary data;
+`write_some(bs) -> Result[Int, Str]`, what the socket takes now without waiting; `close()`)
 and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `port()`; `close()`) are
 *resources*: holding one is the authority to use that one socket. They can be stored and
 passed around, but not created or inspected outside the standard library (E0602).

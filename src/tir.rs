@@ -358,6 +358,9 @@ pub enum Builtin {
     FsListDir,
     /// `fs.__sys(op, a, b, n)`: the calls behind the prelude's `Fs.create_dir`, `stat`, ...
     FsSys,
+    /// `net.__poll(fds, events, timeout_ms)`: behind the prelude's `Net.poll`
+    NetPoll,
+    TcpWriteSome,
     FsReadLink,
     FsReadRange,
     ClockSleep,

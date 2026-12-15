@@ -873,8 +873,56 @@ pub struct ProcOutput {
     stderr: Str,
 }
 
-/// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
+/// Network access: `tcp_connect(host, port)`, `tcp_listen(port)`, `poll(...)`. Obtained
+/// with `io.net()`.
 pub struct Net {}
+
+/// What `Net.poll` found ready: indices into its `reads`, `accepts` and `writes`.
+pub struct Ready {
+    reads: [Int],
+    accepts: [Int],
+    writes: [Int],
+}
+
+impl Net {
+    /// Wait until a connection in `reads` has data (or its peer closed it), a listener in
+    /// `accepts` has a connection waiting, a connection in `writes` can take more bytes
+    /// (see `write_some`), or `timeout_ms` passes (-1: no limit), and say which are ready;
+    /// all three lists are empty after a timeout. One task can serve many connections this
+    /// way; inside `concurrently`, the other tasks run while it waits.
+    pub fn poll(self, reads: [TcpConn], accepts: [TcpListener], writes: [TcpConn], timeout_ms: Int) -> Result[Ready, Str] {
+        var fds: [Int] = []
+        var evs: [Int] = []
+        for c in reads {
+            fds.push(c.fd)
+            evs.push(1)
+        }
+        for l in accepts {
+            fds.push(l.fd)
+            evs.push(1)
+        }
+        for c in writes {
+            fds.push(c.fd)
+            evs.push(2)
+        }
+        let got = self.__poll(fds, evs, timeout_ms)?
+        var rs: [Int] = []
+        var acs: [Int] = []
+        var ws: [Int] = []
+        let a = reads.len()
+        let b = a + accepts.len()
+        for i in got {
+            if i < a {
+                rs.push(i)
+            } else if i < b {
+                acs.push(i - a)
+            } else {
+                ws.push(i - b)
+            }
+        }
+        Ok(Ready { reads: rs, accepts: acs, writes: ws })
+    }
+}
 
 /// Time: `now_ms()` (monotonic milliseconds), `now_ns()` (monotonic nanoseconds), `unix_ms()`, `sleep_ms(ms)`. Obtained with `io.clock()`.
 pub struct Clock {}
@@ -890,7 +938,9 @@ pub struct Env {}
 pub struct Console {}
 
 /// An open TCP connection: `read(max)` (an empty string at end of stream),
-/// `write(data)`, `close()`. Holding one is the authority to use it.
+/// `write(data)`, `read_bytes(max)`, `write_bytes(bs)`, `write_some(bs)` (what the socket
+/// takes now, without waiting: the count written, 0 when it is full), `close()`.
+/// Holding one is the authority to use it.
 pub struct TcpConn {
     fd: Int,
 }

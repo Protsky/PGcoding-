@@ -2895,6 +2895,8 @@ typedef struct PgCo {
     /* what it waits for: a descriptor (fd >= 0), a time (until >= 0), or both */
     int fd;
     short events, revents;
+    struct pollfd *pfds; /* or several descriptors (`net.poll`) */
+    int npfds;
     int64_t until;
     int64_t last_yield;
 #ifdef PG_TSAN_FIBERS
@@ -3075,6 +3077,25 @@ static void pg_co_wait(int fd, short events, int64_t until) {
     pg_co_switch_out(co);
 }
 
+/* Wait for any of n descriptors (their revents are set) and/or the clock reaching `until`. */
+static void pg_co_wait_many(struct pollfd *p, int n, int64_t until) {
+    PgSched *s = pg_sched;
+    PgCo *co = s->current;
+    co->fd = -1;
+    co->pfds = p;
+    co->npfds = n;
+    co->revents = 0;
+    co->until = until;
+    if (s->nwait == s->capwait) {
+        s->capwait = s->capwait ? s->capwait * 2 : 64;
+        s->wait = pg_realloc(s->wait, s->capwait * sizeof *s->wait);
+    }
+    s->wait[s->nwait++] = co;
+    pg_co_switch_out(co);
+    co->pfds = NULL;
+    co->npfds = 0;
+}
+
 /* Let the other tasks run (used by `io.cancelled()`, so busy loops stay fair). */
 static void pg_co_yield(PgCo *co) {
     co->last_yield = pg_now_ms();
@@ -3211,8 +3232,10 @@ static void pg_loop_until(PgTaskGroup *g) {
             continue;
         }
         if (s->nwait == 0) pg_panic("deadlock: every task waits and none can proceed", "runtime");
-        if (s->cappfd < s->nwait) {
-            s->cappfd = s->nwait * 2;
+        size_t total = 0;
+        for (size_t k = 0; k < s->nwait; k++) total += s->wait[k]->npfds > 0 ? (size_t)s->wait[k]->npfds : 1;
+        if (s->cappfd < total) {
+            s->cappfd = total * 2;
             s->pfd = pg_realloc(s->pfd, s->cappfd * sizeof *s->pfd);
         }
         int64_t now = pg_now_ms(), next = -1;
@@ -3222,7 +3245,9 @@ static void pg_loop_until(PgTaskGroup *g) {
             int64_t d = pg_scope_deadline(w->cancel);
             if (w->until >= 0 && (d < 0 || w->until < d)) d = w->until;
             if (d >= 0 && (next < 0 || d < next)) next = d;
-            if (w->fd >= 0) s->pfd[n++] = (struct pollfd){ w->fd, w->events, 0 };
+            if (w->npfds > 0)
+                for (int j = 0; j < w->npfds; j++) s->pfd[n++] = (struct pollfd){ w->pfds[j].fd, w->pfds[j].events, 0 };
+            else if (w->fd >= 0) s->pfd[n++] = (struct pollfd){ w->fd, w->events, 0 };
         }
         int timeout = next < 0 ? -1 : next <= now ? 0 : (int)(next - now);
 #ifdef PG_WIN
@@ -3236,7 +3261,12 @@ static void pg_loop_until(PgTaskGroup *g) {
         n = 0;
         for (size_t k = 0; k < s->nwait; k++) {
             PgCo *w = s->wait[k];
-            if (w->fd >= 0) w->revents = s->pfd[n++].revents;
+            if (w->npfds > 0) {
+                for (int j = 0; j < w->npfds; j++) {
+                    w->pfds[j].revents = s->pfd[n++].revents;
+                    w->revents |= w->pfds[j].revents;
+                }
+            } else if (w->fd >= 0) w->revents = s->pfd[n++].revents;
         }
         size_t keep = 0;
         for (size_t k = 0; k < s->nwait; k++) {
@@ -3341,6 +3371,49 @@ static bool pg_wait_readable(int fd, PgStr **err) {
     }
 }
 #endif
+#ifndef PG_WASI
+/* `net.poll` (std/prelude.pg): the indices of the descriptors ready for their event
+ * (1: read or accept, 2: write), waiting up to timeout_ms (-1: no limit); empty after a
+ * timeout. A task waits without blocking the other tasks. */
+static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) {
+    int64_t n = fds->len;
+    struct pollfd *p = pg_alloc((size_t)(n ? n : 1) * sizeof *p);
+    for (int64_t i = 0; i < n; i++) {
+        p[i].fd = (int)((int64_t *)fds->data)[i];
+        p[i].events = ((int64_t *)evs->data)[i] == 2 ? POLLOUT : POLLIN;
+        p[i].revents = 0;
+    }
+    int64_t until = timeout_ms >= 0 ? pg_now_ms() + timeout_ms : -1;
+    for (;;) {
+        if (pg_is_cancelled()) { free(p); *err = pg_str_new("cancelled", 9); return NULL; }
+        int r = n ? poll(p, (nfds_t)n, 0) : 0;
+#ifdef PG_WIN
+        if (r < 0) errno = WSAGetLastError() == WSAEINTR ? EINTR : EIO;
+#endif
+        if (r > 0) break;
+        if (r < 0 && errno != EINTR) { free(p); *err = pg_errno_err("poll", NULL); return NULL; }
+        int64_t now = pg_now_ms();
+        if (until >= 0 && now >= until) break;
+        if (pg_co_self()) {
+            pg_co_wait_many(p, (int)n, until);
+            continue;
+        }
+        int t = until < 0 ? -1 : (int)(until - now);
+        if (pg_cur_cancel && (t < 0 || t > 10)) t = 10;
+        if (n) {
+            r = poll(p, (nfds_t)n, t);
+            (void)r;
+        } else {
+            pg_clock_sleep_ms(t < 0 ? 10 : t);
+        }
+    }
+    PgArr *a = pg_arr_new(&pg_desc_i64, 0);
+    for (int64_t i = 0; i < n; i++)
+        if (p[i].revents) pg_arr_push(&a, &i);
+    free(p);
+    return a;
+}
+#endif
 static uint64_t pg_rng_next(void);
 static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
 static PgStr *pg_env_var(PgStr *name) {
@@ -3360,6 +3433,8 @@ static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (voi
 static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
 static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
 static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { (void)fd; (void)data; return pg_no_net(); }
+static int64_t pg_tcp_write_some(int64_t fd, PgArr *data, PgStr **err) { (void)fd; (void)data; *err = pg_no_net(); return 0; }
+static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) { (void)fds; (void)evs; (void)timeout_ms; *err = pg_no_net(); return NULL; }
 static void pg_tcp_close(int64_t fd) { (void)fd; }
 #else
 /* Sockets: errors come from errno, or from WSAGetLastError on Windows */
@@ -3602,6 +3677,28 @@ static PgStr *pg_tcp_send(int64_t fd, const char *data, int64_t len) {
 }
 static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { return pg_tcp_send(fd, data->data, data->len); }
 static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { return pg_tcp_send(fd, (const char *)data->data, data->len); }
+/* `write_some`: as many bytes as the socket takes now, without waiting (0 when it is full) */
+static int64_t pg_tcp_write_some(int64_t fd, PgArr *data, PgStr **err) {
+    if (data->len == 0) return 0;
+#ifdef PG_WIN
+    pg_sock_nonblock((int)fd, 1);
+#endif
+    int64_t n;
+    do {
+        n = send((int)fd, (const char *)data->data, (int)(data->len > INT32_MAX ? INT32_MAX : data->len),
+                 MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) errno = pg_sock_errno();
+    } while (n < 0 && errno == EINTR);
+#ifdef PG_WIN
+    if (!pg_co_self()) pg_sock_nonblock((int)fd, 0);
+#endif
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        *err = pg_errno_err("write", NULL);
+        return 0;
+    }
+    return n;
+}
 static void pg_tcp_close(int64_t fd) {
     if (fd >= 0) pg_sock_close(fd);
 }

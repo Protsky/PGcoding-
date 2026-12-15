@@ -732,11 +732,38 @@ struct ProcOutput {
 
 ## struct `Net`
 
-Network access: `tcp_connect(host, port)`, `tcp_listen(port)`. Obtained with `io.net()`.
+Network access: `tcp_connect(host, port)`, `tcp_listen(port)`, `poll(...)`. Obtained
+with `io.net()`.
 
 ```pg
 struct Net {
 }
+```
+
+## struct `Ready`
+
+What `Net.poll` found ready: indices into its `reads`, `accepts` and `writes`.
+
+```pg
+struct Ready {
+    reads: [Int],
+    accepts: [Int],
+    writes: [Int],
+}
+```
+
+## impl `Net`
+
+### `Net.poll`
+
+Wait until a connection in `reads` has data (or its peer closed it), a listener in
+`accepts` has a connection waiting, a connection in `writes` can take more bytes
+(see `write_some`), or `timeout_ms` passes (-1: no limit), and say which are ready;
+all three lists are empty after a timeout. One task can serve many connections this
+way; inside `concurrently`, the other tasks run while it waits.
+
+```pg
+fn poll(self, reads: [TcpConn], accepts: [TcpListener], writes: [TcpConn], timeout_ms: Int) -> Result[Ready, Str]
 ```
 
 ## struct `Clock`
@@ -779,7 +806,9 @@ struct Console {
 ## struct `TcpConn`
 
 An open TCP connection: `read(max)` (an empty string at end of stream),
-`write(data)`, `close()`. Holding one is the authority to use it.
+`write(data)`, `read_bytes(max)`, `write_bytes(bs)`, `write_some(bs)` (what the socket
+takes now, without waiting: the count written, 0 when it is full), `close()`.
+Holding one is the authority to use it.
 
 ```pg
 struct TcpConn {

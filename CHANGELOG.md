@@ -38,6 +38,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - `pg test` runs each test in a child process (POSIX): a crash such as a stack overflow
   or a segfault in linked C code fails that test, and the run goes on to the summary.
   `PG_TEST_NOFORK=1` runs them in one process as before.
+- `Net.poll(reads, accepts, writes, timeout_ms)`: one task can serve many connections
+  (an event loop without a `race` per event); `TcpConn.write_some(bs)` writes what the
+  socket takes without waiting.
 - `Clock.now_ns()` (monotonic nanoseconds) and `DateTime.iso_ms()` (fixed-width ISO
   text with milliseconds, which sorts in time order).
 - Using a reserved word (`exists`, `forall`, `match`, ...) as a name says so.
