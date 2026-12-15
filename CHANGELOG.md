@@ -197,6 +197,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `std.http`: a HEAD request is answered with the head a GET would get (its
+  `Content-Length`) and no body; the client reads no body for HEAD, 1xx, 204 and 304.
 - `pg fmt` and `pg fmt --check` report a file that does not parse (with the parse
   error) and leave it untouched, instead of reindenting it or calling it unformatted.
 - `pg audit` lists functions that take a `TcpListener` or `TcpConn` (network use), also

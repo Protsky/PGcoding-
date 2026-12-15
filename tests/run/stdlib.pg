@@ -25,12 +25,14 @@ fn main(io: Io) {
     let l = io.net().tcp_listen(0).unwrap()
     let base = "http://127.0.0.1:{l.port()}"
     let out = concurrently(io, [
-        fn(io) { "served {http.serve(l, api, 3)}" },
+        fn(io) { "served {http.serve(l, api, 4)}" },
         fn(io) {
             let a = http.post(io.net(), base + "/sum", "application/json", "[1, 2, 39]").unwrap()
             let b = http.get(io.net(), base + "/hello?name=a%20b").unwrap()
             let c = http.get(io.net(), base + "/missing").unwrap()
-            "{a.status} {a.body} {a.header("content-type").unwrap_or("")} | {b.status} {b.body} | {c.status} {c.body}"
+            let h = http.request(io.net(), "HEAD", base + "/hello?name=xy", [], "").unwrap()
+            let len = h.header("content-length").unwrap_or("")
+            "{a.status} {a.body} {a.header("content-type").unwrap_or("")} | {b.status} {b.body} | {c.status} {c.body} | HEAD {h.status} {len} '{h.body}'"
         },
     ])
     for line in out {

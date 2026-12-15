@@ -93,7 +93,7 @@ pub fn request(net: Net, method: Str, url: Str, headers: [(Str, Str)], body: Str
         }
     }
     conn.close()
-    parse_response(text.to_str())
+    read_response(text.to_str(), method)
 }
 
 /// A response with a plain-text body.
@@ -281,6 +281,12 @@ pub fn parse_request(text: Str) -> Result[Request, Str] {
 
 /// Parses a complete response as a client receives it.
 pub fn parse_response(text: Str) -> Result[Response, Str] {
+    read_response(text, "GET")
+}
+
+// A response to `method`: the answer to a HEAD request, and a 1xx, 204 or 304
+// response, has no body whatever its `Content-Length` says (RFC 9110 §6.4.1).
+fn read_response(text: Str, method: Str) -> Result[Response, Str] {
     let (start, headers, rest) = split_head(text)?
     if !start.starts_with("HTTP/1.") || start.len() < 12 {
         return Err("malformed status line: {start}")
@@ -293,7 +299,10 @@ pub fn parse_response(text: Str) -> Result[Response, Str] {
         Some(te) => te.to_lower().contains("chunked"),
         None => false,
     }
-    let body = if chunked {
+    let bodiless = method == "HEAD" || (status >= 100 && status < 200) || status == 204 || status == 304
+    let body = if bodiless {
+        ""
+    } else if chunked {
         dechunk(rest)?
     } else {
         match find_header(headers, "Content-Length") {
@@ -437,7 +446,12 @@ pub fn handle(conn: TcpConn, handler: fn(Request) -> Response) -> Result[(), Str
         Ok(req) => handler(req),
         Err(e) => response(400, e),
     }
-    let sent = conn.write(reply.to_text())
+    var out = reply.to_text()
+    if text.starts_with("HEAD ") {
+        // the head a GET would get, `Content-Length` included, without the body
+        out = out.slice(0, out.len() - reply.body.len())
+    }
+    let sent = conn.write(out)
     conn.close()
     sent
 }
@@ -476,6 +490,15 @@ test "messages round trip" {
     let res = response(404, "nope").with_header("X-A", "b")
     let got = parse_response(res.to_text()).unwrap()
     assert(got.status == 404 && got.body == "nope" && got.header("x-a") == Some("b"))
+}
+
+test "bodiless responses" {
+    let head = response(200, "hello").to_text()
+    let cut = head.slice(0, head.len() - 5)
+    let r = read_response(cut, "HEAD").unwrap()
+    assert(r.status == 200 && r.body == "" && r.header("Content-Length") == Some("5"))
+    assert(parse_response(cut).is_err())
+    assert(parse_response("HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n").unwrap().body == "")
 }
 
 test "chunked responses" {

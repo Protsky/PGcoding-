@@ -20,3 +20,4 @@ diagnostic with a workaround; **low** = friction.
 | 8 | packages | low | parser | a condition cannot continue on the next line with `&&`/`||`/`.` | fixed 2b71b47, `tests/run/multiline_conditions.pg` |
 | 9 | packages | low | tooling | tests cannot use files or the clock | fixed 82afba9: `test "x" (io: Io)` |
 | 10 | (fuzz) | high | verifier | a random 60-function program took 11 min to verify | fixed with #1 |
+| 11 | web package | medium | std | `std.http` answered HEAD with the body and the client expected one | fixed: head only, client reads no body for HEAD/1xx/204/304; `tests/run/stdlib.pg`, `std/http.pg` test "bodiless responses" |
