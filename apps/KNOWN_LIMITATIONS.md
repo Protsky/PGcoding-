@@ -24,17 +24,19 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 
 ## Open after phase 1 (from the apps' findings)
 
-- Servers: tasks cannot share mutable state, there is no poll/select over many
-  connections and no dynamic spawn, so an event loop rebuilds a `race` per event
-  (cheaper since BUGS #37, but O(connections)). `race` picks the first ready task in
-  list order (not fair). No partial or non-blocking writes; no signal handling;
-  `tcp_listen` binds 0.0.0.0 with backlog 64 and has no socket options.
-- Files: no file handles, seek or byte append (`read_range` covers partial reads);
-  file names that are not UTF-8 are replaced with U+FFFD and cannot be opened.
-- Library: no `Map` range/lower-bound query, no `std.cli` subcommands, no TOML writer, no
-  `Float.to_bits`/`from_bits`, no wrapping or logical shifts, `collections.Heap` needs
-  `T: Ord` (no comparator); `std.hash.crc32` is 3x slower than slice-by-8.
-- Tooling: `pg fmt` and `pg check` take one file; `pg fmt` dedents a continuation line
-  after `|`; `pg build --coverage` is refused (coverage of an integration script);
+Closed since phase 1 (BUGS #40-#56): poll over many connections and partial writes,
+signals, bind address and peer address, file handles with seek and positioned I/O,
+`Map` range queries, `std.cli` subcommands, `Float` bits, wrapping and logical shifts,
+a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several files.
+
+- Servers: tasks cannot share mutable state and there is no dynamic spawn, so a server
+  that wants one task per connection still rebuilds a `race` per event (or uses
+  `net.poll` in one loop). `race` picks the first ready task in list order (not fair).
+  `tcp_listen` has no socket options (no `TCP_NODELAY`, buffer sizes). After
+  `io.watch_stop()` only `net.poll` is woken by a signal (sleeps, reads and accepts are
+  not); on Windows a blocked poll sees Ctrl-C within 100 ms instead of at once.
+- Files: file names that are not UTF-8 are replaced with U+FFFD and cannot be opened.
+- Library: no TOML writer; `std.hash.crc32` is 3x slower than slice-by-8.
+- Tooling: `pg build --coverage` is refused (coverage of an integration script);
   `pg bindgen` refuses `uint8_t *` + length although externs allow `inout [UInt8]`.
 - `io.exit` does not release live values, so `--sanitize` reports them as leaks.

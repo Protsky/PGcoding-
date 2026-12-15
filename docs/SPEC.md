@@ -1043,6 +1043,8 @@ event loop and can be cancelled:
 | `race(io, tasks)` | the result of the first task to finish; the others are cancelled |
 | `with_timeout(io, ms, task)` | `Some(result)`, or `None` if the task ended after the deadline (it is cancelled at the deadline; it always starts, and a negative `ms` means no deadline) |
 | `io.cancelled()` | whether the current task has been cancelled |
+| `io.watch_stop()` | from now on SIGINT and SIGTERM (Ctrl-C, `kill`) request a stop instead of ending the program |
+| `io.stop_requested()` | whether a stop has been requested since `watch_stop` |
 
 Like the parallel functions, these are structured: they return only after every task has
 stopped, so no task outlives the call that started it. There is no `async` keyword and no
@@ -1063,6 +1065,22 @@ not ten thousand threads. Nested task groups run on the same loop. Deadlines of
 while it waits. Tasks on one loop never run at the same time; `io.cancelled()` also yields
 to the loop, so a long computation that polls it lets the other tasks progress. CPU-bound
 work belongs in `par_map` and friends, which use all cores.
+
+**Stopping on a signal.** After `io.watch_stop()`, the first SIGINT or SIGTERM sets a flag
+that `io.stop_requested()` reads, and every `net.poll` (in any task, with or without
+sockets, whatever its time limit) returns at once with nothing ready while the flag is
+set. A server loop that polls can so finish the requests in flight, close its files and
+return from `main` normally; a task that only calls `net.poll([], [], [], -1)` is a stop
+watcher for a `race`. A second signal ends the program as the default action would (exit
+status 128 + signal). Other blocking calls (`sleep_ms`, `read`, `accept`) are not woken:
+the program sees the stop when it next polls or checks the flag. While watching, a
+blocking poll wakes at least every 100 ms, so a stop is seen within that time even if the
+signal arrives just before the poll starts. On Windows, Ctrl-C and Ctrl-Break set the flag
+but do not interrupt a poll already blocked (it ends at its timeout or after 100 ms); on
+wasm32-wasi there are no signals and `watch_stop` does nothing.
+
+Standard output is flushed before the program blocks (a poll, a sleep, a read on a
+connection), so a line printed before waiting reaches a pipe or a log file at once.
 
 ## 9. Modules and packages
 

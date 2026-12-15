@@ -3533,9 +3533,123 @@ fn closed_stdout_no_panic() {
         .spawn()
         .unwrap();
     let mut first = [0u8; 16];
-    child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
     drop(child.stdout.take());
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{}", err);
+}
+
+/// `io.watch_stop()`: SIGTERM and SIGINT make `net.poll` return and `io.stop_requested()`
+/// true, in the main task and in concurrent tasks, and a second signal still ends the
+/// program. Output printed before the program blocks reaches the pipe at once.
+#[cfg(unix)]
+#[test]
+fn stop_signal() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("pg-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("stop.pg");
+    std::fs::write(
+        &src,
+        r#"fn serve(io: Io, k: Int) -> Int {
+    let net = io.net()
+    let l = net.tcp_listen(0).unwrap()
+    while !io.stop_requested() {
+        let r = net.poll([], [l], [], -1).unwrap()
+    }
+    k
+}
+
+fn main(io: Io) {
+    io.watch_stop()
+    let mode = io.args()[0]
+    io.println("ready")
+    if mode == "tasks" {
+        let rs = concurrently(io, [fn(io: Io) -> Int { serve(io, 1) }, fn(io: Io) -> Int { serve(io, 2) }])
+        io.println("stopped {rs[0]} {rs[1]}")
+    } else if mode == "ignore" {
+        let net = io.net()
+        let l = net.tcp_listen(0).unwrap()
+        while true {
+            let r = net.poll([], [l], [], -1).unwrap()
+        }
+    } else {
+        let k = serve(io, 0)
+        io.println("stopped {k}")
+    }
+}
+"#,
+    )
+    .unwrap();
+    // one C unit, and several (the flag is runtime state shared between units)
+    for units in ["1", "3"] {
+        let exe = dir.join(format!("stop{}", units));
+        let o = pg()
+            .arg("build")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .env("PG_UNITS", units)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let run = |mode: &str, signals: &[&str]| {
+            let mut child = Command::new(&exe)
+                .arg(mode)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // a program that misses the signal fails the test instead of hanging it
+            // (only while it runs: `done` is set before it is reaped, so its pid is not reused)
+            let pid = child.id().to_string();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = done.clone();
+            let dog = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                }
+                let _ = Command::new("kill").arg("-KILL").arg(&pid).status();
+            });
+            let mut out = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            out.read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for s in signals {
+                let k = Command::new("kill")
+                    .arg(format!("-{}", s))
+                    .arg(child.id().to_string())
+                    .status()
+                    .unwrap();
+                assert!(k.success());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let mut rest = String::new();
+            out.read_to_string(&mut rest).unwrap();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            dog.join().unwrap();
+            (child.wait().unwrap(), rest)
+        };
+        let (st, rest) = run("one", &["TERM"]);
+        assert!(st.success(), "{:?}", st);
+        assert_eq!(rest, "stopped 0\n");
+        let (st, rest) = run("tasks", &["INT"]);
+        assert!(st.success(), "{:?}", st);
+        assert_eq!(rest, "stopped 1 2\n");
+        use std::os::unix::process::ExitStatusExt;
+        let (st, rest) = run("ignore", &["TERM", "TERM"]);
+        assert_eq!(st.signal(), Some(15), "{:?}", st);
+        assert_eq!(rest, "");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

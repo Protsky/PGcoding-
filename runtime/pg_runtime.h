@@ -2420,6 +2420,59 @@ static inline void pg_fn_release(PgFn f) {
 
 /* ------------------------------------------------------------------ Io capability */
 
+/* `io.watch_stop()` / `io.stop_requested()`: SIGINT and SIGTERM set a flag instead of
+ * ending the program, and `net.poll` returns at once (nothing ready) while it is set, so
+ * an event loop can finish its work and exit. A second signal ends the program as usual. */
+#ifdef PG_WIN
+#include <signal.h>
+#endif
+/* shared by every unit of a program built as several (PG_STATE) */
+#ifdef PG_WASI
+PG_STATE(volatile int pg_stop_flag, = 0);
+#else
+PG_STATE(volatile sig_atomic_t pg_stop_flag, = 0);
+#endif
+/* Set by `io.watch_stop()`. A signal that arrives between the flag check and the start
+ * of a blocking poll would not interrupt it, so while watching, a poll blocks for at most
+ * PG_STOP_POLL_MS at a time and a stop is seen within that time even then. */
+PG_STATE(int pg_stop_watching, = 0);
+enum { PG_STOP_POLL_MS = 100 };
+static inline int pg_stop_cap(int t) {
+    return pg_stop_watching && (t < 0 || t > PG_STOP_POLL_MS) ? PG_STOP_POLL_MS : t;
+}
+#ifndef PG_WASI
+static void pg_stop_handler(int sig) {
+    if (pg_stop_flag) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    pg_stop_flag = 1;
+#ifdef PG_WIN
+    signal(sig, pg_stop_handler); /* the C runtime resets it before calling */
+#endif
+}
+#endif
+static void pg_watch_stop(void) {
+    pg_stop_watching = 1;
+#if defined(PG_WASI)
+#elif defined(PG_WIN)
+    signal(SIGINT, pg_stop_handler);
+    signal(SIGTERM, pg_stop_handler);
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = pg_stop_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART; /* reads and writes go on; poll returns (EINTR) */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+#endif
+}
+/* Output written before the program blocks (in poll, sleep or a read on a connection) is
+ * flushed first, so a server's "listening on ..." reaches a pipe or log file at once
+ * instead of when the buffer fills. An empty buffer costs one check. */
+static void pg_flush_before_wait(void) { fflush(stdout); }
 static void pg_io_print(PgStr *s, int nl, FILE *f) {
     PG_RT("output");
     fwrite(s->data, 1, (size_t)s->len, f);
@@ -3414,6 +3467,8 @@ static void pg_loop_until(PgTaskGroup *g) {
             else if (w->fd >= 0) s->pfd[n++] = (struct pollfd){ w->fd, w->events, 0 };
         }
         int timeout = next < 0 ? -1 : next <= now ? 0 : (int)(next - now);
+        if (timeout != 0) pg_flush_before_wait();
+        timeout = pg_stop_cap(timeout);
 #ifdef PG_WIN
         /* WSAPoll refuses an empty set: with only timers to wait for, sleep */
         int r = n ? poll(s->pfd, n, timeout) : (Sleep(timeout < 0 ? INFINITE : (DWORD)timeout), 0);
@@ -3437,7 +3492,10 @@ static void pg_loop_until(PgTaskGroup *g) {
             PgCo *w = s->wait[k];
             int64_t d = pg_scope_deadline(w->cancel);
             if (w->until >= 0 && (d < 0 || w->until < d)) d = w->until;
-            if (w->revents || (d >= 0 && now >= d) || pg_scope_cancelled(w->cancel)) pg_co_ready(w);
+            /* a task in `net.poll` also wakes up when a stop was requested */
+            if (w->revents || (d >= 0 && now >= d) || pg_scope_cancelled(w->cancel)
+                || (pg_stop_flag && w->pfds))
+                pg_co_ready(w);
             else s->wait[keep++] = w;
         }
         s->nwait = keep;
@@ -3493,6 +3551,7 @@ static bool pg_io_cancelled(void) {
 }
 
 static void pg_clock_sleep_ms(int64_t ms) {
+    if (ms > 0) pg_flush_before_wait();
 #ifndef PG_WASI
     if (pg_co_self()) {
         int64_t until = pg_now_ms() + ms;
@@ -3526,6 +3585,7 @@ static bool pg_wait_readable(int fd, PgStr **err) {
     for (;;) {
         if (pg_is_cancelled()) { *err = pg_str_new("cancelled", 9); return false; }
         struct pollfd p = { fd, POLLIN, 0 };
+        pg_flush_before_wait();
         int r = poll(&p, 1, pg_cur_cancel ? 10 : -1);
         if (r > 0) return true;
 #ifdef PG_WIN
@@ -3556,6 +3616,7 @@ static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **er
 #endif
         if (r > 0) break;
         if (r < 0 && errno != EINTR) { free(p); *err = pg_errno_err("poll", NULL); return NULL; }
+        if (pg_stop_flag) break;
         int64_t now = pg_now_ms();
         if (until >= 0 && now >= until) break;
         if (pg_co_self()) {
@@ -3564,6 +3625,8 @@ static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **er
         }
         int t = until < 0 ? -1 : (int)(until - now);
         if (pg_cur_cancel && (t < 0 || t > 10)) t = 10;
+        if (t != 0) pg_flush_before_wait();
+        t = pg_stop_cap(t);
         if (n) {
             r = poll(p, (nfds_t)n, t);
             (void)r;
@@ -4283,6 +4346,11 @@ static int pg_run_entry(int (*entry)(int, char **), int argc, char **argv) {
                  pthread_create(&th, &a, pg_entry_thread, &e) == 0;
         pthread_attr_destroy(&a);
         if (ok) {
+            /* signals sent to the process (SIGINT, SIGTERM, ...) go to the program's own
+             * thread, so its handlers run there and its blocking calls see EINTR */
+            sigset_t all;
+            sigfillset(&all);
+            pthread_sigmask(SIG_BLOCK, &all, NULL);
             pthread_join(th, NULL); /* never returns: the thread exits the process */
             return e.ret;
         }
@@ -4359,6 +4427,14 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
     enum { MAXT = 256 };
     pthread_t th[MAXT];
     int want = (int)(n - 1 < pg_ncpu - 1 ? n - 1 : pg_ncpu - 1), got = 0;
+#if !defined(PG_WIN) && !defined(PG_WASI)
+    /* workers block SIGINT and SIGTERM, so these reach the thread that waits in poll */
+    sigset_t stop, old;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop, &old);
+#endif
     while (got < want && got < MAXT) {
         int a = __atomic_load_n(&pg_active, __ATOMIC_RELAXED);
         if (a >= pg_ncpu) break;
@@ -4369,6 +4445,9 @@ static void pg_par_for(int64_t n, void (*body)(void *, int64_t), void *ctx) {
         }
         got++;
     }
+#if !defined(PG_WIN) && !defined(PG_WASI)
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+#endif
     pg_par_run(&j);
     for (int k = 0; k < got; k++) pthread_join(th[k], NULL);
     if (j.panicked) pg_panic_job(&j);

@@ -35,6 +35,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `io.watch_stop()` and `io.stop_requested()`: SIGINT and SIGTERM request a stop, which
+  makes `net.poll` return at once, so a server can shut down cleanly; a second signal ends
+  the program. kvd stops gracefully on `kill` and Ctrl-C.
 - `Net.tcp_listen_on(host, port)` listens on one address (IPv4 or IPv6) and
   `TcpConn.peer()` gives the other end's address. kvd listens on 127.0.0.1 by default.
 - `pg fmt` and `pg check` take several files and directories (every `.pg` file inside,
@@ -262,6 +265,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- Output printed before a program blocks (in `net.poll`, `sleep_ms`, a read or an
+  accept) is flushed first: a server's "listening on ..." written to a pipe or a log file
+  used to appear only when the buffer filled or the program ended.
 - `pg emit-c f.pg | head` (and `doc`, `guide`, `explain`, `check`, ...) panicked with
   "Broken pipe" when the reader stopped early; they now end quietly.
 - `pg fmt`: a line ending in `|` or `&` inside an expression is continued one level

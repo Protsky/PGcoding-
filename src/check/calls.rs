@@ -1325,6 +1325,8 @@ impl Checker {
                 }
             }
             ReadLine => s(false, vec![], opt_ty(Ty::Str)),
+            IoWatchStop => s(false, vec![], Ty::Unit),
+            IoStopRequested => s(false, vec![], Ty::Bool),
             ReadFile => s(false, vec![Ty::Str], res_ty(Ty::Str, Ty::Str)),
             WriteFile => s(false, vec![Ty::Str, Ty::Str], res_ty(Ty::Unit, Ty::Str)),
             FsReadBytes => s(
@@ -1531,6 +1533,8 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "println" => Println,
             "eprintln" => Eprintln,
             "read_line" => ReadLine,
+            "watch_stop" => IoWatchStop,
+            "stop_requested" => IoStopRequested,
             "read_file" => ReadFile,
             "write_file" => WriteFile,
             "args" => Args,
@@ -1706,6 +1710,8 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "println",
             "eprintln",
             "read_line",
+            "watch_stop",
+            "stop_requested",
             "read_file",
             "write_file",
             "args",

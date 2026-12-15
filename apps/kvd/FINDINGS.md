@@ -16,7 +16,7 @@ and kvd was changed to use the new APIs.
 | 7 | compiler bug | critical | FIXED: a constant array used several times in a function is expanded inline at every use; a 2048-entry table used 8 times makes `pg build --release` run for minutes | repro/03_const_table_compile_time.pg |
 | 8 | performance | low | `std.hash.crc32` is ~3x slower than slice-by-8 written in PG and ~6x slower than zlib | repro/06_crc32_slow.pg |
 | 9 | missing API | medium | `Fs` can append only `Str` (no `append_bytes`, no file handles); binary log records must be Base64 (rename/fsync/mkdir were added during this work) | repro/10_no_append_bytes.pg |
-| 10 | missing API | medium | no signal handling: no graceful shutdown on SIGTERM/SIGINT | repro/11_no_signals.pg |
+| 10 | missing API | medium | FIXED: no signal handling: no graceful shutdown on SIGTERM/SIGINT | repro/11_no_signals.pg |
 | 11 | missing API | low | `tcp_listen` binds 0.0.0.0 with backlog 64; no bind address, socket options or peer address | repro/12_tcp_listen_options.pg |
 | 12 | missing API | medium | FIXED: `Clock` had millisecond resolution only; `now_ns` was added during this work | (fixed; no repro kept) |
 | 13 | missing API | low | `Map` has no range / lower-bound lookup and `iter()` collects all entries: prefix listing is O(n) without walking internal `MapTree` nodes | repro/13_map_no_range.pg |
@@ -140,6 +140,15 @@ from 437 to 527. Writing these tests found a bug in `Fs.read_range` (BUGS.md 43)
 There is no way to observe SIGTERM or SIGINT, so a server cannot finish its requests and
 close its files on `kill` or Ctrl-C; it dies (exit status 143 in the repro). kvd offers
 `POST /admin/shutdown` for graceful shutdown and relies on log recovery for kills.
+
+Fixed upstream (BUGS.md 55): `io.watch_stop()` turns the first SIGINT or SIGTERM into a
+flag (`io.stop_requested()`) that also makes every `net.poll` return at once; a second
+signal ends the program. kvd calls it before serving and races a stop watcher
+(`net.poll([], [], [], -1)`) with its accepts and reads, so `kill` behaves like
+`POST /admin/shutdown`: no new connections, requests in flight finish, the log is
+closed, exit status 0 (`test_signals`). The work also fixed stdout to a pipe being
+flushed only at exit (BUGS.md 56) and the runtime delivering signals to a thread that
+only waits.
 
 ## 11. `tcp_listen` has no options (missing API, low)
 

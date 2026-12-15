@@ -368,6 +368,9 @@ pub enum Builtin {
     /// `net.tcp_listen_on(host, port)`, `conn.peer()`
     TcpListenOn,
     TcpPeer,
+    /// `io.watch_stop()`, `io.stop_requested()`: SIGINT / SIGTERM as a flag
+    IoWatchStop,
+    IoStopRequested,
     /// `fs.__open(path, mode)`: behind the prelude's `Fs.open`, `create`, `append_to`, `open_rw`
     FsOpen,
     /// `file.__read(max, at)`, `file.__write(bs, at)`, `file.__ctl(op, n)`: behind `File`'s methods

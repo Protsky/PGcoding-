@@ -111,6 +111,8 @@ enum Ev {
     EvData(Int, [UInt8]),
     EvReadErr(Int, Str),
     EvTick,
+    // SIGTERM or SIGINT (`io.watch_stop`)
+    EvStop,
 }
 
 pub fn new_server(cfg: Config, st: store.Store, w: wal.Wal, rec: wal.Recovery, l: TcpListener, now: Int) -> Server {
@@ -843,6 +845,13 @@ fn wait_event(io: Io, srv: Server) -> Ev {
             }
         })
     }
+    if !srv.shutting_down {
+        // returns when a stop is requested (no sockets, no time limit)
+        tasks.push(fn(io: Io) -> Ev {
+            let _ = io.net().poll([], [], [], -1)
+            EvStop
+        })
+    }
     let wait = next_wait(srv, io.clock().now_ms())
     tasks.push(fn(io: Io) -> Ev {
         io.clock().sleep_ms(wait)
@@ -901,6 +910,12 @@ pub fn run(io: Io, inout srv: Server) {
                 }
             }
             EvTick => {}
+            EvStop => {
+                if io.stop_requested() && !srv.shutting_down {
+                    io.eprintln("kvd: stop requested, finishing {srv.conns.len()} open connections")
+                    srv.shutting_down = true
+                }
+            }
         }
         expire_conns(io, &srv)
         let now = io.clock().now_ms()
@@ -910,6 +925,7 @@ pub fn run(io: Io, inout srv: Server) {
         }
     }
     srv.listener.close()
+    wal.close_log(&srv.w)
 }
 
 // ---------------------------------------------------------------------------------

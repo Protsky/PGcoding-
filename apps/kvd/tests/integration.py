@@ -606,6 +606,47 @@ def test_shutdown():
     srv2.shutdown()
 
 
+def test_signals():
+    # SIGTERM: like POST /admin/shutdown (FINDINGS.md 10)
+    srv = Server()
+    p = srv.port
+    idle = connect(p)
+    idle.sendall(b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n")
+    read_response(idle)
+    busy = connect(p)
+    busy.sendall(b"PUT /kv/sig HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n12345")
+    time.sleep(0.1)
+    t0 = time.time()
+    srv.proc.send_signal(signal.SIGTERM)
+    time.sleep(0.2)
+    check(srv.alive(), "SIGTERM: the server waits for the request in flight")
+    busy.sendall(b"67890")
+    r = read_response(busy)
+    check(r is not None and r[0] == 201 and r[1].get("connection") == "close", "SIGTERM: request in flight completes")
+    code = srv.proc.wait(timeout=15)
+    check(code == 0 and time.time() - t0 < 5, "SIGTERM: exits 0 promptly with an idle connection open (%.1f s)" % (time.time() - t0))
+    check("stop requested" in srv.stderr(), "SIGTERM: logged")
+    idle.close()
+    busy.close()
+    # SIGINT on an idle server; the log is closed cleanly, so a restart recovers nothing
+    srv2 = Server(data=srv.dir)
+    check(request(srv2.port, "GET", "/kv/sig")[2] == b"1234567890", "SIGTERM: in-flight write persisted")
+    srv2.proc.send_signal(signal.SIGINT)
+    check(srv2.proc.wait(timeout=10) == 0, "SIGINT: exits 0")
+    srv3 = Server(data=srv.dir)
+    check("recovery" not in srv3.stderr(), "after SIGINT: nothing to recover")
+    # a second signal ends a server that is still waiting for a request in flight
+    busy = connect(srv3.port)
+    busy.sendall(b"PUT /kv/sig2 HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n12345")
+    time.sleep(0.1)
+    srv3.proc.send_signal(signal.SIGTERM)
+    time.sleep(0.2)
+    check(srv3.alive(), "first SIGTERM: still finishing")
+    srv3.proc.send_signal(signal.SIGTERM)
+    check(srv3.proc.wait(timeout=10) == -signal.SIGTERM, "second SIGTERM: terminated by the signal")
+    busy.close()
+
+
 def test_rss_long_run(srv):
     p = srv.port
     samples = []
@@ -632,7 +673,7 @@ def main():
         print("peak RSS of the main server: %d KB" % srv.hwm_kb())
         st, code = srv.shutdown()
         check(st == 200 and code == 0, "graceful shutdown of the main server")
-        for t in (test_timeouts, test_kvload_failures, test_recovery, test_compaction, test_shutdown):
+        for t in (test_timeouts, test_kvload_failures, test_recovery, test_compaction, test_shutdown, test_signals):
             print(t.__name__, flush=True)
             t()
     finally:

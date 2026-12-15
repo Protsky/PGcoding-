@@ -5641,6 +5641,17 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
+            IoWatchStop => {
+                self.emit("pg_watch_stop();".to_string());
+                Val {
+                    code: "0".into(),
+                    owned: false,
+                }
+            }
+            IoStopRequested => Val {
+                code: self.materialize("(pg_stop_flag != 0)".into(), &Ty::Bool),
+                owned: false,
+            },
             ReadLine => {
                 let s = self.fresh();
                 self.emit(format!("PgStr *{} = pg_io_read_line();", s));

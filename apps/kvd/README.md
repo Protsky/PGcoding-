@@ -44,7 +44,7 @@ requests failed or a check failed, 2 if the server could not be reached at all.
 | `GET /kv?prefix=p&after=k&limit=n` | JSON `{"keys":[{"key","size","etag"}...],"count","truncated","next_after"}` in key order, at most `limit` (default 100, max 10000) |
 | `POST /batch` | JSON array of `{"op":"put","key","value"|"value_b64","ttl","if_match","if_none_match"}`, `{"op":"delete",...}`, `{"op":"check",...}`; all applied or none (412 with the failing `index`), logged as one record |
 | `GET /health`, `GET /stats` | status; counters (requests by status, connections, timeouts, bytes, log generation and size, recovery result, open fds) |
-| `POST /admin/shutdown`, `POST /admin/compact` | graceful shutdown (requests in flight finish, then exit 0); compaction now |
+| `POST /admin/shutdown`, `POST /admin/compact` | graceful shutdown (requests in flight finish, then exit 0; SIGTERM and Ctrl-C do the same, a second signal kills); compaction now |
 
 Keys are percent-decoded from the path, must be non-empty valid UTF-8 and at most 1024
 bytes. Values are arbitrary bytes, up to `--max-body` (tested with 16 MiB).
@@ -273,8 +273,6 @@ What the first table said:
   everyone else (the last for at most `--write-timeout-ms`; FINDINGS.md 15).
 * No authentication: it listens on 127.0.0.1 by default (`--host` changes that;
   FINDINGS.md 11), so do not expose it.
-* No signal handling: `kill` is a crash as far as kvd is concerned (recovered from the
-  log); use `POST /admin/shutdown` to stop it cleanly (FINDINGS.md 10).
 * Without `--sync`, acknowledged writes can be lost if the machine (not kvd) crashes.
 * `kvload` imports the server module for its in-process unit test, so its binary
   contains server code it never runs.

@@ -86,6 +86,8 @@ fn start(io: Io, cfg: server.Config) -> Result[(), Str] {
     }
     io.eprintln("kvd: listening on {cfg.host} port {port}, {st.len()} keys, log generation {w.gen} ({w.bytes} bytes)")
     var srv = server.new_server(cfg, st, w, rec, l, io.clock().now_ms())
+    // SIGTERM / SIGINT: stop accepting, finish the requests in flight, close the log
+    io.watch_stop()
     server.run(io, &srv)
     io.eprintln("kvd: shut down after {srv.stats.requests} requests")
     Ok(())
