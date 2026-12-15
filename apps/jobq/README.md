@@ -27,6 +27,7 @@ host = "127.0.0.1"          # jobq has bearer-token auth but no TLS: keep it on 
 port = 8090                 # 0: any free port
 port_file = ""              # write the port here once listening
 request_timeout_ms = 10000  # per connection, to send the request and to take the answer
+http_threads = 4            # connections answered at once
 [store]
 db = "jobq.db"
 [workers]
@@ -79,7 +80,7 @@ stored compressed (zlib) with the SHA-256 of the standard output, which the clie
 | `runner.pg` | runs a job with `Proc.exec` (timeout, process group, byte output, output limit) |
 | `worker.pg` | the claim / run / record loop of one worker thread |
 | `api.pg` | the routes (`web` package), built per request |
-| `server.pg` | `threads_io`: one HTTP thread and N workers; SIGTERM handling |
+| `server.pg` | `threads_io`: `http_threads` HTTP threads sharing one listener (`accept_now`) and N workers; SIGTERM handling |
 | `main.pg` | the command line: `serve`, `token` and the client commands |
 
 Each thread has its own SQLite connection. A job is claimed by a single statement, so two
@@ -87,11 +88,11 @@ workers never take the same job; a worker records the result only if it still ho
 job, so a job requeued by a restart cannot be finished twice. At start, jobs left
 `running` by a crash are queued again (or failed, if that was their last attempt).
 
-On SIGTERM or SIGINT the HTTP thread stops accepting, each worker finishes the job it is
+On SIGTERM or SIGINT the HTTP threads stop accepting, each worker finishes the job it is
 running, and the process exits 0 once every thread has stopped.
 
-Known limits: the HTTP thread serves one connection at a time, so a client that stalls
-delays the others by up to `request_timeout_ms`; output
+Known limits: `server.http_threads` (default 4) connections are answered at once; with
+that many clients stalled, the next waits up to `request_timeout_ms`; output
 that is not UTF-8 comes back base64-encoded (`std.http` bodies are text). See
 `FINDINGS.md`.
 

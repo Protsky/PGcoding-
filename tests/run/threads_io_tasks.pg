@@ -1,0 +1,12 @@
+// Threads from threads_io that ran tasks (with_timeout) free their task scheduler when
+// they end: under ASan, the leak checker found one scheduler per extra thread.
+
+fn main(io: Io) {
+    let r = threads_io(io, range(0, 3), fn(io: Io, k: Int) -> Int {
+        match with_timeout(io, 1000, fn(io: Io) -> Int { k * 2 }) {
+            Some(v) => v,
+            None => -1,
+        }
+    })
+    io.println("{r}")
+}

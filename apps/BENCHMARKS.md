@@ -46,4 +46,7 @@ filter/group-by 1.6-1.7x Rust.
 | jobq | `POST /jobs`, one connection per request | 850-1,280 req/s | - | - | single HTTP thread |
 | runtime | run `true` and collect its output | `Proc.exec` 1.08-1.15 ms | `subprocess.run` 1.11-1.17 ms | `Command::output` 0.97-1.06 ms | 2000 runs x 3; process creation dominates |
 | jobq | RSS of the server through 400 jobs + 400 requests | 9.9 -> 10.0 MB | - | - | no descriptor growth |
+| jobq | drain 300 `true` jobs, 1 worker, after `Proc.spawn` + cancel polling | 422-456 jobs/s (404-428 before, same session) | - | - | unchanged within noise |
+| jobq | 8 concurrent clients, `POST /jobs` / `GET /jobs/1` | 2,624-2,851 / 3,133-3,344 req/s with 4 HTTP threads; 2,486-2,746 / 3,038-3,280 with 1 | - | - | the Python clients are the limit; the threads remove the stalled-client delay |
+| runtime | resource handle per call (#79) | 1-byte `File.write` 392-430 ns (368-399 before); `position()` 174-188 ns (133-142) | - | - | one lock-free acquire/release pair per call |
 

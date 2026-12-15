@@ -1,9 +1,12 @@
-// The server: one thread answers HTTP requests, one connection at a time (each gets at
-// most `server.request_timeout_ms` to send its request and to take its answer), while
-// `workers` threads run jobs. All are started with `threads_io`, so that every one runs
+// The server: `http_threads` threads answer HTTP requests, each one connection at a time
+// (each gets at most `server.request_timeout_ms` to send its request and to take its
+// answer), while `workers` threads run jobs. The HTTP threads share one listener: copies
+// of a `TcpListener` are one socket, and the kernel hands each connection to one of the
+// threads waiting on it. All threads are started with `threads_io`, so that every one runs
 // at once however many cores there are.
-// SIGINT or SIGTERM stops it: the HTTP thread stops accepting, each worker finishes the
-// job it is running, and the threads are joined before `serve` returns.
+// SIGINT or SIGTERM stops it: the HTTP threads stop accepting, each worker finishes the
+// job it is running, and the threads are joined (and the listener closed) before `serve`
+// returns.
 
 import std.http
 import log
@@ -13,10 +16,11 @@ import worker
 import api
 import web
 
-/// The HTTP thread: accepts connections until a stop is requested, answering each with
-/// `api.app`. Returns how many requests it answered, as a `worker.Tally` (worker 0).
-fn http_loop(io: Io, cfg: config.Config, l: TcpListener, lg: log.Logger) -> worker.Tally {
-    var t = worker.Tally { worker: 0, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, cancelled: 0, errors: 0 }
+/// HTTP thread `n` (1, 2, ...): accepts connections until a stop is requested, answering
+/// each with `api.app`. Returns how many requests it answered, as a `worker.Tally` (worker
+/// -n).
+fn http_loop(io: Io, cfg: config.Config, n: Int, l: TcpListener, lg: log.Logger) -> worker.Tally {
+    var t = worker.Tally { worker: -n, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, cancelled: 0, errors: 0 }
     let st = match store.open(io.fs(), cfg.db) {
         Ok(s) => s,
         Err(e) => {
@@ -39,8 +43,10 @@ fn http_loop(io: Io, cfg: config.Config, l: TcpListener, lg: log.Logger) -> work
         if ready.accepts.len() == 0 {
             continue
         }
-        let conn = match l.accept() {
-            Ok(c) => c,
+        // another thread may have taken the connection: wait for the next one, not in accept
+        let conn = match l.accept_now() {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
             Err(e) => {
                 t.errors += 1
                 lg.at(io.clock().unix_ms()).warn(io.console(), "accept failed", [log.str("error", e)])
@@ -69,7 +75,6 @@ fn http_loop(io: Io, cfg: config.Config, l: TcpListener, lg: log.Logger) -> work
             }
         }
     }
-    l.close()
     store.close(st)
     t
 }
@@ -93,17 +98,19 @@ pub fn serve(io: Io, cfg: config.Config, lg: log.Logger) -> Result[[worker.Tally
     lg.at(io.clock().unix_ms()).info(io.console(), "listening", [
         log.str("host", cfg.host),
         log.int("port", port),
+        log.int("http_threads", cfg.http_threads),
         log.int("workers", cfg.workers),
         log.int("requeued", requeued),
     ])
     io.watch_stop()
-    let threads = range(0, cfg.workers + 1)
-    let tallies = threads_io(io, threads, fn(io: Io, k: Int) -> worker.Tally {
-        if k == 0 {
-            http_loop(io, cfg, l, lg)
+    let h = cfg.http_threads
+    let tallies = threads_io(io, range(0, h + cfg.workers), fn(io: Io, k: Int) -> worker.Tally {
+        if k < h {
+            http_loop(io, cfg, k + 1, l, lg)
         } else {
-            worker.work(io, cfg, k, lg)
+            worker.work(io, cfg, k - h + 1, lg)
         }
     })
+    l.close()
     Ok(tallies)
 }

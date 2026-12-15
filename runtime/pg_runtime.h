@@ -81,6 +81,7 @@ typedef unsigned long nfds_t;
 #define __atomic_fetch_add(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) += (v); o_; })
 #define __atomic_fetch_sub(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) -= (v); o_; })
 #define __atomic_sub_fetch(p, v, o) (*(p) -= (v))
+#define __atomic_fetch_and(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) &= (v); o_; })
 #define __atomic_exchange_n(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) = (v); o_; })
 #define __atomic_compare_exchange_n(p, e, d, w, s, f) \
     ({ int ok_ = *(p) == *(e); if (ok_) *(p) = (d); else *(e) = *(p); ok_; })
@@ -2940,7 +2941,7 @@ static PgArr *pg_fs_read_range(PgStr *path, int64_t offset, int64_t len, PgStr *
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
-static int64_t pg_file_open(PgStr *path, int64_t mode, PgStr **err) {
+static int64_t pg_file_open_fd(PgStr *path, int64_t mode, PgStr **err) {
     int fl;
     switch (mode) {
     case 0: fl = O_RDONLY; break;
@@ -2964,7 +2965,7 @@ static int64_t pg_file_open(PgStr *path, int64_t mode, PgStr **err) {
 static PgStr *pg_file_closed(void) { return pg_str_new("the file is closed", 18); }
 /* up to `max` bytes, at the current position (`at` < 0) or at byte `at` (the position is
  * then unchanged); an empty array at the end of the file */
-static PgArr *pg_file_read(int64_t fd, int64_t max, int64_t at, PgStr **err) {
+static PgArr *pg_file_read_fd(int64_t fd, int64_t max, int64_t at, PgStr **err) {
     if (fd < 0) { *err = pg_file_closed(); return NULL; }
     if (max < 0) { errno = EINVAL; *err = pg_errno_err("cannot read", NULL); return NULL; }
     int64_t cap = max < (1 << 20) ? max : (1 << 20);
@@ -2996,7 +2997,7 @@ static PgArr *pg_file_read(int64_t fd, int64_t max, int64_t at, PgStr **err) {
 }
 /* all of `data`, at the current position (`at` < 0; at the end in append mode) or at byte
  * `at` (the position is then unchanged) */
-static PgStr *pg_file_write(int64_t fd, PgArr *data, int64_t at) {
+static PgStr *pg_file_write_fd(int64_t fd, PgArr *data, int64_t at) {
     if (fd < 0) return pg_file_closed();
     int64_t done = 0;
     while (done < data->len) {
@@ -3019,7 +3020,7 @@ static PgStr *pg_file_write(int64_t fd, PgArr *data, int64_t at) {
 }
 /* 0 seek(n) from the start, 1 seek(n) from the end, 2 position, 3 size, 4 sync,
  * 5 truncate(n), 6 close: the new position, the size, or 0 */
-static int64_t pg_file_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
+static int64_t pg_file_ctl_fd(int64_t fd, int64_t op, int64_t n, PgStr **err) {
     if (fd < 0) { *err = pg_file_closed(); return 0; }
     int64_t r = 0;
     const char *what = "cannot seek in file";
@@ -3293,13 +3294,17 @@ static void pg_co_switch_out(PgCo *co) {
 }
 
 static size_t pg_co_stack_size(void) {
+    /* read by every thread that starts tasks: threads that race to set it store the
+     * same value, atomically */
     static size_t sz;
-    if (!sz) {
+    size_t v = __atomic_load_n(&sz, __ATOMIC_RELAXED);
+    if (!v) {
         const char *e = getenv("PG_TASK_STACK_KB");
         long kb = e ? atol(e) : 1024;
-        sz = (size_t)(kb < 64 ? 64 : kb) * 1024;
+        v = (size_t)(kb < 64 ? 64 : kb) * 1024;
+        __atomic_store_n(&sz, v, __ATOMIC_RELAXED);
     }
-    return sz;
+    return v;
 }
 
 #if !defined(PG_WIN)
@@ -3332,6 +3337,16 @@ static void pg_co_stacks_flush(void) {
 #else
 static void pg_co_stacks_flush(void) {}
 #endif
+/* a thread that ends frees its task scheduler (made by its first `with_timeout`,
+ * `concurrently`, ...); no task is left in it, since every group is waited for */
+static void pg_sched_free(void) {
+    PgSched *s = pg_sched;
+    if (!s) return;
+    free(s->wait);
+    free(s->pfd);
+    free(s);
+    pg_sched = NULL;
+}
 
 /* loop -> task; frees the task once it has finished */
 static void pg_co_resume(PgCo *co) {
@@ -3697,7 +3712,7 @@ static bool pg_wait_readable(int fd, PgStr **err) {
 /* `net.poll` (std/prelude.pg): the indices of the descriptors ready for their event
  * (1: read or accept, 2: write), waiting up to timeout_ms (-1: no limit); empty after a
  * timeout. A task waits without blocking the other tasks. */
-static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) {
+static PgArr *pg_net_poll_fd(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) {
     int64_t n = fds->len;
     struct pollfd *p = pg_alloc((size_t)(n ? n : 1) * sizeof *p);
     for (int64_t i = 0; i < n; i++) {
@@ -3750,20 +3765,21 @@ static PgStr *pg_no_net(void) {
     const char *m = "networking is not available on wasm32-wasi";
     return pg_str_new(m, (int64_t)strlen(m));
 }
-static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
-static int64_t pg_tcp_listen(int64_t port, PgStr **err) { (void)port; *err = pg_no_net(); return -1; }
-static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
-static PgStr *pg_tcp_peer(int64_t fd) { (void)fd; return pg_str_new("", 0); }
-static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
-static int64_t pg_tcp_port(int64_t fd) { (void)fd; return -1; }
-static int64_t pg_tcp_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) { (void)fd; (void)op; (void)n; *err = pg_no_net(); return -1; }
-static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
-static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
-static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
-static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { (void)fd; (void)data; return pg_no_net(); }
-static int64_t pg_tcp_write_some(int64_t fd, PgArr *data, PgStr **err) { (void)fd; (void)data; *err = pg_no_net(); return 0; }
-static PgArr *pg_net_poll(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) { (void)fds; (void)evs; (void)timeout_ms; *err = pg_no_net(); return NULL; }
-static void pg_tcp_close(int64_t fd) { (void)fd; }
+static int64_t pg_tcp_connect_fd(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_listen_fd(int64_t port, PgStr **err) { (void)port; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_listen_on_fd(PgStr *host, int64_t port, PgStr **err) { (void)host; (void)port; *err = pg_no_net(); return -1; }
+static PgStr *pg_tcp_peer_fd(int64_t fd) { (void)fd; return pg_str_new("", 0); }
+static int64_t pg_tcp_accept_fd(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_accept_now_fd(int64_t lfd, PgStr **err) { (void)lfd; *err = pg_no_net(); return -1; }
+static int64_t pg_tcp_port_fd(int64_t fd) { (void)fd; return -1; }
+static int64_t pg_tcp_ctl_fd(int64_t fd, int64_t op, int64_t n, PgStr **err) { (void)fd; (void)op; (void)n; *err = pg_no_net(); return -1; }
+static PgStr *pg_tcp_read_fd(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
+static PgStr *pg_tcp_write_fd(int64_t fd, PgStr *data) { (void)fd; (void)data; return pg_no_net(); }
+static PgArr *pg_tcp_read_bytes_fd(int64_t fd, int64_t max, PgStr **err) { (void)fd; (void)max; *err = pg_no_net(); return NULL; }
+static PgStr *pg_tcp_write_bytes_fd(int64_t fd, PgArr *data) { (void)fd; (void)data; return pg_no_net(); }
+static int64_t pg_tcp_write_some_fd(int64_t fd, PgArr *data, PgStr **err) { (void)fd; (void)data; *err = pg_no_net(); return 0; }
+static PgArr *pg_net_poll_fd(PgArr *fds, PgArr *evs, int64_t timeout_ms, PgStr **err) { (void)fds; (void)evs; (void)timeout_ms; *err = pg_no_net(); return NULL; }
+static void pg_tcp_close_fd(int64_t fd) { (void)fd; }
 #else
 /* Sockets: errors come from errno, or from WSAGetLastError on Windows */
 #ifdef PG_WIN
@@ -3791,12 +3807,44 @@ static void pg_sock_nonblock(int fd, int on) {
 #else
 #define pg_sock_close(fd) close((int)(fd))
 static int pg_sock_errno(void) { return errno; }
+#endif
+/* sockets are close-on-exec, as files and pipes are: a program started by `Proc` must not
+ * keep a listener's port or a connection open after the PG program closed it */
+#ifdef SOCK_CLOEXEC
+#define PG_SOCK_CX SOCK_CLOEXEC
+#else
+#define PG_SOCK_CX 0
+#endif
+static int pg_sock_cx(int fd) {
+#if !defined(PG_WIN) && !defined(SOCK_CLOEXEC)
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+}
+#if defined(SOCK_CLOEXEC) && defined(__linux__) && !defined(_GNU_SOURCE)
+extern int accept4(int, struct sockaddr *, socklen_t *, int);
+#endif
+static void pg_sock_nonblock(int fd, int on);
+/* Listeners are always non-blocking: several threads may share one, and a flag that one
+ * of them turned on and off would make another's accept block. A blocking accept waits
+ * with poll and tries again when another thread took the connection. The accepted socket
+ * is blocking (on Windows and the BSDs it inherits the listener's flag). */
+static int pg_sock_accept(int lfd) {
+#if defined(SOCK_CLOEXEC) && defined(__linux__)
+    return accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+#else
+    int fd = pg_sock_cx((int)accept(lfd, NULL, NULL));
+    if (fd >= 0) pg_sock_nonblock(fd, 0);
+    return fd;
+#endif
+}
+#ifndef PG_WIN
 static void pg_sock_nonblock(int fd, int on) {
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
 }
 #endif
-static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
+static int64_t pg_tcp_connect_fd(PgStr *host, int64_t port, PgStr **err) {
     char ps[16];
     snprintf(ps, sizeof ps, "%lld", (long long)port);
     struct addrinfo hints, *res = NULL;
@@ -3812,7 +3860,7 @@ static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
     }
     int fd = -1;
     for (struct addrinfo *a = res; a; a = a->ai_next) {
-        fd = (int)socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        fd = pg_sock_cx((int)socket(a->ai_family, a->ai_socktype | PG_SOCK_CX, a->ai_protocol));
         if (fd < 0) continue;
         if (pg_co_self()) {
             /* inside a task: connect without blocking the event loop */
@@ -3852,8 +3900,8 @@ static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
     if (fd < 0) *err = pg_errno_err("cannot connect to", host);
     return fd;
 }
-static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
-    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+static int64_t pg_tcp_listen_fd(int64_t port, PgStr **err) {
+    int fd = pg_sock_cx((int)socket(AF_INET, SOCK_STREAM | PG_SOCK_CX, 0));
     if (fd < 0) { errno = pg_sock_errno(); *err = pg_errno_err("socket", NULL); return -1; }
     int one = 1;
 #ifndef PG_WIN
@@ -3872,12 +3920,13 @@ static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
         pg_sock_close(fd);
         return -1;
     }
+    pg_sock_nonblock(fd, 1);
     return fd;
 }
 /* `Net.tcp_listen_on(host, port)`: listen on one address (`127.0.0.1` for this machine
  * only, `::` for every IPv6 and IPv4 address, `""` as `0.0.0.0`) */
-static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
-    if (host->len == 0) return pg_tcp_listen(port, err);
+static int64_t pg_tcp_listen_on_fd(PgStr *host, int64_t port, PgStr **err) {
+    if (host->len == 0) return pg_tcp_listen_fd(port, err);
     char ps[16];
     snprintf(ps, sizeof ps, "%lld", (long long)port);
     struct addrinfo hints, *res = NULL;
@@ -3894,7 +3943,7 @@ static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
     }
     int fd = -1;
     for (struct addrinfo *a = res; a; a = a->ai_next) {
-        fd = (int)socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        fd = pg_sock_cx((int)socket(a->ai_family, a->ai_socktype | PG_SOCK_CX, a->ai_protocol));
         if (fd < 0) continue;
         int one = 1;
 #ifndef PG_WIN
@@ -3915,10 +3964,11 @@ static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
     }
     freeaddrinfo(res);
     if (fd < 0) *err = pg_errno_err("cannot listen on", host);
+    else pg_sock_nonblock(fd, 1);
     return fd;
 }
 /* `TcpConn.peer()`: the other end's address, `1.2.3.4:5678` or `[::1]:5678` ("" if unknown) */
-static PgStr *pg_tcp_peer(int64_t fd) {
+static PgStr *pg_tcp_peer_fd(int64_t fd) {
     struct sockaddr_storage ss;
     socklen_t len = sizeof ss;
     char host[64] = "", out[80];
@@ -3941,16 +3991,14 @@ static PgStr *pg_tcp_peer(int64_t fd) {
     }
     return pg_str_new(out, (int64_t)strlen(out));
 }
-static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
+static int64_t pg_tcp_accept_fd(int64_t lfd, PgStr **err) {
     int fd;
     if (pg_co_self()) {
         /* several tasks may wait on one listener: whoever loses the race waits again */
         for (;;) {
             if (!pg_wait_readable((int)lfd, err)) return -1;
-            pg_sock_nonblock((int)lfd, 1);
-            fd = (int)accept((int)lfd, NULL, NULL);
+            fd = pg_sock_accept((int)lfd);
             int e = fd < 0 ? pg_sock_errno() : 0;
-            pg_sock_nonblock((int)lfd, 0);
             if (fd >= 0) return fd;
             if (e != EAGAIN && e != EWOULDBLOCK && e != EINTR) {
                 errno = e;
@@ -3959,15 +4007,36 @@ static int64_t pg_tcp_accept(int64_t lfd, PgStr **err) {
             }
         }
     }
-    if (!pg_wait_readable((int)lfd, err)) return -1;
-    while ((fd = (int)accept((int)lfd, NULL, NULL)) < 0 && (errno = pg_sock_errno()) == EINTR) {}
-    if (fd < 0) *err = pg_errno_err("accept", NULL);
-    return fd;
+    for (;;) {
+        if (!pg_wait_readable((int)lfd, err)) return -1;
+        fd = pg_sock_accept((int)lfd);
+        if (fd >= 0) return fd;
+        errno = pg_sock_errno();
+        /* EAGAIN: another thread took the connection, or the client gave up */
+        if (errno == ECONNABORTED) continue;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    }
+    *err = pg_errno_err("accept", NULL);
+    return -1;
+}
+/* `TcpListener.accept_now`: a waiting connection, -2 when there is none, -1 on error */
+static int64_t pg_tcp_accept_now_fd(int64_t lfd, PgStr **err) {
+    int fd, e;
+    do {
+        fd = pg_sock_accept((int)lfd);
+        e = fd < 0 ? pg_sock_errno() : 0;
+    } while (fd < 0 && e == EINTR);
+    if (fd >= 0) return fd;
+    /* ECONNABORTED: the client gave up before it was taken */
+    if (e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) return -2;
+    errno = e;
+    *err = pg_errno_err("accept", NULL);
+    return -1;
 }
 /* `TcpConn.set_nodelay`, `set_recv_buffer`, ... (std/prelude.pg): op 0-2 set TCP_NODELAY,
  * SO_RCVBUF, SO_SNDBUF to `n`; op 3-5 read them back (the kernel may round or, on Linux,
  * double a buffer size) */
-static int64_t pg_tcp_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
+static int64_t pg_tcp_ctl_fd(int64_t fd, int64_t op, int64_t n, PgStr **err) {
     static const int level[3] = {IPPROTO_TCP, SOL_SOCKET, SOL_SOCKET};
     static const int name[3] = {TCP_NODELAY, SO_RCVBUF, SO_SNDBUF};
     static const char *what[3] = {"cannot set TCP_NODELAY", "cannot set the receive buffer size", "cannot set the send buffer size"};
@@ -3994,7 +4063,7 @@ static int64_t pg_tcp_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
     }
     return v;
 }
-static int64_t pg_tcp_port(int64_t fd) {
+static int64_t pg_tcp_port_fd(int64_t fd) {
     struct sockaddr_in addr;
     socklen_t len = sizeof addr;
     if (getsockname((int)fd, (struct sockaddr *)&addr, &len) != 0) return -1;
@@ -4026,7 +4095,7 @@ static int64_t pg_utf8_whole(const unsigned char *p, int64_t n) {
 /* `TcpConn.read`: text. A character split between two packets is not cut: its first bytes
  * stay in the socket (looked at with MSG_PEEK) until the rest arrives; bytes that are not
  * UTF-8 become U+FFFD (`read_bytes` returns bytes as they are). */
-static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
+static PgStr *pg_tcp_read_fd(int64_t fd, int64_t max, PgStr **err) {
     if (max <= 0) max = 65536;
     if (max < 4) max = 4;
     char *buf = pg_alloc((size_t)max);
@@ -4065,7 +4134,7 @@ static PgStr *pg_tcp_read(int64_t fd, int64_t max, PgStr **err) {
     return s;
 }
 /* `TcpConn.read_bytes`: at most `max` bytes as they arrived (empty at the end of the stream) */
-static PgArr *pg_tcp_read_bytes(int64_t fd, int64_t max, PgStr **err) {
+static PgArr *pg_tcp_read_bytes_fd(int64_t fd, int64_t max, PgStr **err) {
     if (max <= 0) max = 65536;
     PgArr *a = pg_arr_new(&pg_desc_u8, max);
     int64_t n = pg_tcp_recv(fd, (char *)a->data, max, 0, err);
@@ -4100,10 +4169,10 @@ static PgStr *pg_tcp_send(int64_t fd, const char *data, int64_t len) {
 #endif
     return res;
 }
-static PgStr *pg_tcp_write(int64_t fd, PgStr *data) { return pg_tcp_send(fd, data->data, data->len); }
-static PgStr *pg_tcp_write_bytes(int64_t fd, PgArr *data) { return pg_tcp_send(fd, (const char *)data->data, data->len); }
+static PgStr *pg_tcp_write_fd(int64_t fd, PgStr *data) { return pg_tcp_send(fd, data->data, data->len); }
+static PgStr *pg_tcp_write_bytes_fd(int64_t fd, PgArr *data) { return pg_tcp_send(fd, (const char *)data->data, data->len); }
 /* `write_some`: as many bytes as the socket takes now, without waiting (0 when it is full) */
-static int64_t pg_tcp_write_some(int64_t fd, PgArr *data, PgStr **err) {
+static int64_t pg_tcp_write_some_fd(int64_t fd, PgArr *data, PgStr **err) {
     if (data->len == 0) return 0;
 #ifdef PG_WIN
     pg_sock_nonblock((int)fd, 1);
@@ -4124,10 +4193,266 @@ static int64_t pg_tcp_write_some(int64_t fd, PgArr *data, PgStr **err) {
     }
     return n;
 }
-static void pg_tcp_close(int64_t fd) {
+static void pg_tcp_close_fd(int64_t fd) {
     if (fd >= 0) pg_sock_close(fd);
 }
 #endif
+/* Resource handles. A `File`, `TcpConn` or `TcpListener` value holds a handle, not the
+ * descriptor: slot + 1 in the low 32 bits, the slot's generation above. Copies of a value
+ * share the handle. `close` on any copy closes it for all of them, and a later call on
+ * any copy returns Err: it never reaches the file or socket the OS gave the number to
+ * next. Each call holds the slot (a count of users) while it uses the descriptor; `close`
+ * marks the slot closed and the last user closes the descriptor, so a call blocked on it
+ * in another thread is never moved to another file (a socket is shut down first, which
+ * wakes such a call). The table grows by chunks that never move, so a lookup takes no
+ * lock; a slot's word is generation << 32 | users << 1 | open. */
+#define PG_H_FILE 0
+#define PG_H_CONN 1
+#define PG_H_LISTENER 2
+#define PG_H_CHUNK 1024
+#define PG_H_CHUNKS 4096
+typedef struct { uint64_t w; int64_t fd; int kind; } PgHSlot;
+PG_STATE(PgHSlot *pg_h_chunks[PG_H_CHUNKS], = {0});
+PG_STATE(uint32_t pg_h_next, = 0);
+PG_STATE(uint32_t *pg_h_free, = NULL);
+PG_STATE(uint32_t pg_h_nfree, = 0);
+PG_STATE(uint32_t pg_h_capfree, = 0);
+PG_STATE(int pg_h_lock, = 0);
+static void pg_h_lock_take(void) {
+    while (__atomic_exchange_n(&pg_h_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void pg_h_lock_give(void) { __atomic_store_n(&pg_h_lock, 0, __ATOMIC_RELEASE); }
+static PgHSlot *pg_h_slot(int64_t h) {
+    if (h <= 0) return NULL;
+    uint64_t s = ((uint64_t)h & 0xffffffffu) - 1;
+    if (s >= (uint64_t)PG_H_CHUNK * PG_H_CHUNKS) return NULL;
+    PgHSlot *c = __atomic_load_n(&pg_h_chunks[s / PG_H_CHUNK], __ATOMIC_ACQUIRE);
+    return c ? &c[s % PG_H_CHUNK] : NULL;
+}
+static PgStr *pg_h_closed(int kind) {
+    const char *m = kind == PG_H_FILE ? "the file is closed" : kind == PG_H_CONN ? "the connection is closed" : "the listener is closed";
+    return pg_str_new(m, (int64_t)strlen(m));
+}
+/* the OS's close for a descriptor of this kind: 0, or errno */
+static int pg_h_close_fd(int64_t fd, int kind) {
+    int r;
+#ifndef PG_WASI
+    if (kind != PG_H_FILE) r = pg_sock_close(fd);
+    else
+#endif
+        r = close((int)fd);
+    return r == 0 ? 0 : errno ? errno : EIO;
+}
+/* a handle for a new descriptor, or -1 (the descriptor closed, *err set) */
+static int64_t pg_h_new(int64_t fd, int kind, PgStr **err) {
+    pg_h_lock_take();
+    uint32_t s;
+    if (pg_h_nfree) {
+        s = pg_h_free[--pg_h_nfree];
+    } else {
+        s = pg_h_next;
+        if (s >= (uint32_t)PG_H_CHUNK * PG_H_CHUNKS) {
+            pg_h_lock_give();
+            pg_h_close_fd(fd, kind);
+            *err = pg_str_new("too many open files and sockets", 31);
+            return -1;
+        }
+        if (!pg_h_chunks[s / PG_H_CHUNK]) {
+            PgHSlot *c = calloc(PG_H_CHUNK, sizeof *c);
+            if (!c) { pg_h_lock_give(); pg_panic("out of memory", "runtime"); }
+            __atomic_store_n(&pg_h_chunks[s / PG_H_CHUNK], c, __ATOMIC_RELEASE);
+        }
+        pg_h_next++;
+    }
+    PgHSlot *p = &pg_h_chunks[s / PG_H_CHUNK][s % PG_H_CHUNK];
+    uint64_t gen = (__atomic_load_n(&p->w, __ATOMIC_ACQUIRE) >> 32) + 1;
+    if (gen >= 0x7fffffffu) gen = 1; /* keeps handles positive; a slot is reused 2^31 times first */
+    p->fd = fd;
+    p->kind = kind;
+    __atomic_store_n(&p->w, (gen << 32) | 1, __ATOMIC_RELEASE);
+    pg_h_lock_give();
+    return (int64_t)(gen << 32) | (int64_t)(s + 1);
+}
+/* use the descriptor: it, or -1 when the handle is closed */
+static int64_t pg_h_acquire(int64_t h) {
+    PgHSlot *p = pg_h_slot(h);
+    if (!p) return -1;
+    uint64_t gen = (uint64_t)h >> 32;
+    uint64_t w = __atomic_load_n(&p->w, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((w >> 32) != gen || !(w & 1)) return -1;
+        if (__atomic_compare_exchange_n(&p->w, &w, w + 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return p->fd;
+    }
+}
+/* done with the descriptor; the last user of a closed handle closes it: then 1, with the
+ * OS's result in *rc */
+static int pg_h_release(int64_t h, int *rc) {
+    PgHSlot *p = pg_h_slot(h);
+    uint64_t w = __atomic_sub_fetch(&p->w, 2, __ATOMIC_ACQ_REL);
+    if ((w & 0xffffffffu) != 0) return 0;
+    int r = pg_h_close_fd(p->fd, p->kind);
+    if (rc) *rc = r;
+    pg_h_lock_take();
+    if (pg_h_nfree == pg_h_capfree) {
+        pg_h_capfree = pg_h_capfree ? pg_h_capfree * 2 : 64;
+        pg_h_free = pg_realloc(pg_h_free, pg_h_capfree * sizeof *pg_h_free);
+    }
+    pg_h_free[pg_h_nfree++] = (uint32_t)(((uint64_t)h & 0xffffffffu) - 1);
+    pg_h_lock_give();
+    return 1;
+}
+/* close the handle for every copy: 0 when it was already closed, else 1 with *rc the OS's
+ * result (0 when another thread still uses it: that thread closes it when its call ends) */
+static int pg_h_close(int64_t h, int *rc) {
+    *rc = 0;
+    int64_t fd = pg_h_acquire(h);
+    if (fd < 0) return 0;
+    PgHSlot *p = pg_h_slot(h);
+    uint64_t was = __atomic_fetch_and(&p->w, ~(uint64_t)1, __ATOMIC_ACQ_REL);
+    if (!(was & 1)) {
+        pg_h_release(h, NULL);
+        return 0;
+    }
+#ifndef PG_WASI
+    /* another call is using it, perhaps blocked in accept or read: wake it */
+    if (((was & 0xffffffffu) >> 1) > 1 && p->kind != PG_H_FILE) shutdown((int)fd, 2);
+#endif
+    pg_h_release(h, rc);
+    return 1;
+}
+#define PG_H_USE(h, kind, onclosed) \
+    int64_t fd_ = pg_h_acquire(h); \
+    if (fd_ < 0) { onclosed; }
+
+static int64_t pg_file_open(PgStr *path, int64_t mode, PgStr **err) {
+    int64_t fd = pg_file_open_fd(path, mode, err);
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_FILE, err);
+}
+static PgArr *pg_file_read(int64_t h, int64_t max, int64_t at, PgStr **err) {
+    PG_H_USE(h, PG_H_FILE, *err = pg_h_closed(PG_H_FILE); return NULL)
+    PgArr *r = pg_file_read_fd(fd_, max, at, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static PgStr *pg_file_write(int64_t h, PgArr *data, int64_t at) {
+    PG_H_USE(h, PG_H_FILE, return pg_h_closed(PG_H_FILE))
+    PgStr *r = pg_file_write_fd(fd_, data, at);
+    pg_h_release(h, NULL);
+    return r;
+}
+static int64_t pg_file_ctl(int64_t h, int64_t op, int64_t n, PgStr **err) {
+    if (op == 6) {
+        int rc;
+        if (!pg_h_close(h, &rc)) { *err = pg_h_closed(PG_H_FILE); return 0; }
+        if (rc) { errno = rc; *err = pg_errno_err("cannot close file", NULL); }
+        return 0;
+    }
+    PG_H_USE(h, PG_H_FILE, *err = pg_h_closed(PG_H_FILE); return 0)
+    int64_t r = pg_file_ctl_fd(fd_, op, n, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static int64_t pg_tcp_connect(PgStr *host, int64_t port, PgStr **err) {
+    int64_t fd = pg_tcp_connect_fd(host, port, err);
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_CONN, err);
+}
+static int64_t pg_tcp_listen(int64_t port, PgStr **err) {
+    int64_t fd = pg_tcp_listen_fd(port, err);
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_LISTENER, err);
+}
+static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
+    int64_t fd = pg_tcp_listen_on_fd(host, port, err);
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_LISTENER, err);
+}
+static int64_t pg_tcp_accept(int64_t h, PgStr **err) {
+    PG_H_USE(h, PG_H_LISTENER, *err = pg_h_closed(PG_H_LISTENER); return -1)
+    int64_t fd = pg_tcp_accept_fd(fd_, err);
+    pg_h_release(h, NULL);
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_CONN, err);
+}
+/* a waiting connection's handle, 0 when none */
+static int64_t pg_tcp_accept_now(int64_t h, PgStr **err) {
+    PG_H_USE(h, PG_H_LISTENER, *err = pg_h_closed(PG_H_LISTENER); return -1)
+    int64_t fd = pg_tcp_accept_now_fd(fd_, err);
+    pg_h_release(h, NULL);
+    if (fd == -2) return 0;
+    return fd < 0 ? -1 : pg_h_new(fd, PG_H_CONN, err);
+}
+static PgStr *pg_tcp_peer(int64_t h) {
+    PG_H_USE(h, PG_H_CONN, return pg_str_new("", 0))
+    PgStr *r = pg_tcp_peer_fd(fd_);
+    pg_h_release(h, NULL);
+    return r;
+}
+static int64_t pg_tcp_port(int64_t h) {
+    PG_H_USE(h, PG_H_LISTENER, return -1)
+    int64_t r = pg_tcp_port_fd(fd_);
+    pg_h_release(h, NULL);
+    return r;
+}
+static int64_t pg_tcp_ctl(int64_t h, int64_t op, int64_t n, PgStr **err) {
+    PG_H_USE(h, PG_H_CONN, *err = pg_h_closed(PG_H_CONN); return -1)
+    int64_t r = pg_tcp_ctl_fd(fd_, op, n, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static PgStr *pg_tcp_read(int64_t h, int64_t max, PgStr **err) {
+    PG_H_USE(h, PG_H_CONN, *err = pg_h_closed(PG_H_CONN); return NULL)
+    PgStr *r = pg_tcp_read_fd(fd_, max, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static PgArr *pg_tcp_read_bytes(int64_t h, int64_t max, PgStr **err) {
+    PG_H_USE(h, PG_H_CONN, *err = pg_h_closed(PG_H_CONN); return NULL)
+    PgArr *r = pg_tcp_read_bytes_fd(fd_, max, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static PgStr *pg_tcp_write(int64_t h, PgStr *data) {
+    PG_H_USE(h, PG_H_CONN, return pg_h_closed(PG_H_CONN))
+    PgStr *r = pg_tcp_write_fd(fd_, data);
+    pg_h_release(h, NULL);
+    return r;
+}
+static PgStr *pg_tcp_write_bytes(int64_t h, PgArr *data) {
+    PG_H_USE(h, PG_H_CONN, return pg_h_closed(PG_H_CONN))
+    PgStr *r = pg_tcp_write_bytes_fd(fd_, data);
+    pg_h_release(h, NULL);
+    return r;
+}
+static int64_t pg_tcp_write_some(int64_t h, PgArr *data, PgStr **err) {
+    PG_H_USE(h, PG_H_CONN, *err = pg_h_closed(PG_H_CONN); return 0)
+    int64_t r = pg_tcp_write_some_fd(fd_, data, err);
+    pg_h_release(h, NULL);
+    return r;
+}
+static void pg_tcp_close(int64_t h) {
+    int rc;
+    (void)pg_h_close(h, &rc);
+}
+/* `net.poll` on handles: every one is held while it waits (a `close` from another
+ * thread wakes it: the closed socket reads as ready, and the next call on it is an Err) */
+static PgArr *pg_net_poll(PgArr *hs, PgArr *evs, int64_t timeout_ms, PgStr **err) {
+    int64_t n = hs->len;
+    PgArr *fds = pg_arr_new(&pg_desc_i64, n ? n : 1);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t h = ((int64_t *)hs->data)[i];
+        int64_t fd = pg_h_acquire(h);
+        if (fd < 0) {
+            for (int64_t j = 0; j < i; j++) pg_h_release(((int64_t *)hs->data)[j], NULL);
+            pg_arr_release(fds);
+            const char *m = "poll: a connection or listener is closed";
+            *err = pg_str_new(m, (int64_t)strlen(m));
+            return NULL;
+        }
+        ((int64_t *)fds->data)[i] = fd;
+        fds->len = i + 1;
+    }
+    PgArr *r = pg_net_poll_fd(fds, evs, timeout_ms, err);
+    for (int64_t i = 0; i < n; i++) pg_h_release(((int64_t *)hs->data)[i], NULL);
+    pg_arr_release(fds);
+    return r;
+}
 /* Proc.run: start a program (searched in PATH) with arguments, feed it `input` on stdin,
  * and collect its exit code, stdout and stderr. No shell is involved. */
 #ifdef PG_WASI
@@ -4957,6 +5282,7 @@ static void *pg_par_thread(void *arg) {
     pg_par_run((PgParJob *)arg);
     pg_node_flush();
     pg_co_stacks_flush();
+    pg_sched_free();
     __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }

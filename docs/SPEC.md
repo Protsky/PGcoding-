@@ -939,9 +939,17 @@ fn main(io: Io) {
 and `nodelay()` for TCP_NODELAY; `set_recv_buffer(n)`, `set_send_buffer(n)`,
 `recv_buffer()`, `send_buffer()` for the kernel buffer sizes, which the kernel may round
 or double; `close()`)
-and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `port()`; `close()`) are
+and `TcpListener` (`accept() -> Result[TcpConn, Str]`; `accept_now() ->
+Result[Option[TcpConn], Str]`, which does not wait; `port()`; `close()`) are
 *resources*: holding one is the authority to use that one socket. They can be stored and
-passed around, but not created or inspected outside the standard library (E0602). So is
+passed around, but not created or inspected outside the standard library (E0602). A copy
+of a resource is the same socket, file or process, not a new one: several threads may
+use one listener (the kernel gives each connection to one of them), and `close` on any
+copy closes it for all. A call on a closed resource, through any copy, is an `Err`; it
+never reaches whatever the operating system opened next under the same number. A
+`close` while another thread is in a call on it (even one blocked in `accept` or
+`read`) wakes that call, and the descriptor is released when it returns. Programs started
+by `Proc` inherit no file, socket or pipe. So is
 `File` (`read(max)` and `read_all()` `-> Result[[UInt8], Str]`, `write(bs)`,
 `write_str(s)`, `read_at(offset, max)` and `write_at(offset, bs)`, which leave the
 position alone, `seek(pos)`, `seek_end(delta)`, `position()`, `size()`, `sync()`,

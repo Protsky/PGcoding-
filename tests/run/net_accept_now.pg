@@ -1,0 +1,61 @@
+// TcpListener.accept_now: a waiting connection or None, without waiting; several threads
+// sharing one listener (copies are one socket) each take different connections.
+
+fn main(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    io.println("nothing waiting: {l.accept_now().unwrap().is_none()}")
+    let c = net.tcp_connect("127.0.0.1", l.port()).unwrap()
+    let _ = net.poll([], [l], [], 2000).unwrap()
+    match l.accept_now().unwrap() {
+        Some(s) => {
+            c.write("hi").unwrap()
+            io.println("taken, reads: {s.read(10).unwrap()}")
+            s.close()
+        }
+        None => io.println("none (wrong)"),
+    }
+    c.close()
+    io.println("then nothing: {l.accept_now().unwrap().is_none()}")
+
+    // three servers on one listener and one client making 60 connections
+    let port = l.port()
+    let n = 60
+    let counts = threads_io(io, range(0, 4), fn(io: Io, k: Int) -> Int {
+        if k == 3 {
+            for i in 0..n {
+                let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+                c.write("{i}\n").unwrap()
+                let _ = c.read(100).unwrap()
+                c.close()
+            }
+            return 0
+        }
+        var served = 0
+        var idle = 0
+        while idle < 20 {
+            let ready = io.net().poll([], [l], [], 50).unwrap()
+            if ready.accepts.is_empty() {
+                idle += 1
+                continue
+            }
+            match l.accept_now().unwrap() {
+                Some(s) => {
+                    idle = 0
+                    let line = s.read(100).unwrap()
+                    s.write("ok {line}").unwrap()
+                    s.close()
+                    served += 1
+                }
+                None => {}
+            }
+        }
+        served
+    })
+    io.println("served in all: {counts[0] + counts[1] + counts[2]} of {n}")
+    l.close()
+    match l.accept_now() {
+        Ok(_) => io.println("closed listener: ok (wrong)"),
+        Err(e) => io.println("closed listener: {e}"),
+    }
+}

@@ -50,7 +50,12 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   state), so another thread asks for a kill through some other channel (jobq uses a
   database column). `exec` and `spawn` are POSIX only (an `Err` on Windows and WASI). Children are started with
   `fork`, which costs more for a parent with a large heap than `posix_spawn`.
-- `std.http`: the server answers one connection at a time (`handle_within` bounds how
-  long one client can hold it); bodies are text, so binary payloads need base64.
+- `std.http` has no threaded server of its own: jobq shows the pattern (threads sharing
+  a listener with `accept_now`, `handle_within` per connection). Bodies are text, so
+  binary payloads need base64.
+- Resource handles: a slot's generation wraps after 2^31 reuses of that slot, so a copy
+  kept that long could in principle reach a new resource. On Windows, writes on a
+  connection shared by a task and a thread toggle its blocking mode (as on POSIX before
+  #81 for listeners).
 - `threads_io` is capped at 256 threads; a closure cannot capture any capability, so
   `web` handlers cannot read the clock or log (pass values in, or build per request).

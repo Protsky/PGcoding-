@@ -901,7 +901,7 @@ impl Fs {
 /// to the operating system directly (there is no buffer to flush: collect small writes in
 /// a `[UInt8]` or `StrBuilder` first). `read`/`write` use the file's position;
 /// `read_at`/`write_at` take a byte offset and leave the position alone. Close a file with
-/// `close()` when done: a closed `File` (that variable) returns `Err` from every method,
+/// `close()` when done: a closed `File` (and every copy of it) returns `Err` from every method,
 /// and the operating system's limit on open files is a few thousand. Holding a `File` is
 /// the authority to use it.
 pub struct File {
@@ -988,9 +988,9 @@ impl File {
         Ok(())
     }
 
-    /// Close the file. Later calls on this variable return `Err` (copies of it made before
-    /// the close must not be used either: the operating system may give the number to the
-    /// next file opened).
+    /// Close the file. Later calls on this variable, and on every copy of it, return
+    /// `Err`. If another thread is in a call on a copy, the file is closed when that call
+    /// returns (and the result of the operating system's close is not reported).
     pub fn close(inout self) -> Result[(), Str] {
         let r = self.__ctl(6, 0)
         self.fd = -1
@@ -1255,9 +1255,26 @@ impl TcpConn {
     }
 }
 
-/// A listening TCP socket: `accept()`, `port()`, `close()`.
+/// A listening TCP socket: `accept()`, `accept_now()`, `port()`, `close()`. Copies of it
+/// are the same socket: several threads may accept on it, and the kernel gives each
+/// connection to one of them.
 pub struct TcpListener {
     fd: Int,
+}
+
+impl TcpListener {
+    /// A connection that is waiting now, or `None`, without waiting. After `Net.poll`
+    /// said the listener is ready, use this rather than `accept`: another thread (or the
+    /// client giving up) may have taken the connection, and `accept` would then wait for
+    /// the next one.
+    pub fn accept_now(self) -> Result[Option[TcpConn], Str] {
+        let h = self.__accept_now()?
+        if h == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(TcpConn { fd: h }))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ lazy iterators

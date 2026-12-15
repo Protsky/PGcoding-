@@ -38,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `TcpListener.accept_now() -> Result[Option[TcpConn], Str]`: take a waiting connection
+  without waiting; several threads can share one listener (jobq answers on 4).
 - `Proc.spawn(cmd, args, opts) -> Result[Child, Str]` and the `Child` resource
   (`wait`, `wait_for(ms)`, `kill`, `pid`): a program another part of the code can stop
   while its output is drained and its timeout enforced.
@@ -295,6 +297,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- A copy of a `File`, `TcpConn` or `TcpListener` kept working after another copy was
+  closed, on whatever the OS opened next under the same descriptor number (a write
+  through a stale `File` copy landed in another file). Resources are now handles into a
+  generation-checked table: every copy sees the close, and a close wakes a call blocked
+  on it in another thread. Cost: about 20-40 ns per call.
+- A `threads_io` thread that ran tasks leaked its task scheduler when it ended (found by
+  LeakSanitizer in jobq), and the task stack size was cached with a data race (TSan).
+- Sockets were inherited by programs started with `Proc` (a child kept a closed
+  listener's port open); they are now close-on-exec, like files and pipes.
 - Pipes made by `Proc.run`/`exec` were inherited by programs that other threads started
   at the same moment, so a reader could wait for an unrelated program to exit; they are
   now close-on-exec.

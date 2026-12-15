@@ -14,13 +14,15 @@ against the current build.
 | 3 | missing API | medium | FIXED: a running child could not be stopped while the thread waited for it (no process handle), so `POST /jobs/:id/cancel` worked only for queued jobs | tests/run/proc_spawn.pg, tests/run/proc_spawn_threads.pg |
 | 4 | runtime limit | high | FIXED: `par_map_io` starts at most one thread per core; with more long-running tasks than cores (an accept loop and N workers) the extra ones never start, and on one core the server never runs a job | repro/01_long_tasks_beyond_cores.pg, tests/run/threads_io.pg |
 | 5 | language (by design) | low | a closure cannot capture a capability, not even `Clock`, so a `fn(Request) -> Response` handler cannot read the time; the app is rebuilt per request with the time as an `Int` | repro/03_closure_cannot_capture_clock.pg |
-| 6 | std limit | medium | PARTLY FIXED: `http.handle` waited forever for a client that stopped sending, and said nothing an access log could use; `http.handle_within` bounds the wait and returns an `Exchange`. The server still answers one connection at a time | repro/04_http_one_connection_at_a_time.pg, tests/run/http_handle_within.pg |
+| 6 | std limit | medium | FIXED: `http.handle` waited forever for a client that stopped sending, and said nothing an access log could use; `http.handle_within` bounds the wait and returns an `Exchange`. The server answered one connection at a time; it now answers on `http_threads` threads sharing the listener (`accept_now`) | repro/04_http_one_connection_at_a_time.pg, tests/run/http_handle_within.pg, tests/run/net_accept_now.pg |
 | 7 | missing API | low | FIXED: no `strip_prefix`, `strip_suffix`, `trim_start_matches`, `trim_end_matches` on `Str` | repro/06_strip_suffix.pg, tests/run/str_strip.pg |
 | 8 | tooling bug | low | FIXED: `pg fmt` indented an argument list opened at the end of a method-chain line one level too little (and the closing `)` two) | tests/run/fmt_chain_args.pg |
 | 9 | language | low | no raw string literals: JSON in tests needs every brace escaped (`\{ \}`) | repro/05_raw_json_in_strings.pg |
 | 10 | std limit | low | `std.http` bodies are text only, so binary job output goes over the API base64-encoded | (design) |
 | 11 | capability soundness | high | FIXED: `File { fd: 1 }` could be written outside std, so a function given no capability could read and write any open descriptor; `TcpConn` and `TcpListener` were already unforgeable | tests/errors/file_forged.pg, tests/errors/file_fd_read.pg |
 | 12 | concurrency bug (runtime) | high | FIXED: `Proc.run` and `spawn` made their pipes without close-on-exec, so a child started by one thread inherited the pipe ends of a child another thread was starting; the second reader then saw end-of-file only when the first child exited (a `cat` that should end at once waited for a 1 s `sleep`) | tests/run/proc_pipes_threads.pg |
+| 13 | resource safety (runtime) | high | FIXED: a copy of a `File`, `TcpConn` or `TcpListener` kept the descriptor number after another copy closed it; a write through the stale copy went to the next file opened | tests/run/resource_copies.pg |
+| 14 | runtime bug | medium | FIXED: sockets were not close-on-exec: every job inherited the server's listener (and any open connection) | tests/run/resource_copies.pg |
 
 ## 1. No BLOBs in the sqlite package (fixed)
 
@@ -88,7 +90,7 @@ closure would hide one. The cost: the `web` package's handlers are plain
 with the arrival time captured as an `Int`, which also keeps every handler free of I/O
 other than the database and testable without a socket.
 
-## 6. One connection at a time (partly fixed)
+## 6. One connection at a time (fixed)
 
 `http.handle(conn, handler)` read until the request was complete, with no deadline: a
 client that opened a connection and sent nothing stopped the server. Added
@@ -98,8 +100,21 @@ sending the answer (each with `with_timeout`), closes the connection exactly onc
 that raced with a normal close could have closed a reused descriptor), and returns an
 `Exchange` (method, path, status, bytes) for the access log. jobq's integration test
 checks that a stalled client delays others by about `request_timeout_ms` and is then
-disconnected. Serving connections concurrently would need the event-loop structure kvd
-uses (kvd FINDINGS 4), which `std.http` does not offer.
+disconnected.
+
+The rest was fixed after #13 made sharing a listener sound: the HTTP threads (config
+`server.http_threads`, default 4) each run the accept loop on a copy of one
+`TcpListener`. After `net.poll` says the listener is ready they take the connection with
+the new `accept_now()`, which returns `None` when another thread was faster, instead of
+`accept`, which would then wait for the next client and miss a stop request. The first
+version of `accept_now` turned `O_NONBLOCK` on and off around `accept`; the new
+multithreaded test hung in 1 of its first 3 `--release` runs, because one thread's
+"off" made another thread's `accept` block. Listeners are now always non-blocking and a
+blocking `accept` waits with `poll` (0 hangs in 30 runs since). The integration test
+checks that one stalled client no longer delays anyone, and that with all 4 threads
+held a request waits only for the request timeout (0.8 s). Submitting from 8 clients
+runs at about the same rate as before (2,500-2,850 requests/s with 1 or 4 threads; the
+Python clients are the limit).
 
 ## 7. Str prefix and suffix helpers (fixed)
 
@@ -154,3 +169,28 @@ else's child, so the reader sees end-of-file only when that unrelated process ex
 Pipes are now made with `pipe2(O_CLOEXEC)`, and the child clears the flag only on the
 descriptors it `dup2`s to 0, 1 and 2. `tests/run/proc_pipes_threads.pg` printed `false`
 with the previous runtime and prints `true` now.
+
+## 13. Copies of a resource outlived its close (fixed)
+
+Found while making the HTTP threads share a listener: a `TcpListener`, `TcpConn` or
+`File` was a struct holding the descriptor number, so `let g = f; g.close()` left `f`
+with a number the OS hands to the next `open`. A write through `f` then went into the
+new file (reproduced in 1 of 1 runs). The prelude's doc comment even warned about it.
+Resources now hold a handle: slot and generation in a runtime table whose slots count
+the calls using them. `close` on any copy marks the slot closed; the last call to finish
+closes the descriptor, after shutting a socket down so that a thread blocked in `accept`
+or `read` on it wakes. Every later call through any copy is `Err("the file is closed")`
+(or connection, listener). Cost: about 20-40 ns per call (1-byte `File.write` 368-399 ns
+before, 392-430 after; `position()` 133-142 ns before, 174-188 after).
+`tests/run/resource_copies.pg` covers files, connections, `poll`, a close that wakes a
+blocked `accept` in another thread, and passes under tcc, gcc -O0, --release, ASan and
+TSan; a scratch stress (4 threads opening and closing 300 files each, 3 clients and an
+accepting thread sharing a listener) is clean under TSan.
+
+## 14. Jobs inherited the server's sockets (fixed)
+
+Sockets were created without `SOCK_CLOEXEC` (files and, since #12, pipes had it): every
+job jobq started held the listening socket, so a job that outlived the server kept its
+port open. Sockets are now close-on-exec (`SOCK_CLOEXEC`, `accept4`; `FD_CLOEXEC` where
+those do not exist). The test starts `sleep 5`, closes the listener, and checks that the
+port refuses connections.

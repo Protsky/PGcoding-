@@ -394,6 +394,8 @@ pub enum Builtin {
     TcpConnect,
     TcpListen,
     TcpAccept,
+    /// `listener.__accept_now()`: a waiting connection's handle, 0 when none (`accept_now`)
+    TcpAcceptNow,
     TcpPort,
     TcpRead,
     TcpWrite,

@@ -4,6 +4,8 @@
 //     host = "127.0.0.1"
 //     port = 8090              # 0: any free port
 //     port_file = ""           # write the chosen port here once listening
+//     http_threads = 4         # connections answered at once
+//     request_timeout_ms = 10000
 //
 //     [store]
 //     db = "jobq.db"
@@ -31,6 +33,7 @@ pub struct Config {
     port: Int,
     port_file: Str,
     request_timeout_ms: Int,
+    http_threads: Int,
     db: Str,
     workers: Int,
     poll_ms: Int,
@@ -51,6 +54,7 @@ pub fn defaults() -> Config {
         port: 8090,
         port_file: "",
         request_timeout_ms: 10000,
+        http_threads: 4,
         db: "jobq.db",
         workers: 2,
         poll_ms: 100,
@@ -107,7 +111,7 @@ fn strs_at(doc: toml.Toml, path: Str) -> Result[[Str], Str] {
 }
 
 const KNOWN: [Str] = [
-    "server.host", "server.port", "server.port_file", "server.request_timeout_ms", "store.db", "workers.count", "workers.poll_ms",
+    "server.host", "server.port", "server.port_file", "server.request_timeout_ms", "server.http_threads", "store.db", "workers.count", "workers.poll_ms",
     "jobs.default_timeout_ms", "jobs.max_timeout_ms", "jobs.max_attempts", "jobs.retry_delay_ms",
     "jobs.max_output_bytes", "jobs.max_input_bytes", "auth.secret", "auth.admins",
 ]
@@ -142,6 +146,7 @@ pub fn parse(text: Str) -> Result[Config, Str] {
         port: int_at(doc, "server.port", d.port, 0, 65535)?,
         port_file: str_at(doc, "server.port_file", d.port_file)?,
         request_timeout_ms: int_at(doc, "server.request_timeout_ms", d.request_timeout_ms, 1, 600000)?,
+        http_threads: int_at(doc, "server.http_threads", d.http_threads, 1, 64)?,
         db: str_at(doc, "store.db", d.db)?,
         workers: int_at(doc, "workers.count", d.workers, 1, 64)?,
         poll_ms: int_at(doc, "workers.poll_ms", d.poll_ms, 1, 60000)?,

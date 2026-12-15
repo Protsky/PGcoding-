@@ -137,8 +137,14 @@ capability could do I/O (#76, the spec already said it was a resource), and pipe
 not close-on-exec, so threads starting programs at once held each other's pipes open
 (#77, a 1-in-1 reproduction with four threads).
 
-Open: the `std.http` server answers one connection at a time; no raw strings; text-only
-HTTP bodies.
+Making jobq's HTTP side concurrent found the next one (#79): copies of a `File` or socket
+kept a closed descriptor number, so a stale copy wrote into the next file opened.
+Resources are now generation-checked handles (every copy sees a close; a close wakes a
+call blocked in another thread), sockets are close-on-exec (#80), and
+`TcpListener.accept_now` (#81) lets jobq answer on 4 threads sharing one listener: a
+stalled client no longer delays anyone.
+
+Open: no raw strings; text-only HTTP bodies.
 
 **Measured.** jobq drains 300 queued `true` jobs at 494 jobs/s with 1 worker and 818
 with 3 (595 with 6 on 4 cores); submitting runs at 850-1,280 requests/s over fresh

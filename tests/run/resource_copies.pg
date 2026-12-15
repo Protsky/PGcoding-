@@ -1,0 +1,94 @@
+// Copies of a File, TcpConn or TcpListener share one handle: closing any copy closes
+// it for all, a later call on any copy is an Err (never a call on the file the OS gave
+// the number to next), and a close from another thread wakes a call blocked on it.
+// Programs started with Proc inherit no socket.
+
+fn files(io: Io) {
+    let fs = io.fs()
+    let a_path = "/tmp/pg_resource_copies_a_{io.rand().int(0, 1000000000)}"
+    let b_path = "/tmp/pg_resource_copies_b_{io.rand().int(0, 1000000000)}"
+    var f = fs.create(a_path).unwrap()
+    var g = f
+    g.close().unwrap()
+    // the descriptor number is free again: the next file is likely to get it
+    var h = fs.create(b_path).unwrap()
+    match f.write_str("through a closed copy\n") {
+        Ok(_) => io.println("write through a closed copy: ok (wrong)"),
+        Err(e) => io.println("write through a closed copy: {e}"),
+    }
+    match f.close() {
+        Ok(_) => io.println("closing it again: ok (wrong)"),
+        Err(e) => io.println("closing it again: {e}"),
+    }
+    h.write_str("b\n").unwrap()
+    h.close().unwrap()
+    io.println("the new file holds: {fs.read_file(b_path).unwrap().trim()}")
+    fs.remove_file(a_path).unwrap()
+    fs.remove_file(b_path).unwrap()
+}
+
+fn sockets(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    let c = net.tcp_connect("127.0.0.1", l.port()).unwrap()
+    let s = l.accept().unwrap()
+    let c2 = c
+    c2.close()
+    match c.write("x") {
+        Ok(_) => io.println("write on a closed copy: ok (wrong)"),
+        Err(e) => io.println("write on a closed copy: {e}"),
+    }
+    io.println("peer of a closed copy: '{c.peer()}'")
+    // the server side sees the end of the stream
+    io.println("server reads: '{s.read(10).unwrap()}'")
+    s.close()
+    match net.poll([c], [], [], 0) {
+        Ok(_) => io.println("poll on a closed connection: ok (wrong)"),
+        Err(e) => io.println("{e}"),
+    }
+    l.close()
+    match l.accept() {
+        Ok(_) => io.println("accept on a closed listener: ok (wrong)"),
+        Err(e) => io.println("accept on a closed listener: {e}"),
+    }
+}
+
+fn close_wakes(io: Io) {
+    let l = io.net().tcp_listen_on("127.0.0.1", 0).unwrap()
+    let t0 = io.clock().now_ms()
+    let r = threads_io(io, [0, 1], fn(io: Io, k: Int) -> Str {
+        if k == 0 {
+            match l.accept() {
+                Ok(_) => "accepted (wrong)",
+                Err(e) => "blocked accept ends: {e != ""}",
+            }
+        } else {
+            io.clock().sleep_ms(100)
+            l.close()
+            "closed"
+        }
+    })
+    io.println("{r}, within 5 s: {io.clock().now_ms() - t0 < 5000}")
+}
+
+fn not_inherited(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    let port = l.port()
+    var child = io.proc().spawn("sleep", ["5"], proc_options()).unwrap()
+    l.close()
+    // had the child inherited the listener, the port would still take connections
+    match net.tcp_connect("127.0.0.1", port) {
+        Ok(_) => io.println("the child kept the port open (wrong)"),
+        Err(_) => io.println("the port is closed while a child runs"),
+    }
+    child.kill().unwrap()
+    let _ = child.wait().unwrap()
+}
+
+fn main(io: Io) {
+    files(io)
+    sockets(io)
+    close_wakes(io)
+    not_inherited(io)
+}

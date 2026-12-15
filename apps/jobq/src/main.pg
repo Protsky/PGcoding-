@@ -248,10 +248,10 @@ fn serve(io: Io, a: cli.Args) -> Result[(), Fail] {
     }
     let tallies = server.serve(io, cfg, lg).map_err(fail)?
     for t in tallies {
-        let what = if t.worker == 0 { "http" } else { "worker" }
+        let what = if t.worker < 0 { "http" } else { "worker" }
         lg.at(io.clock().unix_ms()).info(io.console(), "stopped", [
             log.str("thread", what),
-            log.int("n", t.worker),
+            log.int("n", t.worker.abs()),
             log.int("ran", t.ran),
             log.int("done", t.done),
             log.int("retried", t.retried),

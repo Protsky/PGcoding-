@@ -357,15 +357,31 @@ check(not alive and not os.path.exists(marker), "its process is gone")
 check(one.http("POST", f"/jobs/{long}/cancel", "ann")[0] == 200, "cancelling it again is idempotent")
 
 # ------------------------------------------------------------------------------------
-section("a slow client")
-sock = socket.create_connection(("127.0.0.1", one.port))
-sock.sendall(b"GET /health HTTP/1.1\r\n")  # and nothing more
+section("slow clients (4 HTTP threads)")
+
+
+def stall():
+    k = socket.create_connection(("127.0.0.1", one.port))
+    k.settimeout(10)
+    k.sendall(b"GET /health HTTP/1.1\r\n")  # and nothing more
+    return k
+
+
+stalled = [stall()]
+time.sleep(0.1)
 t0 = time.time()
 st, _, _ = one.http("GET", "/health")
 took = time.time() - t0
-check(st == 200 and 0.5 < took < 3, f"a client that stalls holds others up only for the request timeout ({took:.2f} s)")
-check(sock.recv(100) == b"", "and its connection is closed")
-sock.close()
+check(st == 200 and took < 0.5, f"a client that stalls does not hold others up ({took:.2f} s)")
+stalled += [stall() for _ in range(3)]
+time.sleep(0.1)
+t0 = time.time()
+st, _, _ = one.http("GET", "/health")
+took = time.time() - t0
+check(st == 200 and 0.4 < took < 3, f"with every HTTP thread held, a request waits only for the request timeout ({took:.2f} s)")
+check(all(k.recv(100) == b"" for k in stalled), "and the stalled connections are closed")
+for k in stalled:
+    k.close()
 
 # ------------------------------------------------------------------------------------
 section("graceful stop and crash recovery")
