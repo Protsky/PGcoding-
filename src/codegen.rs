@@ -5631,6 +5631,10 @@ impl<'a> Gen<'a> {
                 code: self.materialize(format!("pg_fs_exists({})", v(1)), &Ty::Bool),
                 owned: false,
             },
+            FsIsDir => Val {
+                code: self.materialize(format!("pg_fs_is_dir({})", v(1)), &Ty::Bool),
+                owned: false,
+            },
             FsListDir | TcpRead | TcpConnect | TcpListen | TcpAccept => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);

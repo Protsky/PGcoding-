@@ -325,6 +325,28 @@ pub fn __str_is_empty(s: Str) -> Bool {
     s.len() == 0
 }
 
+/// `s.trim_start()`: `s` without its leading ASCII whitespace.
+pub fn __str_trim_start(s: Str) -> Str {
+    var i = 0
+    while i < s.len() && __trim_byte(s.byte_at(i)) {
+        i += 1
+    }
+    s.slice(i, s.len())
+}
+
+/// `s.trim_end()`: `s` without its trailing ASCII whitespace.
+pub fn __str_trim_end(s: Str) -> Str {
+    var j = s.len()
+    while j > 0 && __trim_byte(s.byte_at(j - 1)) {
+        j -= 1
+    }
+    s.slice(0, j)
+}
+
+fn __trim_byte(b: Int) -> Bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
 pub fn is_empty[T](xs: [T]) -> Bool {
     xs.len() == 0
 }

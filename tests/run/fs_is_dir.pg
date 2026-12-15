@@ -1,0 +1,8 @@
+fn main(io: Io) -> Result[(), Str] {
+    let fs = io.fs()
+    let f = "pg_is_dir_probe.txt"
+    fs.write_file(f, "x")?
+    io.println("{fs.is_dir(".")} {fs.is_dir(f)} {fs.is_dir("no_such_dir_here")}")
+    fs.remove_file(f)?
+    Ok(())
+}

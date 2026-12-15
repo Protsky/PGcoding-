@@ -1843,6 +1843,10 @@ static bool pg_fs_exists(PgStr *path) {
     struct stat st;
     return stat(path->data, &st) == 0;
 }
+static bool pg_fs_is_dir(PgStr *path) {
+    struct stat st;
+    return stat(path->data, &st) == 0 && S_ISDIR(st.st_mode);
+}
 static PgStr *pg_fs_remove(PgStr *path) {
     return remove(path->data) == 0 ? NULL : pg_errno_err("cannot remove", path);
 }

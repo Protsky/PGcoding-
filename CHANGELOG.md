@@ -28,6 +28,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- A line starting with `&&` or `||` continues the condition above it; `pg fmt` indents
+  continuation lines (after a trailing operator or before `&&`/`||`) one level deeper.
+- `Fs.is_dir`, `Str.trim_start`, `Str.trim_end`; `http.status_text` knows every standard
+  status code.
 - A test may take the program's `Io`: `test "name" (io: Io) { ... }`.
 - A struct literal may name a type alias of the struct (`type Q = P; Q { x: 1 }`).
 - A closure whose body ends in a statement returns `()` (`fn(x: Int) { let _ = f(x) }`).

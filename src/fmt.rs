@@ -320,6 +320,7 @@ pub fn format(src: &str, file: u32) -> Result<String> {
     }
     let mut out = String::new();
     let mut stack: Vec<usize> = Vec::new(); // line index where each open bracket was opened
+    let mut kinds: Vec<bool> = Vec::new(); // whether each open bracket is a `{`
     let mut blank_pending = false;
     let mut last_was_open = true; // suppress blank lines at the start of a block
     let mut line_indent: Vec<usize> = vec![0; lines.len()];
@@ -346,10 +347,20 @@ pub fn format(src: &str, file: u32) -> Result<String> {
             }
         }
         let first = &line[0];
+        // a line that continues an expression: after a line ending in a binary operator,
+        // or starting with `&&` / `||`
+        let prev_line = lines[..li].iter().rev().find(|l| !l.is_empty());
+        let after_op = prev_line
+            .and_then(|l| l.last())
+            .is_some_and(|t| t.k == K::Punct && binary_op(&t.s) && t.s != "|");
+        // (inside parentheses or brackets the bracket already indents the line)
+        let in_block = kinds.last().is_none_or(|b| *b);
         if (first.k == K::Word && matches!(first.s.as_str(), "requires" | "ensures" | "decreases"))
             || (first.k == K::Punct && first.s == ".")
+            || (in_block && first.k == K::Punct && matches!(first.s.as_str(), "&&" | "||"))
+            || (in_block && after_op && k == 0)
         {
-            indent += 1; // contracts and method-chain continuations
+            indent += 1; // contracts, method chains and other continuations
         }
         line_indent[li] = indent;
         let starts_with_close = k > 0;
@@ -370,8 +381,10 @@ pub fn format(src: &str, file: u32) -> Result<String> {
             if t.k == K::Punct {
                 if is_open(&t.s) {
                     stack.push(li);
+                    kinds.push(t.s == "{");
                 } else if is_close(&t.s) {
                     stack.pop();
+                    kinds.pop();
                 }
             }
             prev2 = prev;

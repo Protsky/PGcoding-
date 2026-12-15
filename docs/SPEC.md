@@ -27,12 +27,14 @@ Where the implementation and this text disagree, it is a bug in one of them.
 
 Semicolons are optional: `;` separates statements written on one line, and a newline ends a statement when the previous token can end an
 expression (an identifier, literal, `)`, `]`, `}`, `return`, `break`, `continue`), and
-the newline is not inside `(` or `[`. Two exceptions keep common layouts working:
+the newline is not inside `(` or `[`. Three exceptions keep common layouts working:
 
 - a line that starts with `.` continues the previous expression (method chains);
+- a line that starts with `&&` or `||` continues the condition above it (no statement
+  can start with them), so a long `if` or `while` condition can be split before them;
 - `}` followed by a newline and `else` continues the `if`.
 
-A line that starts with a binary operator does not continue the line above: break a long
+A line that starts with any other binary operator does not continue the line above: break a long
 expression after the operator (`a + b -` then `c`). A line starting with `-` would read as
 a separate statement `-c`, so a statement that only combines values with operators and
 has no effect is an error (E0328).
@@ -902,7 +904,7 @@ fn main(io: Io) {
 |---|---|---|
 | `Io` | `main` | everything below, plus `print println eprintln read_line read_file write_file args exit clock_ms random_int` |
 | `Console` | `io.console()` | `print(s)`, `println(s)`, `eprintln(s)`, `read_line() -> Option[Str]` |
-| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
+| `Fs` | `io.fs()` | `read_file(p) -> Result[Str, Str]`, `write_file(p, s)`, `append_file(p, s)`, `remove_file(p)` (all `Result[(), Str]`), `exists(p) -> Bool`, `is_dir(p) -> Bool`, `list_dir(p) -> Result[[Str], Str]`, `read_bytes(p) -> Result[[UInt8], Str]`, `write_bytes(p, bs)` |
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |
@@ -932,7 +934,7 @@ overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UIn
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
 **Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
-parse_int parse_float byte_at chars bytes replace repeat lines is_empty`; `chr(n)` is the
+parse_int parse_float byte_at chars bytes replace repeat lines is_empty trim_start trim_end`; `chr(n)` is the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
 Unicode scalar value (0 to 0x10FFFF, not a surrogate), so every `Str` stays valid UTF-8. `to_upper` and `to_lower` change ASCII letters only (`"é"` stays as it is). `parse_int` takes an optional sign
 and decimal digits (`"+5"`, `"-07"`), `None` if the value does not fit in `Int`;

@@ -1,0 +1,18 @@
+fn main(io: Io) {
+    let a = 1
+    let x = a > 0 &&
+        a < 5
+    if a > 0 &&
+        a < 5 {
+        io.println("in")
+    }
+    while a > 5 ||
+        a < 0 {
+        break
+    }
+    if a > 0
+        && a < 5 {
+        io.println("lead")
+    }
+    io.println(x)
+}

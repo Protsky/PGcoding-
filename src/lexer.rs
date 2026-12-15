@@ -374,7 +374,12 @@ impl<'a> Lexer<'a> {
             let in_braces = matches!(stack.last(), None | Some(b'{'));
             if (saw_newline || self.peek() == 0) && in_braces {
                 if let Some(last) = out.last() {
-                    let continues = self.peek() == b'.' && self.peek2() != b'.';
+                    // a line starting with `.method`, `&&` or `||` continues the one before
+                    // (no statement can start with them)
+                    let (c1, c2) = (self.peek(), self.peek2());
+                    let continues = (c1 == b'.' && c2 != b'.')
+                        || (c1 == b'&' && c2 == b'&')
+                        || (c1 == b'|' && c2 == b'|');
                     if ends_statement(&last.tok) && !continues {
                         out.push(Token {
                             tok: Tok::Semi,
