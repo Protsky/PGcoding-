@@ -1007,6 +1007,18 @@ static void pg_buf_bytes(PgBuf *b, const char *p, int64_t n) {
     memcpy(b->data + b->len, p, (size_t)n);
     b->len += n;
 }
+/* room for `n` more bytes (and the final NUL) without writing them */
+static void pg_buf_reserve(PgBuf *b, int64_t n) {
+    if (b->len + n + 1 > b->cap) {
+        int64_t cap = b->cap;
+        while (b->len + n + 1 > cap) cap *= 2;
+        PgStr *s = PG_BUF_STR(b);
+        s->cap = b->cap;
+        s = pg_str_grow(s, b->len, cap);
+        b->cap = s->cap;
+        b->data = s->data;
+    }
+}
 static void pg_buf_cstr(PgBuf *b, const char *s) { pg_buf_bytes(b, s, (int64_t)strlen(s)); }
 static void pg_buf_str(PgBuf *b, PgStr *s) { pg_buf_bytes(b, s->data, s->len); }
 static PgStr *pg_buf_finish(PgBuf *b) {
@@ -2663,9 +2675,14 @@ static bool pg_read_all(PgStr *path, PgBuf *b, PgStr **err) {
     pg_os_done(t);
     if (!f) { *err = pg_cstr_err("cannot open", path); return false; }
     pg_buf_init(b);
-    char tmp[65536];
-    size_t n;
-    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) pg_buf_bytes(b, tmp, (int64_t)n);
+    /* straight into the buffer: a 64 KB array on the stack overflowed WASI's 64 KB stack
+     * (silently: wasm has no guard page) and a task's smallest stack */
+    for (;;) {
+        if (b->cap - b->len < 4096 + 1) pg_buf_reserve(b, b->len < 65536 ? 65536 : b->len);
+        size_t n = fread(b->data + b->len, 1, (size_t)(b->cap - b->len - 1), f);
+        if (n == 0) break;
+        b->len += (int64_t)n;
+    }
     if (ferror(f)) {
         *err = pg_cstr_err("cannot read", path);
         fclose(f);
@@ -4742,7 +4759,7 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     int64_t sent = 0;
     int fin = pin[1], fo = pout[0], fe = perr[0];
     if (!input || input->len == 0) { close(fin); fin = -1; }
-    char buf[65536];
+    char buf[16384]; /* tasks may run on 64 KB stacks */
     while (fo >= 0 || fe >= 0) {
         struct pollfd ps[3];
         int np = 0, io = -1, ie = -1, ii = -1;
@@ -4819,7 +4836,7 @@ static PgArr *pg_bytes_of(const char *b, size_t n) {
 /* reads what `fd` has into the buffer, keeping at most `max` bytes in all (-1: no limit);
  * closes it at end of stream */
 static void pg_exec_drain(int *fd, char **b, size_t *n, size_t *cap, int64_t max, bool *trunc) {
-    char buf[65536];
+    char buf[16384]; /* tasks may run on 64 KB stacks */
     ssize_t r = read(*fd, buf, sizeof buf);
     if (r > 0) {
         size_t keep = (size_t)r;
@@ -5375,8 +5392,11 @@ static void *pg_par_thread(void *arg) {
     pg_rng_state ^= (uint64_t)(uintptr_t)&arg * 0x2545F4914F6CDD1Dull + (uint64_t)time(NULL);
     pg_par_run((PgParJob *)arg);
     pg_node_flush();
+#ifndef PG_WASI
+    /* WASI has no tasks: no task stacks or scheduler to free */
     pg_co_stacks_flush();
     pg_sched_free();
+#endif
     __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }

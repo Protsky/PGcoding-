@@ -1,0 +1,15 @@
+// Recursion deeper than a 64 KB stack holds. On WASI, wasm-ld's default 64 KB stack
+// overflowed into the program's data without any error (wasm has no guard page); PG now
+// links a 1 MB stack placed first in memory, so an overflow traps instead.
+fn depth(n: Int, xs: [Int]) -> Int {
+    if n == 0 {
+        xs.len()
+    } else {
+        let d = depth(black_box(n - 1), xs)
+        d + black_box(1)
+    }
+}
+
+fn main(io: Io) {
+    io.println("{depth(3000, [1, 2, 3])}")
+}

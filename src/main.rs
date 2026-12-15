@@ -803,6 +803,10 @@ fn real_main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+        // a 1 MB stack (wasm-ld's default is 64 KB), placed first in memory: wasm has no
+        // guard page, so a stack that overflows runs below address 0 and traps instead of
+        // writing over the program's data (as Rust's wasm targets do)
+        ldflags.push("-Wl,--stack-first,-z,stack-size=1048576".into());
         if triple == "wasm32-wasi-threads" {
             // threads share an imported memory, which needs a maximum size
             cflags.push("-pthread".into());

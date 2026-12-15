@@ -119,6 +119,8 @@ fn run_programs() {
                 "1"
             };
             cmd.env("ASAN_OPTIONS", format!("detect_leaks={}", leaks));
+            // like `output()`: no stdin unless the test gives one
+            cmd.stdin(std::process::Stdio::null());
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
@@ -130,6 +132,8 @@ fn run_programs() {
                 cmd.arg("--link").arg(&native);
             }
             cmd.arg(&f);
+            // like `output()`: no stdin unless the test gives one
+            cmd.stdin(std::process::Stdio::null());
             if stdin_path.exists() {
                 cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
             }
@@ -198,8 +202,11 @@ fn test_blocks() {
         .into_iter()
         .filter(|f| !f.ends_with("prelude.pg"));
     for f in files("tests/test").into_iter().chain(std_modules) {
-        let out = output_within(pg().arg("test").arg(&f), PROGRAM_SECONDS)
-            .unwrap_or_else(|why| panic!("{}: {}", f.display(), why));
+        let out = output_within(
+            pg().arg("test").arg(&f).stdin(std::process::Stdio::null()),
+            PROGRAM_SECONDS,
+        )
+        .unwrap_or_else(|why| panic!("{}: {}", f.display(), why));
         assert!(
             out.status.success(),
             "{} failed:\n{}{}",
@@ -1353,11 +1360,33 @@ fn wasm_suite(target: &str, required_env: &str) {
         "event_loop",
         "stdlib",
         "refinements",
+        // networking
+        "http_handle_within",
+        "http_robust",
+        "net_accept_now",
+        "net_listen_on",
+        "net_poll",
+        "resource_copies",
+        "tcp_options",
+        "text_boundaries",
+        // processes other than `Proc.run`
+        "proc_exec",
+        "proc_spawn",
+        "proc_spawn_threads",
+        // catching a panic
+        "arr_truncate",
+        "loop_versioning",
+        // file modes and `/tmp`, which WASI has not (only the current directory is mapped)
+        "fs_ops",
     ];
+    // threads for blocking I/O: on wasm32-wasi-threads only
+    let needs_threads = ["threads_io", "threads_io_tasks", "proc_pipes_threads"];
     let mut failures = Vec::new();
     for f in files("tests/run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
-        if native_only.contains(&stem.as_str()) {
+        if native_only.contains(&stem.as_str())
+            || (target != "wasm32-wasi-threads" && needs_threads.contains(&stem.as_str()))
+        {
             continue;
         }
         let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
@@ -1369,10 +1398,17 @@ fn wasm_suite(target: &str, required_env: &str) {
         }
         cmd.arg(&f);
         let stdin_path = f.with_extension("in");
+        cmd.stdin(std::process::Stdio::null());
         if stdin_path.exists() {
             cmd.stdin(std::fs::File::open(&stdin_path).unwrap());
         }
-        let out = cmd.output().unwrap();
+        let out = match output_within(&mut cmd, PROGRAM_SECONDS) {
+            Ok(o) => o,
+            Err(why) => {
+                failures.push(format!("{} ({}): {}", f.display(), target, why));
+                continue;
+            }
+        };
         let stdout = String::from_utf8_lossy(&out.stdout);
         if stdout != expected.replace("#panic\n", "") {
             failures.push(format!(

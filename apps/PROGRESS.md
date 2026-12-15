@@ -309,3 +309,16 @@ executables, with 0 failures. The compiler cross-builds for `x86_64-pc-windows-g
 in this container, so the Windows compiler was not run. `release.yml` and `pages.yml`
 need Actions too: the beta cannot be published until billing is fixed or the
 repository is public (public repositories get Actions minutes and Pages free).
+
+**CI runs again (the repository is public).** Its first runs found four bugs that the
+local gates could not see (BUGS #111-#114): `pg bench` did not build with GCC 14, no
+program built for WASI (`<fcntl.h>`) or for WASI threads, and, the serious one, a WASI
+stack deeper than 64 KB silently overwrote the program's data, which one `read_file`
+was enough to cause. The WASI SDK and wasmtime that CI uses are now installed here too;
+with them every test program was run on the three WASI targets, and those that use
+what WASI lacks (networking, processes other than `Proc.run`, catching a panic, file
+modes, threads outside `wasm32-wasi-threads`) are listed as native-only in the e2e
+suite with the reason. `clock_ns.pg` assumed a monotonic clock is past 1 ms at start,
+which WASI's is not; it now measures a 2 ms sleep. The e2e suite kills a test program
+after 180 s and names it, so that a program that hangs (as on macOS and Windows in the
+first runs) no longer stops the whole job without saying which one.
