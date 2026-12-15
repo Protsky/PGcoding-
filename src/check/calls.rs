@@ -1070,7 +1070,10 @@ impl Checker {
         let recv_expect = match expected {
             Some(t @ Ty::Array(_))
                 if matches!(recv.kind, ExprKind::Array(_))
-                    && matches!(name, "repeat" | "concat" | "slice" | "reversed" | "sorted" | "take" | "skip") =>
+                    && matches!(
+                        name,
+                        "repeat" | "concat" | "slice" | "reversed" | "sorted" | "take" | "skip"
+                    ) =>
             {
                 Some(t.clone())
             }

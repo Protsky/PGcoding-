@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `--sanitize` (AddressSanitizer + UBSan) and `--sanitize=thread` for `run`, `test`,
+  `build` and `bench`: checks the runtime, generated C and linked C code.
 - Constants may hold struct literals of non-generic structs and read their fields
   (`const ORIGIN: Point = Point { x: 0, y: 0 }`, `const W: Int = BOX.hi.x`).
 - `bench "name" { ... }` blocks and `pg bench`: calibrated, optimized micro-benchmarks

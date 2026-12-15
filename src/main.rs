@@ -141,6 +141,10 @@ options:
   --profile         run optimized and sample where the time goes: a table of functions
                     at exit and folded stacks for flame graphs in pg-profile.folded
                     ($PG_PROFILE_OUT); Linux and macOS
+  --sanitize[=thread]
+                    build with AddressSanitizer and UndefinedBehaviorSanitizer (or
+                    ThreadSanitizer): any memory or UB error in the generated C, the runtime
+                    or linked C code stops the program with a report
   --no-contracts    do not check `requires`/`ensures` at run time (bounds and overflow
                     checks the verifier removed stay in: their proofs may use contracts)
   --no-moves        always copy references (disable last-use moves and owned parameters)
@@ -175,6 +179,8 @@ struct Opts {
     filter: Vec<String>,
     /// `pg test --coverage`: report which lines of the program the run executed
     coverage: bool,
+    /// `--sanitize[=address|thread]`: build with the C compiler's sanitizers
+    sanitize: Option<String>,
 }
 
 /// The checker, verifier and code generator recurse over the program; deeply nested code
@@ -221,6 +227,7 @@ fn real_main() -> ExitCode {
         compare: None,
         filter: vec![],
         coverage: false,
+        sanitize: None,
     };
     match cmd.as_str() {
         "new" | "add" | "fetch" | "update" | "search" => return pkg_cmd(&cmd, &args),
@@ -262,6 +269,10 @@ fn real_main() -> ExitCode {
                     opts.profile = true;
                 }
                 "--coverage" => opts.coverage = true,
+                "--sanitize" => opts.sanitize = Some("address".into()),
+                s if s.starts_with("--sanitize=") => {
+                    opts.sanitize = Some(s["--sanitize=".len()..].to_string())
+                }
                 "--no-contracts" => opts.contracts = false,
                 "--no-moves" => opts.moves = false,
                 "--check" => opts.check_only = true,
@@ -593,6 +604,7 @@ fn real_main() -> ExitCode {
         && opts.link.is_empty()
         && !debug
         && !opts.coverage
+        && opts.sanitize.is_none()
         && !uses_threads
         && std::env::var_os("PG_NO_TCC").is_none()
         && !cfg!(windows)
@@ -719,6 +731,33 @@ fn real_main() -> ExitCode {
         }
         cflags.push("--coverage".into());
         ldflags.push("--coverage".into());
+    }
+    if let Some(kind) = &opts.sanitize {
+        let flags: &[&str] = match kind.as_str() {
+            "address" => &[
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+            ],
+            "thread" => &["-fsanitize=thread"],
+            _ => {
+                eprintln!(
+                    "error: --sanitize takes `address` (with undefined behaviour) or `thread`"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        if wasm || cfg!(windows) {
+            eprintln!("error: --sanitize works on native Linux and macOS builds");
+            return ExitCode::from(1);
+        }
+        cflags.extend(flags.iter().map(|f| f.to_string()));
+        ldflags.extend(flags.iter().map(|f| f.to_string()));
+        if !opts.release {
+            // sanitizers on -O0 code are slow; -O1 keeps line numbers usable
+            cflags.retain(|f| f != "-O0");
+            cflags.push("-O1".into());
+        }
     }
     let job = build::Job {
         compiler: &compiler,
@@ -1552,12 +1591,14 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             }
         }
         "search" => {
-            let term = args.iter().find(|a| !a.starts_with('-')).map(|t| t.to_lowercase()).unwrap_or_default();
+            let term = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(|t| t.to_lowercase())
+                .unwrap_or_default();
             let hits: Vec<pkg::IndexEntry> = pkg::index()
                 .into_iter()
-                .filter(|e| {
-                    e.name.contains(&term) || e.description.to_lowercase().contains(&term)
-                })
+                .filter(|e| e.name.contains(&term) || e.description.to_lowercase().contains(&term))
                 .collect();
             if hits.is_empty() {
                 println!("no package matches `{}`", term);
@@ -1585,7 +1626,8 @@ fn pkg_cmd(cmd: &str, args: &[String]) -> ExitCode {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    k @ ("--path" | "--git" | "--rev" | "--dir" | "--version" | "--registry" | "--key") => {
+                    k @ ("--path" | "--git" | "--rev" | "--dir" | "--version" | "--registry"
+                    | "--key") => {
                         i += 1;
                         let Some(v) = args.get(i) else {
                             return fail(format!("{} needs a value", k));

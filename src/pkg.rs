@@ -557,7 +557,10 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
             } else if let Some(p) = spec.get("path").and_then(|v| v.as_str()) {
                 Source::Path(dir.join(p))
             } else if let Some(u) = spec.get("git").and_then(|v| v.as_str()) {
-                let sub = spec.get("dir").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let sub = spec
+                    .get("dir")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 if let Some(d) = &sub
                     && !valid_subdir(d)
                 {
@@ -635,20 +638,36 @@ pub fn index() -> Vec<IndexEntry> {
     let Ok(t) = parse_toml(&src) else {
         return vec![];
     };
-    let repo = t.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let repo = t
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut out = vec![];
     for (name, v) in &t {
         let Value::Table(e) = v else { continue };
         let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let allow = match e.get("allow") {
-            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|x| x.to_string()).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|x| x.to_string())
+                .collect(),
             _ => vec![],
         };
         out.push(IndexEntry {
             name: name.clone(),
             description: s("description"),
-            repo: if s("repo").is_empty() { repo.clone() } else { s("repo") },
-            dir: if s("dir").is_empty() { format!("packages/{}", name) } else { s("dir") },
+            repo: if s("repo").is_empty() {
+                repo.clone()
+            } else {
+                s("repo")
+            },
+            dir: if s("dir").is_empty() {
+                format!("packages/{}", name)
+            } else {
+                s("dir")
+            },
             allow,
             system: s("system"),
         });
@@ -909,11 +928,22 @@ pub fn resolve(root: &Path, update: bool, frozen: bool) -> Result<Resolved, Stri
                         // cannot do that
                         let sparse = sub.as_ref().is_some_and(|sd| {
                             git(
-                                &["clone", "--quiet", "--filter=blob:none", "--no-checkout", url, &dest.to_string_lossy()],
+                                &[
+                                    "clone",
+                                    "--quiet",
+                                    "--filter=blob:none",
+                                    "--no-checkout",
+                                    url,
+                                    &dest.to_string_lossy(),
+                                ],
                                 None,
                             )
                             .is_ok()
-                                && git(&["sparse-checkout", "set", "--no-cone", &format!("/{}/", sd)], Some(&dest)).is_ok()
+                                && git(
+                                    &["sparse-checkout", "set", "--no-cone", &format!("/{}/", sd)],
+                                    Some(&dest),
+                                )
+                                .is_ok()
                         });
                         if !sparse {
                             let _ = std::fs::remove_dir_all(&dest);

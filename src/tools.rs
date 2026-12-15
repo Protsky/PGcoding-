@@ -219,7 +219,16 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
 /// Capabilities, and the network resources made from `Net` (a function given a
 /// `TcpConn` uses the network as surely as one given `Net`).
 const CAP_NAMES: [&str; 10] = [
-    "Io", "Fs", "Net", "Clock", "Rand", "Env", "Console", "Proc", "TcpListener", "TcpConn",
+    "Io",
+    "Fs",
+    "Net",
+    "Clock",
+    "Rand",
+    "Env",
+    "Console",
+    "Proc",
+    "TcpListener",
+    "TcpConn",
 ];
 
 /// The capability types a function takes, e.g. `Io` or `Fs, Clock`, also inside arrays,

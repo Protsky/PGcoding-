@@ -39,17 +39,24 @@ pub fn report(build_dir: &Path, file_names: &[String]) -> Result<(), String> {
         ));
     }
     // the program's own files: not the prelude, the std modules or generated code
-    let own = |f: &str| !f.starts_with('<') && f.ends_with(".pg") && file_names.iter().any(|n| n == f);
+    let own =
+        |f: &str| !f.starts_with('<') && f.ends_with(".pg") && file_names.iter().any(|n| n == f);
     let mut lines: BTreeMap<String, BTreeMap<u64, u64>> = BTreeMap::new();
     for doc in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(j) = json::parse(doc) else { continue };
-        let Json::Arr(files) = j.get("files") else { continue };
+        let Json::Arr(files) = j.get("files") else {
+            continue;
+        };
         for f in files {
-            let Some(name) = f.get("file").str() else { continue };
+            let Some(name) = f.get("file").str() else {
+                continue;
+            };
             if !own(name) {
                 continue;
             }
-            let Json::Arr(ls) = f.get("lines") else { continue };
+            let Json::Arr(ls) = f.get("lines") else {
+                continue;
+            };
             let entry = lines.entry(name.to_string()).or_default();
             for l in ls {
                 let (Some(n), Some(c)) = (l.get("line_number").num(), l.get("count").num()) else {
@@ -77,7 +84,11 @@ pub fn report(build_dir: &Path, file_names: &[String]) -> Result<(), String> {
         let hit = ls.values().filter(|c| **c > 0).count();
         all_hit += hit;
         all_total += total;
-        let missed: Vec<u64> = ls.iter().filter(|(_, c)| **c == 0).map(|(l, _)| *l).collect();
+        let missed: Vec<u64> = ls
+            .iter()
+            .filter(|(_, c)| **c == 0)
+            .map(|(l, _)| *l)
+            .collect();
         text.push_str(&format!(
             "  {}  {}/{} lines  {:.1}%{}\n",
             shown,

@@ -192,7 +192,8 @@ test "clamps" {
 - `requires` / `ensures` are checked; the verifier proves what it can at compile time
   (`pg verify`) and keeps a run-time check for the rest. `pg test` runs `test` blocks and
   derives property tests from contracts; a test that needs I/O takes `(io: Io)`;
-  `pg test --coverage` reports the lines no test ran.
+  `pg test --coverage` reports the lines no test ran; `--sanitize` builds with
+  AddressSanitizer and UBSan (`--sanitize=thread`: ThreadSanitizer).
 - `bench "name" { black_box(f(black_box(n))) }` and `pg bench` measure optimized code.
 
 ## Capabilities and concurrency

@@ -2951,7 +2951,12 @@ fn habit_hints() {
 
 #[test]
 fn test_coverage() {
-    let has = |t: &str| Command::new(t).arg("--version").output().is_ok_and(|o| o.status.success());
+    let has = |t: &str| {
+        Command::new(t)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
     if !cfg!(unix) || !has("gcov") || !has("gcc") {
         return;
     }
@@ -2971,10 +2976,23 @@ fn test_coverage() {
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let lcov = std::fs::read_to_string(d.join("pg-coverage.lcov")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&d);
-    assert!(out.status.success(), "{}{}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}{}",
+        text,
+        String::from_utf8_lossy(&out.stderr)
+    );
     // line 3 (`-1`) and the uncalled `unused` (9-10) never ran
-    assert!(text.contains("t.pg") && text.contains("not run: 3, 9-10"), "{}", text);
-    assert!(lcov.contains("DA:3,0") && lcov.contains("DA:5,1"), "{}", lcov);
+    assert!(
+        text.contains("t.pg") && text.contains("not run: 3, 9-10"),
+        "{}",
+        text
+    );
+    assert!(
+        lcov.contains("DA:3,0") && lcov.contains("DA:5,1"),
+        "{}",
+        lcov
+    );
 }
 
 #[test]
@@ -2986,21 +3004,104 @@ fn bench_blocks() {
         "fn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\n\nfn main() {}\n\ntest \"fib\" {\n    assert(fib(10) == 55)\n}\n\nbench \"fib 15\" {\n    black_box(fib(black_box(15)))\n}\n\nbench \"text\" {\n    let s = black_box(\"ab\".repeat(10))\n    black_box(s.len())\n}\n",
     )
     .unwrap();
-    let bench = pg().args(["bench", "b.pg"]).env("PG_BENCH_MS", "20").current_dir(&d).output().unwrap();
+    let bench = pg()
+        .args(["bench", "b.pg"])
+        .env("PG_BENCH_MS", "20")
+        .current_dir(&d)
+        .output()
+        .unwrap();
     let filtered = pg()
         .args(["bench", "b.pg", "--filter", "text"])
         .env("PG_BENCH_MS", "20")
         .current_dir(&d)
         .output()
         .unwrap();
-    let test = pg().args(["test", "b.pg"]).current_dir(&d).output().unwrap();
+    let test = pg()
+        .args(["test", "b.pg"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&d);
     let out = String::from_utf8_lossy(&bench.stdout).to_string();
-    assert!(bench.status.success(), "{}{}", out, String::from_utf8_lossy(&bench.stderr));
-    assert!(out.contains("bench fib 15") && out.contains("bench text") && out.contains("/iter"), "{}", out);
+    assert!(
+        bench.status.success(),
+        "{}{}",
+        out,
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    assert!(
+        out.contains("bench fib 15") && out.contains("bench text") && out.contains("/iter"),
+        "{}",
+        out
+    );
     let f = String::from_utf8_lossy(&filtered.stdout).to_string();
     assert!(f.contains("bench text") && !f.contains("fib 15"), "{}", f);
     // `pg test` checks the benches but runs only the tests
     let t = String::from_utf8_lossy(&test.stdout).to_string();
-    assert!(test.status.success() && t.contains("1 passed") && !t.contains("bench"), "{}", t);
+    assert!(
+        test.status.success() && t.contains("1 passed") && !t.contains("bench"),
+        "{}",
+        t
+    );
+}
+
+#[test]
+fn sanitize_flag() {
+    let ok = Command::new("cc")
+        .args([
+            "-fsanitize=address,undefined",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            "/dev/null",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(b"int main(void){return 0;}")?;
+            c.wait()
+        })
+        .is_ok_and(|s| s.success());
+    if !cfg!(target_os = "linux") || !ok {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-san-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    // a clean program runs; C code with a heap overflow, linked through `unsafe extern`,
+    // is stopped by AddressSanitizer
+    std::fs::write(d.join("bad.c"), "#include <stdlib.h>\nlong long poke(long long i) { char *p = malloc(4); p[i] = 1; long long r = p[0]; free(p); return r; }\n").unwrap();
+    std::fs::write(
+        d.join("t.pg"),
+        "unsafe extern fn poke(i: Int) -> Int = \"poke\"\n\nfn main(io: Io) {\n    let xs = [3, 1, 2].sorted()\n    io.println(\"{xs} {poke(io.args().len() + 2)}\")\n}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        pg().args(["run", "--sanitize", "--link", "bad.c", "t.pg"])
+            .args(args)
+            .current_dir(&d)
+            .output()
+            .unwrap()
+    };
+    let good = run(&[]);
+    let bad = run(&["a", "b"]);
+    let _ = std::fs::remove_dir_all(&d);
+    let text = String::from_utf8_lossy(&good.stdout).to_string();
+    assert!(
+        good.status.success() && text.starts_with("[1, 2, 3]"),
+        "{}{}",
+        text,
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let err = String::from_utf8_lossy(&bad.stderr).to_string();
+    assert!(
+        !bad.status.success()
+            && (err.contains("heap-buffer-overflow") || err.contains("runtime error")),
+        "{}",
+        err
+    );
 }

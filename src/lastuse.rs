@@ -552,7 +552,10 @@ pub struct FnMoves {
 /// unique and the write needs no copy.
 fn param_matches(f: &TFn) -> Vec<(Key, LocalId, Vec<LocalId>)> {
     fn heapy(t: &Ty) -> bool {
-        !matches!(t, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never)
+        !matches!(
+            t,
+            Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never
+        )
     }
     fn ex(f: &TFn, e: &TExpr, out: &mut Vec<(Key, LocalId, Vec<LocalId>)>) {
         match &e.kind {
@@ -915,7 +918,10 @@ pub fn analyze_program(
                     || fm.param_matches.iter().any(|(mk, m, binds)| {
                         *m == pid
                             && fm.movable.contains(mk)
-                            && fm.sinks.iter().any(|(k, c)| binds.contains(&k.3) && sunk(k, c))
+                            && fm
+                                .sinks
+                                .iter()
+                                .any(|(k, c)| binds.contains(&k.3) && sunk(k, c))
                     });
                 if consumed {
                     owned.get_mut(name).unwrap()[i] = true;

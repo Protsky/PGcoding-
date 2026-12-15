@@ -166,7 +166,9 @@ impl Checker {
                 _ => match self.const_eval(base)? {
                     CVal::Struct(_, fs) => match fs.iter().find(|(f, _)| f == name) {
                         Some((_, v)) => v.clone(),
-                        None => return Err(fail(sp, format!("no field `{}` in this constant", name))),
+                        None => {
+                            return Err(fail(sp, format!("no field `{}` in this constant", name)));
+                        }
                     },
                     _ => return Err(fail(sp, "field access is not a constant expression")),
                 },
@@ -323,16 +325,21 @@ impl Checker {
                     match fs.iter().filter(|(g, _)| g == f).count() {
                         1 => {}
                         0 => {
-                            return Err(err(sp, "E0310", format!("missing field `{}` in `{}`", f, name)))
+                            return Err(err(
+                                sp,
+                                "E0310",
+                                format!("missing field `{}` in `{}`", f, name),
+                            ));
                         }
-                        _ => {
-                            return Err(err(sp, "E0310", format!("field `{}` given twice", f)))
-                        }
+                        _ => return Err(err(sp, "E0310", format!("field `{}` given twice", f))),
                     }
                     let v = &fs.iter().find(|(g, _)| g == f).unwrap().1;
                     self.const_fits(v, fty, sp)?;
                 }
-                if let Some((g, _)) = fs.iter().find(|(g, _)| !s.fields.iter().any(|(f, _)| f == g)) {
+                if let Some((g, _)) = fs
+                    .iter()
+                    .find(|(g, _)| !s.fields.iter().any(|(f, _)| f == g))
+                {
                     return Err(err(sp, "E0310", format!("`{}` has no field `{}`", name, g)));
                 }
                 true

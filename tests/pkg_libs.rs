@@ -188,7 +188,12 @@ fn git_dependency_in_a_subdirectory() {
     }
     let d = tmp("gitdir");
     let mono = d.join("mono");
-    pkg(&mono.join("packages/greet"), "greet", "entry = \"src/lib.pg\"\n", "");
+    pkg(
+        &mono.join("packages/greet"),
+        "greet",
+        "entry = \"src/lib.pg\"\n",
+        "",
+    );
     std::fs::write(
         mono.join("packages/greet/src/lib.pg"),
         "pub fn hi() -> Str { \"hi from a subdirectory\" }\n",
@@ -197,9 +202,24 @@ fn git_dependency_in_a_subdirectory() {
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ],
     ] {
-        assert!(Command::new("git").current_dir(&mono).args(args).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .current_dir(&mono)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     pkg(
         &d.join("app"),
@@ -215,7 +235,8 @@ fn git_dependency_in_a_subdirectory() {
             .unwrap();
         (
             out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
         )
     };
     let url = format!("file://{}", mono.display());
@@ -234,9 +255,16 @@ fn git_dependency_in_a_subdirectory() {
 /// git dependency with `dir` and the grants the index lists.
 #[test]
 fn packages_from_the_index() {
-    let out = Command::new(env!("CARGO_BIN_EXE_pg")).arg("search").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pg"))
+        .arg("search")
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && text.contains("sqlite") && text.contains("zlib"), "{}", text);
+    assert!(
+        out.status.success() && text.contains("sqlite") && text.contains("zlib"),
+        "{}",
+        text
+    );
     let git_ok = Command::new("git")
         .arg("--version")
         .output()
@@ -246,7 +274,12 @@ fn packages_from_the_index() {
     }
     let d = tmp("index");
     let mono = d.join("mono");
-    pkg(&mono.join("packages/shout"), "shout", "entry = \"src/lib.pg\"\n", "");
+    pkg(
+        &mono.join("packages/shout"),
+        "shout",
+        "entry = \"src/lib.pg\"\n",
+        "",
+    );
     std::fs::write(
         mono.join("packages/shout/src/lib.pg"),
         "pub fn shout(c: Console, s: Str) { c.println(s.to_upper()) }\n",
@@ -255,9 +288,24 @@ fn packages_from_the_index() {
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ],
     ] {
-        assert!(Command::new("git").current_dir(&mono).args(args).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .current_dir(&mono)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     let index = d.join("index.toml");
     std::fs::write(
@@ -283,7 +331,8 @@ fn packages_from_the_index() {
             .unwrap();
         (
             out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
         )
     };
     let (ok, out) = pg(&["search", "loud"]);
@@ -295,7 +344,11 @@ fn packages_from_the_index() {
     let (ok, out) = pg(&["run"]);
     assert!(ok && out.contains("HI"), "{}", out);
     let manifest = std::fs::read_to_string(d.join("app/pg.toml")).unwrap();
-    assert!(manifest.contains("dir = \"packages/shout\""), "{}", manifest);
+    assert!(
+        manifest.contains("dir = \"packages/shout\""),
+        "{}",
+        manifest
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -445,11 +498,15 @@ fn main(io: Io) {
 /// The example program in a package's header comment, from `import` to the closing `}`
 /// of `main`.
 fn header_example(name: &str) -> String {
-    let src = std::fs::read_to_string(repo().join("packages").join(name).join("src/lib.pg")).unwrap();
+    let src =
+        std::fs::read_to_string(repo().join("packages").join(name).join("src/lib.pg")).unwrap();
     let mut out = String::new();
     let mut on = false;
     for line in src.lines() {
-        let Some(code) = line.strip_prefix("//     ").or(if line == "//" { Some("") } else { None }) else {
+        let Some(code) =
+            line.strip_prefix("//     ")
+                .or(if line == "//" { Some("") } else { None })
+        else {
             if on {
                 break;
             }
@@ -466,7 +523,11 @@ fn header_example(name: &str) -> String {
             }
         }
     }
-    assert!(out.contains("fn main"), "no example in the header of {}", name);
+    assert!(
+        out.contains("fn main"),
+        "no example in the header of {}",
+        name
+    );
     out
 }
 
@@ -477,7 +538,13 @@ fn check_pure_package(name: &str, allow: &str, expect: &[&str]) {
     let (ok, out) = use_package(name, allow, &header_example(name));
     assert!(ok, "{}", out);
     for e in expect {
-        assert!(out.contains(e), "`{}` not in the output of the {} example:\n{}", e, name, out);
+        assert!(
+            out.contains(e),
+            "`{}` not in the output of the {} example:\n{}",
+            e,
+            name,
+            out
+        );
     }
 }
 
@@ -493,12 +560,25 @@ fn matrix_package() {
 
 #[test]
 fn graph_package() {
-    check_pure_package("graph", "", &["Some([\"a\", \"b\", \"c\"])", "Some(3.0)", "Ok([0, 1, 2])"]);
+    check_pure_package(
+        "graph",
+        "",
+        &["Some([\"a\", \"b\", \"c\"])", "Some(3.0)", "Ok([0, 1, 2])"],
+    );
 }
 
 #[test]
 fn diff_package() {
-    check_pure_package("diff", "", &["@@ -1,3 +1,4 @@", "+four", "true", "[Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)]"]);
+    check_pure_package(
+        "diff",
+        "",
+        &[
+            "@@ -1,3 +1,4 @@",
+            "+four",
+            "true",
+            "[Keep(0, 0), Delete(1), Keep(2, 1), Insert(2)]",
+        ],
+    );
 }
 
 #[test]
@@ -506,7 +586,12 @@ fn datetime_package() {
     check_pure_package(
         "datetime",
         "",
-        &["2026-12-15T08:30:00Z", "2026-12-16T21:30:00+01:00", "2024-02-29 Wednesday 2024-W05-3", "90"],
+        &[
+            "2026-12-15T08:30:00Z",
+            "2026-12-16T21:30:00+01:00",
+            "2024-02-29 Wednesday 2024-W05-3",
+            "90",
+        ],
     );
 }
 
@@ -535,7 +620,11 @@ fn main(io: Io) {
 }
 "#,
     );
-    assert!(ok && out.contains("user 7 | file x/y.txt | 405 404"), "{}", out);
+    assert!(
+        ok && out.contains("user 7 | file x/y.txt | 405 404"),
+        "{}",
+        out
+    );
 }
 
 #[test]
@@ -548,10 +637,22 @@ fn every_package_is_in_the_index() {
             continue;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        assert!(idx.contains(&format!("\n[{}]\n", name)), "packages/{} is not in packages/index.toml", name);
-        assert!(readme.contains(&format!("[`{}`]", name)), "packages/{} is not in packages/README.md", name);
+        assert!(
+            idx.contains(&format!("\n[{}]\n", name)),
+            "packages/{} is not in packages/index.toml",
+            name
+        );
+        assert!(
+            readme.contains(&format!("[`{}`]", name)),
+            "packages/{} is not in packages/README.md",
+            name
+        );
         let tests = std::fs::read_to_string(repo().join("tests/pkg_libs.rs")).unwrap();
-        assert!(tests.contains(&format!("fn {}_package()", name)), "packages/{} has no test here", name);
+        assert!(
+            tests.contains(&format!("fn {}_package()", name)),
+            "packages/{} has no test here",
+            name
+        );
     }
 }
 
@@ -562,7 +663,13 @@ fn check_pg_package(name: &str, allow: &str, main: &str, expect: &[&str]) {
     let (ok, out) = use_package(name, allow, main);
     assert!(ok, "{}", out);
     for e in expect {
-        assert!(out.contains(e), "`{}` not in the output of the {} program:\n{}", e, name, out);
+        assert!(
+            out.contains(e),
+            "`{}` not in the output of the {} program:\n{}",
+            e,
+            name,
+            out
+        );
     }
 }
 

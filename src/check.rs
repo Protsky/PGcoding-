@@ -296,7 +296,11 @@ pub fn check_program(
         // the only parameter a test may take is the program's `Io`
         let takes_io = match t.params.as_slice() {
             [] => false,
-            [p] if !p.inout && matches!(&p.ty, Some(TypeExpr::Name(n, a, _)) if n == "Io" && a.is_empty()) => true,
+            [p] if !p.inout
+                && matches!(&p.ty, Some(TypeExpr::Name(n, a, _)) if n == "Io" && a.is_empty()) =>
+            {
+                true
+            }
             _ => {
                 c.errors.push(
                     err(t.span, "E0331", "a test takes no parameters, or only `io: Io`")
@@ -4290,7 +4294,8 @@ impl Checker {
                 let a = &self.aliases[&aq];
                 match (&a.ty, &a.pred) {
                     (Some(t @ Ty::Adt(sq, _)), None)
-                        if self.structs.contains_key(sq) && self.visible(&aq, a.public, &a.prefix) =>
+                        if self.structs.contains_key(sq)
+                            && self.visible(&aq, a.public, &a.prefix) =>
                     {
                         Some((sq.clone(), t.clone()))
                     }

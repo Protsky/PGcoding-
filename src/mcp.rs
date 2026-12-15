@@ -468,12 +468,19 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
             out.push_str(&format!("{}: {}\n", e.name, e.description));
             out.push_str(&format!(
                 "  grants: {}\n",
-                if e.allow.is_empty() { "none".to_string() } else { e.allow.join(", ") }
+                if e.allow.is_empty() {
+                    "none".to_string()
+                } else {
+                    e.allow.join(", ")
+                }
             ));
             if !e.system.is_empty() {
                 out.push_str(&format!("  system library: {}\n", e.system));
             }
-            out.push_str(&format!("  add: pg add {}   (then `import {}`)\n", e.name, e.name));
+            out.push_str(&format!(
+                "  add: pg add {}   (then `import {}`)\n",
+                e.name, e.name
+            ));
         }
         if out.is_empty() {
             return (format!("no package matches `{}`", term), false);

@@ -59,7 +59,11 @@ fn packages_and_std_list() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pg_doc","arguments":{"module":"std"}}}"#,
     ]);
     assert_eq!(r.len(), 4, "{:?}", r);
-    assert!(r[1].contains("sqlite:") && r[1].contains("pg add sqlite") && r[1].contains("unsafe, fs"), "{}", r[1]);
+    assert!(
+        r[1].contains("sqlite:") && r[1].contains("pg add sqlite") && r[1].contains("unsafe, fs"),
+        "{}",
+        r[1]
+    );
     assert!(!r[1].contains("markdown:"), "{}", r[1]);
     for p in ["web:", "markdown:", "crypto:", "yaml:"] {
         assert!(r[2].contains(p), "{} missing: {}", p, r[2]);

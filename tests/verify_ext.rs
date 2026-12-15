@@ -123,7 +123,11 @@ fn verify_cases_prove_true_and_only_true_claims() {
         assert!(out.status.success(), "{}: {}", f.display(), r);
         let mut seen = 0;
         for line in r.lines().filter(|l| l.contains("(return from ")) {
-            let name = line.rsplit("(return from ").next().unwrap().trim_end_matches(')');
+            let name = line
+                .rsplit("(return from ")
+                .next()
+                .unwrap()
+                .trim_end_matches(')');
             let proved = line.trim_start().starts_with("proved");
             if name.starts_with('t') {
                 assert!(proved, "{}: not proved: {}", f.display(), line);

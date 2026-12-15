@@ -1035,7 +1035,8 @@ impl<'a> Verifier<'a> {
                     }
                     match ft {
                         Ty::Int => {
-                            let (fo, fnew) = (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
+                            let (fo, fnew) =
+                                (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
                             if let (Val::Int(a), Val::Int(b)) = (&fo, &fnew) {
                                 if let Some(d) = b.sub(a) {
                                     st.facts.push(F::Eq(d));
@@ -1043,7 +1044,8 @@ impl<'a> Verifier<'a> {
                             }
                         }
                         Ty::Array(_) if keep_len => {
-                            let (fo, fnew) = (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
+                            let (fo, fnew) =
+                                (self.field_of(&old, k, ft), self.field_of(&new, k, ft));
                             self.same_len(&fo, &fnew, st);
                         }
                         _ => {}
@@ -1120,10 +1122,7 @@ impl<'a> Verifier<'a> {
                 // a non-negative operand clears the sign bit and keeps a subset of its bits
                 for (a, b) in [(x, y), (y, x)] {
                     let _ = b;
-                    add(
-                        nonneg(a),
-                        ge(a, v).map(|hi| F::And(vec![nonneg(v), hi])),
-                    );
+                    add(nonneg(a), ge(a, v).map(|hi| F::And(vec![nonneg(v), hi])));
                 }
                 // two negative operands: the result is negative and at most each
                 let neg = |a: &Lin| a.scale(-1).and_then(|n| n.add(&Lin::konst(-1))).map(F::Ge);
@@ -1331,7 +1330,9 @@ impl<'a> Verifier<'a> {
             !cv.is_disjoint(&vs)
         });
         let plain = |k: i128| -> bool {
-            let Some(ng) = goal(k).and_then(|g| g.not()) else { return false };
+            let Some(ng) = goal(k).and_then(|g| g.not()) else {
+                return false;
+            };
             match (&conjs, &ng) {
                 (Some(cs), F::Ge(n)) => cs.iter().all(|c| {
                     let mut c = c.clone();
@@ -1355,7 +1356,14 @@ impl<'a> Verifier<'a> {
             }
         }
         // past what the facts alone give, the lemmas (`x & 255`, `abs(x)`) may give more
-        let (mut l2, mut h2) = (lo, if lemmas || conjs.is_none() { ks.len() } else { lo });
+        let (mut l2, mut h2) = (
+            lo,
+            if lemmas || conjs.is_none() {
+                ks.len()
+            } else {
+                lo
+            },
+        );
         while l2 < h2 {
             let mid = (l2 + h2) / 2;
             if goal(ks[mid]).is_some_and(|g| self.holds_quick(&g, facts)) {
@@ -1393,7 +1401,9 @@ impl<'a> Verifier<'a> {
             return;
         }
         let cur = self.cur.clone();
-        let Some(hs) = self.rhyp.get(&cur) else { return };
+        let Some(hs) = self.rhyp.get(&cur) else {
+            return;
+        };
         let hs: Vec<(bool, i128)> = hs
             .iter()
             .filter(|h| !self.rrefuted.contains(&(cur.clone(), h.0, h.1)))
@@ -1408,7 +1418,9 @@ impl<'a> Verifier<'a> {
     /// The inferred bounds of every field of the clean value of the unpacked parameter `id`,
     /// as facts.
     fn clean_bounds(&mut self, id: LocalId, st: &mut State) {
-        let Some(v) = st.env.get(&id).cloned() else { return };
+        let Some(v) = st.env.get(&id).cloned() else {
+            return;
+        };
         let Some(t) = self
             .p
             .fns
@@ -1486,8 +1498,7 @@ impl<'a> Verifier<'a> {
             };
             let mut best = [None, None];
             for (n, lower) in [true, false].into_iter().enumerate() {
-                let mut ks: Vec<i128> =
-                    hs.iter().filter(|h| h.0 == lower).map(|h| h.1).collect();
+                let mut ks: Vec<i128> = hs.iter().filter(|h| h.0 == lower).map(|h| h.1).collect();
                 ks.sort_unstable();
                 if !lower {
                     ks.reverse();
@@ -1525,7 +1536,9 @@ impl<'a> Verifier<'a> {
         if !self.skip_goals || self.quiet || self.unfolding || st.dead {
             return;
         }
-        let Some(v) = st.env.get(&id).cloned() else { return };
+        let Some(v) = st.env.get(&id).cloned() else {
+            return;
+        };
         let Some(t) = self
             .p
             .fns
@@ -1700,7 +1713,9 @@ impl<'a> Verifier<'a> {
                             self.set_field(&r, j, &fa, &mut tmp);
                             continue;
                         }
-                        let Val::Int(lr) = self.field_of(&r, j, ft) else { continue };
+                        let Val::Int(lr) = self.field_of(&r, j, ft) else {
+                            continue;
+                        };
                         if let (Some(da), Some(db)) = (lr.sub(la), lr.sub(lb)) {
                             side_a.push(F::Eq(da));
                             side_b.push(F::Eq(db));
@@ -2954,7 +2969,11 @@ impl<'a> Verifier<'a> {
             .iter()
             .filter_map(|id| {
                 let side = |s: &State| -> Option<Val> {
-                    if s.dirty.contains(id) { s.clean.get(id).cloned() } else { s.env.get(id).cloned() }
+                    if s.dirty.contains(id) {
+                        s.clean.get(id).cloned()
+                    } else {
+                        s.env.get(id).cloned()
+                    }
                 };
                 match (t.dead, el.dead) {
                     (true, _) => side(&el).map(|v| (*id, v)),
@@ -2966,12 +2985,13 @@ impl<'a> Verifier<'a> {
                 }
             })
             .collect();
-        let hulls: Vec<(LocalId, Vec<(usize, Option<i128>, Option<i128>)>)> =
-            if t.dead || el.dead {
-                vec![]
-            } else {
-                both.iter().map(|&id| (id, self.field_hull(id, &t, &el))).collect()
-            };
+        let hulls: Vec<(LocalId, Vec<(usize, Option<i128>, Option<i128>)>)> = if t.dead || el.dead {
+            vec![]
+        } else {
+            both.iter()
+                .map(|&id| (id, self.field_hull(id, &t, &el)))
+                .collect()
+        };
         match (t.dead, el.dead) {
             (true, true) => {
                 st.dead = true;
@@ -3072,9 +3092,9 @@ impl<'a> Verifier<'a> {
                         .get(&self.cur)
                         .and_then(|f| f.locals.get(id))
                         .map(|l| l.ty.clone());
-                    match lt.and_then(|lt| {
-                        self.join_struct(&a, &b, &lt, &mut side_t, &mut side_e, 0)
-                    }) {
+                    match lt
+                        .and_then(|lt| self.join_struct(&a, &b, &lt, &mut side_t, &mut side_e, 0))
+                    {
                         Some(r) => {
                             st.env.insert(id, r);
                         }
@@ -3095,7 +3115,9 @@ impl<'a> Verifier<'a> {
         // the bounds the fields of a dirty unpacked parameter have on both sides, as plain
         // facts (the joined facts are a disjunction too large for the candidate checks)
         for (id, hs) in hulls {
-            let Some(v) = st.env.get(&id).cloned() else { continue };
+            let Some(v) = st.env.get(&id).cloned() else {
+                continue;
+            };
             let Some(Ty::Adt(sname, _)) = self
                 .p
                 .fns
@@ -3105,14 +3127,22 @@ impl<'a> Verifier<'a> {
             else {
                 continue;
             };
-            let Some(t) = self.p.fns.get(&self.cur).and_then(|f| f.locals.get(id)).map(|l| l.ty.clone()) else {
+            let Some(t) = self
+                .p
+                .fns
+                .get(&self.cur)
+                .and_then(|f| f.locals.get(id))
+                .map(|l| l.ty.clone())
+            else {
                 continue;
             };
             let fts = self.struct_fields(&t).unwrap_or_default();
             for (i, lo, hi) in hs {
                 let Some(ft) = fts.get(i) else { continue };
                 let fv = self.field_of(&v, i, ft);
-                let Some(l) = self.bounded_value(&sname, i, &fv) else { continue };
+                let Some(l) = self.bounded_value(&sname, i, &fv) else {
+                    continue;
+                };
                 if let Some(g) = lo.and_then(|k| l.sub(&Lin::konst(k))) {
                     st.facts.push(F::Ge(g));
                 }
@@ -3826,12 +3856,8 @@ impl<'a> Verifier<'a> {
         // the inferred parameter bounds at this call site
         if !self.quiet && !self.unfolding {
             if let Some(hs) = self.hyp.get(func).cloned() {
-                self.checked.insert((
-                    func.to_string(),
-                    span.file,
-                    span.line,
-                    span.col,
-                ));
+                self.checked
+                    .insert((func.to_string(), span.file, span.line, span.col));
                 // per parameter and direction, the candidates still standing, weakest
                 // first: `p >= k` implies every weaker one, so a binary search finds the
                 // strongest that holds here and refutes those above it
@@ -4053,7 +4079,8 @@ impl<'a> Verifier<'a> {
                 if let (Some(PlaceElem::Field(j)), Some(f)) =
                     (pl.path.last(), self.p.fns.get(&self.cur))
                 {
-                    if pl.path.len() == 1 && !self.unfolding && self.cur_unpacked.contains(&pl.root) {
+                    if pl.path.len() == 1 && !self.unfolding && self.cur_unpacked.contains(&pl.root)
+                    {
                         // checked where the value is published; the clean value it
                         // leaves has every field in bounds, so the fields not written
                         // keep them
@@ -5164,9 +5191,9 @@ pub fn verify(p: &Program) -> Report {
             // whose result bounds did, are verified again)
             let mut fchanged: Vec<(String, usize)> = vec![];
             fhyp.retain(|key, hs| {
-                let all_seen = fsites.get(key).map_or(false, |ss| {
-                    ss.iter().all(|s| hv.fchecked.contains(s))
-                });
+                let all_seen = fsites
+                    .get(key)
+                    .map_or(false, |ss| ss.iter().all(|s| hv.fchecked.contains(s)));
                 let before = hs.len();
                 if !all_seen {
                     hs.clear();
@@ -5222,7 +5249,11 @@ pub fn verify(p: &Program) -> Report {
         }
     }
     let mut v = new_v(&hyp, &fhyp, &rhyp);
-    let mut names: Vec<&String> = p.fns.keys().filter(|n| needed.contains(n.as_str())).collect();
+    let mut names: Vec<&String> = p
+        .fns
+        .keys()
+        .filter(|n| needed.contains(n.as_str()))
+        .collect();
     names.sort();
     for name in names {
         let f = &p.fns[name];
@@ -5239,7 +5270,11 @@ pub fn verify(p: &Program) -> Report {
     } else {
         let (h0, f0, r0) = (HashMap::new(), HashMap::new(), HashMap::new());
         let mut pv = new_v(&h0, &f0, &r0);
-        let mut names: Vec<&String> = p.fns.keys().filter(|n| needed.contains(n.as_str())).collect();
+        let mut names: Vec<&String> = p
+            .fns
+            .keys()
+            .filter(|n| needed.contains(n.as_str()))
+            .collect();
         names.sort();
         for name in names {
             pv.function(name, &p.fns[name]);
@@ -5348,7 +5383,9 @@ fn field_lens(p: &Program) -> HashMap<(String, usize), i128> {
         let mut ch2: Vec<(Option<String>, usize)> = vec![];
         let mut ve = |e: &TExpr| match (&e.kind, &e.ty) {
             (TExprKind::StructLit(args), Ty::Adt(name, _)) => {
-                let Some(si) = p.structs.get(name) else { return };
+                let Some(si) = p.structs.get(name) else {
+                    return;
+                };
                 if !si.type_params.is_empty() {
                     return;
                 }
@@ -5397,8 +5434,12 @@ fn place_fields(p: &Program, f: &TFn, pl: &TPlace, keys: &mut Vec<(String, usize
             (PlaceElem::Field(j), Some(Ty::Adt(n, targs))) => {
                 keys.push((n.clone(), *j));
                 p.structs.get(&n).and_then(|si| {
-                    let sub: HashMap<String, Ty> =
-                        si.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    let sub: HashMap<String, Ty> = si
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(targs.iter().cloned())
+                        .collect();
                     si.fields.get(*j).map(|(_, ft)| ft.subst(&sub))
                 })
             }
@@ -5448,15 +5489,21 @@ fn field_readers(p: &Program) -> HashMap<(String, usize), BTreeSet<&str>> {
 /// The struct whose field a place ends at (`None`: not known, so any struct's), and the
 /// field.
 fn place_owner(p: &Program, f: &TFn, pl: &TPlace) -> Option<(Option<String>, usize)> {
-    let (Some(PlaceElem::Field(i)), prefix) = (pl.path.last(), &pl.path[..pl.path.len().saturating_sub(1)]) else {
+    let (Some(PlaceElem::Field(i)), prefix) =
+        (pl.path.last(), &pl.path[..pl.path.len().saturating_sub(1)])
+    else {
         return None;
     };
     let mut t = f.locals.get(pl.root).map(|l| l.ty.clone());
     for el in prefix {
         t = match (el, t) {
             (PlaceElem::Field(j), Some(Ty::Adt(n, targs))) => p.structs.get(&n).and_then(|si| {
-                let sub: HashMap<String, Ty> =
-                    si.type_params.iter().cloned().zip(targs.iter().cloned()).collect();
+                let sub: HashMap<String, Ty> = si
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(targs.iter().cloned())
+                    .collect();
                 si.fields.get(*j).map(|(_, ft)| ft.subst(&sub))
             }),
             (PlaceElem::TupleField(j), Some(Ty::Tuple(ts))) => ts.get(*j).cloned(),
@@ -5629,7 +5676,11 @@ fn field_candidates(
     }
     for (key, ws) in &writers {
         let (sn, j) = key;
-        let ft = p.structs.get(sn).and_then(|si| si.fields.get(*j)).map(|f| &f.1);
+        let ft = p
+            .structs
+            .get(sn)
+            .and_then(|si| si.fields.get(*j))
+            .map(|f| &f.1);
         let pool = match ft {
             Some(Ty::Int) => pool,
             Some(Ty::Array(_)) => &lens[..],
@@ -5652,9 +5703,9 @@ fn field_candidates(
 fn named_fns(p: &Program, f: &TFn) -> Vec<String> {
     let out: std::cell::RefCell<Vec<String>> = Default::default();
     let mut ve = |e: &TExpr| match &e.kind {
-        TExprKind::Call { func, .. } | TExprKind::FnRef { func, .. } | TExprKind::Lambda { func, .. } => {
-            out.borrow_mut().push(func.clone())
-        }
+        TExprKind::Call { func, .. }
+        | TExprKind::FnRef { func, .. }
+        | TExprKind::Lambda { func, .. } => out.borrow_mut().push(func.clone()),
         _ => {}
     };
     walk_block(&f.body, &mut ve, &mut |_| {});
@@ -5669,7 +5720,10 @@ fn named_fns(p: &Program, f: &TFn) -> Vec<String> {
         .collect();
     if !traits.is_empty() {
         for n in p.fns.keys() {
-            if traits.iter().any(|m| n.rsplit('.').next() == Some(m.as_str())) {
+            if traits
+                .iter()
+                .any(|m| n.rsplit('.').next() == Some(m.as_str()))
+            {
                 v.push(n.clone());
             }
         }
@@ -5929,7 +5983,10 @@ fn houdini_candidates(
             &f.body,
             &mut |e: &TExpr| {
                 if let TExprKind::Call { func, .. } = &e.kind {
-                    callers.entry(func.clone()).or_default().insert(name.clone());
+                    callers
+                        .entry(func.clone())
+                        .or_default()
+                        .insert(name.clone());
                 }
             },
             &mut |_| {},

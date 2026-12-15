@@ -1156,6 +1156,13 @@ lines of code that ran at least once and the ranges that never did, counting fun
 no test calls; `pg-coverage.lcov` (`$PG_COVERAGE_OUT`) holds the counts in LCOV format.
 It needs `gcc` and `gcov`, and native debug builds.
 
+`--sanitize` (with `run`, `test`, `build` and `bench`) builds with AddressSanitizer and
+UndefinedBehaviorSanitizer, `--sanitize=thread` with ThreadSanitizer. PG code cannot cause
+memory errors itself, so what these find is in the runtime, in generated C (a compiler
+bug) or in C code linked through `unsafe extern`: the program stops with the
+sanitizer's report. The runtime's free lists are off under sanitizers, so every
+allocation is seen. Debug builds use `-O1` instead of `-O0` under a sanitizer.
+
 A test that needs files, the clock, randomness or the network takes the program's `Io`,
 as `main` does: `test "roundtrip" (io: Io) { ... }`. No other parameter is allowed
 (E0331). The test's own capabilities are those of the package being tested, so code

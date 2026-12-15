@@ -46,9 +46,15 @@ pub fn may_hold(p: &Program, t: &Ty) -> bool {
             Ty::Tuple(ts) => ts.iter().any(|t| go(p, t, depth + 1)),
             Ty::Adt(n, args) => match p.structs.get(n) {
                 Some(s) if depth < 8 => {
-                    let sub: HashMap<String, Ty> =
-                        s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
-                    s.fields.iter().any(|(_, ft)| go(p, &ft.subst(&sub), depth + 1))
+                    let sub: HashMap<String, Ty> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    s.fields
+                        .iter()
+                        .any(|(_, ft)| go(p, &ft.subst(&sub), depth + 1))
                 }
                 Some(_) => true,
                 None => false,
@@ -66,8 +72,12 @@ pub fn array_paths(p: &Program, t: &Ty) -> Vec<Path> {
             Ty::Array(_) => out.push(path.clone()),
             Ty::Adt(n, args) if path.len() < 4 => {
                 if let Some(s) = p.structs.get(n) {
-                    let sub: HashMap<String, Ty> =
-                        s.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+                    let sub: HashMap<String, Ty> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
                     for (i, (_, ft)) in s.fields.iter().enumerate() {
                         path.push(i);
                         go(p, &ft.subst(&sub), path, out);
@@ -115,7 +125,10 @@ fn fields_only(pl: &TPlace) -> bool {
 }
 
 fn scalar_ret(p: &Program, t: &Ty) -> bool {
-    matches!(t, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never) && !may_hold(p, t)
+    matches!(
+        t,
+        Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool | Ty::Unit | Ty::Never
+    ) && !may_hold(p, t)
 }
 
 impl Ck<'_> {
@@ -152,7 +165,8 @@ impl Ck<'_> {
             match &a.inout {
                 Some(pl) => {
                     if pl.root == self.id && fields_only(pl) && may_hold(self.p, &pl.ty) {
-                        let fine = callee.is_some_and(|(f, _)| self.pres.contains(&(f.to_string(), i)));
+                        let fine =
+                            callee.is_some_and(|(f, _)| self.pres.contains(&(f.to_string(), i)));
                         if !fine {
                             self.fail();
                         }
@@ -176,7 +190,12 @@ impl Ck<'_> {
                     if chain(&a.expr, self.id).is_some() {
                         // a borrowed argument of a function that can keep no copy of it
                         let fine = callee.is_some_and(|(f, t)| {
-                            !self.owned.get(f).and_then(|v| v.get(i)).copied().unwrap_or(true)
+                            !self
+                                .owned
+                                .get(f)
+                                .and_then(|v| v.get(i))
+                                .copied()
+                                .unwrap_or(true)
                                 && t.params.iter().all(|&q| !t.locals[q].inout)
                                 && scalar_ret(self.p, &t.ret)
                                 && !self.p.trait_methods.contains(f)
@@ -348,7 +367,11 @@ impl Ck<'_> {
     }
 }
 
-pub fn analyze(p: &Program, owned: &HashMap<String, Vec<bool>>, escaping: &HashSet<String>) -> Uniq {
+pub fn analyze(
+    p: &Program,
+    owned: &HashMap<String, Vec<bool>>,
+    escaping: &HashSet<String>,
+) -> Uniq {
     // greatest fixed point: start from every inout parameter that holds arrays
     let mut pres: HashSet<(String, usize)> = HashSet::new();
     for (name, f) in &p.fns {

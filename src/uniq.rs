@@ -61,7 +61,9 @@ pub fn writes(b: &TBlock) -> usize {
                     }
                     ex(e, n);
                 }
-                TStmt::While(_, body) | TStmt::ForRange { body, .. } | TStmt::ForArray { body, .. } => {
+                TStmt::While(_, body)
+                | TStmt::ForRange { body, .. }
+                | TStmt::ForArray { body, .. } => {
                     let mut k = 0;
                     blk(body, &mut k);
                     *n += 2 * k;

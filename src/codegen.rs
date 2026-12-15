@@ -277,7 +277,10 @@ impl<'a> Gen<'a> {
             subst: HashMap::new(),
             locals: vec![],
             uniq: HashSet::new(),
-            uniqfn: crate::uniqfn::Uniq { preserves: HashSet::new(), assumes: HashSet::new() },
+            uniqfn: crate::uniqfn::Uniq {
+                preserves: HashSet::new(),
+                assumes: HashSet::new(),
+            },
             pinned: HashSet::new(),
             cur_fn: String::new(),
             hidden: vec![],
@@ -679,7 +682,8 @@ impl<'a> Gen<'a> {
         let c = format!("{}__b{}", self.request_fn(name, targs), mask);
         self.variant_names.insert(key, c.clone());
         self.variants.insert(c.clone(), mask);
-        self.work.push_back((name.to_string(), targs.to_vec(), c.clone()));
+        self.work
+            .push_back((name.to_string(), targs.to_vec(), c.clone()));
         c
     }
 
@@ -692,7 +696,9 @@ impl<'a> Gen<'a> {
             return false;
         }
         let n = std::cell::Cell::new(0usize);
-        walk_block(&f.body, &mut |_| n.set(n.get() + 1), &mut |_| n.set(n.get() + 1));
+        walk_block(&f.body, &mut |_| n.set(n.get() + 1), &mut |_| {
+            n.set(n.get() + 1)
+        });
         n.get() <= 60
     }
 
@@ -2015,7 +2021,10 @@ impl<'a> Gen<'a> {
                 .filter(|l| !matches!(l.trim(), "{" | "}" | "else" | "else {"))
                 .count()
                 <= 40
-            && !self.lines.iter().any(|l| l.contains("while (") || l.contains("for ("));
+            && !self
+                .lines
+                .iter()
+                .any(|l| l.contains("while (") || l.contains("for ("));
         let inl = if small { "inline " } else { "" };
         put(
             &mut out,
@@ -2298,7 +2307,11 @@ impl<'a> Gen<'a> {
         let early = self.opts.moves && self.no_moves == 0 && b.stmts.len() > 1;
         let depth = self.scopes.len();
         let start = self.scopes.last().map_or(0, |sc| sc.len());
-        let (later, captured) = if early { later_mentions(b) } else { (vec![], HashSet::new()) };
+        let (later, captured) = if early {
+            later_mentions(b)
+        } else {
+            (vec![], HashSet::new())
+        };
         for (k, s) in b.stmts.iter().enumerate() {
             let outer = std::mem::take(&mut self.ixc_pending);
             self.gen_block_stmt(b, k, s);
@@ -2323,7 +2336,13 @@ impl<'a> Gen<'a> {
     /// Release the variables declared in scope `d` (from entry `start` on) that nothing
     /// in `later` mentions. A borrowed cursor may point into any of them, so none is
     /// released while one is still mentioned; a variable a closure captures is kept.
-    fn release_dead(&mut self, d: usize, start: usize, later: &HashSet<LocalId>, captured: &HashSet<LocalId>) {
+    fn release_dead(
+        &mut self,
+        d: usize,
+        start: usize,
+        later: &HashSet<LocalId>,
+        captured: &HashSet<LocalId>,
+    ) {
         if later.iter().any(|i| self.cur_cursors.contains(i)) {
             return;
         }
@@ -2635,12 +2654,9 @@ impl<'a> Gen<'a> {
         let all: Vec<&TStmt> = rest.iter().chain(tail_stmt.iter()).collect();
         for (j, st) in all.iter().enumerate() {
             let TStmt::Expr(TExpr {
-                kind:
-                    TExprKind::Call {
-                        func: f2,
-                        args: a2,
-                        ..
-                    },
+                kind: TExprKind::Call {
+                    func: f2, args: a2, ..
+                },
                 ..
             }) = st
             else {
@@ -2648,7 +2664,10 @@ impl<'a> Gen<'a> {
             };
             if *f2 != set
                 || a2.len() != 3
-                || !a2[0].inout.as_ref().is_some_and(|p| p.root == *m && p.path.is_empty())
+                || !a2[0]
+                    .inout
+                    .as_ref()
+                    .is_some_and(|p| p.root == *m && p.path.is_empty())
             {
                 continue;
             }
@@ -2657,7 +2676,10 @@ impl<'a> Gen<'a> {
                 && !stmts_mention(between, &root)
                 && !stmts_write(between, &key_vars)
                 && !stmts_exit(between)
-                && !stmts_mention(std::slice::from_ref(&TStmt::Expr(a2[2].expr.clone())), &root);
+                && !stmts_mention(
+                    std::slice::from_ref(&TStmt::Expr(a2[2].expr.clone())),
+                    &root,
+                );
             if !ok {
                 return None;
             }
@@ -2756,7 +2778,9 @@ impl<'a> Gen<'a> {
                 self.emit(format!("{} {} = {};", c, name, v.code));
                 self.locals[*id] = Some(LKind::Borrowed(name));
             }
-            TStmt::Assign(place, e) if place.path.is_empty() && self.cur_cursors.contains(&place.root) => {
+            TStmt::Assign(place, e)
+                if place.path.is_empty() && self.cur_cursors.contains(&place.root) =>
+            {
                 let v = self.gen_expr(e);
                 let name = self.local_code(place.root);
                 self.emit(format!("{} = {};", name, v.code));
@@ -2776,10 +2800,11 @@ impl<'a> Gen<'a> {
                     self.scopes.last_mut().unwrap().push((name, t));
                 }
             }
-            TStmt::Assign(place, e)
-                if matches!(&e.kind, TExprKind::Local(id) if self.lazy_rest.contains_key(id)) =>
+            TStmt::Assign(place, e) if matches!(&e.kind, TExprKind::Local(id) if self.lazy_rest.contains_key(id)) =>
             {
-                let TExprKind::Local(id) = &e.kind else { unreachable!() };
+                let TExprKind::Local(id) = &e.kind else {
+                    unreachable!()
+                };
                 let (sv, k, et, lb) = self.lazy_rest[id].clone();
                 let t = self.sub(&place.ty);
                 let ptr = match self
@@ -2828,7 +2853,9 @@ impl<'a> Gen<'a> {
             {
                 // `xs = [a, b]`: an array that nothing else holds keeps its buffer (its old
                 // elements are released), as a constructor reuses a freed cell
-                let TExprKind::Array(xs) = &e.kind else { unreachable!() };
+                let TExprKind::Array(xs) = &e.kind else {
+                    unreachable!()
+                };
                 let t = self.sub(&place.ty);
                 let et = match &t {
                     Ty::Array(e) => (**e).clone(),
@@ -2928,7 +2955,10 @@ impl<'a> Gen<'a> {
                     && same_place(l, place)
                     && k > -(1 << 31)
                     && k < (1 << 31)
-                    && matches!(self.locals.get(place.root).cloned().flatten(), Some(LKind::Inout(_)))
+                    && matches!(
+                        self.locals.get(place.root).cloned().flatten(),
+                        Some(LKind::Inout(_))
+                    )
                     && place.path.is_empty()
                     && !(self.opts.contracts
                         && self.p.ops_static.contains(&(
@@ -2974,7 +3004,9 @@ impl<'a> Gen<'a> {
                         "if ({sv} && PG_GET({sv}->rc) == 1 && {sv}->cap + (int64_t)({sv}->off / sizeof({ec})) <= 64) {{"
                     ));
                     if let Some(r) = self.release_stmt(format!("(({ec}*)({sv})->data)[{i}]"), &et) {
-                        self.emit(format!("    for (int64_t {i} = 0; {i} < {sv}->len; {i}++) {r};"));
+                        self.emit(format!(
+                            "    for (int64_t {i} = 0; {i} < {sv}->len; {i}++) {r};"
+                        ));
                     }
                     self.emit(format!("    {sv}->len = 0; *{ptr} = {sv}; {sv} = NULL;"));
                     self.emit(format!("}} else *{ptr} = pg_arr_new(&{d}, 0);"));
@@ -3087,9 +3119,9 @@ impl<'a> Gen<'a> {
                 // unrolled in optimized builds: the counter becomes a constant in each
                 // copy, so indexes fold and the loop's branch goes
                 let trips = match (&lo.kind, &hi.kind) {
-                    (TExprKind::Int(a), TExprKind::Int(b)) => {
-                        b.checked_sub(*a).and_then(|d| d.checked_add(*inclusive as i64))
-                    }
+                    (TExprKind::Int(a), TExprKind::Int(b)) => b
+                        .checked_sub(*a)
+                        .and_then(|d| d.checked_add(*inclusive as i64)),
                     _ => None,
                 };
                 if let Some(n) = trips.filter(|n| (2..=8).contains(n))
@@ -3097,7 +3129,8 @@ impl<'a> Gen<'a> {
                     && inv.is_empty()
                     && self.lines.len() - head <= 40
                 {
-                    self.lines.insert(head, format!("_Pragma(\"GCC unroll {n}\")"));
+                    self.lines
+                        .insert(head, format!("_Pragma(\"GCC unroll {n}\")"));
                 }
                 self.end_hoist(hoisted);
                 if !inv.is_empty() && !crate::verify::has_jump(body, false) {
@@ -3316,7 +3349,13 @@ impl<'a> Gen<'a> {
         let fp: Option<Vec<usize>> = p
             .path
             .iter()
-            .map(|e| if let PlaceElem::Field(i) = e { Some(*i) } else { None })
+            .map(|e| {
+                if let PlaceElem::Field(i) = e {
+                    Some(*i)
+                } else {
+                    None
+                }
+            })
             .collect();
         if let Some(fp) = &fp {
             let covered = paths.iter().all(|q| {
@@ -3388,9 +3427,7 @@ impl<'a> Gen<'a> {
                     // the first index, after struct fields only: the verifier checks these
                     let first = fields.is_some();
                     let seen = match (&fields, &ix.kind) {
-                        (Some(f), TExprKind::Local(i)) => {
-                            self.ixc_checked((p.root, f.clone(), *i))
-                        }
+                        (Some(f), TExprKind::Local(i)) => self.ixc_checked((p.root, f.clone(), *i)),
                         _ => false,
                     };
                     // proved in bounds by the verifier, or checked before: no check (`u`)
@@ -3404,7 +3441,8 @@ impl<'a> Gen<'a> {
                             ix.span.line,
                             ix.span.col,
                             true,
-                        )) {
+                        ))
+                    {
                         "u"
                     } else {
                         ""
@@ -4738,7 +4776,9 @@ impl<'a> Gen<'a> {
         self.emit(format!("if (PG_GET({}->rc) == 1) {{", scr));
         if all_taken {
             let c = self.cty(st);
-            self.emit(format!("    pg_node_free({scr}, sizeof(struct {c}_node)); {scr} = NULL;"));
+            self.emit(format!(
+                "    pg_node_free({scr}, sizeof(struct {c}_node)); {scr} = NULL;"
+            ));
         }
         for (k, _, t) in &direct {
             if all_taken {
@@ -4906,9 +4946,9 @@ impl<'a> Gen<'a> {
                             && suf.is_empty()
                             && !pre.is_empty()
                             && (!managed_el
-                                || pre
-                                    .iter()
-                                    .all(|p| matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_))))
+                                || pre.iter().all(|p| {
+                                    matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_))
+                                }))
                             && lazy_rest_ok(body, *id, place)
                     }
                     _ => false,
@@ -4934,7 +4974,8 @@ impl<'a> Gen<'a> {
                         }
                     }
                     let lb = self.lazy_ctx.as_ref().is_some_and(|c| c.3);
-                    self.lazy_rest.insert(id, (v.to_string(), pre.len(), et.clone(), lb));
+                    self.lazy_rest
+                        .insert(id, (v.to_string(), pre.len(), et.clone(), lb));
                 } else if let Some(Some(id)) = rest {
                     let name = self.local_names[*id].clone();
                     let slice = format!(
@@ -4954,10 +4995,7 @@ impl<'a> Gen<'a> {
                             || pre
                                 .iter()
                                 .all(|p| matches!(p, TPat::Bind(_) | TPat::Wild | TPat::Str(_))));
-                    if pre.is_empty()
-                        && !managed
-                        && self.take_slice_of.as_deref() == Some(v)
-                    {
+                    if pre.is_empty() && !managed && self.take_slice_of.as_deref() == Some(v) {
                         // `[..rest, x]` on a unique scrutinee of scalars: `rest` takes the
                         // buffer, shortened (the elements after it were copied out)
                         self.emit(format!(
@@ -4968,9 +5006,7 @@ impl<'a> Gen<'a> {
                         // `[x, ..rest]` on a unique scrutinee: `rest` takes the buffer from
                         // its second element on (O(1), so a queue popped from the front
                         // is linear); the front elements leave the array
-                        self.emit(format!(
-                            "PgArr *{name}; if (PG_GET({v}->rc) == 1) {{"
-                        ));
+                        self.emit(format!("PgArr *{name}; if (PG_GET({v}->rc) == 1) {{"));
                         if managed {
                             for (i, p) in pre.iter().enumerate() {
                                 if !matches!(p, TPat::Bind(_)) {
@@ -5204,8 +5240,7 @@ impl<'a> Gen<'a> {
             }
             let last = expanded.last().map(|a| &a.pat);
             let last_ok = last.is_some_and(|p| {
-                irrefutable(p)
-                    || matches!(p, TPat::Variant(_, ps) if ps.iter().all(irrefutable))
+                irrefutable(p) || matches!(p, TPat::Variant(_, ps) if ps.iter().all(irrefutable))
             });
             last_ok && (total || n_variants.is_some_and(|n| covered.len() == n))
         };
@@ -5268,10 +5303,7 @@ impl<'a> Gen<'a> {
             }
             let slot = if put_back || borrowed {
                 None
-            } else if self.opts.moves
-                && matches!(st, Ty::Adt(..))
-                && self.boxed(&st)
-            {
+            } else if self.opts.moves && matches!(st, Ty::Adt(..)) && self.boxed(&st) {
                 // every constructor in the arm may take the cell (the first one run does)
                 let mut tails = HashSet::new();
                 walk_expr(
@@ -5342,7 +5374,10 @@ impl<'a> Gen<'a> {
                 done, loc
             ));
         } else if !last_total {
-            self.emit(format!("else pg_panic(\"unreachable: no match arm\", {});", loc));
+            self.emit(format!(
+                "else pg_panic(\"unreachable: no match arm\", {});",
+                loc
+            ));
         }
         let n = self.scopes.len() - 1;
         self.release_scopes_from(n);
@@ -5487,8 +5522,12 @@ impl<'a> Gen<'a> {
                     self.emit(format!("{ec} {x} = {};", xv.code));
                     let nv = self.gen_expr(&n.expr);
                     let d = self.desc(&et);
-                    let r = self.materialize(format!("pg_arr_fill(&{d}, &{x}, {}, {loc})", nv.code), ty);
-                    return Val { code: r, owned: true };
+                    let r = self
+                        .materialize(format!("pg_arr_fill(&{d}, &{x}, {}, {loc})", nv.code), ty);
+                    return Val {
+                        code: r,
+                        owned: true,
+                    };
                 }
             }
         }
@@ -5772,11 +5811,14 @@ impl<'a> Gen<'a> {
                 }
             }
             // a length the verifier proved constant
-            ArrLen if self.opts.contracts
-                && self
-                    .p
-                    .len_static
-                    .contains_key(&(self.cur_fn.clone(), span.file, span.line, span.col)) =>
+            ArrLen
+                if self.opts.contracts
+                    && self.p.len_static.contains_key(&(
+                        self.cur_fn.clone(),
+                        span.file,
+                        span.line,
+                        span.col,
+                    )) =>
             {
                 let k = self.p.len_static[&(self.cur_fn.clone(), span.file, span.line, span.col)];
                 Val {
@@ -6038,10 +6080,12 @@ impl<'a> Gen<'a> {
             // the verifier proved the argument is not the most negative integer
             IntAbs
                 if self.opts.contracts
-                    && self
-                        .p
-                        .ops_static
-                        .contains(&(self.cur_fn.clone(), span.file, span.line, span.col)) =>
+                    && self.p.ops_static.contains(&(
+                        self.cur_fn.clone(),
+                        span.file,
+                        span.line,
+                        span.col,
+                    )) =>
             {
                 Val {
                     code: format!("pg_abs_u({})", v(0)),
@@ -6606,13 +6650,13 @@ fn lazy_rest_ok(body: &TExpr, id: LocalId, place: &TPlace) -> bool {
             }
             match st {
                 TStmt::Assign(p, _) if mentions(p) => bad.set(true),
-                TStmt::While(_, b) | TStmt::ForRange { body: b, .. } | TStmt::ForArray { body: b, .. } => {
-                    walk_block(b, &mut |_| {}, &mut |s2| {
-                        if is_store(s2) {
-                            bad.set(true)
-                        }
-                    })
-                }
+                TStmt::While(_, b)
+                | TStmt::ForRange { body: b, .. }
+                | TStmt::ForArray { body: b, .. } => walk_block(b, &mut |_| {}, &mut |s2| {
+                    if is_store(s2) {
+                        bad.set(true)
+                    }
+                }),
                 _ => {}
             }
         },
@@ -6655,23 +6699,23 @@ fn straight_stmt(s: &TStmt) -> bool {
     };
     let ok = std::cell::Cell::new(true);
     for e in es {
-    walk_expr(
-        e,
-        &mut |x| {
-            if matches!(
-                x.kind,
-                TExprKind::If(..)
-                    | TExprKind::Match(..)
-                    | TExprKind::Block(..)
-                    | TExprKind::Quant { .. }
-                    | TExprKind::Lambda { .. }
-                    | TExprKind::Binary(BinOp::And | BinOp::Or, ..)
-            ) {
-                ok.set(false)
-            }
-        },
-        &mut |_| ok.set(false),
-    );
+        walk_expr(
+            e,
+            &mut |x| {
+                if matches!(
+                    x.kind,
+                    TExprKind::If(..)
+                        | TExprKind::Match(..)
+                        | TExprKind::Block(..)
+                        | TExprKind::Quant { .. }
+                        | TExprKind::Lambda { .. }
+                        | TExprKind::Binary(BinOp::And | BinOp::Or, ..)
+                ) {
+                    ok.set(false)
+                }
+            },
+            &mut |_| ok.set(false),
+        );
     }
     ok.get()
 }
@@ -6708,11 +6752,14 @@ fn clean_store_expr(
                 return false;
             }
             let in_t = t.stmts.iter().any(|s| has_store(s, is_store))
-                || t.tail.as_ref().is_some_and(|x| has_store(&TStmt::Expr((**x).clone()), is_store));
+                || t.tail
+                    .as_ref()
+                    .is_some_and(|x| has_store(&TStmt::Expr((**x).clone()), is_store));
             if in_t {
                 clean_store_block(t, is_store, root, ix)
             } else {
-                f.as_ref().is_some_and(|f| clean_store_block(f, is_store, root, ix))
+                f.as_ref()
+                    .is_some_and(|f| clean_store_block(f, is_store, root, ix))
             }
         }
         _ => false,
@@ -6776,7 +6823,11 @@ fn later_mentions(b: &TBlock) -> (Vec<HashSet<LocalId>>, HashSet<LocalId>) {
     let mention = |ss: Vec<TStmt>| -> HashSet<LocalId> {
         let seen: std::cell::RefCell<Vec<LocalId>> = Default::default();
         let places: std::cell::RefCell<Vec<TPlace>> = Default::default();
-        let blk = TBlock { stmts: ss, tail: None, ty: Ty::Unit };
+        let blk = TBlock {
+            stmts: ss,
+            tail: None,
+            ty: Ty::Unit,
+        };
         walk_block(
             &blk,
             &mut |e| match &e.kind {
@@ -6796,7 +6847,9 @@ fn later_mentions(b: &TBlock) -> (Vec<HashSet<LocalId>>, HashSet<LocalId>) {
             },
             &mut |s| match s {
                 TStmt::Assign(p, _) => places.borrow_mut().push(p.clone()),
-                TStmt::ForRange { var, .. } | TStmt::ForArray { var, .. } => seen.borrow_mut().push(*var),
+                TStmt::ForRange { var, .. } | TStmt::ForArray { var, .. } => {
+                    seen.borrow_mut().push(*var)
+                }
                 _ => {}
             },
         );
@@ -6834,8 +6887,7 @@ fn stmts_mention(ss: &[TStmt], ids: &HashSet<LocalId>) -> bool {
             TExprKind::Lambda { captures, .. } => {
                 seen.borrow_mut().extend(captures.iter().copied())
             }
-            TExprKind::Call { args, .. }
-            | TExprKind::Builtin { args, .. } => {
+            TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
                 for a in args {
                     if let Some(p) = &a.inout {
                         places.borrow_mut().push(p.clone());
@@ -6928,9 +6980,7 @@ fn stmts_exit(ss: &[TStmt]) -> bool {
 fn pure_ix(e: &TExpr) -> bool {
     match &e.kind {
         TExprKind::Local(_) | TExprKind::Int(_) => true,
-        TExprKind::Unary(_, a) | TExprKind::Field(a, _) | TExprKind::TupleField(a, _) => {
-            pure_ix(a)
-        }
+        TExprKind::Unary(_, a) | TExprKind::Field(a, _) | TExprKind::TupleField(a, _) => pure_ix(a),
         TExprKind::Binary(_, a, b) => pure_ix(a) && pure_ix(b),
         _ => false,
     }
