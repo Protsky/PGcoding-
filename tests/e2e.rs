@@ -3788,7 +3788,7 @@ fn main(io: Io) {
 }
 
 /// File names, arguments and link targets that are not UTF-8: each bad byte b is the
-/// character U+10FF00 + b in the `Str`, and becomes b again when the name goes back to
+/// character U+10FE00 + b in the `Str`, and becomes b again when the name goes back to
 /// the OS, so a listed name opens its file, renames and directories keep their bytes, and
 /// two names that differ only in bad bytes stay apart.
 #[cfg(unix)]
@@ -3804,8 +3804,10 @@ fn os_names_not_utf8() {
     std::fs::write(name(b"bad\xffname"), "A").unwrap();
     std::fs::write(name(b"bad\xfename"), "B").unwrap();
     // a valid name holding one of the escape characters still round-trips
-    std::fs::write(name(b"esc\xf4\x8f\xbe\x80"), "C").unwrap();
+    std::fs::write(name(b"esc\xf4\x8f\xba\x80"), "C").unwrap();
     std::os::unix::fs::symlink(OsStr::from_bytes(b"to\xff"), name(b"link")).unwrap();
+    // other characters of that plane are names like any other (U+10FFFF)
+    std::fs::write(name(b"max\xf4\x8f\xbf\xbf"), "E").unwrap();
     std::fs::write(
         d.join("t.pg"),
         r#"fn main(io: Io) {
@@ -3819,10 +3821,10 @@ fn os_names_not_utf8() {
             io.println("{n.bytes()} {fs.read_bytes(p).unwrap()}")
         }
     }
-    let _ = fs.rename(dir + "/bad\u{10FFFF}name", dir + "/moved\u{10FF80}").unwrap()
-    let _ = fs.create_dir(dir + "/sub\u{10FFC3}").unwrap()
-    let _ = fs.write_file(dir + "/sub\u{10FFC3}/in\u{10FFFE}", "D").unwrap()
-    io.println("{fs.exists(dir + "/bad\u{10FFFE}name")} {fs.exists(dir + "/bad\u{FFFD}name")}")
+    let _ = fs.rename(dir + "/bad\u{10FEFF}name", dir + "/moved\u{10FE80}").unwrap()
+    let _ = fs.create_dir(dir + "/sub\u{10FEC3}").unwrap()
+    let _ = fs.write_file(dir + "/sub\u{10FEC3}/in\u{10FEFE}", "D").unwrap()
+    io.println("{fs.exists(dir + "/bad\u{10FEFE}name")} {fs.exists(dir + "/bad\u{FFFD}name")}")
 }
 "#,
     )
@@ -3836,10 +3838,11 @@ fn os_names_not_utf8() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "[98, 97, 100, 244, 143, 191, 190, 110, 97, 109, 101] [66]\n\
-         [98, 97, 100, 244, 143, 191, 191, 110, 97, 109, 101] [65]\n\
-         [101, 115, 99, 244, 143, 191, 180, 244, 143, 190, 143, 244, 143, 190, 190, 244, 143, 190, 128] [67]\n\
-         link -> [116, 111, 244, 143, 191, 191]\n\
+        "[98, 97, 100, 244, 143, 187, 190, 110, 97, 109, 101] [66]\n\
+         [98, 97, 100, 244, 143, 187, 191, 110, 97, 109, 101] [65]\n\
+         [101, 115, 99, 244, 143, 187, 180, 244, 143, 186, 143, 244, 143, 186, 186, 244, 143, 186, 128] [67]\n\
+         link -> [116, 111, 244, 143, 187, 191]\n\
+         [109, 97, 120, 244, 143, 191, 191] [69]\n\
          true false\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
@@ -3853,8 +3856,9 @@ fn os_names_not_utf8() {
         names,
         vec![
             b"bad\xfename".to_vec(),
-            b"esc\xf4\x8f\xbe\x80".to_vec(),
+            b"esc\xf4\x8f\xba\x80".to_vec(),
             b"link".to_vec(),
+            b"max\xf4\x8f\xbf\xbf".to_vec(),
             b"moved\x80".to_vec(),
             b"sub\xc3".to_vec(),
         ]

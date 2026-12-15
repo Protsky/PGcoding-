@@ -170,7 +170,7 @@ from PG, and two names that differ only in invalid bytes look the same. snap now
 it ("vanished or a dangling symbolic link, skipped") and exits with status 3, so the gap
 is visible rather than silent. What is still missing is paths as bytes (`[UInt8]`).
 
-**Fixed upstream:** names from the OS keep each bad byte b as U+10FF00 + b, and every
+**Fixed upstream:** names from the OS keep each bad byte b as U+10FE00 + b, and every
 `Fs` path turns those characters back into bytes (SPEC, "Strings"), so a listed name opens
 its file and names that differ only in bad bytes stay apart; `pg run` also passes the
 program's arguments on unchanged (it used to panic on one that was not UTF-8). snap's

@@ -137,7 +137,7 @@ import os, sys
 d = os.fsencode(sys.argv[1])
 open(d + b'/bad\xffname', 'w').write('A')
 open(d + b'/bad\xfename', 'w').write('B')
-open(d + b'/ok\xf4\x8f\xbe\x80x', 'w').write('C')
+open(d + b'/ok\xf4\x8f\xba\x80x', 'w').write('C')
 os.mkdir(d + b'/dir\xc3')
 open(d + b'/dir\xc3/in', 'w').write('D')
 " "$t/nu"

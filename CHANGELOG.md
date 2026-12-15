@@ -270,7 +270,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 ### Fixed
 
 - A file whose name is not UTF-8 can be opened, renamed and told apart: names from the
-  OS (`list_dir`, `read_link`, arguments, environment) keep each bad byte b as U+10FF00 + b,
+  OS (`list_dir`, `read_link`, arguments, environment) keep each bad byte b as U+10FE00 + b,
   and paths given to `Fs` and `Proc.run` turn those characters back into bytes. They
   used to become U+FFFD, which named no file.
 - `pg run prog.pg ARG` no longer panics when ARG is not UTF-8.

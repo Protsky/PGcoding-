@@ -2382,15 +2382,16 @@ static PgStr *pg_str_text(const char *data, int64_t len) {
 }
 /* Names from the OS (file names, link targets, arguments, environment values) need not be
  * UTF-8, but a `Str` must be. Such a name keeps each byte b that is not part of a valid
- * sequence as the character U+10FF00 + b (U+10FF80..U+10FFFF, the end of a private-use
- * plane), and a path handed back to the OS turns those characters into bytes again, so a
- * name read from `list_dir` opens the file it names. A valid name that itself holds one of
- * those 128 characters has its bytes escaped the same way, so every name round-trips. */
+ * sequence as the character U+10FE00 + b (U+10FE80..U+10FEFF, private use, away from the
+ * last code points U+10FFFE/U+10FFFF that edge-case tests use), and a path handed back to
+ * the OS turns those characters into bytes again, so a name read from `list_dir` opens the
+ * file it names. A valid name that itself holds one of those 128 characters has its bytes
+ * escaped the same way, so every name round-trips. */
 static void pg_os_escape(PgBuf *b, unsigned char c) {
-    char e[4] = {(char)0xF4, (char)0x8F, (char)(0xBC | (c >> 6)), (char)(0x80 | (c & 0x3F))};
+    char e[4] = {(char)0xF4, (char)0x8F, (char)(0xB8 | (c >> 6)), (char)(0x80 | (c & 0x3F))};
     pg_buf_bytes(b, e, 4);
 }
-static bool pg_os_is_escape(const unsigned char *p) { return p[0] == 0xF4 && p[1] == 0x8F && (p[2] & 0xFE) == 0xBE; }
+static bool pg_os_is_escape(const unsigned char *p) { return p[0] == 0xF4 && p[1] == 0x8F && (p[2] & 0xFE) == 0xBA; }
 static PgStr *pg_str_os(const char *data, int64_t len) {
     const unsigned char *p = (const unsigned char *)data;
     int64_t i = 0;
