@@ -1,0 +1,5 @@
+fn main(io: Io) {
+    let k: [UInt8] = [11].repeat(3)
+    let s: [UInt16] = [1, 2].concat([3])
+    io.println("{k} {s}")
+}

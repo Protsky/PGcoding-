@@ -1052,7 +1052,18 @@ impl Checker {
                 }
             }
         }
-        let r = self.check_expr(recv, None)?;
+        // an array literal whose method gives back an array of the same type takes the
+        // expected type: `let k: [UInt8] = [11].repeat(3)`
+        let recv_expect = match expected {
+            Some(t @ Ty::Array(_))
+                if matches!(recv.kind, ExprKind::Array(_))
+                    && matches!(name, "repeat" | "concat" | "slice" | "reversed" | "sorted" | "take" | "skip") =>
+            {
+                Some(t.clone())
+            }
+            _ => None,
+        };
+        let r = self.check_expr(recv, recv_expect.as_ref())?;
         let rt = self.zonk(&r.ty);
         if let Some(k) = ty_key(&rt) {
             if let Some(fq) = self.methods.get(&(k, name.to_string())).cloned() {
