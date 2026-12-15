@@ -21,3 +21,20 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 - `Map` (ordered) is an AA tree with one entry per node: on 800k Int keys, random lookups
   are 3.7x and removals 6-8x slower than Rust's `BTreeMap` (cache misses). `HashMap` is
   the fast map (bench `hashmap`: 1.22x C). A B-tree `Map` is on the roadmap.
+
+## Open after phase 1 (from the apps' findings)
+
+- Servers: tasks cannot share mutable state, there is no poll/select over many
+  connections and no dynamic spawn, so an event loop rebuilds a `race` per event
+  (cheaper since BUGS #37, but O(connections)). `race` picks the first ready task in
+  list order (not fair). No partial or non-blocking writes; no signal handling;
+  `tcp_listen` binds 0.0.0.0 with backlog 64 and has no socket options.
+- Files: no file handles, seek or byte append (`read_range` covers partial reads);
+  file names that are not UTF-8 are replaced with U+FFFD and cannot be opened.
+- Library: no `Map` range/lower-bound query, no `std.cli` subcommands, no TOML writer, no
+  `Float.to_bits`/`from_bits`, no wrapping or logical shifts, `collections.Heap` needs
+  `T: Ord` (no comparator); `std.hash.crc32` is 3x slower than slice-by-8.
+- Tooling: `pg fmt` and `pg check` take one file; `pg fmt` dedents a continuation line
+  after `|`; `pg build --coverage` is refused (coverage of an integration script);
+  `pg bindgen` refuses `uint8_t *` + length although externs allow `inout [UInt8]`.
+- `io.exit` does not release live values, so `--sanitize` reports them as leaks.
