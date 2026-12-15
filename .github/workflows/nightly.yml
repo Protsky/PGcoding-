@@ -45,6 +45,8 @@ jobs:
           apps/lisp/run_tests.sh
           apps/logstat/run_tests.sh 50000
           apps/ledger/run_tests.sh 20000
+          apps/snap/run_tests.sh 20000
+          apps/tracker/run_tests.sh 50
       - name: Instruction counts (perfci)
         if: always()
         # Counts depend on the compiler and libc of the runner: the committed baseline was
