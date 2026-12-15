@@ -1,0 +1,40 @@
+// Index arithmetic on array positions: an index is at most an array length, and a length
+// is at most 2^57, so `i + 1` and `i + 7` below need no overflow check. `big + 1` does.
+fn sum8(data: [Int], from: Int, to: Int) -> Int
+    requires 0 <= from && from <= to && to <= data.len()
+{
+    var s = 0
+    var i = from
+    while i + 8 <= to {
+        s = s ^ data[i] ^ data[i + 7]
+        i += 8
+    }
+    while i < to {
+        s = s ^ data[i]
+        i += 1
+    }
+    s
+}
+
+fn count(xs: [Int]) -> Int {
+    var n = 0
+    var i = 0
+    while i < xs.len() {
+        n = n ^ xs[i]
+        i += 1
+    }
+    n
+}
+
+fn bump(big: Int) -> Int {
+    big + 1
+}
+
+fn main(io: Io) {
+    var xs: [Int] = []
+    for k in 0..20 {
+        xs.push(k * 3)
+    }
+    io.println("{sum8(xs, 0, 20)} {sum8(xs, 3, 19)} {count(xs)}")
+    io.println(bump(Int.MAX))
+}

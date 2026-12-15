@@ -156,6 +156,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Index arithmetic in loops loses its overflow check: the verifier knows that a length is
+  at most 2^57 and proves sums within ±2^62 (was ±2^52), so `i += 1` under
+  `i < xs.len()` and `xs[i + 7]` are plain C. `hash.crc32` went from 13 to 9 ms per
+  16 MiB (plain C slice-by-8: 8.3 ms).
 - `import a.b.{X}` and `import a.b.*` explain that PG imports modules only and show
   the qualified name to use (`b.X`) instead of "expected module name".
 - Diagnostics name a std module's types as imported (`std.cli.Spec`), not by the

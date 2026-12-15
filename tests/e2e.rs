@@ -1922,6 +1922,22 @@ fn proved_bounds_match_checked_builds() {
             line
         );
     }
+    // index arithmetic stays below 2^57 (no length is larger): no overflow check on
+    // `i + 7`, `i += 8`, `i += 1`; `big + 1` keeps its check
+    let c = pg()
+        .args(["emit-c", "--release", "tests/bounds/index_steps.pg"])
+        .output()
+        .unwrap();
+    let c = String::from_utf8_lossy(&c.stdout);
+    for l in ["9:", "10:", "14:", "24:"] {
+        assert!(
+            !c.lines()
+                .any(|x| x.contains("pg_add_i") && x.contains(&format!("index_steps.pg:{}", l))),
+            "an overflow check left at line {}",
+            l
+        );
+    }
+    assert!(c.contains("pg_add_i(p0_big, INT64_C(1), \"tests/bounds/index_steps.pg:30:9\")"));
 }
 
 /// Loop invariants inferred by the verifier: a variable that only grows (or shrinks) stays

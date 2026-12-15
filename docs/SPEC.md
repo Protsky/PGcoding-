@@ -396,14 +396,16 @@ in each case separately.
 
 **Overflow checks.** Every `Int` `+`, `-` and `*` panics on overflow. The verifier also
 tries to prove, for each one, that its result fits in 64 bits on every path to it: a sum
-or difference when its value is within ±2^52 given the facts at that point, a product of
+or difference when its value is within ±2^62 given the facts at that point, a product of
 two non-constant factors when both are within ±3037000499 (so the product is below
 `2^63`). An operation proved this way in every place the verifier reaches it is compiled
 to the plain C operation, without the check. Because a program stops at an overflow,
 the result of every operation is in range on the paths that continue, so a proved
 product also bounds what follows (a product whose factors are within ±B is known to be
 within ±B², for B up to 2^25), and `x / k` lies between 0 and `x`. In practice the
-ranges come from `requires`, conditions, loop bounds and the types themselves: an `Int` is
+ranges come from `requires`, conditions, loop bounds and the types themselves (and the
+length of an array or string is at most 2^57, since each element takes at least a byte
+of memory, so `i + 1` under `i < xs.len()` needs no check): an `Int` is
 within 64 bits and a fixed-width value within its type (`0..=255` for a `UInt8`, whether
 it is a parameter, an element read from an array or the result of `n.to_uint8()` once the
 check passed); like unfolded definitions, type ranges are used only when a goal fails

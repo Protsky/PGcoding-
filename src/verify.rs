@@ -822,6 +822,14 @@ pub struct Report {
 /// The key of an array index: function, file, line, column, element place.
 pub type IxKey = (String, u32, u32, u32, bool);
 
+/// Every array or string length is at most 2^57: each element takes at least one byte
+/// (`()` is stored as a byte) in memory the program allocated, and a 64-bit address space
+/// has at most 2^57 bytes (2^32 on wasm32). With it, `i + 1` under `i < a.len()` is
+/// proved not to overflow.
+const MAX_LEN: i128 = 1 << 57;
+/// A sum or difference proved within ±2^62 fits in 64 bits, so needs no overflow check.
+const SUM_LIM: i128 = 1 << 62;
+
 struct Verifier<'a> {
     p: &'a Program,
     atoms: HashMap<String, usize>,
@@ -971,9 +979,17 @@ impl<'a> Verifier<'a> {
         let k = format!("len({})", self.val_key(v)?);
         let (l, new) = self.atom(k);
         if new {
-            self.axioms.push(F::Ge(l.clone()));
+            self.len_axioms(&l);
         }
         Some(l)
+    }
+
+    /// `0 <= len <= MAX_LEN` for a new length atom.
+    fn len_axioms(&mut self, l: &Lin) {
+        self.axioms.push(F::Ge(l.clone()));
+        if let Some(room) = Lin::konst(MAX_LEN).sub(l) {
+            self.axioms.push(F::Ge(room));
+        }
     }
 
     /// The array `new` has the length of `old`: `new` shares its length atom when it has
@@ -2237,7 +2253,7 @@ impl<'a> Verifier<'a> {
     /// After an `Int` `+ - *`: record whether its result provably fits in 64 bits here.
     /// The prover gives up when a constant passes 2^66 (`BIG`), also while it combines
     /// constraints, so the goal is kept well below: a sum fits when each side is safe by
-    /// the signs of its operands or the result is within ±2^52 there (`sum_fits`). A
+    /// the signs of its operands or the result is within ±2^62 there (`sum_fits`). A
     /// product of two non-constant factors fits when both
     /// are within ±B for B in 2^10, 2^15, 2^20, 2^25, 2^29 or 3037000499 (the square root of
     /// `i64::MAX`); the first B that holds also bounds the product by ±B² for what
@@ -2265,7 +2281,7 @@ impl<'a> Verifier<'a> {
         if st.dead {
             return;
         }
-        const LIM: i128 = 1 << 52;
+        const LIM: i128 = SUM_LIM;
         // -b <= l <= b
         let within = |l: &Lin, b: i128| -> Option<F> {
             Some(F::And(vec![
@@ -2302,7 +2318,7 @@ impl<'a> Verifier<'a> {
                     };
                     if self.lin_status(F::And(vec![fx, fy]), st) == Status::Proved {
                         ok = true;
-                        if let (Some(r), true) = (in_range_of(v), b * b <= LIM) {
+                        if let (Some(r), true) = (in_range_of(v), b * b <= 1 << 52) {
                             if let Some(f) = within(&r, b * b) {
                                 st.facts.push(f);
                             }
@@ -3694,7 +3710,7 @@ impl<'a> Verifier<'a> {
                     None => (self.fresh(), true),
                 };
                 if new {
-                    self.axioms.push(F::Ge(l.clone()));
+                    self.len_axioms(&l);
                 }
                 Val::Int(l)
             }
