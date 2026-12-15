@@ -1221,7 +1221,11 @@ impl Checker {
                 .map(|(fq, _)| fq[4..].to_string()),
         );
         cands.sort();
-        let has = |m: &str| cands.iter().any(|c| c == m) || self.resolve_fn(m).is_some();
+        let has = |m: &str| {
+            cands.iter().any(|c| c == m)
+                || builtin_for(&rt, m).is_some()
+                || self.resolve_fn(m).is_some()
+        };
         if matches!(rt, Ty::Str) && matches!(name, "to_string" | "toString" | "to_str" | "str") {
             d = d.help("the receiver is already a `Str`: use it as it is (strings are values, so there is nothing to copy)");
         } else if let Some(h) = method_alias(name, has) {
@@ -1966,7 +1970,29 @@ fn std_ty(n: &str) -> Ty {
 }
 
 /// The PG name for a method that other languages call `name`, if the receiver has it.
+/// Rust and C spellings of number conversions (`to_u8`, `as_i32`, `to_f64`, `into_usize`)
+/// map to PG's (`to_uint8`, `to_int32`, `to_float`, `to_int`).
+fn conversion_alias(name: &str) -> Option<&'static str> {
+    let t = ["to_", "as_", "into_", "to"]
+        .iter()
+        .find_map(|p| name.strip_prefix(p))?;
+    Some(match t.to_ascii_lowercase().as_str() {
+        "u8" | "byte" | "ubyte" => "to_uint8",
+        "u16" | "ushort" => "to_uint16",
+        "u32" | "uint" => "to_uint32",
+        "i8" | "sbyte" | "char" => "to_int8",
+        "i16" | "short" => "to_int16",
+        "i32" => "to_int32",
+        "i64" | "isize" | "usize" | "long" | "integer" | "number" => "to_int",
+        "f64" | "f32" | "double" | "real" => "to_float",
+        _ => return None,
+    })
+}
+
 fn method_alias(name: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(to) = conversion_alias(name) {
+        return has(to).then(|| format!("PG calls this `{}`", to));
+    }
     let (to, note) = match name {
         "collect" | "to_vec" | "to_list" | "into_iter" => ("to_array", ""),
         "sort_with" | "sorted_by" | "sort_unstable_by" => (

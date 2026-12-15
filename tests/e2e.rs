@@ -2976,6 +2976,11 @@ fn habit_hints() {
             "var m: HashMap[Str, Int] = HashMap.new()\n    m.entry(\"a\")",
             "PG calls this `update`",
         ),
+        ("let b = 300.to_u8()", "PG calls this `to_uint8`"),
+        ("let b = 3.as_i32()", "PG calls this `to_int32`"),
+        ("let f = 3.to_f64()", "PG calls this `to_float`"),
+        ("let n = 2.5.to_i64()", "PG calls this `to_int`"),
+        ("let n = 3.to_uint8().to_usize()", "PG calls this `to_int`"),
     ];
     for (code, want) in cases {
         let f = dir.join("h.pg");

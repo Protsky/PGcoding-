@@ -269,6 +269,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `x.to_u8()`, `x.to_i32()`, `x.to_f64()`, `x.to_usize()` and similar Rust spellings get
+  "PG calls this `to_uint8`" (`to_int32`, `to_float`, `to_int`) instead of a bare
+  "no method".
 - `pg bindgen` binds `T *` followed by a length as `inout [T]` for every fixed-width
   element type (a `uint8_t *` buffer C fills); it used to skip all but `[Int]` and
   `[Float]`.
