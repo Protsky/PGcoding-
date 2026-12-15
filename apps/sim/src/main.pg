@@ -1,0 +1,190 @@
+// sim: three simulations whose results can be checked, and a harness that times them.
+//
+//     sim bh N STEPS      Barnes-Hut gravity of a rotating disc of N bodies
+//     sim heat N STEPS    the heat equation on an N x N grid (explicit scheme)
+//     sim queue LAMBDA MU C CUSTOMERS
+//                         an M/M/c queue, against the Erlang C formula
+//
+// Results go to standard output (the same digits from the C and Rust references in
+// ref/), timings to standard error. Exit status: 0 ok, 1 a check failed, 2 usage.
+
+import std.cli
+import bh
+import heat
+import queue
+
+fn spec() -> cli.Spec {
+    cli.app("sim", "simulations with checked results")
+        .command(
+            cli.app("bh", "Barnes-Hut gravity: a rotating disc of N bodies")
+                .positional("n", "the number of bodies")
+                .positional("steps", "leapfrog steps")
+                .option("theta", "t", "opening angle (0 sums every pair)", Some("0.5"))
+                .option("dt", "", "time step", Some("0.001"))
+                .option("eps", "", "softening length", Some("0.01"))
+                .option("seed", "s", "seed of the starting disc", Some("1"))
+                .flag("energy", "e", "report the energy drift (sums every pair: O(N^2))"),
+        )
+        .command(
+            cli.app("heat", "the heat equation on the unit square, N x N inner points")
+                .positional("n", "the grid size")
+                .positional("steps", "time steps")
+                .option("r", "", "dt / h^2 (at most 0.25)", Some("0.25"))
+                .option("threads", "j", "split each step over this many threads (par_map)", Some("1")),
+        )
+        .command(
+            cli.app("queue", "an M/M/c queue, first come first served")
+                .positional("lambda", "arrival rate")
+                .positional("mu", "service rate of one server")
+                .positional("c", "servers")
+                .positional("customers", "customers measured (after a warm-up of 5%)")
+                .option("seed", "s", "seed", Some("1")),
+        )
+}
+
+// an option's value (every option here has a default) or a positional argument
+fn text(a: cli.Args, name: Str) -> Str {
+    match a.value(name) {
+        Some(v) => v,
+        None => a.get(name),
+    }
+}
+
+fn int_arg(a: cli.Args, name: Str) -> Result[Int, Str] {
+    let t = text(a, name)
+    match t.parse_int() {
+        Some(v) => Ok(v),
+        None => Err("{name}: `{t}` is not an integer"),
+    }
+}
+
+fn float_arg(a: cli.Args, name: Str) -> Result[Float, Str] {
+    let t = text(a, name)
+    match t.parse_float() {
+        Some(v) if v.is_finite() => Ok(v),
+        _ => Err("{name}: `{t}` is not a number"),
+    }
+}
+
+fn seconds(io: Io, t0: Int) -> Str {
+    ((io.clock().now_ns() - t0).to_float() / 1e9).to_fixed(3)
+}
+
+fn run_bh(io: Io, a: cli.Args) -> Result[Bool, Str] {
+    let n = int_arg(a, "n")?
+    let steps = int_arg(a, "steps")?
+    let theta = float_arg(a, "theta")?
+    let dt = float_arg(a, "dt")?
+    let eps = float_arg(a, "eps")?
+    let seed = int_arg(a, "seed")?
+    if n < 2 || steps < 0 || theta < 0.0 || dt <= 0.0 || eps <= 0.0 {
+        return Err("need n >= 2, steps >= 0, theta >= 0, dt > 0, eps > 0")
+    }
+    var b = bh.disc(n, seed)
+    let e0 = if a.flag("energy") { bh.energy(b, eps) } else { 0.0 }
+    let (px0, py0) = bh.momentum(b)
+    let t0 = io.clock().now_ns()
+    var t = bh.tree()
+    bh.build(&t, b)
+    bh.accelerate(&t, &b, theta, eps)
+    for _ in 0..steps {
+        bh.step(&t, &b, dt, theta, eps)
+    }
+    io.eprintln("bh: {seconds(io, t0)} s")
+    let (px, py) = bh.momentum(b)
+    io.println("nodes {bh.nodes(t)}")
+    io.println("momentum change {(px - px0).abs().to_fixed(15)} {(py - py0).abs().to_fixed(15)}")
+    io.println("digest {bh.digest(b)}")
+    var ok = true
+    if a.flag("energy") {
+        let drift = ((bh.energy(b, eps) - e0) / e0).abs()
+        io.println("relative energy drift {drift.to_fixed(9)}")
+        ok = drift < 0.01
+    }
+    Ok(ok)
+}
+
+fn run_heat(io: Io, a: cli.Args) -> Result[Bool, Str] {
+    let n = int_arg(a, "n")?
+    let steps = int_arg(a, "steps")?
+    let r = float_arg(a, "r")?
+    let threads = int_arg(a, "threads")?
+    if n < 1 || steps < 0 || r <= 0.0 || r > 0.25 || threads < 1 || threads > n {
+        return Err("need n >= 1, steps >= 0, 0 < r <= 0.25, 1 <= threads <= n")
+    }
+    var g = heat.initial(n)
+    let t0 = io.clock().now_ns()
+    if threads == 1 {
+        heat.run(&g, r, steps)
+    } else {
+        heat.run_parallel(&g, r, steps, threads)
+    }
+    io.eprintln("heat: {seconds(io, t0)} s")
+    let (sum, digest) = heat.digest(g)
+    let ed = heat.max_error(g, heat.discrete_factor(n, r, steps))
+    let ec = heat.max_error(g, heat.continuous_factor(n, r, steps))
+    io.println("sum {sum.to_fixed(12)}")
+    io.println("digest {digest}")
+    io.println("error vs the scheme's factor {ed.to_fixed(15)}")
+    io.println("error vs the continuous solution {ec.to_fixed(9)}")
+    Ok(ed < 1e-12)
+}
+
+fn run_queue(io: Io, a: cli.Args) -> Result[Bool, Str] {
+    let lambda = float_arg(a, "lambda")?
+    let mu = float_arg(a, "mu")?
+    let c = int_arg(a, "c")?
+    let n = int_arg(a, "customers")?
+    let seed = int_arg(a, "seed")?
+    if lambda <= 0.0 || mu <= 0.0 || c < 1 || n < 20 || lambda >= c.to_float() * mu {
+        return Err("need lambda > 0, mu > 0, c >= 1, customers >= 20 and lambda < c * mu (a stable queue)")
+    }
+    let t0 = io.clock().now_ns()
+    let res = queue.simulate(lambda, mu, c, n, n / 20, seed)
+    io.eprintln("queue: {seconds(io, t0)} s")
+    let want = queue.erlang_c_wait(lambda, mu, c)
+    let z = (res.mean_wait - want) / res.std_err
+    io.println("served {res.served}, longest queue {res.max_queue}")
+    io.println("mean wait {res.mean_wait.to_fixed(6)} (Erlang C {want.to_fixed(6)}, standard error {res.std_err.to_fixed(6)}, z {z.to_fixed(2)})")
+    io.println("utilisation {res.utilisation.to_fixed(4)} (expected {(lambda / mu / c.to_float()).to_fixed(4)})")
+    Ok(z.abs() < 4.0)
+}
+
+fn run_main(io: Io) -> Int {
+    let s = spec()
+    let a = match s.parse(io.args()) {
+        Ok(a) => a,
+        Err(msg) => {
+            io.eprintln(msg)
+            return 2
+        }
+    }
+    if a.flag("help") || a.command() == "" {
+        io.println(s.help_for(a))
+        return if a.flag("help") { 0 } else { 2 }
+    }
+    let res = match a.command() {
+        "bh" => run_bh(io, a),
+        "heat" => run_heat(io, a),
+        "queue" => run_queue(io, a),
+        other => Err("unknown command `{other}`"),
+    }
+    match res {
+        Ok(true) => 0,
+        Ok(false) => {
+            io.eprintln("sim: the check failed")
+            1
+        }
+        Err(msg) => {
+            io.eprintln("sim: {msg}")
+            2
+        }
+    }
+}
+
+fn main(io: Io) {
+    let code = run_main(io)
+    if code != 0 {
+        io.exit(code)
+    }
+}

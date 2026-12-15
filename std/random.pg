@@ -144,11 +144,10 @@ impl Rng {
 
 /// splitmix64: the next value of the sequence that starts at `x`.
 fn splitmix(inout x: Int) -> Int {
-    // 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9 and 0x94d049bb133111eb as signed values
-    x = x.wrapping_add(-7046029254386353131)
+    x = x.wrapping_add(0x9e3779b97f4a7c15)
     var z = x
-    z = (z ^ lsr(z, 30)).wrapping_mul(-4658895280553007687)
-    z = (z ^ lsr(z, 27)).wrapping_mul(-7723592293110705685)
+    z = (z ^ lsr(z, 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ lsr(z, 27)).wrapping_mul(0x94d049bb133111eb)
     return z ^ lsr(z, 31)
 }
 

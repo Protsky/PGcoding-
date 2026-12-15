@@ -48,7 +48,8 @@ An integer literal does not fit in 64 bits, or a float literal is malformed.
 let x = 99999999999999999999
 ```
 
-Integers are 64-bit signed; use `Float` for larger magnitudes.
+Integers are 64-bit signed; use `Float` or `std.bigint` for larger magnitudes. A hex or
+binary literal may use all 64 bits (`0xFFFFFFFFFFFFFFFF` is `-1`), but no more.
 
 ## E0004: unterminated string
 

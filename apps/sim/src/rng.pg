@@ -1,0 +1,35 @@
+// A small deterministic generator (splitmix64), written so that the C, Rust and Python
+// references in ref/ produce the same sequence bit for bit.
+
+pub struct Rng {
+    state: Int,
+}
+
+pub fn seeded(seed: Int) -> Rng {
+    Rng { state: seed }
+}
+
+impl Rng {
+    /// The next 64 random bits (as a signed Int).
+    pub fn next(inout self) -> Int {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15)
+        var z = self.state
+        z = (z ^ z.logical_shr(30)).wrapping_mul(0xBF58476D1CE4E5B9)
+        z = (z ^ z.logical_shr(27)).wrapping_mul(0x94D049BB133111EB)
+        z ^ z.logical_shr(31)
+    }
+
+    /// A Float in [0, 1) with 53 random bits.
+    pub fn unit(inout self) -> Float {
+        self.next().logical_shr(11).to_float() * 1.1102230246251565e-16
+    }
+}
+
+test "splitmix64 known values" {
+    var r = seeded(1234567)
+    // values of the reference splitmix64 (Vigna) for seed 1234567
+    assert(r.next() == 6457827717110365317)
+    assert(r.next() == 3203168211198807973)
+    let u = r.unit()
+    assert(u >= 0.0 && u < 1.0)
+}

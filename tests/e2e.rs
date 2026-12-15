@@ -3084,6 +3084,19 @@ fn build_output_is_a_directory() {
 }
 
 #[test]
+fn par_map_loop_memory_flat() {
+    // BUGS #91: every par_map call leaked a 64 KB slab per worker and the time was
+    // quadratic in the number of calls (194 MB over 3000 calls before the fix)
+    let o = pg()
+        .args(["run", "--release", "tests/perf/par_map_loop_memory.pg"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(out, "total 28800\nmemory stays flat\n");
+}
+
+#[test]
 fn build_coverage() {
     let has = |t: &str| {
         Command::new(t)

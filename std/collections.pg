@@ -1,6 +1,6 @@
 // std.collections: data structures and helpers beyond the prelude's arrays, maps and sets:
-// a binary min-heap (priority queue), a fixed-size bit set, and counting and grouping
-// functions.
+// a binary min-heap (priority queue), a double-ended queue, a fixed-size bit set, and
+// counting and grouping functions.
 //
 //     import std.collections
 //     var h = collections.heap_of([5, 1, 3])
@@ -118,6 +118,134 @@ impl Heap[T: Ord] {
             self.items.swap(i, c)
             i = c
         }
+    }
+}
+
+/// A double-ended queue: push and pop at both ends in amortized O(1), index from the
+/// front in O(1). A FIFO queue is `push_back` + `pop_front`:
+/// `var q: collections.Deque[Int] = collections.deque()`. Unused slots in front may keep a
+/// copy of an element that was removed (at most 32, or as many as the deque holds) until
+/// they are reused, the deque compacts or it becomes empty.
+pub struct Deque[T] {
+    // the elements are items[head..]; the slots before head hold copies of live
+    // elements (never removed ones), so no placeholder value is needed
+    items: [T],
+    head: Int,
+}
+
+/// An empty deque.
+pub fn deque[T]() -> Deque[T] {
+    Deque { items: [], head: 0 }
+}
+
+/// A deque holding `xs`, front first.
+pub fn deque_of[T](xs: [T]) -> Deque[T] {
+    Deque { items: xs, head: 0 }
+}
+
+impl Deque[T] {
+    /// An empty deque.
+    pub fn new() -> Deque[T] {
+        Deque { items: [], head: 0 }
+    }
+
+    /// The number of elements.
+    pub fn len(self) -> Int {
+        self.items.len() - self.head
+    }
+
+    /// Whether the deque has no elements.
+    pub fn is_empty(self) -> Bool {
+        self.items.len() == self.head
+    }
+
+    /// Adds `x` at the back.
+    pub fn push_back(inout self, x: T) {
+        self.items.push(x)
+    }
+
+    /// Adds `x` at the front.
+    pub fn push_front(inout self, x: T) {
+        if self.head == 0 {
+            // make room in front: as many slots as there are elements (at least 8), each
+            // holding a copy of x until it is used
+            let room = if self.items.len() > 8 { self.items.len() } else { 8 }
+            self.items = [x].repeat(room).concat(self.items)
+            self.head = room
+        }
+        self.head -= 1
+        self.items[self.head] = x
+    }
+
+    /// Removes and returns the front element, or `None` if the deque is empty.
+    pub fn pop_front(inout self) -> Option[T] {
+        let n = self.items.len()
+        if self.head == n {
+            return None
+        }
+        let x = self.items[self.head]
+        if self.head + 1 == n {
+            self.items.clear()
+            self.head = 0
+        } else {
+            // the slot no longer holds x (it gets a copy of a live element)
+            self.items[self.head] = self.items[n - 1]
+            self.head += 1
+            if self.head >= 32 && self.head * 2 >= n {
+                self.items = self.items.slice(self.head, n)
+                self.head = 0
+            }
+        }
+        Some(x)
+    }
+
+    /// Removes and returns the back element, or `None` if the deque is empty.
+    pub fn pop_back(inout self) -> Option[T] {
+        if self.head == self.items.len() {
+            return None
+        }
+        let x = self.items.pop()
+        if self.head == self.items.len() {
+            self.items.clear()
+            self.head = 0
+        }
+        x
+    }
+
+    /// The front element, without removing it.
+    pub fn front(self) -> Option[T] {
+        if self.head == self.items.len() { None } else { Some(self.items[self.head]) }
+    }
+
+    /// The back element, without removing it.
+    pub fn back(self) -> Option[T] {
+        if self.head == self.items.len() { None } else { self.items.last() }
+    }
+
+    /// The element `i` places from the front (0 is the front), or `None` past the end.
+    pub fn get(self, i: Int) -> Option[T] {
+        if i < 0 || i >= self.items.len() - self.head { None } else { Some(self.items[self.head + i]) }
+    }
+
+    /// Replaces the element `i` places from the front; panics past the end.
+    pub fn set(inout self, i: Int, x: T)
+        requires i >= 0
+    {
+        if i >= self.items.len() - self.head {
+            panic("deque index {i} out of range for length {self.items.len() - self.head}")
+        }
+        self.items[self.head + i] = x
+    }
+
+    /// Removes every element.
+    pub fn clear(inout self) {
+        self.items.clear()
+        self.head = 0
+    }
+
+    /// The elements, front first.
+    pub fn to_array(self) -> [T] {
+        self.items.slice(self.head, self.items.len())
     }
 }
 
@@ -571,4 +699,49 @@ test "heap_by: a run-time order" {
     }
     var e: HeapBy[Int] = heap_by(fn(a: Int, b: Int) -> Int { a.cmp(b) })
     assert(e.pop() == None && e.replace_top(3) == None && e.peek() == Some(3))
+}
+
+test "deque" {
+    var q: Deque[Int] = deque()
+    assert(q.pop_front() == None && q.pop_back() == None && q.front() == None)
+    for i in 0..100 {
+        q.push_back(i)
+    }
+    for i in 0..60 {
+        assert(q.pop_front() == Some(i))
+    }
+    assert(q.len() == 40 && q.front() == Some(60) && q.back() == Some(99))
+    q.push_front(-1)
+    q.push_front(-2)
+    assert(q.get(0) == Some(-2) && q.get(2) == Some(60) && q.get(42) == None)
+    assert(q.pop_back() == Some(99))
+    q.set(1, 7)
+    assert(q.to_array().slice(0, 3) == [-2, 7, 60] && q.len() == 41)
+    q.clear()
+    assert(q.is_empty() && q.to_array() == [])
+}
+
+test "deque against an array model" {
+    var q: Deque[Str] = deque_of(["a"])
+    var m = ["a"]
+    var x = 12345
+    for step in 0..5000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let op = x % 5
+        if op == 0 {
+            q.push_back("b{step}")
+            m.push("b{step}")
+        } else if op == 1 {
+            q.push_front("f{step}")
+            m.insert(0, "f{step}")
+        } else if op == 2 {
+            let want = if m.len() == 0 { None } else { Some(m.remove(0)) }
+            assert(q.pop_front() == want)
+        } else if op == 3 {
+            assert(q.pop_back() == m.pop())
+        } else {
+            assert(q.len() == m.len() && q.front() == m.first() && q.back() == m.last())
+        }
+    }
+    assert(q.to_array() == m)
 }

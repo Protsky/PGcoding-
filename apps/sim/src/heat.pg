@@ -1,0 +1,164 @@
+// The heat equation u_t = u_xx + u_yy on the unit square, zero on the boundary, by the
+// explicit five-point scheme on an n x n grid of inner points (spacing h = 1/(n+1)).
+// With u = sin(pi x) sin(pi y) at the start, every step multiplies the grid by exactly
+// g = 1 - 8 r sin^2(pi h / 2) (r = dt / h^2), so the result can be checked against
+// g^k to rounding, and against the continuous solution exp(-2 pi^2 t) to O(h^2).
+//
+// The grid is one flat array with a ring of zeros around it; two arrays take turns.
+
+const PI: Float = 3.141592653589793
+
+pub struct Grid {
+    n: Int,
+    u: [Float],
+}
+
+pub fn initial(n: Int) -> Grid {
+    let w = n + 2
+    let h = 1.0 / (n + 1).to_float()
+    var u = [0.0].repeat(w * w)
+    for i in 1..n + 1 {
+        let sx = (PI * i.to_float() * h).sin()
+        for j in 1..n + 1 {
+            u[i * w + j] = sx * (PI * j.to_float() * h).sin()
+        }
+    }
+    Grid { n: n, u: u }
+}
+
+/// One step from `src` into `dst` (both (n+2)^2, borders zero).
+fn sweep(n: Int, r: Float, src: [Float], inout dst: [Float]) {
+    let w = n + 2
+    for i in 1..n + 1 {
+        let row = i * w
+        for j in row + 1..row + n + 1 {
+            let c = src[j]
+            dst[j] = c + r * (src[j - 1] + src[j + 1] + src[j - w] + src[j + w] - 4.0 * c)
+        }
+    }
+}
+
+/// `steps` steps with r = dt / h^2 (stable for r <= 1/4).
+pub fn run(inout g: Grid, r: Float, steps: Int) {
+    var a = g.u
+    var b = a
+    var k = 0
+    while k + 1 < steps {
+        sweep(g.n, r, a, &b)
+        sweep(g.n, r, b, &a)
+        k += 2
+    }
+    if k < steps {
+        sweep(g.n, r, a, &b)
+        a = b
+    }
+    g.u = a
+}
+
+/// The rows from `lo` to `hi` (inner rows, 1-based) of the next step.
+fn sweep_rows(n: Int, r: Float, src: [Float], lo: Int, hi: Int) -> [Float] {
+    let w = n + 2
+    var out: [Float] = []
+    for i in lo..hi {
+        let row = i * w
+        for j in row + 1..row + n + 1 {
+            let c = src[j]
+            out.push(c + r * (src[j - 1] + src[j + 1] + src[j - w] + src[j + w] - 4.0 * c))
+        }
+    }
+    out
+}
+
+/// `run` with the rows of each step spread over `parts` threads (`par_map`); the result
+/// is bit-identical to `run`.
+pub fn run_parallel(inout g: Grid, r: Float, steps: Int, parts: Int) {
+    let n = g.n
+    let w = n + 2
+    var bands: [(Int, Int)] = []
+    for p in 0..parts {
+        bands.push((1 + p * n / parts, 1 + (p + 1) * n / parts))
+    }
+    var u = g.u
+    for _ in 0..steps {
+        let src = u
+        let done = bands.par_map(fn(band: (Int, Int)) -> [Float] { sweep_rows(n, r, src, band.0, band.1) })
+        var p = 0
+        for (lo, hi) in bands {
+            let part = done[p]
+            var q = 0
+            for i in lo..hi {
+                for j in i * w + 1..i * w + n + 1 {
+                    u[j] = part[q]
+                    q += 1
+                }
+            }
+            p += 1
+        }
+    }
+    g.u = u
+}
+
+/// The largest |u - expected| over the inner points, where expected is the start
+/// scaled by `factor`.
+pub fn max_error(g: Grid, factor: Float) -> Float {
+    let start = initial(g.n)
+    var worst = 0.0
+    for k in 0..g.u.len() {
+        let d = (g.u[k] - factor * start.u[k]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+/// The exact factor of the discrete scheme after `steps` steps.
+pub fn discrete_factor(n: Int, r: Float, steps: Int) -> Float {
+    let h = 1.0 / (n + 1).to_float()
+    let s = (PI * h * 0.5).sin()
+    (1.0 - 8.0 * r * s * s).pow(steps.to_float())
+}
+
+/// The factor of the continuous solution at time steps * r * h^2.
+pub fn continuous_factor(n: Int, r: Float, steps: Int) -> Float {
+    let h = 1.0 / (n + 1).to_float()
+    (-2.0 * PI * PI * steps.to_float() * r * h * h).exp()
+}
+
+/// The sum of the grid (in index order) and an FNV-1a hash of its bit patterns.
+pub fn digest(g: Grid) -> (Float, Int) {
+    var s = 0.0
+    var h = 0xcbf29ce484222325
+    for v in g.u {
+        s += v
+        h = (h ^ v.to_bits()).wrapping_mul(0x100000001b3)
+    }
+    (s, h)
+}
+
+test "the scheme matches its exact factor" {
+    var g = initial(63)
+    run(&g, 0.25, 301)
+    let f = discrete_factor(63, 0.25, 301)
+    assert(max_error(g, f) < 1e-13)
+}
+
+test "and the continuous solution to O(h^2)" {
+    var g8 = initial(15)
+    var g16 = initial(31)
+    // the same time t = steps * r * h^2 on both grids: 4x the steps on the finer one
+    run(&g8, 0.2, 64)
+    run(&g16, 0.2, 256)
+    let e8 = max_error(g8, continuous_factor(15, 0.2, 64))
+    let e16 = max_error(g16, continuous_factor(31, 0.2, 256))
+    let ratio = e8 / e16
+    assert(ratio > 3.5 && ratio < 4.5)
+}
+
+test "parallel is bit-identical" {
+    var a = initial(50)
+    var b = initial(50)
+    run(&a, 0.24, 37)
+    run_parallel(&b, 0.24, 37, 3)
+    assert(digest(a) == digest(b))
+}

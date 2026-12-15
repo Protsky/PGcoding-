@@ -1,0 +1,427 @@
+// Gravitational N-body in two dimensions: a Barnes-Hut quadtree for the forces and a
+// leapfrog (kick-drift-kick) integrator. G = 1, softening `eps`.
+//
+// The tree is kept in flat arrays (structure of arrays) and rebuilt every step without
+// freeing: `reset` truncates the arrays, so after the first step no allocation happens.
+// A child always has a larger index than its parent, so the masses are summed in one
+// backwards pass. Bodies closer than the deepest cell (depth MAX_DEPTH) share a leaf
+// through a linked list instead of splitting forever.
+
+import rng
+
+const EMPTY: Int = -1
+const INNER: Int = -2
+const MAX_DEPTH: Int = 40
+
+pub struct Bodies {
+    x: [Float],
+    y: [Float],
+    vx: [Float],
+    vy: [Float],
+    ax: [Float],
+    ay: [Float],
+    m: [Float],
+}
+
+pub fn count(b: Bodies) -> Int {
+    b.x.len()
+}
+
+pub struct Tree {
+    // per node
+    cx: [Float],
+    cy: [Float],
+    half: [Float],
+    mass: [Float],
+    mx: [Float],
+    my: [Float],
+    first: [Int],
+    head: [Int],
+    depth: [Int],
+    // per body: the next body in the same leaf
+    next: [Int],
+    // the stack of the force walk, kept between calls
+    stack: [Int],
+}
+
+pub fn tree() -> Tree {
+    Tree { cx: [], cy: [], half: [], mass: [], mx: [], my: [], first: [], head: [], depth: [], next: [], stack: [] }
+}
+
+pub fn nodes(t: Tree) -> Int {
+    t.cx.len()
+}
+
+fn add_node(inout t: Tree, cx: Float, cy: Float, half: Float, depth: Int) -> Int {
+    t.cx.push(cx)
+    t.cy.push(cy)
+    t.half.push(half)
+    t.mass.push(0.0)
+    t.mx.push(0.0)
+    t.my.push(0.0)
+    t.first.push(EMPTY)
+    t.head.push(EMPTY)
+    t.depth.push(depth)
+    t.cx.len() - 1
+}
+
+fn quadrant(t: Tree, node: Int, x: Float, y: Float) -> Int {
+    var q = 0
+    if x >= t.cx[node] {
+        q = 1
+    }
+    if y >= t.cy[node] {
+        q += 2
+    }
+    q
+}
+
+// Splits a leaf into four children (indices first..first+3, in quadrant order).
+fn split(inout t: Tree, node: Int) {
+    let h = t.half[node] * 0.5
+    let cx = t.cx[node]
+    let cy = t.cy[node]
+    let d = t.depth[node] + 1
+    let f = add_node(&t, cx - h, cy - h, h, d)
+    let _ = add_node(&t, cx + h, cy - h, h, d)
+    let _ = add_node(&t, cx - h, cy + h, h, d)
+    let _ = add_node(&t, cx + h, cy + h, h, d)
+    t.first[node] = f
+}
+
+fn insert(inout t: Tree, b: Bodies, i: Int) {
+    var node = 0
+    while true {
+        if t.first[node] != EMPTY {
+            node = t.first[node] + quadrant(t, node, b.x[i], b.y[i])
+        } else if t.head[node] == EMPTY || t.depth[node] >= MAX_DEPTH {
+            t.next[i] = t.head[node]
+            t.head[node] = i
+            return
+        } else {
+            // a leaf holding one body: split it, move that body down, and go on from
+            // this node (now inner), which may split again if both land together
+            let j = t.head[node]
+            t.head[node] = EMPTY
+            split(&t, node)
+            let c = t.first[node] + quadrant(t, node, b.x[j], b.y[j])
+            t.next[j] = EMPTY
+            t.head[c] = j
+        }
+    }
+}
+
+/// Rebuilds the tree for the bodies' current positions.
+pub fn build(inout t: Tree, b: Bodies) {
+    let n = count(b)
+    t.cx.truncate(0)
+    t.cy.truncate(0)
+    t.half.truncate(0)
+    t.mass.truncate(0)
+    t.mx.truncate(0)
+    t.my.truncate(0)
+    t.first.truncate(0)
+    t.head.truncate(0)
+    t.depth.truncate(0)
+    while t.next.len() < n {
+        t.next.push(EMPTY)
+    }
+    var lox = b.x[0]
+    var hix = b.x[0]
+    var loy = b.y[0]
+    var hiy = b.y[0]
+    for i in 1..n {
+        let x = b.x[i]
+        let y = b.y[i]
+        if x < lox {
+            lox = x
+        }
+        if x > hix {
+            hix = x
+        }
+        if y < loy {
+            loy = y
+        }
+        if y > hiy {
+            hiy = y
+        }
+    }
+    var half = (hix - lox) * 0.5
+    if hiy - loy > hix - lox {
+        half = (hiy - loy) * 0.5
+    }
+    half = half * 1.0001 + 1e-9
+    let _ = add_node(&t, (lox + hix) * 0.5, (loy + hiy) * 0.5, half, 0)
+    for i in 0..n {
+        insert(&t, b, i)
+    }
+    // masses and centres of mass, children before parents
+    var k = nodes(t) - 1
+    while k >= 0 {
+        var m = 0.0
+        var sx = 0.0
+        var sy = 0.0
+        let f = t.first[k]
+        if f == EMPTY {
+            var j = t.head[k]
+            while j != EMPTY {
+                m += b.m[j]
+                sx += b.m[j] * b.x[j]
+                sy += b.m[j] * b.y[j]
+                j = t.next[j]
+            }
+        } else {
+            for c in f..f + 4 {
+                m += t.mass[c]
+                sx += t.mass[c] * t.mx[c]
+                sy += t.mass[c] * t.my[c]
+            }
+        }
+        t.mass[k] = m
+        if m > 0.0 {
+            t.mx[k] = sx / m
+            t.my[k] = sy / m
+        }
+        k -= 1
+    }
+}
+
+/// The acceleration of every body from the tree: a cell of side `s` at distance `d`
+/// from the body is taken as a point mass when `s < theta * d`; `theta == 0` sums
+/// every pair. Results go to `b.ax`, `b.ay`.
+pub fn accelerate(inout t: Tree, inout b: Bodies, theta: Float, eps: Float) {
+    let n = count(b)
+    let eps2 = eps * eps
+    let th2 = theta * theta
+    for i in 0..n {
+        let xi = b.x[i]
+        let yi = b.y[i]
+        var ax = 0.0
+        var ay = 0.0
+        t.stack.truncate(0)
+        t.stack.push(0)
+        while t.stack.len() > 0 {
+            let node = t.stack.pop().unwrap()
+            if t.mass[node] == 0.0 {
+                continue
+            }
+            let f = t.first[node]
+            if f == EMPTY {
+                var j = t.head[node]
+                while j != EMPTY {
+                    if j != i {
+                        let dx = b.x[j] - xi
+                        let dy = b.y[j] - yi
+                        let r2 = dx * dx + dy * dy + eps2
+                        let inv = b.m[j] / (r2 * r2.sqrt())
+                        ax += dx * inv
+                        ay += dy * inv
+                    }
+                    j = t.next[j]
+                }
+            } else {
+                let dx = t.mx[node] - xi
+                let dy = t.my[node] - yi
+                let d2 = dx * dx + dy * dy
+                let s = 2.0 * t.half[node]
+                if s * s < th2 * d2 {
+                    let r2 = d2 + eps2
+                    let inv = t.mass[node] / (r2 * r2.sqrt())
+                    ax += dx * inv
+                    ay += dy * inv
+                } else {
+                    t.stack.push(f + 3)
+                    t.stack.push(f + 2)
+                    t.stack.push(f + 1)
+                    t.stack.push(f)
+                }
+            }
+        }
+        b.ax[i] = ax
+        b.ay[i] = ay
+    }
+}
+
+/// The accelerations by summing every pair (the reference for the tree's error).
+pub fn accelerate_direct(inout b: Bodies, eps: Float) {
+    let n = count(b)
+    let eps2 = eps * eps
+    for i in 0..n {
+        var ax = 0.0
+        var ay = 0.0
+        for j in 0..n {
+            if j != i {
+                let dx = b.x[j] - b.x[i]
+                let dy = b.y[j] - b.y[i]
+                let r2 = dx * dx + dy * dy + eps2
+                let inv = b.m[j] / (r2 * r2.sqrt())
+                ax += dx * inv
+                ay += dy * inv
+            }
+        }
+        b.ax[i] = ax
+        b.ay[i] = ay
+    }
+}
+
+/// One leapfrog step (kick, drift, rebuild, kick). The accelerations must be current.
+pub fn step(inout t: Tree, inout b: Bodies, dt: Float, theta: Float, eps: Float) {
+    let n = count(b)
+    let h = dt * 0.5
+    for i in 0..n {
+        b.vx[i] += h * b.ax[i]
+        b.vy[i] += h * b.ay[i]
+        b.x[i] += dt * b.vx[i]
+        b.y[i] += dt * b.vy[i]
+    }
+    build(&t, b)
+    accelerate(&t, &b, theta, eps)
+    for i in 0..n {
+        b.vx[i] += h * b.ax[i]
+        b.vy[i] += h * b.ay[i]
+    }
+}
+
+/// A rotating disc of `n` bodies of total mass 1 and radius 1, from `seed`: positions
+/// uniform in the disc, speeds near circular for the mass inside each radius, plus a
+/// small random part.
+pub fn disc(n: Int, seed: Int) -> Bodies {
+    var r = rng.seeded(seed)
+    var b = Bodies { x: [], y: [], vx: [], vy: [], ax: [], ay: [], m: [] }
+    let m = 1.0 / n.to_float()
+    let tau = 6.283185307179586
+    for _ in 0..n {
+        let rad = r.unit().sqrt()
+        let a = tau * r.unit()
+        let x = rad * a.cos()
+        let y = rad * a.sin()
+        let v = (rad + 0.05).sqrt()
+        let jx = (r.unit() - 0.5) * 0.1
+        let jy = (r.unit() - 0.5) * 0.1
+        b.x.push(x)
+        b.y.push(y)
+        b.vx.push(-v * a.sin() + jx)
+        b.vy.push(v * a.cos() + jy)
+        b.ax.push(0.0)
+        b.ay.push(0.0)
+        b.m.push(m)
+    }
+    b
+}
+
+/// Total energy (kinetic + softened potential), by summing every pair.
+pub fn energy(b: Bodies, eps: Float) -> Float {
+    let n = count(b)
+    var e = 0.0
+    for i in 0..n {
+        e += 0.5 * b.m[i] * (b.vx[i] * b.vx[i] + b.vy[i] * b.vy[i])
+        for j in i + 1..n {
+            let dx = b.x[j] - b.x[i]
+            let dy = b.y[j] - b.y[i]
+            e -= b.m[i] * b.m[j] / (dx * dx + dy * dy + eps * eps).sqrt()
+        }
+    }
+    e
+}
+
+/// Total momentum (px, py).
+pub fn momentum(b: Bodies) -> (Float, Float) {
+    var px = 0.0
+    var py = 0.0
+    for i in 0..count(b) {
+        px += b.m[i] * b.vx[i]
+        py += b.m[i] * b.vy[i]
+    }
+    (px, py)
+}
+
+/// A 64-bit FNV-1a hash of the bit patterns of every position and velocity: equal
+/// hashes mean bit-identical states (the C and Rust references print the same).
+pub fn digest(b: Bodies) -> Int {
+    var h = 0xcbf29ce484222325
+    for i in 0..count(b) {
+        for v in [b.x[i], b.y[i], b.vx[i], b.vy[i]] {
+            h = (h ^ v.to_bits()).wrapping_mul(0x100000001b3)
+        }
+    }
+    h
+}
+
+test "theta 0 is the direct sum" {
+    var b = disc(300, 7)
+    var t = tree()
+    build(&t, b)
+    accelerate(&t, &b, 0.0, 0.01)
+    let ax = b.ax
+    let ay = b.ay
+    accelerate_direct(&b, 0.01)
+    for i in 0..300 {
+        assert((ax[i] - b.ax[i]).abs() <= 1e-9 * (1.0 + b.ax[i].abs()))
+        assert((ay[i] - b.ay[i]).abs() <= 1e-9 * (1.0 + b.ay[i].abs()))
+    }
+}
+
+test "every body is in exactly one leaf" {
+    var b = disc(1000, 3)
+    // two bodies at the same point and one very close: the depth limit holds them
+    b.x[5] = b.x[4]
+    b.y[5] = b.y[4]
+    b.x[6] = b.x[4] + 1e-15
+    b.y[6] = b.y[4]
+    var t = tree()
+    build(&t, b)
+    var seen = [0].repeat(1000)
+    for k in 0..nodes(t) {
+        if t.first[k] == EMPTY {
+            var j = t.head[k]
+            while j != EMPTY {
+                seen[j] += 1
+                j = t.next[j]
+            }
+        }
+    }
+    for i in 0..1000 {
+        assert(seen[i] == 1)
+    }
+    assert((t.mass[0] - 1.0).abs() < 1e-12)
+}
+
+test "the tree's error falls with theta" {
+    var b = disc(2000, 11)
+    accelerate_direct(&b, 0.01)
+    let ex = b.ax
+    let ey = b.ay
+    var t = tree()
+    build(&t, b)
+    var last = 1.0
+    for th in [1.0, 0.7, 0.5, 0.3] {
+        accelerate(&t, &b, th, 0.01)
+        var num = 0.0
+        var den = 0.0
+        for i in 0..2000 {
+            let dx = b.ax[i] - ex[i]
+            let dy = b.ay[i] - ey[i]
+            num += dx * dx + dy * dy
+            den += ex[i] * ex[i] + ey[i] * ey[i]
+        }
+        let rel = (num / den).sqrt()
+        assert(rel < last)
+        last = rel
+    }
+    assert(last < 0.005)
+}
+
+test "momentum and energy are kept" {
+    var b = disc(400, 5)
+    var t = tree()
+    build(&t, b)
+    accelerate(&t, &b, 0.0, 0.02)
+    let e0 = energy(b, 0.02)
+    let (px0, py0) = momentum(b)
+    for _ in 0..200 {
+        step(&t, &b, 0.001, 0.0, 0.02)
+    }
+    let (px, py) = momentum(b)
+    assert((px - px0).abs() < 1e-12 && (py - py0).abs() < 1e-12)
+    assert(((energy(b, 0.02) - e0) / e0).abs() < 1e-4)
+}

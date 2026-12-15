@@ -1,0 +1,19 @@
+// Hex and binary literals are 64-bit patterns (BUGS #90): constants of hash functions and
+// generators are written as published. Decimal literals stay range-checked.
+
+fn fnv1a(s: Str) -> Int {
+    var h = 0xcbf29ce484222325
+    for b in s.bytes() {
+        h = (h ^ b.to_int()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+fn main(io: Io) {
+    io.println("{0xFFFFFFFFFFFFFFFF} {0x8000000000000000} {0x7FFFFFFFFFFFFFFF}")
+    io.println("{0x9E3779B97F4A7C15 == -7046029254386353131}")
+    io.println("{0b1111111111111111111111111111111111111111111111111111111111111111}")
+    io.println("{0x00_00_ff} {0xcbf29ce484222325.logical_shr(32)}")
+    // FNV-1a of "a" is 0xaf63dc4c8601ec8c
+    io.println("{fnv1a("a") == 0xaf63dc4c8601ec8c}")
+}

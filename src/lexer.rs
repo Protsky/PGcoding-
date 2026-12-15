@@ -550,9 +550,23 @@ impl<'a> Lexer<'a> {
             let txt: String = std::str::from_utf8(&self.src[s..self.pos])
                 .unwrap()
                 .replace('_', "");
-            return i64::from_str_radix(&txt, radix)
-                .map(Tok::Int)
-                .map_err(|_| err(span, "E0003", "invalid integer literal"));
+            // A hex or binary literal is a 64-bit pattern: up to 64 bits are accepted and
+            // read as two's complement, so `0xFFFFFFFFFFFFFFFF == -1` (hash and generator
+            // constants are written as they are published). Decimal literals stay in range.
+            let what = if radix == 16 { "hex" } else { "binary" };
+            if txt.is_empty() {
+                return Err(err(span, "E0003", format!("this {what} literal has no digits")));
+            }
+            return match u64::from_str_radix(&txt, radix) {
+                Ok(v) => Ok(Tok::Int(v as i64)),
+                Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Err(err(
+                    span,
+                    "E0003",
+                    format!("this {what} literal has more than 64 bits"),
+                )),
+                Err(_) => Err(err(span, "E0003", format!("invalid {what} literal"))
+                    .help(if radix == 2 { "binary digits are 0 and 1" } else { "hex digits are 0-9 and a-f" })),
+            };
         }
         while self.peek().is_ascii_digit() || self.peek() == b'_' {
             self.bump();

@@ -1,0 +1,40 @@
+// Run by e2e `par_map_loop_memory_flat` with --release (sanitizers bypass the pool and
+// keep freed memory in quarantine, so RSS says nothing there).
+//
+// par_map called many times in a loop: each call starts worker threads, and the blocks
+// those threads allocate must be reused by the next ones (BUGS #91). Before the fix every
+// worker took a new 64 KB slab and the shared free lists were walked end to end at each
+// thread exit: memory grew with every call and the time was quadratic in the calls.
+
+fn rss_kb(io: Io) -> Int {
+    match io.read_file("/proc/self/status") {
+        Ok(text) => {
+            for line in text.lines() {
+                if line.starts_with("VmRSS:") {
+                    return line.slice(6, line.len() - 3).trim().parse_int().unwrap_or(0)
+                }
+            }
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
+fn main(io: Io) {
+    let parts = [0, 1, 2, 3, 4, 5, 6, 7]
+    var total = 0
+    // warm up, then measure
+    for _ in 0..200 {
+        let r = parts.par_map(fn(p: Int) -> [Int] { [p, p + 1, p + 2] })
+        total += r[7][2]
+    }
+    let before = rss_kb(io)
+    for _ in 0..3000 {
+        let r = parts.par_map(fn(p: Int) -> [Int] { [p, p + 1, p + 2] })
+        total += r[7][2]
+    }
+    let grew = rss_kb(io) - before
+    io.println("total {total}")
+    // the previous runtime grew by over 100 MB on 4 cores; 0 where /proc is missing
+    io.println(if grew < 32000 { "memory stays flat" } else { "memory grew by {grew} KB" })
+}

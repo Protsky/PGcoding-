@@ -659,12 +659,20 @@ static int pg_under_valgrind(void) {
 PG_STATE(PG_POOL_TLS uintptr_t pg_node_lists[PG_NODE_CLASSES], = {0});
 /* Blocks are carved from 64 KB slabs: a block carries no malloc header, so a 32-byte
  * node takes 32 bytes. A slab is never freed, and neither is a block given back to
- * malloc: a thread that ends hands its free blocks (and the rest of its slab) to the
- * shared lists, which the next thread to run out takes over. */
+ * malloc: a thread that ends hands its free blocks to the shared lists and the rest of
+ * its slab to the shared spare slabs, which the next threads take over.
+ *
+ * A shared list is a stack of whole lists ("chains"): a thread that ends pushes each of
+ * its lists as one chain, linked through the second word of the chain's first block, and
+ * a thread that runs out takes one chain. Both are O(1): walking a list to splice it, as
+ * before, made a program that started threads in a loop (par_map per step) take time
+ * quadratic in the number of steps. A spare slab region keeps the next region in its
+ * first word and its end in its second. */
 #define PG_SLAB (64 * 1024)
 PG_STATE(PG_POOL_TLS char *pg_slab_cur, = 0);
 PG_STATE(PG_POOL_TLS char *pg_slab_end, = 0);
 PG_STATE(uintptr_t pg_node_shared[PG_NODE_CLASSES], = {0});
+PG_STATE(uintptr_t pg_slab_spare, = 0);
 PG_STATE(int pg_node_shared_lock, = 0);
 static void pg_node_lock(void) {
     while (__atomic_exchange_n(&pg_node_shared_lock, 1, __ATOMIC_ACQUIRE)) {}
@@ -676,7 +684,7 @@ static PG_COLD void *pg_node_alloc_slow(size_t n) {
     if (__atomic_load_n(&pg_node_shared[c], __ATOMIC_RELAXED)) {
         pg_node_lock();
         uintptr_t p = pg_node_shared[c];
-        pg_node_shared[c] = 0;
+        if (p) pg_node_shared[c] = ((uintptr_t *)p)[1];
         pg_node_unlock();
         if (p) { pg_node_lists[c] = *(uintptr_t *)p; return (void *)p; }
     }
@@ -690,12 +698,25 @@ static PG_COLD void *pg_node_alloc_slow(size_t n) {
         __atomic_store_n(&no_slab, ns, __ATOMIC_RELAXED);
     }
     if (ns) return pg_alloc(n);
-    if ((size_t)(pg_slab_end - pg_slab_cur) < n) {
-        /* the rest of the old slab (a multiple of 16 bytes) joins the list of its size */
+    while ((size_t)(pg_slab_end - pg_slab_cur) < n) {
+        /* the rest of the old slab (a multiple of 16 bytes, under 128) joins the list of its size */
         size_t r = (size_t)(pg_slab_end - pg_slab_cur);
         if (r >= 16) { *(uintptr_t *)pg_slab_cur = pg_node_lists[r >> 4]; pg_node_lists[r >> 4] = (uintptr_t)pg_slab_cur; }
-        pg_slab_cur = pg_alloc(PG_SLAB);
-        pg_slab_end = pg_slab_cur + PG_SLAB;
+        /* a spare region left by a thread that ended, or a new slab */
+        uintptr_t sp = 0;
+        if (__atomic_load_n(&pg_slab_spare, __ATOMIC_RELAXED)) {
+            pg_node_lock();
+            sp = pg_slab_spare;
+            if (sp) pg_slab_spare = ((uintptr_t *)sp)[0];
+            pg_node_unlock();
+        }
+        if (sp) {
+            pg_slab_cur = (char *)sp;
+            pg_slab_end = (char *)((uintptr_t *)sp)[1];
+        } else {
+            pg_slab_cur = pg_alloc(PG_SLAB);
+            pg_slab_end = pg_slab_cur + PG_SLAB;
+        }
     }
     void *p = pg_slab_cur;
     pg_slab_cur += n;
@@ -717,20 +738,20 @@ static inline void pg_node_free(void *p, size_t n) {
 }
 /* hand this thread's free blocks to the shared lists (a worker thread, as it ends) */
 static void pg_node_flush(void) {
-    while (pg_slab_end - pg_slab_cur >= 16) {
-        size_t r = (size_t)(pg_slab_end - pg_slab_cur), c = r >= (PG_NODE_CLASSES - 1) * 16 ? PG_NODE_CLASSES - 1 : r >> 4;
-        *(uintptr_t *)pg_slab_cur = pg_node_lists[c];
-        pg_node_lists[c] = (uintptr_t)pg_slab_cur;
-        pg_slab_cur += c << 4;
+    size_t r = (size_t)(pg_slab_end - pg_slab_cur);
+    if (r >= 16) {
+        ((uintptr_t *)pg_slab_cur)[1] = (uintptr_t)pg_slab_end;
+        pg_node_lock();
+        ((uintptr_t *)pg_slab_cur)[0] = pg_slab_spare;
+        pg_slab_spare = (uintptr_t)pg_slab_cur;
+        pg_node_unlock();
     }
     pg_slab_cur = pg_slab_end = 0;
     for (int c = 1; c < PG_NODE_CLASSES; c++) {
         uintptr_t p = pg_node_lists[c];
         if (!p) continue;
-        uintptr_t q = p;
-        while (*(uintptr_t *)q) q = *(uintptr_t *)q;
         pg_node_lock();
-        *(uintptr_t *)q = pg_node_shared[c];
+        ((uintptr_t *)p)[1] = pg_node_shared[c];
         pg_node_shared[c] = p;
         pg_node_unlock();
         pg_node_lists[c] = 0;

@@ -1,0 +1,5 @@
+// error: E0003
+fn main(io: Io) {
+    let x = 0x1FFFFFFFFFFFFFFFF
+    io.println("{x}")
+}

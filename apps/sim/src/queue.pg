@@ -1,0 +1,169 @@
+// A discrete-event simulation of an M/M/c queue: Poisson arrivals at rate `lambda`,
+// `c` servers with exponential service at rate `mu`, first come first served. The mean
+// wait in the queue is compared with the Erlang C formula; batch means give its
+// standard error.
+
+import std.collections
+import rng
+
+pub struct Result {
+    served: Int,
+    mean_wait: Float,
+    // standard error of mean_wait from 20 batch means
+    std_err: Float,
+    max_queue: Int,
+    // the fraction of time each server was busy, averaged
+    utilisation: Float,
+    end_time: Float,
+}
+
+fn exponential(inout r: rng.Rng, rate: Float) -> Float {
+    -(1.0 - r.unit()).ln() / rate
+}
+
+/// Simulates `customers` customers after `warmup` others (not counted).
+pub fn simulate(lambda: Float, mu: Float, c: Int, customers: Int, warmup: Int, seed: Int) -> Result
+    requires c > 0 && customers >= 20 && warmup >= 0
+{
+    var r = rng.seeded(seed)
+    // the times at which busy servers finish
+    var busy: collections.Heap[Float] = collections.heap()
+    var waiting: collections.Deque[Float] = collections.deque()
+    var free = c
+    var now = 0.0
+    var next_arrival = exponential(&r, lambda)
+    var arrived = 0
+    let total = customers + warmup
+    let batch = customers / 20
+    var batch_sum = 0.0
+    var batch_n = 0
+    var batches: [Float] = []
+    var sum = 0.0
+    var counted = 0
+    var started = 0
+    var max_queue = 0
+    var busy_time = 0.0
+    var start_measure = 0.0
+    while started < total {
+        let take_departure = match busy.peek() {
+            Some(t) => arrived == total || t <= next_arrival,
+            None => false,
+        }
+        var t_next = next_arrival
+        if take_departure {
+            t_next = busy.peek().unwrap()
+        }
+        if started >= warmup {
+            busy_time += (c - free).to_float() * (t_next - now)
+        }
+        now = t_next
+        if take_departure {
+            let _ = busy.pop()
+            match waiting.pop_front() {
+                Some(arrival) => {
+                    // the server goes straight on to the next customer
+                    if started >= warmup {
+                        let w = now - arrival
+                        sum += w
+                        counted += 1
+                        batch_sum += w
+                        batch_n += 1
+                        if batch_n == batch {
+                            batches.push(batch_sum / batch.to_float())
+                            batch_sum = 0.0
+                            batch_n = 0
+                        }
+                    }
+                    started += 1
+                    if started == warmup {
+                        start_measure = now
+                    }
+                    busy.push(now + exponential(&r, mu))
+                }
+                None => free += 1,
+            }
+        } else {
+            arrived += 1
+            if arrived < total {
+                next_arrival = now + exponential(&r, lambda)
+            }
+            if free > 0 {
+                free -= 1
+                if started >= warmup {
+                    counted += 1
+                    batch_n += 1
+                    if batch_n == batch {
+                        batches.push(batch_sum / batch.to_float())
+                        batch_sum = 0.0
+                        batch_n = 0
+                    }
+                }
+                started += 1
+                if started == warmup {
+                    start_measure = now
+                }
+                busy.push(now + exponential(&r, mu))
+            } else {
+                waiting.push_back(now)
+                if waiting.len() > max_queue {
+                    max_queue = waiting.len()
+                }
+            }
+        }
+    }
+    var m = 0.0
+    for b in batches {
+        m += b
+    }
+    m = m / batches.len().to_float()
+    var v = 0.0
+    for b in batches {
+        v += (b - m) * (b - m)
+    }
+    let k = batches.len().to_float()
+    let se = (v / (k - 1.0) / k).sqrt()
+    Result {
+        served: counted,
+        mean_wait: sum / counted.to_float(),
+        std_err: se,
+        max_queue: max_queue,
+        utilisation: busy_time / (now - start_measure) / c.to_float(),
+        end_time: now,
+    }
+}
+
+/// The mean wait in the queue of an M/M/c queue by the Erlang C formula (requires
+/// lambda < c mu).
+pub fn erlang_c_wait(lambda: Float, mu: Float, c: Int) -> Float
+    requires c > 0 && lambda > 0.0 && mu > 0.0 && lambda < c.to_float() * mu
+{
+    let a = lambda / mu
+    // sum_{k<c} a^k / k!, and a^c / c!
+    var term = 1.0
+    var sum = 0.0
+    for k in 0..c {
+        sum += term
+        term = term * a / (k + 1).to_float()
+    }
+    let cf = c.to_float()
+    let top = term * cf / (cf - a)
+    let p_wait = top / (sum + top)
+    p_wait / (cf * mu - lambda)
+}
+
+test "erlang c: known values" {
+    // M/M/1: Wq = rho / (mu - lambda)
+    assert((erlang_c_wait(0.5, 1.0, 1) - 1.0).abs() < 1e-12)
+    // M/M/2 with a = 1: P(wait) = 1/3, Wq = (1/3) / (2 - 1)
+    assert((erlang_c_wait(1.0, 1.0, 2) - 1.0 / 3.0).abs() < 1e-12)
+}
+
+test "the simulation agrees with the formula" {
+    for (lambda, c) in [(0.7, 1), (1.6, 2), (4.5, 5)] {
+        let res = simulate(lambda, 1.0, c, 100000, 5000, 42)
+        let want = erlang_c_wait(lambda, 1.0, c)
+        assert((res.mean_wait - want).abs() < 4.0 * res.std_err)
+        assert((res.utilisation - lambda / c.to_float()).abs() < 0.02)
+        assert(res.served == 100000)
+    }
+}

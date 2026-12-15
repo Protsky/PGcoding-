@@ -14,7 +14,7 @@ Where the implementation and this text disagree, it is a bug in one of them.
 - Keywords: `fn let var if else while for in match return break continue struct enum
   impl trait type where const test import as pub requires ensures invariant forall exists extern unsafe inout
   true false _`.
-- Integer literals: `42`, `1_000_000`, `0xff`. Float literals: `3.14`, `1e9`, `2.5e-3`.
+- Integer literals: `42`, `1_000_000`, `0xff`, `0b1010`. A decimal literal must fit in `Int`; a hex or binary literal is a 64-bit pattern read as two's complement (`0xFFFFFFFFFFFFFFFF == -1`), so hash and generator constants are written as published. Float literals: `3.14`, `1e9`, `2.5e-3`.
   A float literal always has a `.` or an exponent; integers never silently become floats.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \{ \}`, `\u{...}` (1 to 6 hex
   digits naming a Unicode scalar value, written as UTF-8: `"caf\u{e9}"`), and interpolation
