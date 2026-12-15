@@ -1146,7 +1146,11 @@ test "parsing" {
 }
 ```
 
-`pg test FILE.pg` runs each test in isolation; a panic fails that test only.
+`pg test FILE.pg` runs each test in isolation; a panic fails that test only. On Linux and
+macOS each test runs in a child process, so a crash (a stack overflow, a segfault in linked
+C code) also fails only that test (`PG_TEST_NOFORK=1` runs them in one process, as
+`--sanitize` builds do; there, if a test panicked, the leak check at exit is skipped with a
+note, since a panic does not free what it held).
 `--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
 

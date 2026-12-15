@@ -636,6 +636,18 @@ fn real_main() -> ExitCode {
     };
     let mut cflags: Vec<String> = vec!["-std=gnu11".into(), "-w".into()];
     let mut ldflags: Vec<String> = Vec::new();
+    // tasks switch stacks with a routine of the runtime's own, which CET shadow stacks
+    // would reject: build without them where the runtime uses it (x86-64 Linux)
+    let cc_name = Path::new(&compiler)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !wasm
+        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && (cc_name == "cc" || cc_name.starts_with("gcc") || cc_name.starts_with("clang"))
+    {
+        cflags.push("-fcf-protection=none".into());
+    }
     if wasm {
         match wasi_sysroot(triple) {
             Some(r) => {

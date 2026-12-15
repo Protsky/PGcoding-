@@ -403,10 +403,19 @@ PG_STATE(int pg_test_child, = 0);
 /* `pg test`: each test runs in a child process, so a crash (a segfault, a stack
  * overflow, an abort in C code) fails that test and the run goes on. Returns -1
  * where the test is to run (the child, or this process where there is no fork:
- * Windows, WASI, PG_TEST_NOFORK=1); otherwise, in the parent, 0 when the test
+ * Windows, WASI, sanitizer builds, PG_TEST_NOFORK=1); otherwise, in the parent, 0 when the test
  * passed and 1 when it failed, after printing why if the child could not. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PG_TEST_IN_PROCESS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define PG_TEST_IN_PROCESS 1
+#endif
+#endif
 static int pg_test_spawn(void) {
-#if defined(PG_WASI) || defined(PG_WIN)
+    /* sanitizer builds keep every test in one process: their leak check is not reliable
+     * in a child forked from a process with several threads */
+#if defined(PG_WASI) || defined(PG_WIN) || defined(PG_TEST_IN_PROCESS)
     return -1;
 #else
     const char *nf = getenv("PG_TEST_NOFORK");
@@ -436,6 +445,20 @@ static int pg_test_spawn(void) {
     }
     return 1;
 #endif
+}
+/* panics that tests caught (a failed test, `expect_panic`): what the panicking code held
+ * is not freed, so a sanitizer build skips its leak check at exit when there was one */
+PG_STATE(int pg_test_panics, = 0);
+static int pg_test_exit(int code) {
+#ifdef PG_TEST_IN_PROCESS
+    if (pg_test_panics > 0) {
+        fflush(stdout);
+        fprintf(stderr, "note: leak check skipped: %d panic(s) in the tests, and a panic does not free what it held\n", pg_test_panics);
+        fflush(stderr);
+        _exit(code);
+    }
+#endif
+    return code;
 }
 /* the end of a test where it ran: 0 passed, 1 failed; a child reports by exit code */
 static int pg_test_end(int failed) {
@@ -556,6 +579,7 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
         longjmp(*pg_cur_jmp, 1);
     }
     if (pg_quiet) {
+        pg_test_panics++;
         pg_trace_in = NULL;
         snprintf(pg_caught, sizeof pg_caught, "%s (at %s)", msg, loc);
         longjmp(pg_test_jmp, 1);
@@ -564,7 +588,10 @@ __attribute__((noreturn)) static void pg_panic(const char *msg, const char *loc)
     fprintf(stderr, "panic at %s: %s\n", loc, msg);
     pg_print_trace();
     pg_top = NULL;
-    if (pg_test_mode) longjmp(pg_test_jmp, 1);
+    if (pg_test_mode) {
+        pg_test_panics++;
+        longjmp(pg_test_jmp, 1);
+    }
     exit(101);
 }
 
@@ -2800,9 +2827,17 @@ void __tsan_switch_to_fiber(void *fiber, unsigned flags);
 #endif
 
 /* Task contexts: fibers on Windows; on macOS (whose ucontext functions are
- * deprecated and unreliable on arm64) a small switch routine of our own, which saves
- * the callee-saved registers on the old stack and restores them from the new one;
- * ucontext elsewhere. PG_ASM_CTX selects the routine on other x86-64/arm64 systems. */
+ * deprecated and unreliable on arm64) and on x86-64 Linux a small switch routine of our
+ * own, which saves the callee-saved registers on the old stack and restores them from the
+ * new one (about twice as fast as swapcontext, which also changes the signal mask with a
+ * system call); ucontext elsewhere. PG_ASM_CTX selects the routine on other x86-64/arm64
+ * systems. On Linux it is not used in code built for CET shadow stacks (`__CET__`), which
+ * a switch that returns on another stack would break: `pg build` passes
+ * -fcf-protection=none to gcc and clang on x86-64 Linux. */
+#if defined(__linux__) && defined(__x86_64__) && !defined(__TINYC__) && !defined(__CET__) && \
+    !defined(PG_NO_ASM_CTX) && !defined(PG_WASI)
+#define PG_ASM_CTX 1
+#endif
 #if !defined(PG_WIN) && (defined(__APPLE__) || defined(PG_ASM_CTX))
 #undef PG_ASM_CTX
 #define PG_ASM_CTX 1
@@ -2940,6 +2975,47 @@ static void pg_co_switch_out(PgCo *co) {
 #endif
 }
 
+static size_t pg_co_stack_size(void) {
+    static size_t sz;
+    if (!sz) {
+        const char *e = getenv("PG_TASK_STACK_KB");
+        long kb = e ? atol(e) : 1024;
+        sz = (size_t)(kb < 64 ? 64 : kb) * 1024;
+    }
+    return sz;
+}
+
+#if !defined(PG_WIN)
+/* Finished tasks' stacks are kept (up to 64 per thread) for the next tasks: a server that
+ * starts a task per event would otherwise map, protect and unmap a stack every time. A
+ * kept stack keeps its touched pages and its guard page. Not under the sanitizers, whose
+ * fiber bookkeeping expects a fresh stack. */
+#define PG_CO_STACK_POOL 64
+PG_STATE(__thread char *pg_co_stacks[PG_CO_STACK_POOL], );
+PG_STATE(__thread int pg_co_nstacks, = 0);
+static char *pg_co_stack_take(void) {
+#if !defined(PG_ASAN_FIBERS) && !defined(PG_TSAN_FIBERS)
+    if (pg_co_nstacks > 0) return pg_co_stacks[--pg_co_nstacks];
+#endif
+    return NULL;
+}
+static void pg_co_stack_put(char *stack, size_t size) {
+#if !defined(PG_ASAN_FIBERS) && !defined(PG_TSAN_FIBERS)
+    if (pg_co_nstacks < PG_CO_STACK_POOL && size == pg_co_stack_size()) {
+        pg_co_stacks[pg_co_nstacks++] = stack;
+        return;
+    }
+#endif
+    munmap(stack, size);
+}
+/* a thread that ends gives its kept stacks back */
+static void pg_co_stacks_flush(void) {
+    while (pg_co_nstacks > 0) munmap(pg_co_stacks[--pg_co_nstacks], pg_co_stack_size());
+}
+#else
+static void pg_co_stacks_flush(void) {}
+#endif
+
 /* loop -> task; frees the task once it has finished */
 static void pg_co_resume(PgCo *co) {
     PgSched *s = pg_sched;
@@ -2976,7 +3052,7 @@ static void pg_co_resume(PgCo *co) {
 #ifdef PG_WIN
         DeleteFiber(co->ctx);
 #else
-        munmap(co->stack, co->stack_size);
+        pg_co_stack_put(co->stack, co->stack_size);
 #endif
         free(co);
     }
@@ -3071,15 +3147,6 @@ static VOID CALLBACK pg_co_fiber(LPVOID arg) {
 }
 #endif
 
-static size_t pg_co_stack_size(void) {
-    static size_t sz;
-    if (!sz) {
-        const char *e = getenv("PG_TASK_STACK_KB");
-        long kb = e ? atol(e) : 1024;
-        sz = (size_t)(kb < 64 ? 64 : kb) * 1024;
-    }
-    return sz;
-}
 
 static PgCo *pg_co_new(PgTaskGroup *g, int64_t i) {
     PgCo *co = calloc(1, sizeof *co);
@@ -3094,9 +3161,12 @@ static PgCo *pg_co_new(PgTaskGroup *g, int64_t i) {
     co->ctx = CreateFiber(co->stack_size, pg_co_fiber, co);
     if (!co->ctx) pg_panic("cannot allocate a task stack", "runtime");
 #else
-    co->stack = mmap(NULL, co->stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (co->stack == MAP_FAILED) pg_panic("cannot allocate a task stack", "runtime");
-    mprotect(co->stack, 4096, PROT_NONE); /* guard page: a stack overflow faults */
+    co->stack = pg_co_stack_take();
+    if (!co->stack) {
+        co->stack = mmap(NULL, co->stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (co->stack == MAP_FAILED) pg_panic("cannot allocate a task stack", "runtime");
+        mprotect(co->stack, 4096, PROT_NONE); /* guard page: a stack overflow faults */
+    }
 #ifdef PG_ASM_CTX
     {
         /* a frame for pg_ctx_switch to "return" from into pg_co_main */
@@ -3742,6 +3812,10 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
 #if !defined(PG_WIN) && !defined(PG_WASI) && !defined(__SANITIZE_ADDRESS__)
 /* A segmentation fault, nearly always a stack overflow from runaway recursion: say so
  * (on a stack of its own, since the main one is full) instead of dying silently. */
+#if defined(__linux__) && defined(__GLIBC__) && !defined(_GNU_SOURCE)
+/* glibc declares it only under _GNU_SOURCE, which the runtime does not define */
+extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
+#endif
 static void pg_on_segv(int sig, siginfo_t *si, void *uc) {
     (void)sig;
     (void)uc;
@@ -3937,6 +4011,7 @@ static void *pg_par_thread(void *arg) {
     pg_rng_state ^= (uint64_t)(uintptr_t)&arg * 0x2545F4914F6CDD1Dull + (uint64_t)time(NULL);
     pg_par_run((PgParJob *)arg);
     pg_node_flush();
+    pg_co_stacks_flush();
     __atomic_fetch_sub(&pg_active, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }

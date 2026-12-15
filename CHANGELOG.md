@@ -124,6 +124,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Tasks: finished tasks' stacks are reused (64 per thread) and x86-64 Linux switches with
+  the runtime's own routine instead of `swapcontext` (`pg build` adds
+  `-fcf-protection=none` there): a `race` over 64 connections per event went from 417 to
+  44 us.
 - `Float` to text (`to_str`, interpolation, `json`) uses Ryu: about 46 ns instead of about
   1 us per 17-digit value. The text is the same, except for 46 powers of two (such as
   2^-1017) where the old search printed 17 digits although 16 read back the same Float.
@@ -229,6 +233,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- The runtime called `pthread_getattr_np` without a declaration (glibc declares it only
+  under `_GNU_SOURCE`): GCC 14, where that is an error, could not build any program.
+  An e2e test compiles the generated C with GCC 14's errors.
+- `pg test --sanitize`: tests that run tasks or panic on purpose reported false leaks.
 - `pg test --coverage` works when two packages link C files of the same name.
 - Under valgrind a leak-free program reported "possibly lost" blocks (the storage of the
   thread that runs `main`, and slab interiors), so `valgrind --error-exitcode` failed

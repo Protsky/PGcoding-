@@ -3334,3 +3334,79 @@ fn coverage_two_shims() {
     assert!(o.status.success(), "{}", out);
     assert!(out.contains("1 passed") && out.contains("t.pg") && !out.contains("error"), "{}", out);
 }
+
+/// the generated C (runtime included) compiles where implicit declarations and pointer
+/// mismatches are errors, as GCC 14 makes them by default: the build passes `-w`, which
+/// would hide such a warning on older compilers
+#[test]
+fn c_strict_gcc14() {
+    if !cfg!(target_os = "linux")
+        || !Command::new("gcc").arg("--version").output().is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-strictc-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    for f in ["tests/run/stdlib.pg", "tests/run/fs_ops.pg", "tests/run/text_boundaries.pg"] {
+        let o = pg().args(["emit-c", f]).output().unwrap();
+        assert!(o.status.success(), "{f}");
+        let c = d.join("t.c");
+        std::fs::write(&c, &o.stdout).unwrap();
+        let o = Command::new("gcc")
+            .args([
+                "-std=gnu11",
+                "-fsyntax-only",
+                "-pthread",
+                "-Werror=implicit-function-declaration",
+                "-Werror=incompatible-pointer-types",
+                "-Werror=int-conversion",
+            ])
+            .arg(&c)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{f}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `pg test --sanitize` on tests that run tasks: no false leak reports (sanitizer
+/// builds run the tests in one process)
+#[test]
+fn test_sanitize_tasks() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-santasks-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("t.pg"),
+        "fn slow(io: Io, ms: Int, v: Str) -> Str {\n    io.clock().sleep_ms(ms)\n    v\n}\n\nfn main() {}\n\ntest \"tasks\" (io: Io) {\n    let rs = concurrently(io, [fn(io) { slow(io, 5, \"a\") }, fn(io) { slow(io, 1, \"b\") }])\n    assert(rs == [\"a\", \"b\"])\n}\n\ntest \"again\" (io: Io) {\n    assert(race(io, [fn(io) { slow(io, 50, \"a\") }, fn(io) { slow(io, 1, \"b\") }]) == \"b\")\n}\n",
+    )
+    .unwrap();
+    let o = pg().args(["test", "--sanitize", "t.pg"]).current_dir(&d).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && out.contains("2 passed"), "{}", out);
+}
+
+/// `pg test --sanitize` where a test panics on purpose (`expect_panic`): what the panic
+/// held is not freed, so the leak check is skipped with a note instead of failing
+#[test]
+fn test_sanitize_expect_panic() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-sanpanic-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    std::fs::write(
+        d.join("t.pg"),
+        "fn at(xs: [Str], i: Int) -> Str {\n    xs[i]\n}\n\nfn main() {}\n\ntest \"panics\" {\n    expect_panic(fn() { let _ = at([\"a\", \"b\"].map(fn(s: Str) -> Str { s + \"!\" }), 5) })\n}\n",
+    )
+    .unwrap();
+    let o = pg().args(["test", "--sanitize", "t.pg"]).current_dir(&d).output().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && out.contains("1 passed"), "{}", out);
+    assert!(!out.contains("LeakSanitizer") && out.contains("leak check skipped"), "{}", out);
+}
