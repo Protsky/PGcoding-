@@ -819,15 +819,16 @@ fn real_main() -> ExitCode {
     if opts.release {
         if !wasm && gcc_major(&compiler).is_some_and(|v| v >= 12) {
             // GCC's -O3 without procedure cloning (which can blow up compile time on
-            // recursive code) and with -O2's cautious vectorizer: fewer instructions than
-            // -O2 on most programs, at the same compile time; and a larger budget before a
-            // function counts as large, so that functions called once (a scheduler's task
-            // bodies) are inlined into their big caller
+            // recursive code), and a larger budget before a function counts as large, so
+            // that functions called once (a scheduler's task bodies) are inlined into their
+            // big caller. The vectorizer keeps -O3's cost model: it versions loops for
+            // possible aliasing, which array loops need once their bounds checks are
+            // hoisted (heat stencil, sieve, pipeline: 1.3-1.4x faster than with -O2's
+            // `very-cheap` model, same compile time; nothing measured slower)
             cflags.extend(
                 [
                     "-O3",
                     "-fno-ipa-cp-clone",
-                    "-fvect-cost-model=very-cheap",
                     "--param=large-function-insns=6000",
                 ]
                 .map(String::from),

@@ -195,3 +195,30 @@ strings 0.23.
 **Gates.** `run_tests.sh 3000` and `SANITIZE=1 run_tests.sh 1000` pass; 200,000 fuzz
 programs with 0 disagreements; every mutant in kite/FINDINGS.md caught. Full Rust suite
 re-run after the compiler changes; earlier apps re-run (see the commit).
+
+## Iteration 5 (2026-12-15): phase 3, F2 `sim` (numerical simulations) and vectorization
+
+**Goal.** Close the gap to C on numeric array code (2.8x on a stencil) and keep building
+apps until one finds no serious bug.
+
+**Built.** `sim` (985 lines): Barnes-Hut gravity, the heat equation (sequential and with
+`par_map`), an M/M/c queue. Every result is checked against a known answer, and against
+C and safe-Rust references that print the same bits (a 64-bit hash of all state).
+
+**Found (PG, BUGS #90-#94).** A critical runtime bug: `par_map` in a loop leaked a slab
+per worker per call and slowed down quadratically (#91). 64-bit hex constants were
+rejected (#90). Three performance bugs: no way to drop per-index checks in stencil
+loops (#92, loop versioning), a vectorizer cost model too cheap to version for aliasing
+(#93), and `pop` copying through `memcpy` (#94). Missing `Deque` added. Two notes to
+KNOWN_LIMITATIONS (`__catch_panic` leak, `cli` has no `float`).
+
+**Measured** (best of 5, shared 4-core VM). `heat 500 2000`: PG 0.35 s, C 0.33, Rust
+0.50 (PG 1.1 s before). `bh 20000 20`: 1.46 / 1.10 / 1.18 (2.5 before).
+`queue 4.5 1 5 4000000`: 0.31 / 0.21 / 0.22. What is left on `bh` and `queue` is PG's
+model: bounds checks on data-dependent indexes, copy-on-write uniqueness checks,
+overflow checks kept in release builds (callgrind: 152M instructions vs Rust's 107M on
+`queue`).
+
+**Gates.** Full Rust suite green; 400 random loop programs, new vs previous compiler,
+0 differences; `sim/run_tests.sh` and `SANITIZE=1` pass; every earlier app's suite
+re-run (lisp, logstat, ledger, snap, tracker, colq, kvd, jobq, kite); 274 doc blocks.

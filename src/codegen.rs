@@ -31,6 +31,17 @@ enum LKind {
 /// An index checked in bounds: (array variable, field path to the array, index variable).
 type IxcKey = (LocalId, Vec<usize>, LocalId);
 
+/// An offset from a loop variable in an index: a constant, or plus (`true`) or minus a
+/// local.
+#[derive(Clone, Debug, PartialEq)]
+enum VOff {
+    Lit(i64),
+    Local(LocalId, bool),
+}
+
+/// An index site of a versioned loop: array (root, fields), loop variable, offset.
+type VKey = (LocalId, Vec<usize>, LocalId, VOff);
+
 pub struct Options {
     pub test_mode: bool,
     pub contracts: bool,
@@ -160,6 +171,9 @@ pub struct Gen<'a> {
     ixc_log: Vec<(LocalId, Vec<usize>)>,
     /// taken array slots and the scrutinee temporary that holds their array
     slot_scr: HashMap<String, String>,
+    /// while generating the fast copy of a versioned loop: index sites checked in bounds
+    /// for every round before the loop started (see `version_plan`)
+    vfast: Vec<VKey>,
 }
 
 pub fn mangle(t: &Ty) -> String {
@@ -322,6 +336,7 @@ impl<'a> Gen<'a> {
             ixc: vec![],
             ixc_pending: vec![],
             ixc_log: vec![],
+            vfast: vec![],
             slot_scr: HashMap::new(),
         }
         .with_moves()
@@ -2283,6 +2298,207 @@ impl<'a> Gen<'a> {
         self.ixc_log.push((r, fields));
     }
 
+    /// The C `for` of `for v in lo..hi` (or `..=`) and its body.
+    #[allow(clippy::too_many_arguments)]
+    fn gen_range_loop(
+        &mut self,
+        v: &str,
+        lt: &str,
+        ht: &str,
+        inclusive: bool,
+        inv: &[TExpr],
+        body: &TBlock,
+        lo: &TExpr,
+        hi: &TExpr,
+    ) {
+        if inclusive {
+            let done = self.fresh();
+            self.emit(format!(
+                        "for (int64_t {v} = {lt}, {done} = ({lt} > {ht}); !{done}; {done} = ({v} == {ht}), {v} += !{done}) {{"
+                    ));
+        } else {
+            self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
+        }
+        let head = self.lines.len() - 1;
+        self.indent += 1;
+        for i in inv {
+            self.gen_invariant(i);
+        }
+        self.loop_marks.push((self.scopes.len(), self.live.len()));
+        self.gen_block_scoped(body, None);
+        self.loop_marks.pop();
+        self.indent -= 1;
+        self.emit("}");
+        // a loop of a few rounds known at compile time, with a small body, is
+        // unrolled in optimized builds: the counter becomes a constant in each
+        // copy, so indexes fold and the loop's branch goes
+        let trips = match (&lo.kind, &hi.kind) {
+            (TExprKind::Int(a), TExprKind::Int(b)) => b
+                .checked_sub(*a)
+                .and_then(|d| d.checked_add(inclusive as i64)),
+            _ => None,
+        };
+        if let Some(n) = trips.filter(|n| (2..=8).contains(n))
+            && !self.opts.trace
+            && inv.is_empty()
+            && self.lines.len() - head <= 40
+        {
+            self.lines
+                .insert(head, format!("_Pragma(\"GCC unroll {n}\")"));
+        }
+    }
+
+    /// In the fast copy of a versioned loop: the offset of `idx`, when `root.fields[idx]`
+    /// is one of the sites checked before the loop.
+    fn vfast_match(&self, root: LocalId, fields: &[usize], idx: &TExpr) -> Option<VOff> {
+        self.vfast.iter().find_map(|(r, f, var, off)| {
+            (*r == root && f == fields && vmatch(idx, *var).as_ref() == Some(off))
+                .then(|| off.clone())
+        })
+    }
+
+    /// `vfast_match` for an index expression `base[idx]`.
+    fn vfast_site(&self, base: &TExpr, idx: &TExpr) -> Option<VOff> {
+        if self.vfast.is_empty() {
+            return None;
+        }
+        let pl = expr_place(base)?;
+        let f = fields_only(&pl)?;
+        self.vfast_match(pl.root, &f, idx)
+    }
+
+    /// C code of an index checked before the loop: the loop variable plus or minus its
+    /// offset, with no overflow check (the check covered the first and last values).
+    fn vfast_index(&mut self, idx: &TExpr, _off: &VOff) -> String {
+        match &idx.kind {
+            TExprKind::Binary(op, l, r) => {
+                let lc = self.gen_expr(l).code;
+                let rc = self.gen_expr(r).code;
+                let o = if *op == BinOp::Sub { "-" } else { "+" };
+                format!("({lc} {o} {rc})")
+            }
+            _ => self.gen_expr(idx).code,
+        }
+    }
+
+    /// Loop versioning: the index sites of an innermost `for v in lo..hi` loop whose bounds
+    /// can be checked once before it. A site is `a[v]`, `a[v + k]`, `a[v - k]` or
+    /// `a[v + w]`, `a[v - w]`, with `a` a variable or a field path of one whose length the
+    /// body cannot change (element writes are fine) and `w` a local the body does not write.
+    /// The loop is then generated twice: an unchecked copy, run when every site is in
+    /// bounds for the first and last rounds, and the ordinary one otherwise.
+    fn version_plan(&self, var: LocalId, body: &TBlock) -> Vec<(VKey, TPlace)> {
+        if self.opts.trace {
+            return vec![];
+        }
+        use std::cell::RefCell;
+        let nested = RefCell::new(false);
+        let mut size = 0usize;
+        // writes: (root, fields before the first non-field, whether an index follows)
+        let writes: RefCell<Vec<(LocalId, Vec<usize>, bool)>> = RefCell::new(vec![]);
+        // locals declared in the body: not yet bound before the loop
+        let declared: RefCell<Vec<LocalId>> = RefCell::new(vec![]);
+        let sites: RefCell<Vec<(VKey, TPlace)>> = RefCell::new(vec![]);
+        fn write_of(p: &TPlace) -> (LocalId, Vec<usize>, bool) {
+            let mut f = vec![];
+            for el in &p.path {
+                match el {
+                    PlaceElem::Field(i) => f.push(*i),
+                    PlaceElem::Index(_) => return (p.root, f, true),
+                    PlaceElem::TupleField(_) => return (p.root, f, false),
+                }
+            }
+            (p.root, f, false)
+        }
+        let site = |base: TPlace, idx: &TExpr| {
+            if let (Some(off), Some(f)) = (vmatch(idx, var), fields_only(&base)) {
+                let key = (base.root, f, var, off);
+                let mut sites = sites.borrow_mut();
+                if !sites.iter().any(|(k, _)| *k == key) {
+                    sites.push((key, base));
+                }
+            }
+        };
+        walk_block(
+            body,
+            &mut |e| {
+                size += 1;
+                match &e.kind {
+                    TExprKind::Match(_, arms) => {
+                        for a in arms {
+                            crate::lastuse::pat_binds(&a.pat, &mut declared.borrow_mut());
+                        }
+                    }
+                    TExprKind::Quant { var: q, .. } => declared.borrow_mut().push(*q),
+                    TExprKind::Index(base, idx) => {
+                        if let Some(pl) = expr_place(base) {
+                            site(pl, idx);
+                        }
+                    }
+                    TExprKind::Call { args, .. } | TExprKind::Builtin { args, .. } => {
+                        for a in args {
+                            if let Some(p) = &a.inout {
+                                writes.borrow_mut().push(write_of(p));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            &mut |st| match st {
+                TStmt::While(..) | TStmt::ForRange { .. } | TStmt::ForArray { .. } => {
+                    *nested.borrow_mut() = true
+                }
+                TStmt::Let(id, _) => declared.borrow_mut().push(*id),
+                TStmt::Assign(p, _) => {
+                    writes.borrow_mut().push(write_of(p));
+                    // `a[v + k] = x`: the first index after fields is a site too
+                    let mut f = 0;
+                    while let Some(PlaceElem::Field(_)) = p.path.get(f) {
+                        f += 1;
+                    }
+                    if let Some(PlaceElem::Index(ix)) = p.path.get(f) {
+                        let base = TPlace {
+                            root: p.root,
+                            path: p.path[..f].to_vec(),
+                            ty: p.ty.clone(),
+                            span: p.span,
+                        };
+                        site(base, ix);
+                    }
+                }
+                _ => {}
+            },
+        );
+        if *nested.borrow() || size > 400 {
+            return vec![];
+        }
+        let writes = writes.into_inner();
+        let declared = declared.into_inner();
+        let mut sites = sites.into_inner();
+        sites.retain(|((root, f, _, off), _)| {
+            // an element write (`a[i] = x`, `a[i].push(x)`) keeps every array's length;
+            // a write or `inout` of a whole place changes those above and below it
+            let len_kept = !writes.iter().any(|(r, g, elem)| {
+                *r == *root && !*elem && (f.starts_with(g) || g.starts_with(f))
+            });
+            let off_kept = match off {
+                VOff::Lit(_) => true,
+                VOff::Local(w, _) => {
+                    !writes.iter().any(|(r, _, _)| r == w)
+                        && !declared.contains(w)
+                        && self.locals[*w].is_some()
+                }
+            };
+            len_kept
+                && off_kept
+                && !declared.contains(root)
+                && self.locals[*root].is_some()
+                && !writes.iter().any(|(r, _, _)| *r == var)
+        });
+        sites
+    }
+
     /// The key of `base[idx]`, when `base` is a variable or its fields and `idx` a variable.
     fn ixc_key(base: &TExpr, idx: &TExpr) -> Option<IxcKey> {
         let TExprKind::Local(i) = &idx.kind else {
@@ -3138,40 +3354,47 @@ impl<'a> Gen<'a> {
                 let ht = self.materialize(h.code, &Ty::Int);
                 let v = self.local_names[*var].clone();
                 self.locals[*var] = Some(LKind::Borrowed(v.clone()));
-                if *inclusive {
-                    let done = self.fresh();
-                    self.emit(format!(
-                        "for (int64_t {v} = {lt}, {done} = ({lt} > {ht}); !{done}; {done} = ({v} == {ht}), {v} += !{done}) {{"
-                    ));
+                let plan = if *inclusive || !inv.is_empty() {
+                    vec![]
                 } else {
-                    self.emit(format!("for (int64_t {v} = {lt}; {v} < {ht}; {v}++) {{"));
-                }
-                let head = self.lines.len() - 1;
-                self.indent += 1;
-                for i in inv {
-                    self.gen_invariant(i);
-                }
-                self.loop_marks.push((self.scopes.len(), self.live.len()));
-                self.gen_block_scoped(body, None);
-                self.loop_marks.pop();
-                self.indent -= 1;
-                self.emit("}");
-                // a loop of a few rounds known at compile time, with a small body, is
-                // unrolled in optimized builds: the counter becomes a constant in each
-                // copy, so indexes fold and the loop's branch goes
-                let trips = match (&lo.kind, &hi.kind) {
-                    (TExprKind::Int(a), TExprKind::Int(b)) => b
-                        .checked_sub(*a)
-                        .and_then(|d| d.checked_add(*inclusive as i64)),
-                    _ => None,
+                    self.version_plan(*var, body)
                 };
-                if let Some(n) = trips.filter(|n| (2..=8).contains(n))
-                    && !self.opts.trace
-                    && inv.is_empty()
-                    && self.lines.len() - head <= 40
-                {
-                    self.lines
-                        .insert(head, format!("_Pragma(\"GCC unroll {n}\")"));
+                if plan.is_empty() {
+                    self.gen_range_loop(&v, &lt, &ht, *inclusive, inv, body, lo, hi);
+                } else {
+                    // loop versioning: every index site checked once, for the first and
+                    // last rounds; the unchecked copy runs when all are in bounds
+                    let mut conds = vec![];
+                    for ((_, _, _, off), pl) in &plan {
+                        let ptr = self.place_ptr(pl);
+                        let (oc, neg) = match off {
+                            VOff::Lit(k) => (format!("INT64_C({k})"), 0),
+                            VOff::Local(w, plus) => {
+                                let we = TExpr {
+                                    kind: TExprKind::Local(*w),
+                                    ty: Ty::Int,
+                                    span: lo.span,
+                                };
+                                (self.gen_expr(&we).code, if *plus { 0 } else { 1 })
+                            }
+                        };
+                        conds.push(format!("pg_vin({lt}, {ht}, {oc}, {neg}, (*{ptr})->len)"));
+                    }
+                    self.emit(format!("if ({lt} >= {ht} || ({})) {{", conds.join(" && ")));
+                    self.indent += 1;
+                    let ixc0 = self.ixc.clone();
+                    let pending0 = self.ixc_pending.clone();
+                    self.vfast = plan.into_iter().map(|(k, _)| k).collect();
+                    self.gen_range_loop(&v, &lt, &ht, *inclusive, inv, body, lo, hi);
+                    self.vfast.clear();
+                    self.indent -= 1;
+                    self.emit("} else {");
+                    self.indent += 1;
+                    self.ixc = ixc0;
+                    self.ixc_pending = pending0;
+                    self.gen_range_loop(&v, &lt, &ht, *inclusive, inv, body, lo, hi);
+                    self.indent -= 1;
+                    self.emit("}");
                 }
                 self.end_hoist(hoisted);
                 if !inv.is_empty() && !crate::verify::has_jump(body, false) {
@@ -3500,8 +3723,17 @@ impl<'a> Gen<'a> {
                         Ty::Array(e) => (**e).clone(),
                         _ => unreachable!(),
                     };
-                    let iv = self.gen_expr(ix);
-                    let it = self.materialize(iv.code, &Ty::Int);
+                    let fast = match &fields {
+                        Some(f) => self.vfast_match(p.root, f, ix),
+                        None => None,
+                    };
+                    let it = match &fast {
+                        Some(off) => self.vfast_index(ix, off),
+                        None => {
+                            let iv = self.gen_expr(ix);
+                            self.materialize(iv.code, &Ty::Int)
+                        }
+                    };
                     let ec = self.cty(&et);
                     let loc = self.loc(ix.span);
                     // the first index, after struct fields only: the verifier checks these
@@ -3510,8 +3742,9 @@ impl<'a> Gen<'a> {
                         (Some(f), TExprKind::Local(i)) => self.ixc_checked((p.root, f.clone(), *i)),
                         _ => false,
                     };
-                    // proved in bounds by the verifier, or checked before: no check (`u`)
-                    let u = if seen {
+                    // proved in bounds by the verifier, checked before, or in the fast
+                    // copy of a versioned loop: no check (`u`)
+                    let u = if seen || fast.is_some() {
                         "u"
                     } else if first
                         && self.opts.contracts
@@ -3951,6 +4184,22 @@ impl<'a> Gen<'a> {
                 }
                 let bv = self.gen_expr(base);
                 self.project(bv, &bt, format!("_{}", i), &ty)
+            }
+            TExprKind::Index(base, idx) if self.vfast_site(base, idx).is_some() => {
+                // in the fast copy of a versioned loop: checked before the loop
+                let off = self.vfast_site(base, idx).unwrap();
+                let bv = self.gen_expr(base);
+                let ic = self.vfast_index(idx, &off);
+                let ec = self.cty(&ty);
+                let code = format!(
+                    "(*({}*)pg_arr_ixu({}, {}, sizeof({}), NULL))",
+                    ec, bv.code, ic, ec
+                );
+                if !self.managed(&ty) {
+                    let tmp = self.materialize(code, &ty);
+                    return b(tmp);
+                }
+                b(code)
             }
             TExprKind::Index(base, idx) => {
                 let bt = self.sub(&base.ty);
@@ -6096,11 +6345,12 @@ impl<'a> Gen<'a> {
                 let some = self.mk_option(ty, Some(e.clone()));
                 let none = self.mk_option(ty, None);
                 self.emit(format!(
-                    "{} {} = pg_arr_pop({}, &{}) ? {} : {};",
+                    "{} {} = pg_arr_pop({}, &{}, sizeof({})) ? {} : {};",
                     c,
                     r,
                     slot_code.clone().unwrap(),
                     e,
+                    ec,
                     some,
                     none
                 ));
@@ -6978,6 +7228,44 @@ fn breaks(b: &TBlock) -> bool {
 
 /// Whether a change of the place `root`.`fields` invalidates the check `k`: the place
 /// holds the checked array, or is the index variable.
+/// The offset of `idx` from the loop variable `var`, for loop versioning.
+fn vmatch(idx: &TExpr, var: LocalId) -> Option<VOff> {
+    use TExprKind::{Binary, Int, Local};
+    if idx.ty != Ty::Int {
+        return None;
+    }
+    match &idx.kind {
+        Local(v) if *v == var => Some(VOff::Lit(0)),
+        Binary(op, l, r) => match (op, &l.kind, &r.kind) {
+            (BinOp::Add, Local(v), Int(k)) | (BinOp::Add, Int(k), Local(v)) if *v == var => {
+                Some(VOff::Lit(*k))
+            }
+            (BinOp::Sub, Local(v), Int(k)) if *v == var && *k != i64::MIN => Some(VOff::Lit(-*k)),
+            (BinOp::Add, Local(v), Local(w)) | (BinOp::Add, Local(w), Local(v))
+                if *v == var && *w != var && l.ty == Ty::Int && r.ty == Ty::Int =>
+            {
+                Some(VOff::Local(*w, true))
+            }
+            (BinOp::Sub, Local(v), Local(w)) if *v == var && *w != var && r.ty == Ty::Int => {
+                Some(VOff::Local(*w, false))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The field path of a place made only of struct fields.
+fn fields_only(p: &TPlace) -> Option<Vec<usize>> {
+    p.path
+        .iter()
+        .map(|el| match el {
+            PlaceElem::Field(i) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
 fn ixc_hits(k: &IxcKey, root: LocalId, fields: &[usize]) -> bool {
     (k.0 == root && k.1.starts_with(fields)) || (fields.is_empty() && k.2 == root)
 }

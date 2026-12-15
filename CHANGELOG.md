@@ -38,6 +38,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `collections.Deque[T]`: a double-ended queue (`push_back push_front pop_back
+  pop_front front back get set clear len is_empty to_array`).
+- Hex and binary literals are 64-bit patterns: `0x9E3779B97F4A7C15` is the `Int` with
+  those bits (negative); a literal wider than 64 bits is still E0003.
 - `[T].truncate(n)`: shrink an array in place (panics on a negative length).
 - E0004 for an interpolation that holds nothing but a string literal (`"{", "}"`), which
   silently joined two literals.
@@ -184,6 +188,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- Loop versioning: an innermost `for i in lo..hi` whose array indexes are `i`, `i + k`
+  or `i - w` (offsets the body does not change) checks the whole range once and runs an
+  unchecked, vectorizable copy; out-of-range loops run the checked copy and panic as
+  before. A heat-equation stencil went from 2.8x to 1.06x the time of C.
+- Release builds use GCC's `-O3` vectorizer cost model (was `very-cheap`): loops that
+  need an aliasing check are vectorized (sieve 1.4x, pipeline 1.4x faster).
+- `xs.pop()` copies its element inline (was a `memcpy` call).
 - Index arithmetic in loops loses its overflow check: the verifier knows that a length is
   at most 2^57 and proves sums within ±2^62 (was ±2^52), so `i += 1` under
   `i < xs.len()` and `xs[i + 7]` are plain C. `hash.crc32` went from 13 to 9 ms per
@@ -303,6 +314,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `par_map` called in a loop leaked memory and slowed down quadratically (each worker
+  thread took a new 64 KB slab; free lists were walked at every thread exit).
 - A copy of a `File`, `TcpConn` or `TcpListener` kept working after another copy was
   closed, on whatever the OS opened next under the same descriptor number (a write
   through a stale `File` copy landed in another file). Resources are now handles into a

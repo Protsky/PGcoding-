@@ -68,3 +68,12 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   output as the formatted text (`pg fmt --check` reports without writing).
 - Every PG function pushes a stack-trace frame, which limits inlining of small helpers in
   hot loops (kite's VM inlines its integer paths by hand).
+
+## Open after phase 3, F2 (sim)
+
+- A panic caught by the internal `__catch_panic` (used by tests of panics) does not
+  release the locals of the frame that panicked; ASan reports them as leaks.
+- `std.cli` has `int` for options but no `float`; read the text and `parse_float` it.
+- Bounds checks remain on indexes that are not the loop counter plus an unchanging
+  offset (tree walks, `queue`'s heap), and overflow checks stay in release builds: `bh`
+  and `queue` run 1.2-1.4x Rust.

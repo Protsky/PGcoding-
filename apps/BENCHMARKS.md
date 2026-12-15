@@ -60,3 +60,17 @@ filter/group-by 1.6-1.7x Rust.
 | sieve | 0.53-0.70 s (2.0 before) | 0.36-0.50 s | array bounds checks ~14% of instructions |
 | string building | 0.044 s (0.23 before) | 0.05-0.06 s | BUGS #88 in-place append |
 | `tests/run/append_last_use.pg` | 0.0065 s (0.44 s with the previous compiler) | - | `let t = s + x` at the last use of `s` |
+
+## Phase 3, F2 (2026-12-15, shared 4-core VM, best of 5; sim)
+
+Same floating-point operations in the same order: all three print the same bits.
+
+| Workload | PG | C `-O3` | Rust `opt-level=3` | PG before #91-#94 |
+|---|---|---|---|---|
+| `heat 500 2000` (stencil) | 0.35 s | 0.33 s | 0.50 s | 1.1 s |
+| `bh 20000 20` (Barnes-Hut) | 1.46 s | 1.10 s | 1.18 s | 2.5 s |
+| `queue 4.5 1 5 4000000` (events) | 0.31 s | 0.21 s | 0.22 s | - |
+| `heat 200 1000 -j 4` | 0.1 s | - | - | 14.7 s (#91) |
+
+Vectorizer cost model (`bench/pg`, `very-cheap` -> `-O3` default): sieve 0.15 -> 0.105 s,
+pipeline 0.107 -> 0.077 s, binarytrees 0.72 -> 0.65 s, the others equal within noise.

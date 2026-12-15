@@ -1,0 +1,11 @@
+[0, 0, 0, 16, 20, 24, 28, 32, 36, 0, 0, 0]
+12
+18
+past the end: index 3 out of bounds for array of length 3
+before the start: index -1 out of bounds for array of length 3
+fourth round: index 3 out of bounds for array of length 3
+[1, 2, 4, 8, 16, 32]
+[3, 4, 5, 2]
+[1, 2, 3, 4, 5]
+offset near the top: index 9223372036854775807 out of bounds for array of length 3
+offset overflow: integer overflow in `+`

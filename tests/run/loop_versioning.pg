@@ -1,0 +1,119 @@
+// Loop versioning (BUGS #92): an innermost `for` loop whose indexes are the counter plus
+// a constant or an unchanging local gets one bounds check before it and an unchecked copy.
+// Every case here must behave exactly as with a check at each index: the same output, the
+// same panic at the same round, after the same earlier effects.
+
+struct Grid {
+    w: Int,
+    cells: [Int],
+}
+
+fn smooth(src: [Int], inout dst: [Int], w: Int) {
+    for j in w..src.len() - w {
+        dst[j] = src[j - 1] + src[j + 1] + src[j - w] + src[j + w]
+    }
+}
+
+fn sum_field(g: Grid) -> Int {
+    var s = 0
+    for i in 0..g.cells.len() {
+        s += g.cells[i] * g.w
+    }
+    s
+}
+
+fn tail_reads(xs: [Int], k: Int) -> Int {
+    // in bounds except for the last rounds: the checked copy runs and panics there
+    var s = 0
+    for i in 0..xs.len() {
+        s += xs[i + k]
+    }
+    s
+}
+
+fn panics(io: Io, what: Str, f: fn() -> ()) {
+    match __catch_panic(f) {
+        Some(m) => io.println("{what}: {m.split(" (at ")[0]}"),
+        None => io.println("{what}: no panic"),
+    }
+}
+
+fn main(io: Io) {
+    let src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    var dst = [0].repeat(12)
+    smooth(src, &dst, 3)
+    io.println("{dst}")
+
+    let g = Grid { w: 2, cells: [1, 2, 3] }
+    io.println("{sum_field(g)}")
+
+    // panics run in closures that allocate nothing themselves (a caught panic does not
+    // release the panicking frame's locals; this test runs under ASan too)
+    let three = [5, 6, 7]
+    io.println("{tail_reads(three, 0)}")
+    panics(io, "past the end", fn() { let _ = tail_reads(three, 1) })
+    panics(io, "before the start", fn() {
+        var s = 0
+        for i in 0..3 {
+            s += three[i - 1]
+        }
+        io_free(s)
+    })
+    // the panic comes at the round that reads past the end (index 3), not before
+    panics(io, "fourth round", fn() {
+        var s = 0
+        for i in 0..4 {
+            s += three[i]
+        }
+        io_free(s)
+    })
+
+    // the array grows in the loop: no versioning, every index checked as it comes
+    var ys = [1]
+    for i in 0..5 {
+        ys.push(ys[i] * 2)
+    }
+    io.println("{ys}")
+
+    // the offset changes in the loop: no versioning
+    var k = 0
+    let zs = [3, 1, 4, 1, 5, 9, 2, 6]
+    var picked: [Int] = []
+    for i in 0..4 {
+        picked.push(zs[i + k])
+        k += 1
+    }
+    io.println("{picked}")
+
+    // an element write keeps the length: versioned, and the writes are seen
+    var acc = [1, 1, 1, 1, 1]
+    for i in 1..5 {
+        acc[i] = acc[i - 1] + acc[i]
+    }
+    io.println("{acc}")
+
+    // a loop that does not run, and an offset near the top of Int
+    let empty: [Int] = []
+    for i in 5..2 {
+        io.println("{empty[i]}")
+    }
+    let big = 9223372036854775807
+    panics(io, "offset near the top", fn() {
+        var s = 0
+        for i in 0..2 {
+            s += three[i + big]
+        }
+        io_free(s)
+    })
+    panics(io, "offset overflow", fn() {
+        var s = 0
+        for i in 1..3 {
+            s += three[i + big]
+        }
+        io_free(s)
+    })
+}
+
+fn io_free(x: Int) {
+    let _ = x
+}

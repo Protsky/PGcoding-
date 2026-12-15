@@ -978,7 +978,7 @@ fn tail_builds(e: &TExpr, ty: &Ty) -> bool {
 }
 
 /// The variables a pattern binds.
-fn pat_binds(p: &TPat, out: &mut Vec<LocalId>) {
+pub(crate) fn pat_binds(p: &TPat, out: &mut Vec<LocalId>) {
     match p {
         TPat::Bind(id) => out.push(*id),
         TPat::Tuple(ps) | TPat::Variant(_, ps) => ps.iter().for_each(|p| pat_binds(p, out)),

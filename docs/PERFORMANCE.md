@@ -63,6 +63,12 @@ linear forms of the shapes that matter most.
 
 ## Costs found in real programs (`apps/`)
 
+- **Stencils and other `a[i + k]` loops are checked once.** In an innermost
+  `for i in lo..hi` (exclusive, no invariants) whose indexes are `i`, `i + k` or `i - w`
+  with offsets the body does not assign, and whose arrays the body does not replace,
+  release builds check the whole range before the loop and run an unchecked copy that
+  GCC vectorizes. A push, a nested loop, an index computed from data, or an assignment
+  to the offset keeps the checked loop. `apps/sim` `heat`: 1.06x C.
 - **Constant tables are free.** An array literal of literals (any `const` array) is built
   once and shared; changing a copy of it copies it first.
 - **`split` allocates every field** (except empty and one-character ASCII ones). Parsing

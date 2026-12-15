@@ -1850,6 +1850,14 @@ static inline void *pg_arr_ixu(PgArr *a, int64_t i, size_t sz, const char *loc) 
 #endif
     return a->data + (size_t)i * sz;
 }
+/* loop versioning: whether lo+off .. hi-1+off (off subtracted when neg) all lie in
+   [0, len), for a loop from lo to hi (lo < hi) whose indexes are the counter plus off */
+static inline bool pg_vin(int64_t lo, int64_t hi, int64_t off, int neg, int64_t len) {
+    int64_t a, b;
+    if (neg ? __builtin_sub_overflow(lo, off, &a) : __builtin_add_overflow(lo, off, &a)) return false;
+    if (neg ? __builtin_sub_overflow(hi - 1, off, &b) : __builtin_add_overflow(hi - 1, off, &b)) return false;
+    return a >= 0 && b < len;
+}
 static inline void *pg_arr_mut_ixu(PgArr **slot, int64_t i, size_t sz, const char *loc) {
     pg_arr_unique(slot);
     return pg_arr_ixu(*slot, i, sz, loc);
@@ -1938,12 +1946,14 @@ static inline void *pg_arr_push_at(PgArr **slot, size_t sz) {
     return pg_arr_push_slow(slot, sz);
 }
 /* moves the last element into *out; returns false if empty */
-static bool pg_arr_pop(PgArr **slot, void *out) {
+/* (sz is the element size, a constant at every call: the copy is a move, not a call of
+   memcpy, which made a stack's pop several times dearer than its push) */
+static inline bool pg_arr_pop(PgArr **slot, void *out, size_t sz) {
     if ((*slot)->len == 0) return false;
     pg_arr_unique(slot);
     PgArr *a = *slot;
     a->len--;
-    memcpy(out, a->data + (size_t)a->len * a->desc->size, a->desc->size);
+    memcpy(out, a->data + (size_t)a->len * sz, sz);
     return true;
 }
 static void pg_arr_insert(PgArr **slot, int64_t i, const void *elem, const char *loc) {
