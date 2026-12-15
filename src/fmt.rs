@@ -276,6 +276,8 @@ fn space_between(prev: &T, cur: &T, prev2: Option<&T>) -> bool {
         return match prev.k {
             K::Word => KEYWORDS_SPACE_PAREN.contains(&p),
             K::Punct => !is_close(p) && p != "?" && !(p == "&" && unary_context(prev2)),
+            // `test "name" (io: Io)`
+            K::Str => prev2.is_some_and(|t| t.k == K::Word && t.s == "test"),
             _ => false,
         };
     }

@@ -1,0 +1,10 @@
+struct P {
+    x: Int,
+}
+
+type Q = P
+
+fn main(io: Io) {
+    let q = Q { x: 1 }
+    io.println(q)
+}

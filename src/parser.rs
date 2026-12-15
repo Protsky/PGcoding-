@@ -229,8 +229,18 @@ impl Parser {
                     },
                     _ => return Err(self.unexpected("test name string")),
                 };
+                let params = if self.at(&Tok::LParen) {
+                    self.params(false)?
+                } else {
+                    vec![]
+                };
                 let body = self.block()?;
-                Ok(vec![Item::Test(TestDecl { name, body, span })])
+                Ok(vec![Item::Test(TestDecl {
+                    name,
+                    params,
+                    body,
+                    span,
+                })])
             }
             Tok::Import => {
                 let span = self.bump().span;

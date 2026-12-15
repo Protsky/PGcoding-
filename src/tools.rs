@@ -216,18 +216,36 @@ pub fn doc(m: &ModuleSrc, title: &str) -> String {
     out
 }
 
-const CAP_NAMES: [&str; 8] = ["Io", "Fs", "Net", "Clock", "Rand", "Env", "Console", "Proc"];
+/// Capabilities, and the network resources made from `Net` (a function given a
+/// `TcpConn` uses the network as surely as one given `Net`).
+const CAP_NAMES: [&str; 10] = [
+    "Io", "Fs", "Net", "Clock", "Rand", "Env", "Console", "Proc", "TcpListener", "TcpConn",
+];
 
-/// The capability types a function takes, e.g. `Io` or `Fs, Clock`.
+/// The capability types a function takes, e.g. `Io` or `Fs, Clock`, also inside arrays,
+/// tuples, options and other generic types.
 fn caps_taken(f: &FnDecl) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for p in &f.params {
-        if let Some(TypeExpr::Name(n, _, _)) = &p.ty {
-            if let Some(c) = CAP_NAMES.iter().find(|c| *c == n) {
-                if !out.contains(c) {
-                    out.push(*c);
+    fn walk(t: &TypeExpr, out: &mut Vec<&'static str>) {
+        match t {
+            TypeExpr::Name(n, args, _) => {
+                if let Some(c) = CAP_NAMES.iter().find(|c| *c == n) {
+                    if !out.contains(c) {
+                        out.push(*c);
+                    }
+                }
+                for a in args {
+                    walk(a, out);
                 }
             }
+            TypeExpr::Array(t, _) => walk(t, out),
+            TypeExpr::Tuple(ts, _) => ts.iter().for_each(|t| walk(t, out)),
+            TypeExpr::Fn(..) | TypeExpr::Dyn(..) => {}
+        }
+    }
+    let mut out = Vec::new();
+    for p in &f.params {
+        if let Some(t) = &p.ty {
+            walk(t, &mut out);
         }
     }
     out

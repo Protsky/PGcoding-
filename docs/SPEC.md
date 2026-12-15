@@ -1138,6 +1138,11 @@ test "parsing" {
 `--filter TEXT` runs only the tests whose name contains TEXT (and fails when none does); it can be given several times, and `module: name` (as `pg facts` lists tests) selects that test. For
 `assert(a == b)` the failure message shows both sides.
 
+A test that needs files, the clock, randomness or the network takes the program's `Io`,
+as `main` does: `test "roundtrip" (io: Io) { ... }`. No other parameter is allowed
+(E0331). The test's own capabilities are those of the package being tested, so code
+that takes `Rand` or `Net` is tested with real values instead of a pure stand-in.
+
 `expect_panic(fn() { ... })` runs the closure, which must panic, and returns the panic's
 message, so a test can check that bad input is refused:
 `assert(expect_panic(fn() { let _ = matmul(a, b) }).contains("dimension"))`. It is only

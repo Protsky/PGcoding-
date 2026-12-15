@@ -538,18 +538,22 @@ impl<'a> Gen<'a> {
             let mut calls = String::new();
             // on WASI the driver runs one test per process: `--pg-test N`
             let mut one = String::new();
+            // a test that takes `io: Io` gets the program's (a placeholder, as for `main`)
+            let arg = |p: &Program, t: &str| if p.fns[t].params.is_empty() { "" } else { "0" };
             for (k, t) in tests.iter().enumerate() {
                 let c = self.request_fn(t, &[]);
-                let _ = write!(one, " case {}: {}(); return 0;", k, c);
+                let _ = write!(one, " case {}: {}({}); return 0;", k, c, arg(self.p, t));
             }
             for t in &tests {
                 let c = self.request_fn(t, &[]);
+                let a = arg(self.p, t);
                 let name = self.p.fns[t].test_name.clone().unwrap_or_default();
                 let _ = writeln!(
                     calls,
-                    "    if (pg_test_chosen(\"{n}\", pg_filter)) {{\n    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    if (setjmp(pg_test_jmp) == 0) {{ {c}(); printf(\"ok\\n\"); passed++; }} else {{ printf(\"FAILED\\n\"); }}\n    }}",
+                    "    if (pg_test_chosen(\"{n}\", pg_filter)) {{\n    total++; printf(\"test %s ... \", \"{n}\"); fflush(stdout);\n    if (setjmp(pg_test_jmp) == 0) {{ {c}({a}); printf(\"ok\\n\"); passed++; }} else {{ printf(\"FAILED\\n\"); }}\n    }}",
                     n = c_escape(&name),
-                    c = c
+                    c = c,
+                    a = a
                 );
             }
             let _ = write!(

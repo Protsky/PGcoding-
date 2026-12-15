@@ -1,0 +1,6 @@
+// error: E0331
+fn main() {}
+
+test "x" (n: Int) {
+    assert(n == 0)
+}

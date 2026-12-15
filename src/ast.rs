@@ -135,6 +135,8 @@ pub struct ConstDecl {
 #[derive(Debug, Clone)]
 pub struct TestDecl {
     pub name: String,
+    /// `test "name" (io: Io) { ... }`: a test may take the program's `Io`
+    pub params: Vec<Param>,
     pub body: Block,
     pub span: Span,
 }

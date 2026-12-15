@@ -1,0 +1,15 @@
+fn roll(r: Rand) -> Int {
+    r.int(1, 6)
+}
+
+fn main() {}
+
+test "pure" {
+    assert(1 + 1 == 2)
+}
+
+test "with io" (io: Io) {
+    let d = roll(io.rand())
+    assert(d >= 1 && d <= 6)
+    assert(io.clock().unix_ms() > 0)
+}

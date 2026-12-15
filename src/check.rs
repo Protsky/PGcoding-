@@ -287,11 +287,23 @@ pub fn check_program(
     for (mi, t) in &tests {
         c.cur_mod = *mi;
         let tname = format!("{}.__test{}", c.mods[*mi].prefix, test_names.len());
+        // the only parameter a test may take is the program's `Io`
+        let takes_io = match t.params.as_slice() {
+            [] => false,
+            [p] if !p.inout && matches!(&p.ty, Some(TypeExpr::Name(n, a, _)) if n == "Io" && a.is_empty()) => true,
+            _ => {
+                c.errors.push(
+                    err(t.span, "E0331", "a test takes no parameters, or only `io: Io`")
+                        .help("write `test \"name\" (io: Io) { ... }` to use files, the clock or the network in a test"),
+                );
+                continue;
+            }
+        };
         let decl = FnDecl {
             name: tname.clone(),
             public: false,
             type_params: vec![],
-            params: vec![],
+            params: t.params.clone(),
             ret: None,
             requires: vec![],
             ensures: vec![],
@@ -312,7 +324,11 @@ pub fn check_program(
             tname.clone(),
             FnSig {
                 type_params: vec![],
-                params: vec![],
+                params: if takes_io {
+                    vec![(t.params[0].name.clone(), Ty::Io, false)]
+                } else {
+                    vec![]
+                },
                 ret: Ty::Unit,
                 public: false,
                 module: c.mods[*mi].prefix.clone(),
@@ -4256,7 +4272,24 @@ impl Checker {
         span: Span,
         expected: Option<&Ty>,
     ) -> Result<TExpr> {
-        let q = self.resolve_type_name(name, span)?;
+        // `Q { ... }` through `type Q = P` (or `P[Int]`) builds a `P`
+        let alias = self
+            .resolve_name(name, &|q| self.aliases.contains_key(q))
+            .and_then(|aq| {
+                let a = &self.aliases[&aq];
+                match (&a.ty, &a.pred) {
+                    (Some(t @ Ty::Adt(sq, _)), None)
+                        if self.structs.contains_key(sq) && self.visible(&aq, a.public, &a.prefix) =>
+                    {
+                        Some((sq.clone(), t.clone()))
+                    }
+                    _ => None,
+                }
+            });
+        let q = match &alias {
+            Some((sq, _)) => sq.clone(),
+            None => self.resolve_type_name(name, span)?,
+        };
         if (CAP_TYPES.contains(&q.as_str()) || RESOURCE_TYPES.contains(&q.as_str()))
             && self.m().prefix != "std"
         {
@@ -4276,6 +4309,9 @@ impl Checker {
             .ok_or_else(|| err(span, "E0319", format!("`{}` is not a struct", name)))?;
         let targs: Vec<Ty> = s.type_params.iter().map(|_| self.fresh()).collect();
         let ty = Ty::Adt(q.clone(), targs.clone());
+        if let Some((_, at)) = &alias {
+            let _ = self.unify(at, &ty);
+        }
         if let Some(ex) = expected {
             let _ = self.unify(ex, &ty);
         }
@@ -4462,7 +4498,12 @@ impl Checker {
                 pids.push(id);
             }
             let b = self.check_block(body, Some(&ret_ty))?;
-            let rr = self.resolve(&ret_ty);
+            let mut rr = self.resolve(&ret_ty);
+            // a body that ends in a statement returns `()` when nothing asks for more
+            if matches!(rr, Ty::Var(_)) && b.tail.is_none() && b.ty != Ty::Never {
+                self.unify(&ret_ty, &Ty::Unit);
+                rr = self.resolve(&ret_ty);
+            }
             if rr != Ty::Unit {
                 if b.tail.is_none() && b.ty != Ty::Never {
                     return Err(err(

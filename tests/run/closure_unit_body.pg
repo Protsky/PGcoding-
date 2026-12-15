@@ -1,0 +1,7 @@
+fn main(io: Io) {
+    // E0302 "closure body must end with a value", although a block ending in a
+    // statement is `()` elsewhere (and `expect_panic(fn() { let _ = f(1) })` is accepted)
+    let f = fn(x: Int) { let _ = x + 1 }
+    f(1)
+    io.println("ok")
+}
