@@ -176,6 +176,14 @@ PG_STATE(__thread jmp_buf *pg_cur_jmp, );
 /* ------------------------------------------------------------------ panics */
 
 /* Debug builds keep a shadow stack of PG frames for panic stack traces. */
+/* With `--profile`, a signal handler walks the frames at any instruction: a frame must
+ * be complete before `pg_top` points to it, and `pg_top` must leave it before its stack
+ * slot is reused (by inlined code, without a call in between). Compiler-only fences. */
+#ifdef PG_PROFILE
+#define PG_FRAME_FENCE() __atomic_signal_fence(__ATOMIC_SEQ_CST)
+#else
+#define PG_FRAME_FENCE() ((void)0)
+#endif
 typedef struct PgFrame {
     const char *fn;
     const char *file;

@@ -1320,21 +1320,31 @@ impl MapTree[K: Ord, V] {
         }
     }
 
-    /// Restore the levels after a removal below `self`.
-    fn rebalance(self) -> MapTree[K, V] {
-        let t = match self {
-            MapLeaf => MapLeaf,
-            MapBranch(lv, l, k, v, r) => {
-                let should = min(l.level(), r.level()) + 1
-                if should < lv {
-                    let r2 = if should < r.level() { r.with_level(should) } else { r }
-                    MapBranch(should, l, k, v, r2)
-                } else {
-                    MapBranch(lv, l, k, v, r)
-                }
-            },
+    /// The node `(lv, self, k, v, r)` after a removal in one of its children, its levels
+    /// restored. A removal only lowers levels, and a subtree whose root keeps its level is
+    /// unchanged above the removal, so a node whose children did not drop needs nothing
+    /// (Andersson's AA deletion).
+    fn join(self, lv: Int, k: K, v: V, r: MapTree[K, V]) -> MapTree[K, V] {
+        let should = min(self.level(), r.level()) + 1
+        if should < lv {
+            let r2 = if should < r.level() { r.with_level(should) } else { r }
+            MapBranch(should, self, k, v, r2).skew().skew_right2().split().split_right()
+        } else {
+            MapBranch(lv, self, k, v, r)
         }
-        t.skew().skew_right2().split().split_right()
+    }
+
+    /// The tree without its smallest entry, which goes to `got`.
+    fn del_min(self, inout got: Option[(K, V)]) -> MapTree[K, V] {
+        match self {
+            MapLeaf => MapLeaf,
+            MapBranch(_, MapLeaf, k, v, r) => {
+                // no left child: level 1, and `r` is a leaf or a single node of level 1
+                got = Some((k, v))
+                r
+            },
+            MapBranch(lv, l, k, v, r) => l.del_min(&got).join(lv, k, v, r),
+        }
     }
 
     fn del(self, k: K, inout out: Option[V]) -> MapTree[K, V] {
@@ -1343,18 +1353,19 @@ impl MapTree[K: Ord, V] {
             MapBranch(lv, l, xk, xv, r) => {
                 let c = k.cmp(xk)
                 if c < 0 {
-                    MapBranch(lv, l.del(k, &out), xk, xv, r).rebalance()
+                    l.del(k, &out).join(lv, xk, xv, r)
                 } else if c > 0 {
-                    MapBranch(lv, l, xk, xv, r.del(k, &out)).rebalance()
+                    l.join(lv, xk, xv, r.del(k, &out))
                 } else {
                     out = Some(xv)
-                    var gone: Option[V] = None
-                    match r.first() {
-                        Some((sk, sv)) => MapBranch(lv, l, sk, sv, r.del(sk, &gone)).rebalance(),
-                        None => match l.last() {
-                            Some((pk, pv)) => MapBranch(lv, l.del(pk, &gone), pk, pv, r).rebalance(),
-                            None => MapLeaf,
-                        },
+                    var got: Option[(K, V)] = None
+                    let nr = r.del_min(&got)
+                    match got {
+                        // the successor takes the removed entry's place
+                        Some((sk, sv)) => l.join(lv, sk, sv, nr),
+                        // no right child: no left child either (it would be on the same
+                        // level), so the node is a leaf of level 1
+                        None => l,
                     }
                 }
             },

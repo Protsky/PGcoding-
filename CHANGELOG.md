@@ -104,6 +104,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `Map.remove` rebalances only where a level dropped (Andersson's AA deletion) and takes
+  the successor in one walk: 1.4x faster on random removals (random 400k of 800k keys:
+  1.08 s -> 0.6-0.8 s). `Map` is still 3.7x slower than Rust's `BTreeMap` on lookups
+  (a binary tree, one key per node).
 - The prover tries a lemma only when its premise is about atoms of the case at hand: a
   SHA-like loop of bit operations is checked in 0.7 s instead of 3.2 s, with the same
   proofs on the test programs, benchmarks, std and packages.
@@ -197,6 +201,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg run --profile` could crash at exit on deep recursion: the sampler read frames that
+  the optimizer had published before filling them, or whose stack slot inlined code had
+  reused. Frame pushes and pops are now ordered with compiler fences in profile builds.
 - An `unsafe extern` declaration of a function the C headers also declare (`llabs`,
   the SPEC's own example) failed to compile with GCC (`int64_t` vs `long long`):
   externs are now declared under PG's own name bound to the symbol with an asm label.

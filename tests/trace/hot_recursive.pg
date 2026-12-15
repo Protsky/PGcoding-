@@ -1,0 +1,27 @@
+// `pg run --profile` on deep recursion through inlined functions, with runtime calls
+// (the clock) in between: the sampler read frames that were not complete yet or whose
+// stack slot was reused, and crashed (fixed with PG_FRAME_FENCE)
+fn main(io: Io) {
+    let n = 800000
+    var m: Map[Int, Int] = Map.new()
+    let t0 = io.clock().now_ms()
+    for i in 0..n {
+        m.set((i * 7919) % n, i)
+    }
+    let t1 = io.clock().now_ms()
+    for i in 0..n / 2 {
+        let _ = m.remove((i * 104729) % n)
+    }
+    let t2 = io.clock().now_ms()
+    // sequential removal (left spine) then lookups: an unbalanced tree would be slow
+    for i in 0..n {
+        let _ = m.remove(i)
+        if i == n / 2 { break }
+    }
+    var hits = 0
+    for i in 0..n {
+        if m.contains(i) { hits += 1 }
+    }
+    let t3 = io.clock().now_ms()
+    io.println("set {t1 - t0} ms, remove {t2 - t1} ms, seq+lookup {t3 - t2} ms, left {m.len()} {hits}")
+}

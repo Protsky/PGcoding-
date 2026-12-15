@@ -2664,6 +2664,16 @@ fn profiler() {
         "{}",
         stacks
     );
+    // deep recursion with runtime calls in between: the sampler crashed on half-made frames
+    for _ in 0..2 {
+        let out = pg()
+            .args(["run", "--profile", "tests/trace/hot_recursive.pg"])
+            .env("PG_PROFILE_OUT", &folded)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.contains("std.MapTree.del"), "{}", err);
+    }
     let _ = std::fs::remove_file(&folded);
 }
 

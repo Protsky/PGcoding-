@@ -18,3 +18,6 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 - `{` always starts interpolation in a string literal; write `{{` for a brace.
 - A package function can shadow a prelude method of the same name.
 - The verifier proves no Float contracts; Float contracts are checked at run time.
+- `Map` (ordered) is an AA tree with one entry per node: on 800k Int keys, random lookups
+  are 3.7x and removals 6-8x slower than Rust's `BTreeMap` (cache misses). `HashMap` is
+  the fast map (bench `hashmap`: 1.22x C). A B-tree `Map` is on the roadmap.

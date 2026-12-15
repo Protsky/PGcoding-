@@ -1,0 +1,31 @@
+// random set/remove on Map against HashMap: contents, order and size after each phase
+fn main(io: Io) {
+    let n = 100000
+    var m: Map[Int, Int] = Map.new()
+    var model: HashMap[Int, Int] = HashMap.new()
+    var seed = 12345
+    for i in 0..n {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = seed % 5000
+        if (seed / 7) % 3 == 0 {
+            let a = m.remove(k)
+            let b = model.remove(k)
+            assert(a == b)
+        } else {
+            m.set(k, i)
+            model.set(k, i)
+        }
+        if i % 20000 == 0 {
+            assert(m.len() == model.len())
+            let ks = m.keys()
+            for j in 1..ks.len() {
+                assert(ks[j - 1] < ks[j])
+            }
+            for k2 in ks {
+                assert(m.get(k2) == model.get(k2))
+            }
+        }
+    }
+    assert(m.len() == model.len())
+    io.println("ok {m.len()}")
+}

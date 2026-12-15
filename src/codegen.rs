@@ -1920,7 +1920,7 @@ impl<'a> Gen<'a> {
                 name.to_string()
             };
             self.emit(format!(
-                "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; pg_top = &pg_fr;",
+                "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; PG_FRAME_FENCE(); pg_top = &pg_fr;",
                 c_escape(&shown),
                 c_escape(&file),
                 f.span.line
@@ -2037,7 +2037,11 @@ impl<'a> Gen<'a> {
                     let ind = &phys[..phys.len() - phys.trim_start().len()];
                     put(
                         &mut out,
-                        &format!("{}pg_top = pg_fr.prev; {}", ind, phys.trim_start()),
+                        &format!(
+                            "{}pg_top = pg_fr.prev; PG_FRAME_FENCE(); {}",
+                            ind,
+                            phys.trim_start()
+                        ),
                     );
                 } else {
                     put(&mut out, phys);
@@ -2090,7 +2094,7 @@ impl<'a> Gen<'a> {
                         name.to_string()
                     };
                     self.emit(format!(
-                        "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; pg_top = &pg_fr;",
+                        "PgFrame pg_fr = {{\"{}\", \"{}\", {}, pg_top}}; PG_FRAME_FENCE(); pg_top = &pg_fr;",
                         c_escape(&shown),
                         c_escape(&file),
                         f.ensures[0].span.line
@@ -2100,7 +2104,7 @@ impl<'a> Gen<'a> {
                     self.gen_contract(e, "postcondition");
                 }
                 if traced {
-                    self.emit("pg_top = pg_fr.prev;");
+                    self.emit("pg_top = pg_fr.prev; PG_FRAME_FENCE();");
                 }
                 self.emit("return result_;");
             } else {
