@@ -1,0 +1,22 @@
+# Bugs found by the validation programme
+
+Each entry: where it was found, severity, root cause, fix (commit), regression test.
+Findings of phase 0 are in [FINDINGS.md](FINDINGS.md); each app keeps its own
+`FINDINGS.md` with reproducers under `<app>/repro/`.
+
+Severity: **critical** = wrong code, crash, memory error or hang; **high** = valid
+program rejected or an unusable slowdown; **medium** = missing API or misleading
+diagnostic with a workaround; **low** = friction.
+
+| # | Found by | Severity | Kind | Finding | Status |
+|---|---|---|---|---|---|
+| 1 | package agents | high | verifier | Verification takes minutes on programs with many bitwise operations | fixed: per-component unsat check, lemma filter (`src/verify.rs`), 11 min -> 2.7 s |
+| 2 | package agents | high | checker | `[0x0b].repeat(3)` does not take the expected element type | fixed b225bf7, `tests/run/array_literal_expected.pg` |
+| 3 | package agents | medium | tooling | `pg fmt --check` said "not formatted" for a file that does not parse, and `pg fmt` reindented it | fixed: the parse error is reported and the file left as it is (`fmt_rejects_unparsable` in `tests/e2e.rs`); type errors stay `pg check`'s job, as with rustfmt and gofmt |
+| 4 | png package | medium | checker | a `const` cannot hold a struct literal (E0370) | fixed c6de7cd, `tests/run/const_struct.pg` |
+| 5 | packages | medium | checker | struct literal through a type alias rejected | fixed 82afba9, `tests/run/alias_struct_literal.pg` |
+| 6 | packages | medium | checker | closure whose body ends in a statement rejected | fixed 82afba9, `tests/run/closure_unit_body.pg` |
+| 7 | packages | medium | parser | nested tuple patterns not supported | fixed 9bfd4ea, `tests/run/nested_tuple_patterns.pg` |
+| 8 | packages | low | parser | a condition cannot continue on the next line with `&&`/`||`/`.` | fixed 2b71b47, `tests/run/multiline_conditions.pg` |
+| 9 | packages | low | tooling | tests cannot use files or the clock | fixed 82afba9: `test "x" (io: Io)` |
+| 10 | (fuzz) | high | verifier | a random 60-function program took 11 min to verify | fixed with #1 |

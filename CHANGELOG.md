@@ -197,6 +197,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg fmt` and `pg fmt --check` report a file that does not parse (with the parse
+  error) and leave it untouched, instead of reindenting it or calling it unformatted.
 - `pg audit` lists functions that take a `TcpListener` or `TcpConn` (network use), also
   inside arrays, tuples and generic types.
 - `pg test` runs only the program's tests, not those of the std modules it imports.

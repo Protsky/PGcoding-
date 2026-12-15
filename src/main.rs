@@ -1842,6 +1842,12 @@ fn fmt_cmd(file: &str, opts: &Opts) -> ExitCode {
     };
     let mut sm = diag::SourceMap::default();
     let fid = sm.add(file, src.clone());
+    // a file that does not parse is reported, not formatted: the formatter works on
+    // tokens and would otherwise reindent (or pass) broken code
+    if let Err(d) = parser::parse_module(&src, fid) {
+        eprint!("{}", sm.render(&d));
+        return ExitCode::from(1);
+    }
     match fmt::format(&src, fid) {
         Ok(out) => {
             if opts.check_only {

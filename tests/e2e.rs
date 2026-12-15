@@ -165,6 +165,24 @@ fn sources_are_formatted() {
     }
 }
 
+/// `pg fmt` reports a file that does not parse instead of formatting (or passing) it.
+#[test]
+fn fmt_rejects_unparsable() {
+    let d = std::env::temp_dir().join(format!("pg-fmtbad-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let f = d.join("bad.pg");
+    let src = "fn main() {\n  let x =\n}\n";
+    std::fs::write(&f, src).unwrap();
+    for args in [&["fmt", "--check"][..], &["fmt"][..]] {
+        let out = pg().args(args).arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success() && err.contains("E0100"), "{}", err);
+    }
+    let after = std::fs::read_to_string(&f).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(after, src, "a file that does not parse is left as it is");
+}
+
 /// The benchmark programs stay formatted and type-correct (bench/run.py times them).
 #[test]
 fn benchmarks_check() {

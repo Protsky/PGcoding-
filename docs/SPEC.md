@@ -1305,7 +1305,8 @@ Two more WASI targets:
   `free`, `string concatenation`, `string append`, `string building`, `float formatting`,
   `int formatting`, `array growth`, `array copy (copy-on-write)`, `sort`, `join`,
   `Str.split`, `Str.replace`, `output`, `input`.
-- `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files.
+- `pg fmt` is the canonical formatter; `pg fmt --check` fails on unformatted files. A file
+  that does not parse is reported with its parse error and left as it is.
 - `pg doc` renders `///` comments, signatures, traits and impls as Markdown; with
   `--html DIR` it writes a page per module.
 - `pg explain E0xxx` prints the explanation of a diagnostic code from the error index
