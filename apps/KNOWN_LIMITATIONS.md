@@ -15,8 +15,9 @@ reason; items that are bugs go to [BUGS.md](BUGS.md) instead.
 
 ## Language and library limitations
 - Enum variants are module-global: two enums in one module cannot share a variant name (E0205).
-- `{` always starts interpolation in a string literal; write `\{` and `\}` for braces.
-  There are no raw string literals, so JSON in tests is noisy (jobq #9).
+- `{` always starts interpolation in an ordinary string literal; write `\{` and `\}` for
+  braces, or use a raw string `r"..."` / `r#"..."#` (no escapes, no interpolation; added
+  after rex #2, BUGS #108).
 - A package function can shadow a prelude method of the same name.
 - The verifier proves no Float contracts; Float contracts are checked at run time.
 - `Map` (ordered) is an AA tree with one entry per node: on 800k Int keys, random lookups

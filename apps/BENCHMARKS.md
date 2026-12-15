@@ -88,9 +88,13 @@ and C alternating, best of 15).
 | `bench` hashmap (1M inserts, 2M lookups) | 139 ms | 136 ms | 268M / 180M | 158 ms, 325M (#105-#106) |
 | `bench` sieve (20M) | 88 ms | 84 ms | 306.7M / 306.6M | same code as C; the 1.2x in `bench/run.py`'s medians is noise (same instructions, same page faults, same CPU time) |
 
-`bench/run.py --runs 5 --langs pg,c,rust` after these changes: geometric mean 0.84x C
-(without fib and binarytrees); no row above 1.23x, and the two rows at 1.23x (sieve,
-hashmap) are the ones checked above.
+`bench/run.py --runs 5 --langs pg,c,rust` before the hashmap change (#105-#106): geometric
+mean 0.84x C (without fib and binarytrees); the two rows at 1.23x (sieve, hashmap) are the
+ones checked above. After it, and after F4's string changes, `--runs 7`: every row at or below
+1.12x C, geometric mean 0.76x C. That run compiled C at `-O2` while PG's release builds
+use `-O3`, which flattered PG. `bench/run.py` now builds C and C++ at `-O3` too
+(`bench/RESULTS.md`, 2026-12-15). Every row is at most 1.11x C (fannkuch 1.11x, sieve
+1.07x, the rest 0.23-0.98x), and the geometric mean is 0.82x C.
 
 ## Phase 3, F4 (2026-12-15, shared 4-core VM, best of 5; rex)
 

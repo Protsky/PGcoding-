@@ -1,6 +1,6 @@
 # Stability policy
 
-PG is at version 0.5. Before 1.0, any release may change the language, but changes follow
+PG is at version 0.6 (beta). Before 1.0, any release may change the language, but changes follow
 the rules below so that code written today keeps working or fails with a clear error and,
 where possible, an automatic fix.
 

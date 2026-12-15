@@ -286,3 +286,13 @@ tcc, release and ASan builds.
 copy of the site (GitHub Pages: `.github/workflows/pages.yml`, by hand or on a release
 tag) shows each playground example's recorded output on Run instead of a server error.
 A release tag with a suffix (`v0.6.0-beta.1`) becomes a GitHub pre-release.
+
+**Beta prepared (not tagged).** The version is `0.6.0-beta.1` (`Cargo.toml`; the VS Code
+extension is `0.6.0` because `vsce` refuses pre-release versions). The benchmarks were
+re-run with C and C++ at `-O3`, the level of PG's release builds (they were at `-O2`,
+which flattered PG): the worst row is fannkuch at 1.11x of C, the geometric mean
+0.82x. The README has a beta notice, a performance table and the list of apps;
+`docs/releases/v0.6.0-beta.1.md` is the release text, which `release.yml` now uses
+for a tag that has one. Gates on this commit: `cargo test --release` (10 suites ok),
+doctest (275 blocks), website e2e. The tag `v0.6.0-beta.1` publishes the pre-release
+and the website; it waits for the owner's approval.

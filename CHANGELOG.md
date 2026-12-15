@@ -5,7 +5,7 @@ Entries before 0.5.0 are not described.
 The format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 [STABILITY.md](STABILITY.md).
 
-## Unreleased (after 0.5.0)
+## 0.6.0-beta.1 (not yet tagged)
 
 ### Breaking
 

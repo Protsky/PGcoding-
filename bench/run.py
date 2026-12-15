@@ -58,8 +58,8 @@ def pg_compiler():
 LANGS = {
     # name: (extension, build command (src, out) -> argv, version command)
     "PG": ("pg", lambda s, o: [pg_compiler(), "build", "--release", s, "-o", o], lambda: [pg_compiler(), "--version"]),
-    "C": ("c", lambda s, o: [tool("CC", "gcc"), "-O2", s, "-o", o, "-lm"], lambda: [tool("CC", "gcc"), "--version"]),
-    "C++": ("cpp", lambda s, o: [tool("CXX", "g++"), "-O2", s, "-o", o], lambda: [tool("CXX", "g++"), "--version"]),
+    "C": ("c", lambda s, o: [tool("CC", "gcc"), "-O3", s, "-o", o, "-lm"], lambda: [tool("CC", "gcc"), "--version"]),
+    "C++": ("cpp", lambda s, o: [tool("CXX", "g++"), "-O3", s, "-o", o], lambda: [tool("CXX", "g++"), "--version"]),
     "Rust": ("rs", lambda s, o: [tool("RUSTC", "rustc"), "-C", "opt-level=3", s, "-o", o], lambda: [tool("RUSTC", "rustc"), "--version"]),
     "Zig": (
         "zig",
@@ -69,9 +69,9 @@ LANGS = {
 }
 DIRS = {"PG": "pg", "C": "c", "C++": "cpp", "Rust": "rust", "Zig": "zig"}
 FLAGS = {
-    "PG": "pg build --release (C11 at -O2; overflow, bounds and contract checks kept)",
-    "C": "gcc -O2",
-    "C++": "g++ -O2",
+    "PG": "pg build --release (C11 at -O3 with GCC 12 or later; overflow, bounds and contract checks kept)",
+    "C": "gcc -O3 (the same level as PG's release builds)",
+    "C++": "g++ -O3",
     "Rust": "rustc -C opt-level=3 (overflow checks off, bounds checks on)",
     "Zig": "zig build-exe -O ReleaseFast -lc (safety checks off)",
 }

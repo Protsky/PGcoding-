@@ -23,6 +23,6 @@
 ```sh
 cd editors/vscode
 npm install
-npx vsce package        # pg-lang-0.5.0.vsix
-code --install-extension pg-lang-0.5.0.vsix
+npx vsce package        # pg-lang-0.6.0.vsix
+code --install-extension pg-lang-0.6.0.vsix
 ```

@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://github.com/Protsky/PGcoding-/releases/latest/download/install.sh | sh
 #
-# PG_VERSION=v0.5.0  a release other than the latest
+# PG_VERSION=v0.6.0-beta.1  a release other than the latest (pre-releases need it)
 # PG_INSTALL=DIR     where `pg` goes (default ~/.pg/bin)
 # GITHUB_TOKEN=...   needed while the repository is private
 # PG_DOWNLOAD_BASE   download from this URL instead of GitHub (mirrors, tests)

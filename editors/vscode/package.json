@@ -2,7 +2,7 @@
   "name": "pg-lang",
   "displayName": "PG",
   "description": "PG language support: highlighting, language server (errors, completion, hover, rename, inlay hints), run, test, debug and profile",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "protsky",
   "license": "UNLICENSED",
   "repository": {
