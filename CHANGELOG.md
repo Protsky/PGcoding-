@@ -124,6 +124,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `Float` to text (`to_str`, interpolation, `json`) uses Ryu: about 46 ns instead of about
+  1 us per 17-digit value. The text is the same, except for 46 powers of two (such as
+  2^-1017) where the old search printed 17 digits although 16 read back the same Float.
 - A constant array literal is built by one function per distinct literal (numbers from
   static C data), not expanded at each use: a 2048-entry table used 8 times made 2.9 MB
   of C and minutes of `gcc -O3`; now 180 KB and 0.25 s.
@@ -226,6 +229,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg test` no longer loses every later test and the summary when one test crashes.
 - `write_file`, `write_bytes` and `append_file` reported `Ok` when the write failed (a
   full disk): every `fwrite`/`fflush`/`fclose` failure is now an `Err`. `read_file` and
   `read_bytes` on a directory, or after an I/O error, return `Err` instead of a short `Ok`.

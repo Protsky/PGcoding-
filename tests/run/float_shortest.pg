@@ -1,0 +1,28 @@
+// Float text is the shortest decimal that reads back as the same Float (Ryu). Powers
+// of two have an uneven gap below them; the old search printed 17 digits for some.
+fn main(io: Io) {
+    io.println("{7.120236347223045e-307} {7.174648137343064e-43} {0.1 + 0.2} {1.0 / 3.0} {5.0e-324} {-2.5e-5}")
+    var x = 1.0
+    var k = 0
+    var bad = 0
+    var long = 0
+    while k < 1074 {
+        x = x / 2.0
+        k += 1
+        let s = x.to_str()
+        if s.parse_float() != Some(x) {
+            bad += 1
+        }
+        if s.len() > 23 {
+            long += 1
+        }
+    }
+    var y = 1.0
+    for i in 0..1023 {
+        y = y * 2.0
+        if y.to_str().parse_float() != Some(y) {
+            bad += 1
+        }
+    }
+    io.println("{k} {bad} {long} {y}")
+}
