@@ -131,8 +131,12 @@ fn run_programs() {
                 .unwrap();
             assert!(st.success());
             let mut cmd = Command::new(&exe);
-            // a panic stops the program on purpose; what it leaves allocated is not a leak
-            let leaks = if expected.contains("#panic") {
+            // a panic stops the program (or jumps out of `__catch_panic`) on purpose; what it
+            // leaves allocated is not a leak
+            let caught = std::fs::read_to_string(&f)
+                .unwrap_or_default()
+                .contains("__catch_panic(");
+            let leaks = if expected.contains("#panic") || caught {
                 "0"
             } else {
                 "1"
