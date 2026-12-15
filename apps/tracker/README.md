@@ -130,27 +130,32 @@ Results (2026-12-15, this container):
 
 ### Coverage
 
-`pg test --coverage src/main.pg` (52 test blocks of the tracker plus property tests of
-the contracts):
+Two measurements: `pg test --coverage src/main.pg` (65 tests: the tracker's test blocks
+plus property tests of the contracts), and `COVERAGE=1 ./run_tests.sh`, which builds the
+binary with `pg build --coverage`, runs the 120 end-to-end checks against it and reports
+with `pg coverage` (test blocks are not counted there, since a build does not run them):
 
-| module | lines run |
-|---|---|
-| main.pg | 522/566 (92.2%) |
-| issues.pg | 276/283 (97.5%) |
-| transfer.pg | 297/309 (96.1%) |
-| search.pg | 177/177 (100%) |
-| report.pg | 121/121 (100%) |
-| model.pg | 244/245 (99.6%) |
-| schema.pg | 126/128 (98.4%) |
-| store.pg | 132/147 (89.8%) |
-| bulk.pg | 139/144 (96.5%) |
-| bench.pg | 139/148 (93.9%) |
-| health.pg | 37/38 (97.4%) |
-| stress.pg | 47/48 (97.9%) |
-| **tracker total** | **2257/2354 (95.9%)** |
+| module | `pg test --coverage` (test blocks) | `COVERAGE=1 ./run_tests.sh` (built binary, end to end) |
+|---|---|---|
+| main.pg | 517/566 (91.3%) | 438/485 (90.3%) |
+| issues.pg | 276/283 (97.5%) | 188/206 (91.3%) |
+| transfer.pg | 296/309 (95.8%) | 201/250 (80.4%) |
+| search.pg | 177/177 (100%) | 84/114 (73.7%) |
+| report.pg | 121/121 (100%) | 62/86 (72.1%) |
+| model.pg | 243/245 (99.2%) | 158/169 (93.5%) |
+| schema.pg | 125/128 (97.7%) | 65/68 (95.6%) |
+| store.pg | 131/147 (89.1%) | 75/100 (75.0%) |
+| bulk.pg | 138/144 (95.8%) | 93/104 (89.4%) |
+| bench.pg | 138/148 (93.2%) | 110/121 (90.9%) |
+| health.pg | 37/38 (97.4%) | 21/22 (95.5%) |
+| stress.pg | 46/48 (95.8%) | 25/27 (92.6%) |
+| **tracker total** | **2245/2354 (95.4%)** | **1520/1752 (86.8%)** |
 
-The lines not run are mostly the retry paths taken only under real lock contention
-(exercised by `run_tests.sh`, whose coverage PG cannot measure: FINDINGS #11).
+The lines the unit tests do not run are mostly the retry paths taken only under real
+lock contention; the end-to-end run reaches those, and misses mostly error paths that
+only the unit tests provoke. The unit-test figures were 2257/2354 (95.9%) before
+BUGS.md 62: coverage used to count a function's last branch as run whenever the function
+returned.
 
 ## Performance
 

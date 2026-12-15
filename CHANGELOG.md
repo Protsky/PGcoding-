@@ -35,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `pg build --coverage` and `pg coverage DIR`: the lines every run of a built program
+  executes, summed over runs (coverage of integration scripts).
 - `std.toml` writes TOML: `doc.stringify()` (read back by `parse` as the same value, keys
   in order), `value_text`, `key_text`, `quote`.
 - `io.watch_stop()` and `io.stop_requested()`: SIGINT and SIGTERM request a stop, which
@@ -267,6 +269,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- Coverage counted the last line of a function's last branch (an `else` that never ran)
+  as run, because the function's return carried its line; the code after an `if`,
+  `match` or loop now belongs to that statement's line.
 - `std.toml.parse` panicked on valid documents with a 4-byte character in a string
   (`x = "😀"`) or after a value (`x = 0` followed by `"😀" = 1`): a keyword check sliced
   through the character.

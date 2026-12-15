@@ -3033,6 +3033,85 @@ fn test_coverage() {
     );
 }
 
+/// `pg build --coverage`: every run of the built program adds to the counts, and
+/// `pg coverage DIR` reports them. The `else` branch that did not run is reported as not
+/// run (the function's return used to carry its line, so it counted as run).
+#[test]
+fn build_coverage() {
+    let has = |t: &str| {
+        Command::new(t)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !cfg!(unix) || !has("gcov") || !has("gcc") {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("pg-bcov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("c.pg"),
+        "fn main(io: Io) {\n    let a = io.args()\n    if a.len() > 0 && a[0] == \"one\" {\n        io.println(\"one\")\n    } else if a.len() > 0 && a[0] == \"two\" {\n        io.println(\"two\")\n    } else {\n        io.println(\"none\")\n    }\n}\n\ntest \"not counted in a build\" {\n    assert(1 + 1 == 2)\n}\n",
+    )
+    .unwrap();
+    let pgc = |args: &[&str]| {
+        let o = pg()
+            .args(args)
+            .env("CC", "gcc")
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let (ok, text) = pgc(&["build", "--coverage", "c.pg", "-o", "bin/c"]);
+    assert!(ok, "{}", text);
+    let exe = d.join("bin/c");
+    let run = |arg: &str| {
+        let mut c = Command::new(&exe);
+        if !arg.is_empty() {
+            c.arg(arg);
+        }
+        String::from_utf8_lossy(&c.output().unwrap().stdout).to_string()
+    };
+    assert_eq!(run("one"), "one\n");
+    let (ok, text) = pgc(&["coverage", "bin/c.coverage"]);
+    assert!(
+        ok && text.contains("4/7 lines") && text.contains("not run: 5-6, 8"),
+        "{}",
+        text
+    );
+    assert_eq!(run("two"), "two\n");
+    assert_eq!(run(""), "none\n");
+    let (ok, text) = pgc(&["coverage", "bin/c.coverage"]);
+    let lcov = std::fs::read_to_string(d.join("pg-coverage.lcov")).unwrap_or_default();
+    assert!(ok && text.contains("7/7 lines"), "{}", text);
+    // counts add up over the three runs
+    assert!(
+        lcov.contains("DA:2,3") && lcov.contains("DA:4,1") && lcov.contains("DA:8,1"),
+        "{}",
+        lcov
+    );
+    // a new build starts from zero
+    let (ok, _) = pgc(&["build", "--coverage", "c.pg", "-o", "bin/c"]);
+    assert!(ok);
+    assert_eq!(run("two"), "two\n");
+    let (_, text) = pgc(&["coverage", "bin/c.coverage"]);
+    assert!(text.contains("not run: 4, 8"), "{}", text);
+    let (ok, text) = pgc(&["coverage", "c.pg"]);
+    assert!(
+        !ok && text.contains("not a directory made by `pg build --coverage`"),
+        "{}",
+        text
+    );
+    let (ok, text) = pgc(&["build", "--coverage", "--release", "c.pg"]);
+    assert!(!ok && text.contains("native debug builds"), "{}", text);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn bench_blocks() {
     let d = std::env::temp_dir().join(format!("pg-bench-{}", std::process::id()));

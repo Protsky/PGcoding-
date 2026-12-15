@@ -633,6 +633,8 @@ impl<'a> Gen<'a> {
                     f.type_params.is_empty()
                         && !n.contains(".lambda")
                         && !self.p.lemmas.contains(*n)
+                        // `test` blocks count only where they can run (`pg test`)
+                        && (self.opts.test_mode || f.test_name.is_none())
                         && self
                             .p
                             .file_names
@@ -2337,7 +2339,11 @@ impl<'a> Gen<'a> {
         if let Some(t) = &b.tail {
             self.mark(t.span);
         }
-        b.tail.as_ref().map(|t| self.gen_expr(t))
+        let v = b.tail.as_ref().map(|t| self.gen_expr(t));
+        if let Some(t) = &b.tail {
+            self.remark(t.span);
+        }
+        v
     }
 
     /// Release the variables declared in scope `d` (from entry `start` on) that nothing
@@ -2404,7 +2410,31 @@ impl<'a> Gen<'a> {
                 self.mark(sp);
             }
             self.gen_stmt(s);
+            if let Some(sp) = sp {
+                self.remark(sp);
+            }
         }
+    }
+
+    /// After a statement whose branches or body marked lines of their own: the code that
+    /// follows it (releases, the function's return) belongs to the statement's line, which
+    /// ran, not to the last line of its last branch, which may not have (coverage counted
+    /// an `else` branch as run because the return after it carried its line).
+    fn remark(&mut self, sp: Span) {
+        if !self.opts.trace || !self.in_frame || sp.line == 0 {
+            return;
+        }
+        if self.mark_line == (sp.file, sp.line) {
+            return;
+        }
+        self.mark_line = (sp.file, sp.line);
+        let f = self
+            .p
+            .file_names
+            .get(sp.file as usize)
+            .cloned()
+            .unwrap_or_default();
+        self.emit(format!("#line {} \"{}\"", sp.line, c_escape(&f)));
     }
 
     /// Debug builds: map the C that follows to its PG line, for debuggers and stack traces.

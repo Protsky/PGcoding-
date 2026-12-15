@@ -97,7 +97,10 @@ usage:
   pg registry serve DIR [--port N] [--host H]
                               serve a registry over HTTP (clients use sparse+http://HOST:PORT)
   pg run FILE.pg [ARGS...]    compile and run
-  pg build FILE.pg [-o OUT]   compile to a native executable
+  pg build FILE.pg [-o OUT] [--coverage]
+                              compile to a native executable; --coverage keeps counts of
+                              the lines every run executes in OUT.coverage
+  pg coverage OUT.coverage    report the lines run so far by a `build --coverage` program
   pg check FILE.pg|DIR...     type-check only (each .pg file of a directory)
   pg bench FILE.pg [--filter TEXT]...
                               run the `bench` blocks, optimized: median time per iteration
@@ -269,6 +272,7 @@ fn real_main() -> ExitCode {
         "new" | "add" | "fetch" | "update" | "search" => return pkg_cmd(&cmd, &args),
         "keygen" | "key" | "publish" | "owner" | "yank" => return registry_cmd(&cmd, &args),
         "lsp" => return lsp::run(),
+        "coverage" => return coverage_cmd(&args),
         "mcp" => return mcp::run(),
         "query" => return lsp::query(&args),
         "registry" if args.first().map(|a| a.as_str()) == Some("serve") => {
@@ -659,9 +663,31 @@ fn real_main() -> ExitCode {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "a".into()),
     };
-    let build_dir = std::env::temp_dir().join(format!("pg-build-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&build_dir);
     let wasm = opts.target.is_some();
+    // `pg build --coverage`: the objects stay in OUT.coverage, where every run of the
+    // program adds its counts, and `pg coverage OUT.coverage` reports them
+    let cov_build = cmd == "build" && opts.coverage;
+    let cov_out: Option<PathBuf> = cov_build.then(|| {
+        let name = opts.out.clone().unwrap_or_else(|| stem.clone());
+        let p = PathBuf::from(name);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        }
+    });
+    let build_dir = match &cov_out {
+        Some(o) => {
+            let mut d = o.clone().into_os_string();
+            d.push(".coverage");
+            let d = PathBuf::from(d);
+            // a new build starts from zero counts
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        }
+        None => std::env::temp_dir().join(format!("pg-build-{}", std::process::id())),
+    };
+    let _ = std::fs::create_dir_all(&build_dir);
     let out_name = if wasm {
         format!("{}.wasm", stem)
     } else if cfg!(windows) {
@@ -670,6 +696,8 @@ fn real_main() -> ExitCode {
         stem.clone()
     };
     let exe: PathBuf = match (&cmd[..], &opts.out) {
+        // compiled inside the coverage directory, then copied out
+        ("build", _) if cov_build => build_dir.join(&out_name),
         ("build", Some(o)) => PathBuf::from(o),
         ("build", None) => PathBuf::from(&out_name),
         _ => build_dir.join(&out_name),
@@ -817,8 +845,10 @@ fn real_main() -> ExitCode {
         ldflags.push("-static".into());
     }
     if opts.coverage {
-        if wasm || opts.release || !(cmd == "test" || cmd == "run") {
-            eprintln!("error: --coverage works with `pg test` and `pg run` on native debug builds");
+        if wasm || opts.release || !(cmd == "test" || cmd == "run" || cmd == "build") {
+            eprintln!(
+                "error: --coverage works with `pg test`, `pg run` and `pg build` on native debug builds"
+            );
             return ExitCode::from(1);
         }
         cflags.push("--coverage".into());
@@ -931,6 +961,22 @@ fn real_main() -> ExitCode {
         }
     }
     if cmd == "build" {
+        if let Some(out) = &cov_out {
+            let names = prog.file_names.join("\n");
+            if let Err(e) = std::fs::write(build_dir.join("pg-files.txt"), names)
+                .and_then(|_| std::fs::copy(&exe, out).map(|_| ()))
+            {
+                eprintln!("error: cannot write {}: {}", out.display(), e);
+                return ExitCode::from(1);
+            }
+            eprintln!(
+                "note: each run of {} adds to the coverage counts in {}; `pg coverage {}` reports them",
+                out.display(),
+                build_dir.display(),
+                build_dir.display()
+            );
+            return ExitCode::SUCCESS;
+        }
         let _ = std::fs::remove_dir_all(&build_dir);
         return ExitCode::SUCCESS;
     }
@@ -1684,6 +1730,34 @@ fn registry_cmd(cmd: &str, args: &[String]) -> ExitCode {
         ("owner", ["add", key]) => done(registry::owner_add(&root, &reg, key)),
         ("yank", [v]) => done(registry::yank(&root, &reg, v, flags.contains(&"--undo"))),
         _ => fail(format!("usage: see `pg help` ({} {})", cmd, pos.join(" "))),
+    }
+}
+
+/// `pg coverage DIR`: the lines run by every run of a `pg build --coverage` program so far.
+fn coverage_cmd(args: &[String]) -> ExitCode {
+    let Some(dir) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("usage: pg coverage OUT.coverage (the directory `pg build --coverage` made)");
+        return ExitCode::from(2);
+    };
+    // absolute: gcov runs inside the directory
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+    let dir = dir.as_path();
+    let names = match std::fs::read_to_string(dir.join("pg-files.txt")) {
+        Ok(t) => t.lines().map(|l| l.to_string()).collect::<Vec<_>>(),
+        Err(_) => {
+            eprintln!(
+                "error: {} is not a directory made by `pg build --coverage`",
+                dir.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    match coverage::report(dir, &names) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: no coverage report: {}", e);
+            ExitCode::from(1)
+        }
     }
 }
 

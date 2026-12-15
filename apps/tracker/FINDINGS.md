@@ -20,7 +20,7 @@ work went on.
 | 8 | std (`std.time`) | low | `DateTime.iso()` drops a zero millisecond part, so its strings do not sort in time order as text | `repro/08_datetime_iso_not_sortable.pg` |
 | 9 | performance / missing API (package `sqlite`) | medium | Every call prepares and finalizes its statement; no reuse or cache: a key lookup costs 2.5 us vs 1.6 us in Python | `repro/09_sqlite_no_statement_reuse.pg` |
 | 10 | tooling | medium | A crash (SIGSEGV) in one `test` block ends the whole `pg test` run: later tests never run, no summary | `repro/10_crash_aborts_test_run.pg` |
-| 11 | tooling | low | No coverage for a built binary: `pg build --coverage` is refused, so an integration script's coverage cannot be measured | `repro/11_no_coverage_for_built_cli.pg` |
+| 11 | tooling | low | FIXED: No coverage for a built binary: `pg build --coverage` is refused, so an integration script's coverage cannot be measured | `repro/11_no_coverage_for_built_cli.pg` |
 | 12 | missing API (`std.cli`) | low | No subcommands or global options in `std.cli` | `repro/12_cli_no_subcommands.pg` |
 
 ## 1. NUL in text is truncated silently by the sqlite package
@@ -145,6 +145,11 @@ because `pg build --coverage` is refused and each `pg run --coverage` recompiles
 reports a single run. **Workaround:** a `test "commands end to end"` block in
 `src/main.pg` drives `dispatch` through every command, so `pg test --coverage` covers
 `main.pg` (92%).
+
+Fixed upstream (BUGS.md 61): `pg build --coverage` keeps the objects next to the binary
+and every run adds to the counts; `pg coverage DIR` reports them. `COVERAGE=1
+./run_tests.sh` now measures the end-to-end checks (README "Coverage"). Testing it found
+that coverage counted a function's last branch as run (BUGS.md 62).
 
 ## 12. `std.cli` has no subcommands
 

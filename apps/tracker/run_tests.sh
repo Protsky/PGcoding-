@@ -5,6 +5,8 @@
 #   ./run_tests.sh [N]          N comments per writer in the concurrency test (default 50);
 #                               the interrupted import uses 20*N issues (at least 20000)
 #   SANITIZE=1 ./run_tests.sh   build with AddressSanitizer + UBSan instead of --release
+#   COVERAGE=1 ./run_tests.sh   build with --coverage and report the lines of src/ that the
+#                               end-to-end checks ran (needs gcc and gcov)
 #   SKIP_UNIT=1 ./run_tests.sh  skip the `pg test` runs
 set -e
 cd "$(dirname "$0")"
@@ -55,6 +57,8 @@ if [ -n "$SANITIZE" ]; then
     # a sanitizer report must never look like one of the expected exit statuses
     export ASAN_OPTIONS="exitcode=99:detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1:exitcode=98:print_stacktrace=1"
     "$PG" build --sanitize src/main.pg -o "$t/tracker"
+elif [ -n "$COVERAGE" ]; then
+    CC=gcc "$PG" build --coverage src/main.pg -o "$t/tracker" 2> /dev/null
 else
     "$PG" build --release src/main.pg -o "$t/tracker"
 fi
@@ -350,3 +354,6 @@ same "$t/k_before.json" "$t/k_after.json"
 same "$t/big.json" "$t/big2.json"
 
 echo "all $pass checks passed"
+if [ -n "$COVERAGE" ]; then
+    PG_COVERAGE_OUT="$t/e2e.lcov" "$PG" coverage "$t/tracker.coverage"
+fi

@@ -1205,6 +1205,10 @@ instrumentation, runs the tests, and reports for each of the program's own files
 lines of code that ran at least once and the ranges that never did, counting functions
 no test calls; `pg-coverage.lcov` (`$PG_COVERAGE_OUT`) holds the counts in LCOV format.
 It needs `gcc` and `gcov`, and native debug builds.
+`pg build --coverage -o OUT` keeps the instrumented objects in `OUT.coverage`: every run
+of `OUT` adds its counts there (until the next build), and `pg coverage OUT.coverage`
+reports them the same way, so an integration script that drives the built program
+measures what it covers. `test` blocks are not counted in a build.
 
 `--sanitize` (with `run`, `test`, `build` and `bench`) builds with AddressSanitizer and
 UndefinedBehaviorSanitizer, `--sanitize=thread` with ThreadSanitizer. PG code cannot cause
