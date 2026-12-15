@@ -31,6 +31,7 @@
 /* wasm32-wasi: no unwinding, no sockets, no stack switching. Parallel code runs
  * sequentially, except on wasm32-wasi-threads (-pthread), where it uses real threads. */
 #define PG_WASI 1
+#include <fcntl.h>
 #ifdef _REENTRANT
 #define PG_WASI_THREADS 1
 #include <pthread.h>
@@ -502,7 +503,7 @@ static int pg_bench_cmp(const void *a, const void *b) {
 /* `pg bench`: runs `f` in batches until a batch takes 10 ms, then takes 11 samples of
    batches sized to share the time budget ($PG_BENCH_MS, default 300 ms), and prints the
    median time per iteration with the fastest and slowest samples */
-static void pg_bench_run(const char *name, void (*f)(void)) {
+static void pg_bench_run(const char *name, pg_unit (*f)(void)) {
     double budget = 300e6;
     const char *e = getenv("PG_BENCH_MS");
     if (e && atof(e) > 0) budget = atof(e) * 1e6;

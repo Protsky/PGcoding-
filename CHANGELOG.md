@@ -348,6 +348,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg bench` builds with GCC 14, and programs build for WASI again (`Fs.sync` used
+  `open` without `<fcntl.h>` there).
 - `par_map` called in a loop leaked memory and slowed down quadratically (each worker
   thread took a new 64 KB slab; free lists were walked at every thread exit).
 - A copy of a `File`, `TcpConn` or `TcpListener` kept working after another copy was
