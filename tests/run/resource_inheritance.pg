@@ -1,0 +1,21 @@
+// not on windows: Proc.spawn is not implemented there yet
+// Programs started with Proc inherit no socket: closing a listener closes its port even
+// while a child started after it runs.
+fn not_inherited(io: Io) {
+    let net = io.net()
+    let l = net.tcp_listen_on("127.0.0.1", 0).unwrap()
+    let port = l.port()
+    var child = io.proc().spawn("sleep", ["5"], proc_options()).unwrap()
+    l.close()
+    // had the child inherited the listener, the port would still take connections
+    match net.tcp_connect("127.0.0.1", port) {
+        Ok(_) => io.println("the child kept the port open (wrong)"),
+        Err(_) => io.println("the port is closed while a child runs"),
+    }
+    child.kill().unwrap()
+    let _ = child.wait().unwrap()
+}
+
+fn main(io: Io) {
+    not_inherited(io)
+}

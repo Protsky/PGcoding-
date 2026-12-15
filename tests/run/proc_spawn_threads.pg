@@ -1,3 +1,4 @@
+// not on windows: Proc.spawn and Proc.exec are not implemented there yet
 // Four threads start and wait for programs at once, with spawn/wait_for and with exec:
 // every one gets its own output (the child table is shared between threads).
 fn main(io: Io) {

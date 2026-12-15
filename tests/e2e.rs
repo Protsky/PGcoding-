@@ -24,6 +24,22 @@ fn files(dir: &str) -> Vec<std::path::PathBuf> {
     v
 }
 
+/// A program that starts with `// not on windows: REASON` (or `macos`, `linux`) is skipped
+/// there: for what that platform does not have yet, with the reason in the file.
+fn runs_on_this_platform(f: &Path) -> bool {
+    let here = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let src = std::fs::read_to_string(f).unwrap_or_default();
+    !src.lines()
+        .take_while(|l| l.starts_with("//"))
+        .any(|l| l.starts_with(&format!("// not on {}:", here)))
+}
+
 /// How long one program of `tests/run` may take (building included) before it counts as hung.
 const PROGRAM_SECONDS: u64 = 180;
 
@@ -78,6 +94,9 @@ fn run_programs() {
     let asan = std::env::var("PG_ASAN").is_ok();
     let mut failures = Vec::new();
     for f in files("tests/run") {
+        if !runs_on_this_platform(&f) {
+            continue;
+        }
         let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
         let stdin_path = f.with_extension("in");
         // a C file next to the program is native code it calls through `extern`
@@ -1367,6 +1386,7 @@ fn wasm_suite(target: &str, required_env: &str) {
         "net_listen_on",
         "net_poll",
         "resource_copies",
+        "resource_inheritance",
         "tcp_options",
         "text_boundaries",
         // processes other than `Proc.run`
@@ -3016,7 +3036,8 @@ fn stress_models_match() {
         assert!(out.status.success(), "{name}: model failed");
         let want = std::fs::read_to_string(root.join(format!("tests/run/{name}.out"))).unwrap();
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
+            // Python writes \r\n on Windows
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
             want,
             "{name}: model and .out disagree"
         );

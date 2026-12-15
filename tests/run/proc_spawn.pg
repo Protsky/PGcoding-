@@ -1,3 +1,4 @@
+// not on windows: Proc.spawn is not implemented there yet
 // Proc.spawn: wait with and without a limit, kill, the process id, input and output
 // carried across several waits, a timeout seen by a later wait, and every use of a Child
 // that was already waited for (including a copy) refused.

@@ -353,6 +353,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - WASI: a stack deeper than 64 KB (one `read_file` was enough) overwrote the program's
   data without an error. Programs now link a 1 MB stack placed first in memory, so an
   overflow traps. Programs build for `wasm32-wasi-threads` again.
+- macOS and Windows: closing a listener from another thread now ends an `accept` blocked
+  on it (it used to block for ever).
+- Windows: `read_at`/`write_at` leave the file position alone; two threads running
+  `Proc.run` at once no longer hand each other's pipes to their children; network errors
+  say what went wrong instead of "Unknown error".
 - `par_map` called in a loop leaked memory and slowed down quadratically (each worker
   thread took a new 64 KB slab; free lists were walked at every thread exit).
 - A copy of a `File`, `TcpConn` or `TcpListener` kept working after another copy was

@@ -72,6 +72,35 @@ typedef unsigned long nfds_t;
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0 /* macOS: SIGPIPE is ignored instead (pg_init) */
 #endif
+#ifdef PG_WIN
+/* the C library's strerror knows only errno values up to 42: the socket errors (which
+ * pg_sock_errno maps to their POSIX names) would all read "Unknown error". Same words as
+ * glibc's, so messages are the same everywhere. */
+static const char *pg_strerror(int e) {
+    switch (e) {
+    case EWOULDBLOCK: return "Resource temporarily unavailable";
+    case EINPROGRESS: return "Operation now in progress";
+    case ECONNREFUSED: return "Connection refused";
+    case ECONNRESET: return "Connection reset by peer";
+    case ECONNABORTED: return "Software caused connection abort";
+    case ETIMEDOUT: return "Connection timed out";
+    case EADDRINUSE: return "Address already in use";
+    case EADDRNOTAVAIL: return "Cannot assign requested address";
+    case ENOTCONN: return "Transport endpoint is not connected";
+    case EHOSTUNREACH: return "No route to host";
+    case ENETUNREACH: return "Network is unreachable";
+    case ECANCELED: return "Operation canceled";
+    case EOPNOTSUPP: return "Operation not supported";
+    case ELOOP: return "Too many levels of symbolic links";
+    case EOVERFLOW: return "Value too large for defined data type";
+    case EAFNOSUPPORT: return "Address family not supported by protocol";
+    case ENETDOWN: return "Network is down";
+    default: return strerror(e);
+    }
+}
+#else
+#define pg_strerror strerror
+#endif
 
 #ifdef __TINYC__
 /* tcc, the fast debug backend: no thread-local storage, atomics or overflow builtins.
@@ -2664,7 +2693,7 @@ static PgStr *pg_cstr_err(const char *what, PgStr *path) {
     pg_buf_cstr(&b, " '");
     pg_buf_str(&b, path);
     pg_buf_cstr(&b, "': ");
-    pg_buf_cstr(&b, strerror(errno));
+    pg_buf_cstr(&b, pg_strerror(errno));
     return pg_buf_finish(&b);
 }
 /* a whole file into `b`; false (with `*err`) if it cannot be opened or read: a directory,
@@ -2800,8 +2829,8 @@ static int64_t pg_io_random_int(int64_t lo, int64_t hi, const char *loc) {
 /* ---- finer capabilities: files, clock, randomness, environment, TCP ---- */
 static PgStr *pg_errno_err(const char *what, PgStr *subject) {
     char msg[512];
-    if (subject) snprintf(msg, sizeof msg, "%s %s: %s", what, subject->data, strerror(errno));
-    else snprintf(msg, sizeof msg, "%s: %s", what, strerror(errno));
+    if (subject) snprintf(msg, sizeof msg, "%s %s: %s", what, subject->data, pg_strerror(errno));
+    else snprintf(msg, sizeof msg, "%s: %s", what, pg_strerror(errno));
     return pg_str_new(msg, (int64_t)strlen(msg));
 }
 static PgStr *pg_fs_append(PgStr *path, PgStr *content) {
@@ -3081,6 +3110,10 @@ static PgArr *pg_file_read_fd(int64_t fd, int64_t max, int64_t at, PgStr **err) 
     if (max < 0) { errno = EINVAL; *err = pg_errno_err("cannot read", NULL); return NULL; }
     int64_t cap = max < (1 << 20) ? max : (1 << 20);
     PgArr *a = pg_arr_new(&pg_desc_u8, cap > 0 ? cap : 1);
+#ifdef PG_WIN
+    /* Windows has no pread: seek there, and put the position back afterwards */
+    int64_t pos0 = at >= 0 ? _lseeki64((int)fd, 0, SEEK_CUR) : -1;
+#endif
     while (a->len < max) {
         if (a->len == a->cap) pg_arr_reserve(a, a->cap * 2 < max ? a->cap * 2 : max);
         /* never past `max`: a new array has room for at least 4 elements */
@@ -3097,13 +3130,21 @@ static PgArr *pg_file_read_fd(int64_t fd, int64_t max, int64_t at, PgStr **err) 
             if (errno == EINTR) continue;
             *err = pg_errno_err("cannot read", NULL);
             pg_arr_release(a);
-            return NULL;
+            a = NULL;
+            break;
         }
         if (got == 0) break;
         a->len += got;
         /* a read that returns less than asked is all there is for now (a pipe, a tty) */
         if ((size_t)got < want) break;
     }
+#ifdef PG_WIN
+    if (pos0 >= 0) {
+        int e = errno;
+        _lseeki64((int)fd, pos0, SEEK_SET);
+        errno = e;
+    }
+#endif
     return a;
 }
 /* all of `data`, at the current position (`at` < 0; at the end in append mode) or at byte
@@ -3111,6 +3152,11 @@ static PgArr *pg_file_read_fd(int64_t fd, int64_t max, int64_t at, PgStr **err) 
 static PgStr *pg_file_write_fd(int64_t fd, PgArr *data, int64_t at) {
     if (fd < 0) return pg_file_closed();
     int64_t done = 0;
+#ifdef PG_WIN
+    /* Windows has no pwrite: seek there, and put the position back afterwards */
+    int64_t pos0 = at >= 0 ? _lseeki64((int)fd, 0, SEEK_CUR) : -1;
+#endif
+    PgStr *res = NULL;
     while (done < data->len) {
         size_t want = (size_t)(data->len - done);
         ssize_t n;
@@ -3123,11 +3169,15 @@ static PgStr *pg_file_write_fd(int64_t fd, PgArr *data, int64_t at) {
 #endif
         if (n < 0) {
             if (errno == EINTR) continue;
-            return pg_errno_err("cannot write", NULL);
+            res = pg_errno_err("cannot write", NULL);
+            break;
         }
         done += n;
     }
-    return NULL;
+#ifdef PG_WIN
+    if (pos0 >= 0) _lseeki64((int)fd, pos0, SEEK_SET);
+#endif
+    return res;
 }
 /* 0 seek(n) from the start, 1 seek(n) from the end, 2 position, 3 size, 4 sync,
  * 5 truncate(n), 6 close: the new position, the size, or 0 */
@@ -3908,6 +3958,10 @@ static int pg_sock_errno(void) {
     case WSAENOTCONN: return ENOTCONN;
     case WSAEHOSTUNREACH: return EHOSTUNREACH;
     case WSAENETUNREACH: return ENETUNREACH;
+    case WSAEADDRNOTAVAIL: return EADDRNOTAVAIL;
+    case WSAEAFNOSUPPORT: return EAFNOSUPPORT;
+    case WSAEACCES: return EACCES;
+    case WSAENETDOWN: return ENETDOWN;
     default: return EIO;
     }
 }
@@ -4477,7 +4531,37 @@ static int64_t pg_tcp_listen_on(PgStr *host, int64_t port, PgStr **err) {
 }
 static int64_t pg_tcp_accept(int64_t h, PgStr **err) {
     PG_H_USE(h, PG_H_LISTENER, *err = pg_h_closed(PG_H_LISTENER); return -1)
-    int64_t fd = pg_tcp_accept_fd(fd_, err);
+    int64_t fd;
+#ifdef PG_WASI
+    fd = pg_tcp_accept_fd(fd_, err);
+#else
+    if (pg_co_self()) {
+        fd = pg_tcp_accept_fd(fd_, err);
+    } else {
+        /* a thread waits in slices of 50 ms and looks at the handle between them: shutting
+         * a listener down wakes a blocked accept on Linux but not on macOS or Windows, so a
+         * `close` from another thread would leave this call blocked for ever */
+        PgHSlot *slot = pg_h_slot(h);
+        for (;;) {
+            if (!(__atomic_load_n(&slot->w, __ATOMIC_ACQUIRE) & 1)) {
+                *err = pg_h_closed(PG_H_LISTENER);
+                fd = -1;
+                break;
+            }
+            if (pg_is_cancelled()) { *err = pg_str_new("cancelled", 9); fd = -1; break; }
+            struct pollfd p = { (int)fd_, POLLIN, 0 };
+            pg_flush_before_wait();
+            int r = poll(&p, 1, 50);
+#ifdef PG_WIN
+            if (r < 0) errno = WSAGetLastError() == WSAEINTR ? EINTR : EIO;
+#endif
+            if (r < 0 && errno != EINTR) { *err = pg_errno_err("poll", NULL); fd = -1; break; }
+            if (r <= 0) continue;
+            fd = pg_tcp_accept_now_fd(fd_, err);
+            if (fd != -2) break;
+        }
+    }
+#endif
     pg_h_release(h, NULL);
     return fd < 0 ? -1 : pg_h_new(fd, PG_H_CONN, err);
 }
@@ -4647,7 +4731,27 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     si.hStdOutput = out_w;
     si.hStdError = err_w;
     PROCESS_INFORMATION pi;
-    BOOL ok = CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    /* the child inherits these three handles and no other: without the list it would also
+     * inherit the pipe ends another thread has just made for its own child (they are
+     * inheritable until that thread's CreateProcess returns), and a `cat` would then see
+     * the end of its input only when that other child ends */
+    HANDLE inherit[3] = { in_r, out_w, err_w };
+    SIZE_T asz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+    LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)pg_alloc(asz ? asz : 64);
+    BOOL ok = InitializeProcThreadAttributeList(al, 1, 0, &asz) &&
+              UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, NULL, NULL);
+    if (ok) {
+        STARTUPINFOEXA six;
+        memset(&six, 0, sizeof six);
+        six.StartupInfo = si;
+        six.StartupInfo.cb = sizeof six;
+        six.lpAttributeList = al;
+        ok = CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
+                            &six.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(al);
+    }
+    free(al);
     free(line);
     CloseHandle(in_r);
     CloseHandle(out_w);
@@ -4748,7 +4852,7 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
         close(pin[1]); close(pout[0]); close(perr[0]);
         waitpid(pid, NULL, 0);
         char msg[512];
-        snprintf(msg, sizeof msg, "cannot run %s: %s", cmd->data, strerror(child_errno));
+        snprintf(msg, sizeof msg, "cannot run %s: %s", cmd->data, pg_strerror(child_errno));
         *err = pg_str_new(msg, (int64_t)strlen(msg));
         return;
     }
@@ -4966,9 +5070,9 @@ static PgChild *pg_child_start(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         char m[1024];
         if (msg[0] == 1)
-            snprintf(m, sizeof m, "cannot run %s: cannot change to directory %s: %s", cmd->data, cwd->data, strerror(msg[1]));
+            snprintf(m, sizeof m, "cannot run %s: cannot change to directory %s: %s", cmd->data, cwd->data, pg_strerror(msg[1]));
         else
-            snprintf(m, sizeof m, "cannot run %s: %s", cmd->data, strerror(msg[1]));
+            snprintf(m, sizeof m, "cannot run %s: %s", cmd->data, pg_strerror(msg[1]));
         *err = pg_str_new(m, (int64_t)strlen(m));
         return NULL;
     }

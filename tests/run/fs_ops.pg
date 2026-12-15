@@ -1,3 +1,4 @@
+// not on windows: symbolic links and Unix file modes
 fn main(io: Io) {
     let fs = io.fs()
     let d = "/tmp/pg_run_fs_ops"

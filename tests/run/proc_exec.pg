@@ -1,3 +1,4 @@
+// not on windows: Proc.exec is not implemented there yet
 // Proc.exec: bytes in and out, a working directory, environment variables, a timeout that
 // kills the program's whole process group, an output limit, and the errors.
 fn show(r: Result[ProcResult, Str]) -> Str {

@@ -322,3 +322,11 @@ suite with the reason. `clock_ns.pg` assumed a monotonic clock is past 1 ms at s
 which WASI's is not; it now measures a 2 ms sleep. The e2e suite kills a test program
 after 180 s and names it, so that a program that hangs (as on macOS and Windows in the
 first runs) no longer stops the whole job without saying which one.
+
+**macOS and Windows.** With each hung program now named, CI showed `resource_copies.pg`
+hanging on both (#115) and seven Windows differences: three real bugs (#116-#118), and
+programs that use what Windows does not have yet (`Proc.spawn`/`exec`, symbolic links,
+Unix file modes). Those programs now start with `// not on windows: REASON`, which the
+e2e suite reads; the `Proc.spawn` part of `resource_copies.pg` moved to
+`resource_inheritance.pg` so that the rest still runs on Windows. The Windows fixes were
+compiled here with MinGW but can only be run in CI.

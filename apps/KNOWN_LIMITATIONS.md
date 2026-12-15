@@ -54,6 +54,11 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
 - `std.http` has no threaded server of its own: jobq shows the pattern (threads sharing
   a listener with `accept_now`, `handle_within` per connection). Bodies are text, so
   binary payloads need base64.
+- Windows: no symbolic links (`symlink` is an `Err`), and `set_mode` only toggles the
+  read-only flag (a mode reads back as 438 or 292). Windows, macOS and ARM64 Linux run the
+  test suite in CI, but have run far fewer real programs than Linux x86-64.
+- WASI: no networking, no processes other than `Proc.run`, no catching a panic (a panic
+  ends the program), and only the current directory is reachable. The stack is 1 MB.
 - Resource handles: a slot's generation wraps after 2^31 reuses of that slot, so a copy
   kept that long could in principle reach a new resource. On Windows, writes on a
   connection shared by a task and a thread toggle its blocking mode (as on POSIX before

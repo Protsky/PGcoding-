@@ -7,4 +7,3 @@ server reads: ''
 poll: a connection or listener is closed
 accept on a closed listener: the listener is closed
 ["blocked accept ends: true", "closed"], within 5 s: true
-the port is closed while a child runs
