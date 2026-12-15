@@ -1,0 +1,8 @@
+// error: E0602
+// the descriptor inside a `File` is private to the standard library
+fn main(io: Io) {
+    match io.fs().open("/etc/hostname") {
+        Ok(f) => io.println("{f.fd}"),
+        Err(e) => io.println(e),
+    }
+}

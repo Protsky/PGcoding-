@@ -17,6 +17,7 @@ pub struct Tally {
     retried: Int,
     failed: Int,
     lost: Int,
+    cancelled: Int,
     errors: Int,
 }
 
@@ -35,12 +36,13 @@ pub fn outcome(r: runner.Run, max_output_bytes: Int) -> store.Outcome {
         stderr_z: zlib.compress(r.stderr),
         output_bytes: r.stdout.len() + r.stderr.len(),
         sha256: crypto.sha256_hex(r.stdout),
+        cancelled: r.cancelled,
     }
 }
 
 /// Runs one claimed job to the end and records it. Returns the state it was left in.
 pub fn run_one(io: Io, st: store.Store, cfg: config.Config, worker: Int, c: store.Claimed) -> Result[Str, Str] {
-    let r = runner.run(io, c, cfg.max_output_bytes)
+    let r = runner.run(io, c, cfg.max_output_bytes, cfg.poll_ms, fn() -> Bool { store.cancel_requested(st, c.id).unwrap_or(false) })
     let o = outcome(r, cfg.max_output_bytes)
     store.finish(st, c, worker, o, io.clock().unix_ms(), cfg.retry_delay_ms)
 }
@@ -49,7 +51,7 @@ pub fn run_one(io: Io, st: store.Store, cfg: config.Config, worker: Int, c: stor
 /// first. `worker` numbers start at 1.
 pub fn work(io: Io, cfg: config.Config, worker: Int, lg0: log.Logger) -> Tally {
     let lg = lg0.with([log.int("worker", worker)])
-    var t = Tally { worker: worker, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, errors: 0 }
+    var t = Tally { worker: worker, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, cancelled: 0, errors: 0 }
     let st = match store.open(io.fs(), cfg.db) {
         Ok(s) => s,
         Err(e) => {
@@ -67,6 +69,8 @@ pub fn work(io: Io, cfg: config.Config, worker: Int, lg0: log.Logger) -> Tally {
                     Ok(state) => {
                         if state == "done" {
                             t.done += 1
+                        } else if state == "cancelled" {
+                            t.cancelled += 1
                         } else if state == "queued" {
                             t.retried += 1
                         } else {
@@ -94,7 +98,7 @@ pub fn work(io: Io, cfg: config.Config, worker: Int, lg0: log.Logger) -> Tally {
 }
 
 test "outcomes are compressed" {
-    let r = runner.Run { exit_code: Some(0), error: "", stdout: "abcd".bytes(), stderr: "xy".bytes(), truncated: true, elapsed_ms: 1 }
+    let r = runner.Run { exit_code: Some(0), error: "", stdout: "abcd".bytes(), stderr: "xy".bytes(), truncated: true, elapsed_ms: 1, cancelled: false }
     let o = outcome(r, 4)
     assert(o.output_bytes == 6 && o.error == "output cut to 4 bytes per stream")
     assert(zlib.decompress(o.stdout_z) == Ok("abcd".bytes()) && zlib.decompress(o.stderr_z) == Ok("xy".bytes()))

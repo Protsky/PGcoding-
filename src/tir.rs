@@ -371,6 +371,12 @@ pub enum Builtin {
     TcpCtl,
     /// `Proc.__exec`: run a program with options (`Proc.exec`)
     ProcExec,
+    /// `Proc.__spawn`: start a program, returning a Child id (`Proc.spawn`)
+    ProcSpawn,
+    /// `Child.__wait(ms)`: wait for a spawned program (elapsed_ms -1: still running)
+    ChildWait,
+    /// `Child.__ctl(op, n)`: 0 its process id, 1 kill it
+    ChildCtl,
     /// `io.watch_stop()`, `io.stop_requested()`: SIGINT / SIGTERM as a flag
     IoWatchStop,
     IoStopRequested,

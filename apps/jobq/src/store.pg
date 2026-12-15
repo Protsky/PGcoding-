@@ -30,6 +30,8 @@ pub struct Outcome {
     stderr_z: [UInt8],
     output_bytes: Int,
     sha256: Str,
+    /// it was killed because a user cancelled it
+    cancelled: Bool,
 }
 
 const SCHEMA: Str = "CREATE TABLE IF NOT EXISTS jobs (
@@ -50,7 +52,8 @@ const SCHEMA: Str = "CREATE TABLE IF NOT EXISTS jobs (
     created_ms INTEGER NOT NULL,
     started_ms INTEGER,
     finished_ms INTEGER,
-    output_bytes INTEGER NOT NULL DEFAULT 0
+    output_bytes INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs (state, priority DESC, id);
 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, id);
@@ -71,17 +74,32 @@ pub fn open(fs: Fs, path: Str) -> Result[Store, Str] {
     }
     db.exec("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
     let st = Store { db: db }
-    let v = int_of(db.query("PRAGMA user_version", [])?.get(0, "user_version"))
-    if v > 1 {
-        return Err("{path} was written by a newer jobq (schema {v})")
-    }
-    if v == 0 {
-        transaction(st, fn(d: sqlite.Db) -> Result[(), Str] {
-            d.exec(SCHEMA)?
-            d.exec("PRAGMA user_version = 1")
-        })?
-    }
+    migrate(st, path)?
     Ok(st)
+}
+
+/// The schema version this jobq writes. 1: the first; 2: `jobs.cancel_requested`.
+pub const SCHEMA_VERSION: Int = 2
+
+/// Creates the schema, or brings an older one up to `SCHEMA_VERSION`, in one transaction
+/// (re-reading the version inside it, so that two connections opening a new database at
+/// once do not both migrate it).
+fn migrate(st: Store, path: Str) -> Result[(), Str] {
+    transaction(st, fn(d: sqlite.Db) -> Result[(), Str] {
+        let v = int_of(d.query("PRAGMA user_version", [])?.get(0, "user_version"))
+        if v > SCHEMA_VERSION {
+            return Err("{path} was written by a newer jobq (schema {v})")
+        }
+        if v == 0 {
+            d.exec(SCHEMA)?
+        } else if v == 1 {
+            d.exec("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")?
+        }
+        if v < SCHEMA_VERSION {
+            d.exec("PRAGMA user_version = {SCHEMA_VERSION}")?
+        }
+        Ok(())
+    })
 }
 
 /// Runs `f` in a write transaction (taken at once, so it never fails half way on a lock).
@@ -239,7 +257,9 @@ pub fn claim(st: Store, worker: Int, now: Int) -> Result[Option[Claimed], Str] {
 /// Returns the job's new state.
 pub fn finish(st: Store, c: Claimed, worker: Int, o: Outcome, now: Int, retry_delay_ms: Int) -> Result[Str, Str] {
     let ok = o.exit_code == Some(0)
-    let state = if ok {
+    let state = if o.cancelled {
+        "cancelled"
+    } else if ok {
         "done"
     } else if c.attempts < c.max_attempts {
         "queued"
@@ -273,11 +293,12 @@ pub fn finish(st: Store, c: Claimed, worker: Int, o: Outcome, now: Int, retry_de
     })
 }
 
-/// Cancels a queued job. Returns the state it is in afterwards (a job that is not queued
-/// keeps its state), or None if there is no such job.
+/// Cancels a job: a queued one at once; a running one is marked, and the worker running
+/// it kills it within `poll_ms` (see `cancel_requested`). Returns the state it is in
+/// afterwards (`running` for a job being cancelled), or None if there is no such job.
 pub fn cancel(st: Store, id: Int, now: Int) -> Result[Option[Str], Str] {
     let _ = st.db.execute(
-        "UPDATE jobs SET state = 'cancelled', finished_ms = ? WHERE id = ? AND state = 'queued'",
+        "UPDATE jobs SET state = CASE state WHEN 'queued' THEN 'cancelled' ELSE state END, finished_ms = CASE state WHEN 'queued' THEN ? ELSE finished_ms END, cancel_requested = CASE state WHEN 'running' THEN 1 ELSE cancel_requested END WHERE id = ?",
         [sqlite.Int(now), sqlite.Int(id)],
     )?
     let r = st.db.query("SELECT state FROM jobs WHERE id = ?", [sqlite.Int(id)])?
@@ -288,10 +309,16 @@ pub fn cancel(st: Store, id: Int, now: Int) -> Result[Option[Str], Str] {
     }
 }
 
+/// Whether someone asked to cancel the running job `id`.
+pub fn cancel_requested(st: Store, id: Int) -> Result[Bool, Str] {
+    let r = st.db.query("SELECT cancel_requested FROM jobs WHERE id = ?", [sqlite.Int(id)])?
+    Ok(int_of(r.get(0, "cancel_requested")) == 1)
+}
+
 /// After a crash, jobs left running have no worker: queue them again. Their attempt
 /// counts, so a job that crashes the server cannot run forever.
 pub fn recover(st: Store) -> Result[Int, Str] {
-    st.db.execute("UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END, error = 'interrupted by a server restart', worker = NULL WHERE state = 'running'", [])
+    st.db.execute("UPDATE jobs SET state = CASE WHEN cancel_requested = 1 THEN 'cancelled' WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END, error = 'interrupted by a server restart', worker = NULL WHERE state = 'running'", [])
 }
 
 /// The stored output of a job: compressed stdout, compressed stderr and the SHA-256 of
@@ -325,7 +352,7 @@ fn new_job(cmd: Str) -> model.NewJob {
 }
 
 fn outcome(code: Int) -> Outcome {
-    Outcome { exit_code: Some(code), error: "", stdout_z: [1.to_uint8()], stderr_z: [], output_bytes: 1, sha256: "s" }
+    Outcome { exit_code: Some(code), error: "", stdout_z: [1.to_uint8()], stderr_z: [], output_bytes: 1, sha256: "s", cancelled: false }
 }
 
 test "claim order, retries and recovery" (io: Io) {
@@ -365,8 +392,43 @@ test "claim order, retries and recovery" (io: Io) {
     assert(list(st, Some("ada"), None, 0, 10).unwrap().map(fn(j) { j.id }) == [e, d, a])
     assert(list(st, None, Some("done"), 0, 10).unwrap().len() == 1)
     assert(list(st, None, None, e, 2).unwrap().map(fn(j) { j.id }) == [d, b])
+    // a running job is marked; its worker records it as cancelled; a restart cancels it too
+    let f = add(st, "ada", new_job("f"), 1000, 3, 4).unwrap()
+    let g = add(st, "ada", new_job("g"), 1000, 3, 5).unwrap()
+    let cf = claim(st, 5, 400).unwrap().unwrap()
+    let cg = claim(st, 6, 400).unwrap().unwrap()
+    assert(cf.id == e && cg.id == f)
+    assert(!cancel_requested(st, f).unwrap())
+    assert(cancel(st, f, 410).unwrap() == Some("running") && cancel_requested(st, f).unwrap())
+    let killed = Outcome { cancelled: true, exit_code: None, ..outcome(0) }
+    assert(finish(st, cg, 6, killed, 420, 100).unwrap() == "cancelled")
+    let ch = claim(st, 7, 430).unwrap().unwrap()
+    assert(ch.id == g && cancel(st, g, 440).unwrap() == Some("running"))
+    assert(recover(st).unwrap() == 2)
+    assert(get(st, g).unwrap().unwrap().state == "cancelled" && get(st, e).unwrap().unwrap().state == "queued")
     close(st)
-    let _ = io.fs().remove_file(path)
-    let _ = io.fs().remove_file(path + "-wal")
-    let _ = io.fs().remove_file(path + "-shm")
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = io.fs().remove_file(path + suffix)
+    }
+}
+
+test "a version 1 database is migrated" (io: Io) {
+    let path = "/tmp/jobq-migrate-test-{io.clock().now_ns()}.db"
+    let old = sqlite.open(io.fs(), path).unwrap()
+    let v1 = SCHEMA.replace(",\n    cancel_requested INTEGER NOT NULL DEFAULT 0", "")
+    assert(v1 != SCHEMA)
+    old.exec(v1).unwrap()
+    old.exec("PRAGMA user_version = 1").unwrap()
+    let _ = old.execute("INSERT INTO jobs (owner, cmd, args, input, priority, timeout_ms, max_attempts, state, created_ms) VALUES ('ada', 'true', '[]', '', 0, 1000, 1, 'queued', 1)", []).unwrap()
+    old.close()
+    let st = open(io.fs(), path).unwrap()
+    assert(int_of(st.db.query("PRAGMA user_version", []).unwrap().get(0, "user_version")) == SCHEMA_VERSION)
+    let c = claim(st, 1, 10).unwrap().unwrap()
+    assert(cancel(st, c.id, 20).unwrap() == Some("running") && cancel_requested(st, c.id).unwrap())
+    st.db.exec("PRAGMA user_version = 99").unwrap()
+    close(st)
+    assert(open(io.fs(), path).is_err())
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = io.fs().remove_file(path + suffix)
+    }
 }

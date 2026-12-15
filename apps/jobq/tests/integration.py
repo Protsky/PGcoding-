@@ -327,12 +327,34 @@ high = one.submit("ann", {"cmd": "true", "priority": 9})
 gone = one.submit("ann", {"cmd": "true"})
 st, j, _ = one.http("POST", f"/jobs/{gone}/cancel", "ann")
 check(st == 200 and j["state"] == "cancelled", "a queued job is cancelled")
-st, j, _ = one.http("POST", f"/jobs/{blocker}/cancel", "ann")
-check(st == 409 and j["state"] == "running", "a running job cannot be cancelled (409)")
 starts = {k: one.wait("ann", k)["started_ms"] for k in (low, mid, high)}
 check(starts[high] <= starts[mid] <= starts[low], "higher priority runs first, then by age")
 check(one.job("ann", gone)["state"] == "cancelled" and one.job("ann", gone)["attempts"] == 0, "the cancelled job never ran")
 check(one.http("GET", f"/jobs/{gone}/output", "ann")[0] == 404, "a job that never ran has no output")
+check(one.http("POST", f"/jobs/{low}/cancel", "ann")[0] == 409, "a job that ended cannot be cancelled (409)")
+
+pidfile = os.path.join(one.dir, "victim.pid")
+marker = os.path.join(one.dir, "victim.done")
+long = one.submit("ann", {"cmd": "sh", "args": ["-c", f"echo $$ > {pidfile}; sleep 30; touch {marker}"], "max_attempts": 3})
+one.wait("ann", long, states=("running",))
+deadline = time.time() + 5
+while not (os.path.exists(pidfile) and os.path.getsize(pidfile) > 0) and time.time() < deadline:
+    time.sleep(0.01)
+victim_pid = int(open(pidfile).read())
+t0 = time.time()
+st, j, _ = one.http("POST", f"/jobs/{long}/cancel", "ann")
+check(st == 202 and j["state"] == "running", "cancelling a running job is accepted (202)")
+j = one.wait("ann", long)
+took = time.time() - t0
+check(j["state"] == "cancelled" and j["error"] == "cancelled while running" and took < 2, f"a running job is killed and marked cancelled ({took:.2f} s)")
+check(j["attempts"] == 1, "a cancelled job is not retried")
+try:
+    os.kill(victim_pid, 0)
+    alive = True
+except ProcessLookupError:
+    alive = False
+check(not alive and not os.path.exists(marker), "its process is gone")
+check(one.http("POST", f"/jobs/{long}/cancel", "ann")[0] == 200, "cancelling it again is idempotent")
 
 # ------------------------------------------------------------------------------------
 section("a slow client")

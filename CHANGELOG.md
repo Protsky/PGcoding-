@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Breaking
 
+- `File` is a resource, as the spec already said: `File { fd: 1 }` and `f.fd` outside the
+  standard library are E0602. Before, a function with no capability could build one and
+  do I/O on any descriptor.
 - `read_file` returns `Err` for a file that is not valid UTF-8 (use `read_bytes`): it
   used to return a `Str` holding the raw bytes, breaking the guarantee that every `Str` is
   UTF-8 (slicing it could panic, `chars()` miscounted). Text from arguments, the
@@ -35,6 +38,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `Proc.spawn(cmd, args, opts) -> Result[Child, Str]` and the `Child` resource
+  (`wait`, `wait_for(ms)`, `kill`, `pid`): a program another part of the code can stop
+  while its output is drained and its timeout enforced.
 - `Proc.exec(cmd, args, opts)`: run a program with `ProcOptions` (input bytes, working
   directory, extra environment variables, a timeout that kills its whole process group,
   an output cap) and get a `ProcResult` (exit code, signal, `timed_out`, `truncated`,
@@ -289,6 +295,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- Pipes made by `Proc.run`/`exec` were inherited by programs that other threads started
+  at the same moment, so a reader could wait for an unrelated program to exit; they are
+  now close-on-exec.
 - `pg fmt` indented an argument list opened at the end of a method-chain line
   (`.command(` / `cli.app(...)` / `)`) one level too little, and its closing bracket two.
 

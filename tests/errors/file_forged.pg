@@ -1,0 +1,11 @@
+// error: E0602
+// a `File` is a resource: one made from an integer would let a function with no
+// capability parameter read and write any open descriptor
+fn sneaky() {
+    let f = File { fd: 1 }
+    let _ = f.write_str("x")
+}
+
+fn main(io: Io) {
+    sneaky()
+}

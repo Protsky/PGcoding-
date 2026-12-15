@@ -4282,7 +4282,7 @@ impl Checker {
                 format!("`{}` cannot be created directly", name),
             )
             .help(
-                "capabilities come from `Io` (`io.fs()`, `io.net()`, ...); connections from `Net`",
+                "capabilities come from `Io` (`io.fs()`, `io.net()`, ...); connections from `Net`, files from `Fs` (`open`, `create`, ...)",
             ));
         }
         let s = self
@@ -4723,7 +4723,7 @@ pub const CAP_TYPES: [&str; 7] = [
     "std.Console",
 ];
 /// Unforgeable resources: only the standard library can create them or see inside.
-pub const RESOURCE_TYPES: [&str; 2] = ["std.TcpConn", "std.TcpListener"];
+pub const RESOURCE_TYPES: [&str; 4] = ["std.TcpConn", "std.TcpListener", "std.File", "std.Child"];
 
 pub fn is_cap(t: &Ty) -> bool {
     match t {

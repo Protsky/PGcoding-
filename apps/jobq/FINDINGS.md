@@ -11,7 +11,7 @@ against the current build.
 |---|---|---|---|---|
 | 1 | missing API | high | FIXED: the sqlite package had no BLOB values: compressed output could only be stored as base64 text | `packages/sqlite` test "blobs keep every byte" |
 | 2 | missing API | high | FIXED: `Proc.run` gave output as text (non-UTF-8 bytes became U+FFFD) and had no timeout, working directory, environment or output limit; a timed-out `sh -c` left its children running | repro/02_proc_text_no_timeout.pg, tests/run/proc_exec.pg |
-| 3 | missing API | medium | a running child cannot be stopped from another thread (no process handle), so `POST /jobs/:id/cancel` works only for queued jobs | (design; see below) |
+| 3 | missing API | medium | FIXED: a running child could not be stopped while the thread waited for it (no process handle), so `POST /jobs/:id/cancel` worked only for queued jobs | tests/run/proc_spawn.pg, tests/run/proc_spawn_threads.pg |
 | 4 | runtime limit | high | FIXED: `par_map_io` starts at most one thread per core; with more long-running tasks than cores (an accept loop and N workers) the extra ones never start, and on one core the server never runs a job | repro/01_long_tasks_beyond_cores.pg, tests/run/threads_io.pg |
 | 5 | language (by design) | low | a closure cannot capture a capability, not even `Clock`, so a `fn(Request) -> Response` handler cannot read the time; the app is rebuilt per request with the time as an `Int` | repro/03_closure_cannot_capture_clock.pg |
 | 6 | std limit | medium | PARTLY FIXED: `http.handle` waited forever for a client that stopped sending, and said nothing an access log could use; `http.handle_within` bounds the wait and returns an `Exchange`. The server still answers one connection at a time | repro/04_http_one_connection_at_a_time.pg, tests/run/http_handle_within.pg |
@@ -19,6 +19,8 @@ against the current build.
 | 8 | tooling bug | low | FIXED: `pg fmt` indented an argument list opened at the end of a method-chain line one level too little (and the closing `)` two) | tests/run/fmt_chain_args.pg |
 | 9 | language | low | no raw string literals: JSON in tests needs every brace escaped (`\{ \}`) | repro/05_raw_json_in_strings.pg |
 | 10 | std limit | low | `std.http` bodies are text only, so binary job output goes over the API base64-encoded | (design) |
+| 11 | capability soundness | high | FIXED: `File { fd: 1 }` could be written outside std, so a function given no capability could read and write any open descriptor; `TcpConn` and `TcpListener` were already unforgeable | tests/errors/file_forged.pg, tests/errors/file_fd_read.pg |
+| 12 | concurrency bug (runtime) | high | FIXED: `Proc.run` and `spawn` made their pipes without close-on-exec, so a child started by one thread inherited the pipe ends of a child another thread was starting; the second reader then saw end-of-file only when the first child exited (a `cat` that should end at once waited for a 1 s `sleep`) | tests/run/proc_pipes_threads.pg |
 
 ## 1. No BLOBs in the sqlite package (fixed)
 
@@ -47,12 +49,22 @@ the child needs (argv, the new environment, the directory) is built before `fork
 the child calls only async-signal-safe functions. POSIX only for now: on Windows and WASI
 `exec` returns an error (`run` still works on Windows).
 
-## 3. A running job cannot be cancelled (open)
+## 3. A running job could not be cancelled (fixed)
 
-`Proc.exec` blocks the calling thread until the program ends; there is no handle another
-thread could use to kill it, and no shared mutable state between threads to ask the
-worker to. Possible designs: a `Proc.spawn` returning a handle with `wait`/`kill`, or a
-cancellation token checked by `exec`. jobq answers 409 for a running job.
+`Proc.exec` blocks the calling thread until the program ends; there was no handle to kill
+it with, and no shared mutable state between threads to ask the worker to. Fixed with
+`Proc.spawn(cmd, args, opts) -> Result[Child, Str]`: a `Child` has `wait()`,
+`wait_for(ms) -> Result[Option[ProcResult], Str]` (keeps draining the pipes, enforces the
+timeout and the output cap while the caller is away), `kill()` (SIGKILL to the process
+group) and `pid()`. `Child` is a resource like `File`: its id cannot be forged.
+
+jobq's worker now waits in steps of `poll_ms`; between steps it reads the job's
+`cancel_requested` column, which `POST /jobs/:id/cancel` sets for a running job (202).
+The integration test kills a `sh -c 'sleep 30'` job in about 10 ms, checks that the
+process is gone, that the job is `cancelled` with "cancelled while running", and that
+it is not retried. Schema version 2 adds the column; a version 1 database is migrated
+in a transaction on start (unit test). Throughput of `true` jobs is unchanged within
+noise (1 worker: 404-428 jobs/s before, 422-456 after, same session).
 
 ## 4. More long-running tasks than cores (fixed)
 
@@ -124,3 +136,21 @@ language change and is left for the roadmap.
 `http.Request.body` and `Response.body` are `Str`, so `GET /jobs/:id/output` returns
 JSON with base64 when the output is not UTF-8, and the client decodes it. A byte body
 would be needed to stream output as `application/octet-stream`.
+
+## 11. `File` could be forged (fixed)
+
+Found while making `Child` a resource: `RESOURCE_TYPES` in the checker listed
+`TcpConn` and `TcpListener` but not `File`, so `File { fd: 1 }.write("x")` compiled in a
+function with no `Io`, `Fs` or `Net` parameter. That broke the guarantee that I/O needs
+a capability. `File` and `Child` are now unforgeable (E0602 for a literal or a field
+access outside std). No file in the repository used `File`'s field.
+
+## 12. Pipe ends inherited across threads (fixed)
+
+Found by the first multithreaded `spawn` test: four threads each ran `cat` (should end
+at once) next to a `sleep 1`; the `cat`s took a second. `pipe()` without `O_CLOEXEC`
+lets a `fork` in another thread copy the write end of a pipe that belongs to someone
+else's child, so the reader sees end-of-file only when that unrelated process exits.
+Pipes are now made with `pipe2(O_CLOEXEC)`, and the child clears the flag only on the
+descriptors it `dup2`s to 0, 1 and 2. `tests/run/proc_pipes_threads.pg` printed `false`
+with the previous runtime and prints `true` now.

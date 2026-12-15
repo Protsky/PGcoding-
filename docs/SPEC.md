@@ -929,7 +929,7 @@ fn main(io: Io) {
 | `Clock` | `io.clock()` | `now_ms() -> Int` (monotonic), `now_ns() -> Int` (monotonic nanoseconds, for timing short work), `unix_ms() -> Int` (wall clock, since 1970 UTC), `sleep_ms(ms)` |
 | `Rand` | `io.rand()` | `int(lo, hi) -> Int` (inclusive), `float() -> Float` in [0, 1) |
 | `Env` | `io.env()` | `args() -> [Str]` (the command-line arguments after the program name; `pg run f.pg a b` gives `["a", "b"]`), `get(name) -> Option[Str]` |
-| `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr` (text: bytes that are not UTF-8 become U+FFFD); `exec(cmd, args, opts) -> Result[ProcResult, Str]` with `ProcOptions { input: [UInt8], cwd, env: [(Str, Str)], timeout_ms, max_output }` (start from `proc_options()`; -1: no limit) and `ProcResult { code, signal, timed_out, truncated, elapsed_ms, stdout: [UInt8], stderr: [UInt8] }`, `success()`: the program runs in a process group of its own, which is killed (SIGKILL) past the timeout; output past `max_output` bytes per stream is dropped. `exec` is POSIX only for now (an `Err` on Windows and WASI). No shell is involved, and every call blocks its thread |
+| `Proc` | `io.proc()` | `run(cmd, args)`, `run_input(cmd, args, stdin)`, both `-> Result[ProcOutput, Str]` with `code`, `stdout`, `stderr` (text: bytes that are not UTF-8 become U+FFFD); `exec(cmd, args, opts) -> Result[ProcResult, Str]` with `ProcOptions { input: [UInt8], cwd, env: [(Str, Str)], timeout_ms, max_output }` (start from `proc_options()`; -1: no limit) and `ProcResult { code, signal, timed_out, truncated, elapsed_ms, stdout: [UInt8], stderr: [UInt8] }`, `success()`: the program runs in a process group of its own, which is killed (SIGKILL) past the timeout; output past `max_output` bytes per stream is dropped. `spawn(cmd, args, opts) -> Result[Child, Str]` starts the program the same way and returns at once (see `Child` below). `exec` and `spawn` are POSIX only for now (an `Err` on Windows and WASI). No shell is involved; `run` and `exec` block their thread. Pipes are close-on-exec, so programs started by different threads do not hold each other's pipes |
 | `Net` | `io.net()` | `tcp_connect(host, port) -> Result[TcpConn, Str]`, `tcp_listen(port) -> Result[TcpListener, Str]` (every interface), `tcp_listen_on(host, port)` (one address: `"127.0.0.1"` for this machine only, `"::"` for every IPv6 and IPv4 one), `poll(reads, accepts, writes, timeout_ms) -> Result[Ready, Str]` (which connections can be read or written and which listeners accepted, as indices `reads accepts writes`; -1: no time limit; in a task the others run meanwhile) |
 
 `TcpConn` (`read(max) -> Result[Str, Str]`, text, empty at end of stream; `write(s)`;
@@ -946,7 +946,11 @@ passed around, but not created or inspected outside the standard library (E0602)
 `write_str(s)`, `read_at(offset, max)` and `write_at(offset, bs)`, which leave the
 position alone, `seek(pos)`, `seek_end(delta)`, `position()`, `size()`, `sync()`,
 `truncate(len)`, and `close()`, which takes `inout self`: a closed `File` returns `Err`
-from every method). Reads and writes are not buffered.
+from every method). Reads and writes are not buffered. So is `Child`, a running program
+from `Proc.spawn` (`wait() -> Result[ProcResult, Str]`; `wait_for(ms) ->
+Result[Option[ProcResult], Str]`, `None` while it still runs, the pipes drained and the
+timeout enforced meanwhile; `kill()`, SIGKILL to its process group; `pid()`). A `Child`
+can be waited for once: waiting again, or from two threads at once, is an `Err`.
 
 Rules that keep authority visible in signatures:
 

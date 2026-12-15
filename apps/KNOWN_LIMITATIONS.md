@@ -45,9 +45,10 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
 
 ## Open after phase 2 (jobq)
 
-- Processes: `Proc.exec` and `Proc.run` block their thread; there is no process handle,
-  so a running child cannot be killed from another thread (only by its timeout).
-  `Proc.exec` is POSIX only (an `Err` on Windows and WASI). Children are started with
+- Processes: `Proc.spawn` returns a `Child` that the thread holding it can poll with
+  `wait_for` and `kill`; a `Child` cannot be shared between threads (no shared mutable
+  state), so another thread asks for a kill through some other channel (jobq uses a
+  database column). `exec` and `spawn` are POSIX only (an `Err` on Windows and WASI). Children are started with
   `fork`, which costs more for a parent with a large heap than `posix_spawn`.
 - `std.http`: the server answers one connection at a time (`handle_within` bounds how
   long one client can hold it); bodies are text, so binary payloads need base64.

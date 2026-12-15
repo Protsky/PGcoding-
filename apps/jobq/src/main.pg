@@ -39,7 +39,7 @@ fn spec() -> cli.Spec {
         .command(cli.app("list", "list jobs, newest first").option("state", "s", "only jobs in this state", None).option("limit", "n", "at most this many", Some("50")).option("owner", "", "only this user's jobs (admins)", None))
         .command(cli.app("show", "print a job as JSON").positional("id", "the job id"))
         .command(cli.app("output", "print a job's standard output (verified against its SHA-256)").positional("id", "the job id").flag("stderr", "e", "print its standard error instead").option("out", "o", "write the bytes to this file instead", None))
-        .command(cli.app("cancel", "cancel a queued job").positional("id", "the job id"))
+        .command(cli.app("cancel", "cancel a job (a running one is killed)").positional("id", "the job id"))
         .command(cli.app("wait", "wait until a job has finished; exit 0 if it is done, 3 if not").positional("id", "the job id").option("timeout-ms", "", "give up (exit 4) after this long", Some("600000")))
         .command(cli.app("stats", "print the number of jobs in each state (admins)"))
 }
@@ -257,6 +257,7 @@ fn serve(io: Io, a: cli.Args) -> Result[(), Fail] {
             log.int("retried", t.retried),
             log.int("failed", t.failed),
             log.int("lost", t.lost),
+            log.int("cancelled", t.cancelled),
             log.int("errors", t.errors),
         ])
     }

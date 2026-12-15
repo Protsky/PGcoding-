@@ -1,0 +1,29 @@
+// Four threads start and wait for programs at once, with spawn/wait_for and with exec:
+// every one gets its own output (the child table is shared between threads).
+fn main(io: Io) {
+    let r = threads_io(io, range(0, 4), fn(io: Io, k: Int) -> Int {
+        var n = 0
+        for i in 0..30 {
+            let c = io.proc().spawn("sh", ["-c", "echo {k}-{i}"], proc_options()).unwrap()
+            var done = false
+            while !done {
+                match c.wait_for(5) {
+                    Ok(Some(r)) => {
+                        if r.stdout.utf8_lossy() == "{k}-{i}\n" {
+                            n += 1
+                        }
+                        done = true
+                    }
+                    Ok(None) => {}
+                    Err(_) => done = true,
+                }
+            }
+            match io.proc().exec("cat", [], ProcOptions { input: "{i}".bytes(), ..proc_options() }) {
+                Ok(r) if r.stdout == "{i}".bytes() => n += 1,
+                _ => {}
+            }
+        }
+        n
+    })
+    io.println("{r}")
+}

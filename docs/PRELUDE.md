@@ -953,6 +953,68 @@ Windows and WASI yet (`run` is, on Windows).
 fn exec(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[ProcResult, Str]
 ```
 
+### `Proc.spawn`
+
+Starts `cmd` like `exec` and returns at once with a `Child` to wait for or kill:
+`let c = io.proc().spawn("make", [], proc_options())?` ... `c.wait_for(100)?`.
+`opts.timeout_ms` counts from the start; past it the next wait kills the program.
+Every `Child` must be waited for until it ends, or it stays a zombie process (and
+its output buffers stay allocated) until this program exits.
+
+```pg
+fn spawn(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[Child, Str]
+```
+
+## struct `Child`
+
+A program started by `Proc.spawn`. Holding one is the authority to wait for it and to
+kill it. It is fed its input and its output is collected only while some thread waits
+for it (`wait` or `wait_for`), so a program that writes more than a pipe holds (64 KiB
+on Linux) pauses until then. Once a wait has returned its result, every method of
+every copy returns `Err`.
+
+```pg
+struct Child {
+    id: Int,
+}
+```
+
+## impl `Child`
+
+### `Child.wait`
+
+Waits until the program ends (or its timeout kills it) and returns how it ended.
+
+```pg
+fn wait(self) -> Result[ProcResult, Str]
+```
+
+### `Child.wait_for`
+
+Waits at most `ms` milliseconds: `Some(result)` if the program ended, `None` if it
+is still running (wait again later; nothing is lost meanwhile).
+
+```pg
+fn wait_for(self, ms: Int) -> Result[Option[ProcResult], Str]
+```
+
+### `Child.kill`
+
+Kills the program and every process in its group (SIGKILL). A wait then returns
+its result, with `signal` 9.
+
+```pg
+fn kill(self) -> Result[(), Str]
+```
+
+### `Child.pid`
+
+Its process id.
+
+```pg
+fn pid(self) -> Result[Int, Str]
+```
+
 ## struct `Net`
 
 Network access: `tcp_connect(host, port)`, `tcp_listen(port)`, `poll(...)`. Obtained

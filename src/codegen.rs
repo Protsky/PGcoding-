@@ -5811,7 +5811,7 @@ impl<'a> Gen<'a> {
                     owned: true,
                 }
             }
-            ProcExec => {
+            ProcExec | ChildWait => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5833,16 +5833,24 @@ impl<'a> Gen<'a> {
                 self.emit(format!(
                     "PgStr *{errv} = NULL; PgArr *{out} = NULL, *{errs} = NULL; int64_t {code} = 0, {sig} = 0, {el} = 0; bool {to} = false, {tr} = false;"
                 ));
-                self.emit(format!(
-                    "pg_proc_exec({}, {}, {}, {}, {}, {}, {}, &{code}, &{sig}, &{to}, &{tr}, &{el}, &{out}, &{errs}, &{errv});",
-                    v(1),
-                    v(2),
-                    v(3),
-                    v(4),
-                    v(5),
-                    v(6),
-                    v(7)
-                ));
+                if op == ChildWait {
+                    self.emit(format!(
+                        "pg_child_wait(({}).f_id, {}, &{code}, &{sig}, &{to}, &{tr}, &{el}, &{out}, &{errs}, &{errv});",
+                        v(0),
+                        v(1)
+                    ));
+                } else {
+                    self.emit(format!(
+                        "pg_proc_exec({}, {}, {}, {}, {}, {}, {}, &{code}, &{sig}, &{to}, &{tr}, &{el}, &{out}, &{errs}, &{errv});",
+                        v(1),
+                        v(2),
+                        v(3),
+                        v(4),
+                        v(5),
+                        v(6),
+                        v(7)
+                    ));
+                }
                 let r = self.fresh();
                 self.emit(format!(
                     "{c} {r} = {errv} ? mk_{m}_{err_i}({errv}) : mk_{m}_{ok_i}(({okc}){{ .f_code = {code}, .f_signal = {sig}, .f_timed_out = {to}, .f_truncated = {tr}, .f_elapsed_ms = {el}, .f_stdout = {out}, .f_stderr = {errs} }});"
@@ -5901,7 +5909,7 @@ impl<'a> Gen<'a> {
             },
             FsListDir | FsSys | FsReadLink | FsReadRange | NetPoll | TcpWriteSome | TcpRead
             | TcpReadBytes | TcpConnect | TcpListen | TcpAccept | FsOpen | FileRead | FileCtl
-            | TcpListenOn | TcpCtl => {
+            | TcpListenOn | TcpCtl | ChildCtl | ProcSpawn => {
                 let (ok_i, err_i) = (self.variant_index(ty, "Ok"), self.variant_index(ty, "Err"));
                 let m = mangle(ty);
                 let c = self.cty(ty);
@@ -5964,6 +5972,26 @@ impl<'a> Gen<'a> {
                             errv
                         )
                     }
+                    ChildCtl => {
+                        format!(
+                            "pg_child_ctl(({}).f_id, {}, {}, &{})",
+                            v(0),
+                            v(1),
+                            v(2),
+                            errv
+                        )
+                    }
+                    ProcSpawn => format!(
+                        "pg_proc_spawn({}, {}, {}, {}, {}, {}, {}, &{})",
+                        v(1),
+                        v(2),
+                        v(3),
+                        v(4),
+                        v(5),
+                        v(6),
+                        v(7),
+                        errv
+                    ),
                     TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
                     TcpListenOn => format!("pg_tcp_listen_on({}, {}, &{})", v(1), v(2), errv),
                     _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),

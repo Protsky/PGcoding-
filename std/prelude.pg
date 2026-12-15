@@ -1084,14 +1084,63 @@ impl Proc {
     /// environment variable name that is empty or holds `=` or NUL). Not available on
     /// Windows and WASI yet (`run` is, on Windows).
     pub fn exec(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[ProcResult, Str] {
-        var env: [Str] = []
-        for (k, v) in opts.env {
-            if k.is_empty() || k.contains("=") || k.contains(chr(0)) || v.contains(chr(0)) {
-                return Err("cannot run {cmd}: bad environment variable `{k}`")
-            }
-            env.push("{k}={v}")
+        self.__exec(cmd, args, opts.input, opts.cwd, env_entries(cmd, opts.env)?, opts.timeout_ms, opts.max_output)
+    }
+
+    /// Starts `cmd` like `exec` and returns at once with a `Child` to wait for or kill:
+    /// `let c = io.proc().spawn("make", [], proc_options())?` ... `c.wait_for(100)?`.
+    /// `opts.timeout_ms` counts from the start; past it the next wait kills the program.
+    /// Every `Child` must be waited for until it ends, or it stays a zombie process (and
+    /// its output buffers stay allocated) until this program exits.
+    pub fn spawn(self, cmd: Str, args: [Str], opts: ProcOptions) -> Result[Child, Str] {
+        let id = self.__spawn(cmd, args, opts.input, opts.cwd, env_entries(cmd, opts.env)?, opts.timeout_ms, opts.max_output)?
+        Ok(Child { id: id })
+    }
+}
+
+fn env_entries(cmd: Str, env: [(Str, Str)]) -> Result[[Str], Str] {
+    var out: [Str] = []
+    for (k, v) in env {
+        if k.is_empty() || k.contains("=") || k.contains(chr(0)) || v.contains(chr(0)) {
+            return Err("cannot run {cmd}: bad environment variable `{k}`")
         }
-        self.__exec(cmd, args, opts.input, opts.cwd, env, opts.timeout_ms, opts.max_output)
+        out.push("{k}={v}")
+    }
+    Ok(out)
+}
+
+/// A program started by `Proc.spawn`. Holding one is the authority to wait for it and to
+/// kill it. It is fed its input and its output is collected only while some thread waits
+/// for it (`wait` or `wait_for`), so a program that writes more than a pipe holds (64 KiB
+/// on Linux) pauses until then. Once a wait has returned its result, every method of
+/// every copy returns `Err`.
+pub struct Child {
+    id: Int,
+}
+
+impl Child {
+    /// Waits until the program ends (or its timeout kills it) and returns how it ended.
+    pub fn wait(self) -> Result[ProcResult, Str] {
+        self.__wait(-1)
+    }
+
+    /// Waits at most `ms` milliseconds: `Some(result)` if the program ended, `None` if it
+    /// is still running (wait again later; nothing is lost meanwhile).
+    pub fn wait_for(self, ms: Int) -> Result[Option[ProcResult], Str] {
+        let r = self.__wait(max(ms, 0))?
+        if r.elapsed_ms < 0 { Ok(None) } else { Ok(Some(r)) }
+    }
+
+    /// Kills the program and every process in its group (SIGKILL). A wait then returns
+    /// its result, with `signal` 9.
+    pub fn kill(self) -> Result[(), Str] {
+        let _ = self.__ctl(1, 0)?
+        Ok(())
+    }
+
+    /// Its process id.
+    pub fn pid(self) -> Result[Int, Str] {
+        self.__ctl(0, 0)
     }
 }
 

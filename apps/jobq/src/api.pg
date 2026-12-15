@@ -7,7 +7,8 @@
 //     GET  /jobs?state=S&before=ID&limit=N&owner=NAME   newest first
 //     GET  /jobs/:id
 //     GET  /jobs/:id/output      {"stdout": ..., "stderr": ..., "encoding": "utf-8" | "base64", "sha256": ...}
-//     POST /jobs/:id/cancel      200 when it is (now) cancelled, 409 when it already started
+//     POST /jobs/:id/cancel      200 when it is (now) cancelled, 202 when it is running (its
+//                                worker kills it within poll_ms), 409 when it already ended
 //     GET  /stats                jobs per state (admins only)
 //     GET  /health               "ok"
 //
@@ -154,7 +155,13 @@ fn cancel(cfg: config.Config, st: store.Store, now: Int, c: web.Ctx) -> Result[h
     let who = caller(cfg, c)?
     let j = visible_job(st, who, c)?
     let state = store.cancel(st, j.id, now).map_err(db_error)?.unwrap_or(j.state)
-    let status = if state == "cancelled" { 200 } else { 409 }
+    let status = if state == "cancelled" {
+        200
+    } else if state == "running" {
+        202
+    } else {
+        409
+    }
     Ok(web.send_json(status, json.object([("id", json.int(j.id)), ("state", json.Text(state))])))
 }
 
@@ -234,15 +241,19 @@ test "routes, ownership and validation" (io: Io) {
     assert(web.handle(a, req("GET", "/stats", "root", "")).status == 200)
     assert(web.handle(a, req("GET", "/jobs/{id}/output", "ann", "")).status == 404)
 
-    // cancelling is idempotent; a job that already ran cannot be cancelled
+    // cancelling is idempotent; a running job is marked; one that ended cannot be cancelled
     assert(web.handle(a, req("POST", "/jobs/{id}/cancel", "ann", "")).status == 200)
     let again = web.handle(a, req("POST", "/jobs/{id}/cancel", "ann", ""))
     assert(again.status == 200 && again.body.contains("cancelled"))
     let other = field_int(web.handle(a, req("POST", "/jobs", "ann", "\{\"cmd\": \"true\"\}")), "id")
     let c = store.claim(st, 1, 2000).unwrap().unwrap()
     assert(c.id == other)
+    let running = web.handle(a, req("POST", "/jobs/{other}/cancel", "ann", ""))
+    assert(running.status == 202 && running.body.contains("running"))
+    let ended = store.Outcome { exit_code: Some(0), error: "", stdout_z: [], stderr_z: [], output_bytes: 0, sha256: "", cancelled: false }
+    let _ = store.finish(st, c, 1, ended, 3000, 10).unwrap()
     let late = web.handle(a, req("POST", "/jobs/{other}/cancel", "ann", ""))
-    assert(late.status == 409 && late.body.contains("running"))
+    assert(late.status == 409 && late.body.contains("done"))
     store.close(st)
     for suffix in ["", "-wal", "-shm"] {
         let _ = io.fs().remove_file(path + suffix)

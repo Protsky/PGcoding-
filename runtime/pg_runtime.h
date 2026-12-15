@@ -81,6 +81,7 @@ typedef unsigned long nfds_t;
 #define __atomic_fetch_add(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) += (v); o_; })
 #define __atomic_fetch_sub(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) -= (v); o_; })
 #define __atomic_sub_fetch(p, v, o) (*(p) -= (v))
+#define __atomic_exchange_n(p, v, o) ({ __typeof__(*(p)) o_ = *(p); *(p) = (v); o_; })
 #define __atomic_compare_exchange_n(p, e, d, w, s, f) \
     ({ int ok_ = *(p) == *(e); if (ok_) *(p) = (d); else *(e) = *(p); ok_; })
 static inline int pg_tcc_add(int64_t a, int64_t b, int64_t *r) {
@@ -4244,6 +4245,32 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     free(pe.buf);
 }
 #else
+/* A pipe whose ends are not inherited by programs started later (by any thread): without
+ * it, a child started by one thread could keep another child's pipe open, which would
+ * then never see the end of its input or output. The child's own ends become 0, 1 and 2
+ * with dup2, which clears the flag. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+extern int pipe2(int *, int);
+#endif
+static int pg_pipe_cx(int p[2]) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    return pipe2(p, O_CLOEXEC);
+#else
+    if (pipe(p)) return -1;
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+/* in a child: its standard streams from the pipes, inherited across exec */
+static void pg_child_stdio(int in, int out, int errfd) {
+    dup2(in, 0);
+    dup2(out, 1);
+    dup2(errfd, 2);
+    fcntl(0, F_SETFD, 0);
+    fcntl(1, F_SETFD, 0);
+    fcntl(2, F_SETFD, 0);
+}
 static void pg_buf_add(char **b, size_t *n, size_t *cap, const char *src, size_t k) {
     if (*n + k > *cap) { *cap = (*n + k) * 2 + 256; *b = pg_realloc(*b, *cap); }
     memcpy(*b + *n, src, k);
@@ -4255,7 +4282,7 @@ static void pg_proc_free_argv(char **argv, int64_t argc) {
 }
 static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, PgStr **out, PgStr **errs, PgStr **err) {
     int pin[2], pout[2], perr[2];
-    if (pipe(pin) || pipe(pout) || pipe(perr)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
+    if (pg_pipe_cx(pin) || pg_pipe_cx(pout) || pg_pipe_cx(perr)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
     int64_t argc = args->len;
     /* argv[argc + 2 ..] keeps the converted paths (pg_os_path) to free */
     char **argv = pg_alloc(sizeof(char *) * (size_t)(2 * argc + 4));
@@ -4264,14 +4291,11 @@ static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, Pg
     for (int64_t i = 0; i < argc; i++) argv[i + 1] = PG_OS(((PgStr **)args->data)[i], tmp[i + 1]);
     argv[argc + 1] = NULL;
     int ready[2];
-    if (pipe(ready)) { *err = pg_errno_err("cannot create pipe", NULL); pg_proc_free_argv(argv, argc); return; }
-    fcntl(ready[1], F_SETFD, FD_CLOEXEC);
+    if (pg_pipe_cx(ready)) { *err = pg_errno_err("cannot create pipe", NULL); pg_proc_free_argv(argv, argc); return; }
     pid_t pid = fork();
     if (pid < 0) { *err = pg_errno_err("cannot fork", NULL); pg_proc_free_argv(argv, argc); return; }
     if (pid == 0) {
-        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
-        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
-        close(ready[0]);
+        pg_child_stdio(pin[0], pout[1], perr[1]);
         execvp(argv[0], argv);
         int e = errno;
         ssize_t w = write(ready[1], &e, sizeof e);
@@ -4350,6 +4374,21 @@ static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgAr
     const char *m = "Proc.exec is not available on this platform yet (Proc.run is)";
     *err = pg_str_new(m, (int64_t)strlen(m));
 }
+static int64_t pg_proc_spawn(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out, PgStr **err) {
+    (void)cmd; (void)args; (void)input; (void)cwd; (void)env; (void)timeout_ms; (void)max_out;
+    const char *m = "Proc.spawn is not available on this platform yet (Proc.run is)";
+    *err = pg_str_new(m, (int64_t)strlen(m));
+    return 0;
+}
+static void pg_child_wait(int64_t id, int64_t ms, int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+    (void)id; (void)ms; (void)code; (void)sig; (void)timed_out; (void)trunc; (void)elapsed; (void)out; (void)errs;
+    *err = pg_str_new("no such process", 15);
+}
+static int64_t pg_child_ctl(int64_t id, int64_t op, int64_t n, PgStr **err) {
+    (void)id; (void)op; (void)n;
+    *err = pg_str_new("no such process", 15);
+    return 0;
+}
 #else
 extern char **environ;
 static PgArr *pg_bytes_of(const char *b, size_t n) {
@@ -4375,26 +4414,38 @@ static void pg_exec_drain(int *fd, char **b, size_t *n, size_t *cap, int64_t max
         *fd = -1;
     }
 }
-static void pg_exec_kill(pid_t pid) {
-    kill(-pid, SIGKILL);
-    kill(pid, SIGKILL);
+/* A running child of Proc.spawn/exec: its pipes, what it wrote so far, and its limits. */
+typedef struct {
+    pid_t pid;
+    int fin, fo, fe;
+    char *in;
+    int64_t in_len, sent;
+    char *ob, *eb;
+    size_t on, ocap, en, ecap;
+    int64_t max_out, t0, deadline;
+    bool trunc, timed_out, killed;
+} PgChild;
+static void pg_child_free(PgChild *c) {
+    if (c->fin >= 0) close(c->fin);
+    if (c->fo >= 0) close(c->fo);
+    if (c->fe >= 0) close(c->fe);
+    free(c->in);
+    free(c->ob);
+    free(c->eb);
+    free(c);
 }
-static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out,
-                         int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+/* Starts the program; NULL and *err on failure (it could not be started at all). */
+static PgChild *pg_child_start(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out, PgStr **err) {
     int64_t t0 = pg_now_ms();
-    int64_t deadline = timeout_ms >= 0 ? t0 + timeout_ms : -1;
-    *timed_out = false;
-    *trunc = false;
     int pin[2], pout[2], perr[2], ready[2];
-    if (pipe(pin)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
-    if (pipe(pout)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); return; }
-    if (pipe(perr)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return; }
-    if (pipe(ready)) {
+    if (pg_pipe_cx(pin)) { *err = pg_errno_err("cannot create pipe", NULL); return NULL; }
+    if (pg_pipe_cx(pout)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); return NULL; }
+    if (pg_pipe_cx(perr)) { *err = pg_errno_err("cannot create pipe", NULL); close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return NULL; }
+    if (pg_pipe_cx(ready)) {
         *err = pg_errno_err("cannot create pipe", NULL);
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
-        return;
+        return NULL;
     }
-    fcntl(ready[1], F_SETFD, FD_CLOEXEC);
     /* everything the child needs is built before fork: after it, only async-signal-safe calls */
     int64_t argc = args->len;
     char **argv = pg_alloc(sizeof(char *) * (size_t)(2 * argc + 4));
@@ -4439,9 +4490,7 @@ static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgAr
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
-        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
-        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
-        close(ready[0]);
+        pg_child_stdio(pin[0], pout[1], perr[1]);
         int stage = 1, e = 0;
         if (dir && chdir(dir) != 0) {
             e = errno;
@@ -4469,7 +4518,7 @@ static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgAr
         close(pin[1]); close(pout[0]); close(perr[0]); close(ready[0]);
         errno = fork_errno;
         *err = pg_errno_err("cannot fork", NULL);
-        return;
+        return NULL;
     }
     setpgid(pid, pid); /* also here: the group must exist before a timeout kills it */
     int msg[2] = { 0, 0 };
@@ -4485,72 +4534,215 @@ static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgAr
         else
             snprintf(m, sizeof m, "cannot run %s: %s", cmd->data, strerror(msg[1]));
         *err = pg_str_new(m, (int64_t)strlen(m));
-        return;
+        return NULL;
     }
     signal(SIGPIPE, SIG_IGN);
-    fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL, 0) | O_NONBLOCK);
-    char *ob = NULL, *eb = NULL;
-    size_t on = 0, ocap = 0, en = 0, ecap = 0;
-    int64_t sent = 0, in_len = input->len;
-    const char *in_data = (const char *)input->data;
-    int fin = pin[1], fo = pout[0], fe = perr[0];
-    if (in_len == 0) { close(fin); fin = -1; }
-    while (fo >= 0 || fe >= 0) {
+    PgChild *c = pg_alloc(sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->pid = pid;
+    c->fin = pin[1];
+    c->fo = pout[0];
+    c->fe = perr[0];
+    c->in_len = input->len;
+    if (c->in_len > 0) {
+        c->in = pg_alloc((size_t)c->in_len);
+        memcpy(c->in, input->data, (size_t)c->in_len);
+        fcntl(c->fin, F_SETFL, fcntl(c->fin, F_GETFL, 0) | O_NONBLOCK);
+    } else {
+        close(c->fin);
+        c->fin = -1;
+    }
+    c->max_out = max_out;
+    c->t0 = t0;
+    c->deadline = timeout_ms >= 0 ? t0 + timeout_ms : -1;
+    return c;
+}
+static void pg_child_kill(PgChild *c) {
+    kill(-c->pid, SIGKILL);
+    kill(c->pid, SIGKILL);
+    c->killed = true;
+}
+/* Feeds the input and collects the output until the program has ended and closed its
+ * streams, or `until` (a pg_now_ms time; -1: no limit) passes. Kills it past its
+ * deadline. Returns true with *st set once it has been reaped. */
+static bool pg_child_pump(PgChild *c, int64_t until, int *st) {
+    for (;;) {
+        int64_t now = pg_now_ms();
+        if (c->deadline >= 0 && now >= c->deadline && !c->timed_out) {
+            pg_child_kill(c);
+            c->timed_out = true;
+        }
+        if (c->fo < 0 && c->fe < 0) break;
+        if (c->timed_out) {
+            /* killed: stop reading; a process it started outside its group may hold the pipes */
+            close(c->fo);
+            if (c->fe >= 0) close(c->fe);
+            c->fo = c->fe = -1;
+            break;
+        }
+        int64_t limit = until;
+        if (c->deadline >= 0 && (limit < 0 || c->deadline < limit)) limit = c->deadline;
         int wait = -1;
-        if (deadline >= 0) {
-            int64_t left = deadline - pg_now_ms();
+        if (limit >= 0) {
+            int64_t left = limit - now;
             if (left <= 0) {
-                pg_exec_kill(pid);
-                *timed_out = true;
-                break;
+                if (until >= 0 && now >= until) return false;
+                continue;
             }
             wait = left > 1000000 ? 1000000 : (int)left;
         }
         struct pollfd ps[3];
         int np = 0, io = -1, ie = -1, ii = -1;
-        if (fo >= 0) { ps[np].fd = fo; ps[np].events = POLLIN; io = np++; }
-        if (fe >= 0) { ps[np].fd = fe; ps[np].events = POLLIN; ie = np++; }
-        if (fin >= 0) { ps[np].fd = fin; ps[np].events = POLLOUT; ii = np++; }
+        if (c->fo >= 0) { ps[np].fd = c->fo; ps[np].events = POLLIN; io = np++; }
+        if (c->fe >= 0) { ps[np].fd = c->fe; ps[np].events = POLLIN; ie = np++; }
+        if (c->fin >= 0) { ps[np].fd = c->fin; ps[np].events = POLLOUT; ii = np++; }
         int pr = poll(ps, (nfds_t)np, wait);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
-        if (pr == 0) continue;
-        if (ii >= 0 && ps[ii].revents) {
-            ssize_t w = write(fin, in_data + sent, (size_t)(in_len - sent));
-            if (w > 0) sent += w;
-            if (w < 0 && errno != EAGAIN && errno != EINTR) sent = in_len;
-            if (sent >= in_len) { close(fin); fin = -1; }
-        }
-        if (io >= 0 && ps[io].revents) pg_exec_drain(&fo, &ob, &on, &ocap, max_out, trunc);
-        if (ie >= 0 && ps[ie].revents) pg_exec_drain(&fe, &eb, &en, &ecap, max_out, trunc);
-    }
-    if (fin >= 0) close(fin);
-    if (fo >= 0) close(fo);
-    if (fe >= 0) close(fe);
-    /* the streams are closed; the program may still run (it closed them, or was killed) */
-    int st = 0;
-    for (;;) {
-        pid_t w = waitpid(pid, &st, deadline >= 0 && !*timed_out ? WNOHANG : 0);
-        if (w == pid) break;
-        if (w < 0) {
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            close(c->fo);
+            close(c->fe);
+            c->fo = c->fe = -1;
             break;
         }
-        if (pg_now_ms() >= deadline) {
-            pg_exec_kill(pid);
-            *timed_out = true;
+        if (pr == 0) continue;
+        if (ii >= 0 && ps[ii].revents) {
+            ssize_t w = write(c->fin, c->in + c->sent, (size_t)(c->in_len - c->sent));
+            if (w > 0) c->sent += w;
+            if (w < 0 && errno != EAGAIN && errno != EINTR) c->sent = c->in_len;
+            if (c->sent >= c->in_len) { close(c->fin); c->fin = -1; }
+        }
+        if (io >= 0 && ps[io].revents) pg_exec_drain(&c->fo, &c->ob, &c->on, &c->ocap, c->max_out, &c->trunc);
+        if (ie >= 0 && ps[ie].revents) pg_exec_drain(&c->fe, &c->eb, &c->en, &c->ecap, c->max_out, &c->trunc);
+    }
+    if (c->fin >= 0) { close(c->fin); c->fin = -1; }
+    /* the streams are closed; the program may still run (it closed them, or was killed) */
+    for (;;) {
+        bool block = until < 0 && (c->deadline < 0 || c->timed_out || c->killed);
+        pid_t w = waitpid(c->pid, st, block ? 0 : WNOHANG);
+        if (w == c->pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            *st = 0;
+            break;
+        }
+        int64_t now = pg_now_ms();
+        if (c->deadline >= 0 && now >= c->deadline && !c->timed_out) {
+            pg_child_kill(c);
+            c->timed_out = true;
             continue;
         }
+        if (until >= 0 && now >= until) return false;
         struct timespec nap = { 0, 2000000 };
         nanosleep(&nap, NULL);
     }
-    if (*timed_out) kill(-pid, SIGKILL); /* what is left of its group */
+    if (c->timed_out || c->killed) kill(-c->pid, SIGKILL); /* what is left of its group */
+    return true;
+}
+static void pg_child_result(PgChild *c, int st, int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs) {
     *sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
     *code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
-    *elapsed = pg_now_ms() - t0;
-    *out = pg_bytes_of(ob, on);
-    *errs = pg_bytes_of(eb, en);
-    free(ob);
-    free(eb);
+    *timed_out = c->timed_out;
+    *trunc = c->trunc;
+    *elapsed = pg_now_ms() - c->t0;
+    *out = pg_bytes_of(c->ob, c->on);
+    *errs = pg_bytes_of(c->eb, c->en);
+}
+static void pg_proc_exec(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out,
+                         int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+    PgChild *c = pg_child_start(cmd, args, input, cwd, env, timeout_ms, max_out, err);
+    if (!c) return;
+    int st = 0;
+    pg_child_pump(c, -1, &st);
+    pg_child_result(c, st, code, sig, timed_out, trunc, elapsed, out, errs);
+    pg_child_free(c);
+}
+
+/* Proc.spawn hands out a Child, an id into this table: slot + 1 in the low 32 bits and
+ * the slot's generation above, so a copy of a Child that was already waited for (or of
+ * one whose slot was reused) is told apart and refused instead of touching freed state.
+ * A slot is `busy` while one thread waits on it; another thread is refused meanwhile. */
+typedef struct { PgChild *c; uint32_t gen; int busy; } PgChildSlot;
+PG_STATE(PgChildSlot *pg_child_tab, = NULL);
+PG_STATE(int64_t pg_child_cap, = 0);
+PG_STATE(int pg_child_lock, = 0);
+static void pg_child_lock_take(void) {
+    while (__atomic_exchange_n(&pg_child_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void pg_child_lock_give(void) { __atomic_store_n(&pg_child_lock, 0, __ATOMIC_RELEASE); }
+static int64_t pg_proc_spawn(PgStr *cmd, PgArr *args, PgArr *input, PgStr *cwd, PgArr *env, int64_t timeout_ms, int64_t max_out, PgStr **err) {
+    PgChild *c = pg_child_start(cmd, args, input, cwd, env, timeout_ms, max_out, err);
+    if (!c) return 0;
+    pg_child_lock_take();
+    int64_t k = 0;
+    while (k < pg_child_cap && pg_child_tab[k].c) k++;
+    if (k == pg_child_cap) {
+        int64_t n = pg_child_cap ? pg_child_cap * 2 : 16;
+        pg_child_tab = pg_realloc(pg_child_tab, sizeof(PgChildSlot) * (size_t)n);
+        memset(pg_child_tab + pg_child_cap, 0, sizeof(PgChildSlot) * (size_t)(n - pg_child_cap));
+        pg_child_cap = n;
+    }
+    pg_child_tab[k].c = c;
+    pg_child_tab[k].gen++;
+    pg_child_tab[k].busy = 0;
+    int64_t id = (int64_t)(k + 1) | ((int64_t)pg_child_tab[k].gen << 32);
+    pg_child_lock_give();
+    return id;
+}
+/* the slot of `id`, marked busy; NULL and *err if it is stale or busy */
+static PgChildSlot *pg_child_get(int64_t id, PgStr **err) {
+    int64_t k = (id & 0xFFFFFFFF) - 1;
+    uint32_t gen = (uint32_t)((uint64_t)id >> 32);
+    pg_child_lock_take();
+    PgChildSlot *s = k >= 0 && k < pg_child_cap ? &pg_child_tab[k] : NULL;
+    const char *why = NULL;
+    if (!s || !s->c || s->gen != gen) why = "the process was already waited for";
+    else if (s->busy) why = "another thread is waiting for this process";
+    else s->busy = 1;
+    pg_child_lock_give();
+    if (why) {
+        *err = pg_str_new(why, (int64_t)strlen(why));
+        return NULL;
+    }
+    return s;
+}
+static void pg_child_put(PgChildSlot *s, bool done) {
+    pg_child_lock_take();
+    if (done) {
+        pg_child_free(s->c);
+        s->c = NULL;
+    }
+    s->busy = 0;
+    pg_child_lock_give();
+}
+/* Child.wait_for: waits up to `ms` (-1: until it ends); *elapsed is -1 while it still runs */
+static void pg_child_wait(int64_t id, int64_t ms, int64_t *code, int64_t *sig, bool *timed_out, bool *trunc, int64_t *elapsed, PgArr **out, PgArr **errs, PgStr **err) {
+    PgChildSlot *s = pg_child_get(id, err);
+    if (!s) return;
+    int st = 0;
+    bool done = pg_child_pump(s->c, ms < 0 ? -1 : pg_now_ms() + ms, &st);
+    if (done) {
+        pg_child_result(s->c, st, code, sig, timed_out, trunc, elapsed, out, errs);
+    } else {
+        *code = 0;
+        *sig = 0;
+        *timed_out = false;
+        *trunc = false;
+        *elapsed = -1;
+        *out = pg_bytes_of(NULL, 0);
+        *errs = pg_bytes_of(NULL, 0);
+    }
+    pg_child_put(s, done);
+}
+/* Child.__ctl: op 0 its process id, op 1 kill it (and its group) */
+static int64_t pg_child_ctl(int64_t id, int64_t op, int64_t n, PgStr **err) {
+    (void)n;
+    PgChildSlot *s = pg_child_get(id, err);
+    if (!s) return 0;
+    int64_t r = 0;
+    if (op == 0) r = (int64_t)s->c->pid;
+    else pg_child_kill(s->c);
+    pg_child_put(s, false);
+    return r;
 }
 #endif
 #if !defined(PG_WIN) && !defined(PG_WASI) && !defined(__SANITIZE_ADDRESS__)

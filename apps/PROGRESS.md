@@ -129,8 +129,16 @@ zlib) and 6 std modules.
   with a deadline and an `Exchange` for access logs;
 - `Str.strip_prefix` & co. (#74); `pg fmt` in method chains (#75).
 
-Open: a running child cannot be killed from another thread (no process handle); the
-`std.http` server answers one connection at a time; no raw strings; text-only HTTP bodies.
+Then (BUGS #76-#78): `Proc.spawn` and a `Child` resource closed jobq #3, and jobq now
+cancels running jobs (202; the worker polls a `cancel_requested` column between
+`wait_for` steps and kills the process group; schema v2 with a migration). Building it
+found two high-severity bugs: `File` was forgeable outside std, so a function with no
+capability could do I/O (#76, the spec already said it was a resource), and pipes were
+not close-on-exec, so threads starting programs at once held each other's pipes open
+(#77, a 1-in-1 reproduction with four threads).
+
+Open: the `std.http` server answers one connection at a time; no raw strings; text-only
+HTTP bodies.
 
 **Measured.** jobq drains 300 queued `true` jobs at 494 jobs/s with 1 worker and 818
 with 3 (595 with 6 on 4 cores); submitting runs at 850-1,280 requests/s over fresh

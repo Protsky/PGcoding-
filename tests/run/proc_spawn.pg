@@ -1,0 +1,51 @@
+// Proc.spawn: wait with and without a limit, kill, the process id, input and output
+// carried across several waits, a timeout seen by a later wait, and every use of a Child
+// that was already waited for (including a copy) refused.
+fn show(r: Result[Option[ProcResult], Str]) -> Str {
+    match r {
+        Ok(Some(p)) => "ended code={p.code} signal={p.signal} timed_out={p.timed_out} out={p.stdout.utf8_lossy().trim()}",
+        Ok(None) => "running",
+        Err(e) => "error: {e}",
+    }
+}
+
+fn main(io: Io) {
+    let p = io.proc()
+    let o = proc_options()
+
+    let c = p.spawn("sh", ["-c", "read x; echo got $x; sleep 0.3; echo done"], ProcOptions { input: "hi\n".bytes(), ..o }).unwrap()
+    io.println("pid > 0: {c.pid().unwrap() > 0}")
+    io.println(show(c.wait_for(50)))
+    io.println(show(c.wait_for(5000)))
+    let copy = c
+    io.println(show(copy.wait_for(10)))
+    io.println("kill after wait: {c.kill()}")
+    io.println("pid after wait: {c.pid().is_err()}")
+
+    // killed while running: the shell and the sleep it started both end
+    let k = p.spawn("sh", ["-c", "sleep 30; echo never"], o).unwrap()
+    io.println(show(k.wait_for(20)))
+    let t0 = io.clock().now_ms()
+    io.println("kill: {k.kill()}")
+    io.println(show(k.wait_for(1000)) + " fast={io.clock().now_ms() - t0 < 2000}")
+
+    // a timeout passes while nobody waits; the next wait kills the program and says so
+    let t = p.spawn("sleep", ["30"], ProcOptions { timeout_ms: 100, ..o }).unwrap()
+    io.clock().sleep_ms(200)
+    io.println(show(t.wait_for(1000)))
+
+    // many children at once, waited for in reverse order
+    var cs: [Child] = []
+    for i in 0..20 {
+        cs.push(p.spawn("sh", ["-c", "echo {i}"], o).unwrap())
+    }
+    var sum = 0
+    var i = cs.len() - 1
+    while i >= 0 {
+        let r = cs[i].wait().unwrap()
+        sum += r.stdout.utf8_lossy().trim().parse_int().unwrap()
+        i -= 1
+    }
+    io.println("sum of 20 children: {sum}")
+    io.println("spawn error: {p.spawn("no-such-program-pg", [], o).is_err()}")
+}

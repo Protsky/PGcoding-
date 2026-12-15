@@ -1,0 +1,22 @@
+// Two threads start programs at the same time. Thread 0 runs `cat` with a short input,
+// which ends as soon as its input is closed; thread 1 starts `sleep 0.5` over and over.
+// If thread 1's children inherit the write end of cat's input pipe, cat sees the end of
+// its input only when that sleep ends: cat's runs then take ~500 ms instead of ~1 ms.
+fn main(io: Io) {
+    let r = threads_io(io, [0, 1], fn(io: Io, k: Int) -> Int {
+        var worst = 0
+        if k == 0 {
+            for _ in 0..60 {
+                let t0 = io.clock().now_ms()
+                let _ = io.proc().run_input("cat", [], "x")
+                worst = max(worst, io.clock().now_ms() - t0)
+            }
+        } else {
+            for _ in 0..8 {
+                let _ = io.proc().run("sleep", ["0.5"])
+            }
+        }
+        worst
+    })
+    io.println("slowest cat: under 300 ms: {r[0] < 300}")
+}

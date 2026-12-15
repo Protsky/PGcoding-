@@ -16,7 +16,7 @@ import web
 /// The HTTP thread: accepts connections until a stop is requested, answering each with
 /// `api.app`. Returns how many requests it answered, as a `worker.Tally` (worker 0).
 fn http_loop(io: Io, cfg: config.Config, l: TcpListener, lg: log.Logger) -> worker.Tally {
-    var t = worker.Tally { worker: 0, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, errors: 0 }
+    var t = worker.Tally { worker: 0, ran: 0, done: 0, retried: 0, failed: 0, lost: 0, cancelled: 0, errors: 0 }
     let st = match store.open(io.fs(), cfg.db) {
         Ok(s) => s,
         Err(e) => {

@@ -1,0 +1,13 @@
+pid > 0: true
+running
+ended code=0 signal=0 timed_out=false out=got hi
+done
+error: the process was already waited for
+kill after wait: Err("the process was already waited for")
+pid after wait: true
+running
+kill: Ok(())
+ended code=137 signal=9 timed_out=false out= fast=true
+ended code=137 signal=9 timed_out=true out=
+sum of 20 children: 190
+spawn error: true

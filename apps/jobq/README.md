@@ -57,12 +57,13 @@ their own jobs (another user's job is reported as missing); admins see all.
 | `GET /jobs?state=&before=&limit=&owner=` | `{"jobs": [...]}`, newest first (`owner` for admins) |
 | `GET /jobs/:id` | the job: state, attempts, exit code, error, times, output size |
 | `GET /jobs/:id/output` | `{"encoding": "utf-8" \| "base64", "stdout", "stderr", "sha256"}` |
-| `POST /jobs/:id/cancel` | 200 when the job is (now) cancelled, 409 when it already started |
+| `POST /jobs/:id/cancel` | 200 when the job is (now) cancelled, 202 when it is running (its worker kills it within `poll_ms`), 409 when it already ended |
 | `GET /stats` | jobs per state (admins) |
 | `GET /health` | `ok` |
 
 A job is `queued`, `running`, then `done` (exit status 0), or `failed` (after its last
-attempt), or `cancelled` (only while queued). A failed attempt is queued again after
+attempt), or `cancelled` (while queued, or while running: the worker checks every `poll_ms`, kills
+the process group and does not retry). A failed attempt is queued again after
 `retry_delay_ms`, doubled for each attempt so far. The command runs without a shell,
 in a process group of its own; past its timeout the whole group is killed. Its output is
 stored compressed (zlib) with the SHA-256 of the standard output, which the client checks.
@@ -74,7 +75,7 @@ stored compressed (zlib) with the SHA-256 of the standard output, which the clie
 | `config.pg` | TOML settings, defaults and limits |
 | `auth.pg` | `name.HMAC` tokens, constant-time check |
 | `model.pg` | jobs and job requests, to and from JSON (unknown fields are refused) |
-| `store.pg` | the SQLite schema (WAL mode), claim with one `UPDATE ... RETURNING`, finish with a holder check, crash recovery |
+| `store.pg` | the SQLite schema (WAL mode, versioned: an older database is migrated in a transaction on start), claim with one `UPDATE ... RETURNING`, finish with a holder check, crash recovery |
 | `runner.pg` | runs a job with `Proc.exec` (timeout, process group, byte output, output limit) |
 | `worker.pg` | the claim / run / record loop of one worker thread |
 | `api.pg` | the routes (`web` package), built per request |
@@ -90,7 +91,7 @@ On SIGTERM or SIGINT the HTTP thread stops accepting, each worker finishes the j
 running, and the process exits 0 once every thread has stopped.
 
 Known limits: the HTTP thread serves one connection at a time, so a client that stalls
-delays the others by up to `request_timeout_ms`; a running job cannot be cancelled; output
+delays the others by up to `request_timeout_ms`; output
 that is not UTF-8 comes back base64-encoded (`std.http` bodies are text). See
 `FINDINGS.md`.
 
