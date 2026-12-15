@@ -6167,6 +6167,35 @@ impl<'a> Gen<'a> {
                     owned: false,
                 }
             }
+            IntWrapShl | IntLogicalShr => Val {
+                code: format!(
+                    "((int64_t)((uint64_t)({}) {} ((uint64_t)({}) & 63)))",
+                    v(0),
+                    if matches!(op, IntWrapShl) { "<<" } else { ">>" },
+                    v(1)
+                ),
+                owned: false,
+            },
+            IntCountOnes | IntLeadingZeros | IntTrailingZeros => Val {
+                code: format!(
+                    "{}({})",
+                    match op {
+                        IntCountOnes => "pg_count_ones",
+                        IntLeadingZeros => "pg_leading_zeros",
+                        _ => "pg_trailing_zeros",
+                    },
+                    v(0)
+                ),
+                owned: false,
+            },
+            FloatToBits => Val {
+                code: format!("pg_f64_bits({})", v(0)),
+                owned: false,
+            },
+            FloatFromBits => Val {
+                code: format!("pg_f64_from_bits({})", v(0)),
+                owned: false,
+            },
             StrBytes => owned_result(self, format!("pg_str_bytes({})", v(0))),
             BytesUtf8 => {
                 let s = self.materialize(format!("pg_bytes_utf8({})", v(0)), &Ty::Str);

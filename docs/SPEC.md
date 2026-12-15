@@ -719,7 +719,11 @@ Operator precedence, from loosest to tightest:
 Bitwise operators work on `Int` and the fixed-width types: `&`, `|`, `^`, and the shifts
 `<<` / `>>` (arithmetic for signed values). A shift by a negative amount or by 64 or more
 panics, and so does `<<` when bits are lost, as with `*`. For hashing and checksums,
-`a.wrapping_add(b)`, `wrapping_sub` and `wrapping_mul` wrap around instead of panicking.
+`a.wrapping_add(b)`, `wrapping_sub` and `wrapping_mul` wrap around instead of panicking;
+`a.wrapping_shl(n)` drops the bits shifted out and `a.logical_shr(n)` fills with zeros
+(both take `n` modulo 64, as Rust's `wrapping_shl`), and `count_ones`, `leading_zeros`
+and `trailing_zeros` count bits (64 for zero). `x.to_bits()` is a `Float`'s IEEE 754 bit
+pattern as an `Int` and `Float.from_bits(n)` the reverse.
 Unlike C, the bitwise operators bind tighter than comparisons: `a & mask == 0` means
 `(a & mask) == 0`.
 
@@ -942,13 +946,14 @@ Rules that keep authority visible in signatures:
 
 ## 8. Built-in methods
 
-**Int:** `to_float abs to_str wrapping_add wrapping_sub wrapping_mul`, the checked
+**Int:** `to_float abs to_str wrapping_add wrapping_sub wrapping_mul wrapping_shl
+logical_shr count_ones leading_zeros trailing_zeros`, the checked
 conversions `to_int8 to_int16 to_int32 to_uint8 to_uint16 to_uint32`, plus `min max
 clamp pow` from the prelude (`2.pow(10) == 1024`; `pow` requires `exp >= 0` and panics on
 overflow). Every integer type has the constants `MIN` and `MAX`: `Int.MAX`, `UInt8.MIN`.
 **Int8 … UInt32:** `to_int to_float to_str`.
 **[UInt8]:** `utf8` (to `Option[Str]`: `None` unless the bytes are valid UTF-8), `utf8_lossy` (to `Str`: each byte that does not start a valid UTF-8 sequence becomes U+FFFD), plus every array method.
-**Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str`, and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
+**Float:** `to_int abs sqrt cbrt floor ceil round trunc pow exp ln log2 log10 sin cos tan asin acos atan sinh cosh tanh is_nan is_inf is_finite to_str to_bits` (and `Float.from_bits(n)`), and with a second `Float` argument `atan2` (`y.atan2(x)`) and `hypot`. They map to the C library's functions, so the last bit of a transcendental result can differ between platforms. `x.to_fixed(d)` writes `x` with `d` digits after the point (0 to 30; rounded to nearest as C's `printf` rounds the exact binary value, so `2.5.to_fixed(0)` is `"2"`), for example `"{total.to_fixed(2)}"`.
 **Str:** `len slice split trim contains starts_with ends_with find to_upper to_lower
 parse_int parse_float byte_at chars bytes replace repeat lines is_empty trim_start trim_end`; `chr(n)` is the
 one-character string with code point `n` (`chr(233)` is `"é"`), and panics unless `n` is a
@@ -1004,7 +1009,7 @@ functions that do I/O take the capability as a parameter like any other code.
 | `std.encoding` | `hex_encode hex_decode`, `base64_encode base64_decode` (RFC 4648, padded), `base64url_encode base64url_decode` (URL-safe, unpadded; decoding accepts both), `percent_encode percent_decode` (RFC 3986 unreserved characters kept); each encoder has a `_bytes` form for `[UInt8]`, each decoder returns `Result` (with a `_str` form that checks UTF-8) and names the offending index |
 | `std.hash` | `sha256(s) -> Str` (hex), `sha256_bytes`, `sha256_digest -> [UInt8]`, `hmac_sha256(key, msg)`, `hmac_sha256_digest`, `crc32` (IEEE, as a non-negative `Int`), `crc32_bytes`, `crc32_update` (streaming), `fnv1a64` (64 bits as an `Int`), `hex64` |
 | `std.random` | `seeded(seed) -> Rng` (xoshiro256** seeded by splitmix64: the same sequence on every platform, no capability needed) or `from_rand(rand)`; `Rng.next_int int_in(lo, hi)` (inclusive, unbiased) `below(n) float float_in bool chance shuffle(&xs) choice(xs) -> Option sample(xs, k)`. Not for cryptography |
-| `std.collections` | `Heap[T: Ord]` (binary min-heap: `heap() heap_of(xs) Heap.new from_array push pop peek len is_empty to_array into_sorted`); `BitSet` (`bitset(size) bitset_of set clear toggle contains count to_array union intersection difference is_subset`); `counts(xs) -> HashMap[T, Int]`, `most_common(xs, k)`, `group_by(xs, key)`, `unique`, `chunks(xs, n)` |
+| `std.collections` | `Heap[T: Ord]` (binary min-heap: `heap() heap_of(xs) Heap.new from_array push pop peek len is_empty to_array into_sorted`); `HeapBy[T]` (ordered by a function: `heap_by(cmp) heap_by_of(xs, cmp) push pop replace_top peek len is_empty into_sorted`, for orders known at run time); `BitSet` (`bitset(size) bitset_of set clear toggle contains count to_array union intersection difference is_subset`); `counts(xs) -> HashMap[T, Int]`, `most_common(xs, k)`, `group_by(xs, key)`, `unique`, `chunks(xs, n)` |
 | `std.bigint` | `BigInt`, arbitrary-precision and signed: `from_int parse(decimal) -> Option zero one`; `add sub mul divmod(d) -> Option` (truncating, like `Int`'s `/` and `%`) `div rem pow neg abs sign is_zero is_negative to_int -> Option to_str`; `Ord`, `Hash`, `Show` (interpolation prints the digits) |
 | `std.text` | `wrap(s, width)` `wrap_lines indent(s, prefix) dedent truncate`; `split_words snake_case camel_case pascal_case kebab_case constant_case title_case capitalize`; `levenshtein similarity closest(word, candidates, max)` ("did you mean"); `common_prefix common_suffix`; `format_int_grouped(1234567) == "1,234,567"`, `format_int_with(n, sep)`. Widths and distances count code points |
 

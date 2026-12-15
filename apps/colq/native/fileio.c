@@ -63,8 +63,6 @@ void *colq_tmpfile(const char *dir) {
     return f;
 }
 
-int64_t colq_f64_bits(double x) { int64_t b; memcpy(&b, &x, 8); return b; }
-double colq_f64_from_bits(int64_t b) { double x; memcpy(&x, &b, 8); return x; }
 
 /* Peak resident set size of this process in KiB (VmHWM), -1 if unknown. */
 int64_t colq_peak_rss_kb(void) {

@@ -21,12 +21,12 @@ pub fn out() -> Out {
 /// Zigzag code of a signed value: 0, -1, 1, -2, ... become 0, 1, 2, 3, ...
 /// (as the unsigned 64-bit pattern, which may read as a negative `Int`).
 pub fn zigzag(x: Int) -> Int {
-    x.wrapping_add(x) ^ (x >> 63)
+    x.wrapping_shl(1) ^ (x >> 63)
 }
 
 /// The inverse of `zigzag`.
 pub fn unzigzag(z: Int) -> Int {
-    ((z >> 1) & Int.MAX) ^ (0 - (z & 1))
+    z.logical_shr(1) ^ (0 - (z & 1))
 }
 
 /// Number of bytes `varint` uses for `x` (taken as unsigned).
@@ -155,8 +155,8 @@ impl In {
         var v = 0
         var i = 7
         while i >= 0 {
-            // `<<` panics when bits fall off the top (no wrapping shift: FINDINGS.md #3)
-            v = v.wrapping_mul(256) | self.b[self.pos + i].to_int()
+            // `<<` panics when bits fall off the top; `wrapping_shl` drops them
+            v = v.wrapping_shl(8) | self.b[self.pos + i].to_int()
             i -= 1
         }
         self.pos += 8

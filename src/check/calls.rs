@@ -955,6 +955,20 @@ impl Checker {
                 )));
             }
         }
+        // `Float.from_bits(n)`: the double whose IEEE 754 bits are `n`
+        if let ExprKind::Ident(tname) = &recv.kind {
+            if tname == "Float" && name == "from_bits" && self.lookup_var(tname).is_none() {
+                let a = self.plain_args(args, &[Ty::Int], span, "Float.from_bits")?;
+                return Ok(self.mk(
+                    TExprKind::Builtin {
+                        op: Builtin::FloatFromBits,
+                        args: a,
+                    },
+                    Ty::Float,
+                    span,
+                ));
+            }
+        }
         // static method of a primitive type: `Int.default()`
         if let ExprKind::Ident(tname) = &recv.kind {
             let prim = matches!(tname.as_str(), "Int" | "Float" | "Bool" | "Str")
@@ -1466,7 +1480,12 @@ impl Checker {
             IntToW(w) => s(false, vec![], Ty::IntN(w)),
             WToInt => s(false, vec![], Ty::Int),
             WToFloat => s(false, vec![], Ty::Float),
-            IntWrapAdd | IntWrapSub | IntWrapMul => s(false, vec![Ty::Int], Ty::Int),
+            IntWrapAdd | IntWrapSub | IntWrapMul | IntWrapShl | IntLogicalShr => {
+                s(false, vec![Ty::Int], Ty::Int)
+            }
+            IntCountOnes | IntLeadingZeros | IntTrailingZeros => s(false, vec![], Ty::Int),
+            FloatToBits => s(false, vec![], Ty::Int),
+            FloatFromBits => s(false, vec![Ty::Int], Ty::Float),
             StrBytes => s(false, vec![], Ty::Array(Box::new(Ty::IntN(IntW::U8)))),
             BytesUtf8 => s(false, vec![], opt_ty(Ty::Str)),
             BytesUtf8Lossy => s(false, vec![], Ty::Str),
@@ -1615,6 +1634,11 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "wrapping_add" => IntWrapAdd,
             "wrapping_sub" => IntWrapSub,
             "wrapping_mul" => IntWrapMul,
+            "wrapping_shl" => IntWrapShl,
+            "logical_shr" => IntLogicalShr,
+            "count_ones" => IntCountOnes,
+            "leading_zeros" => IntLeadingZeros,
+            "trailing_zeros" => IntTrailingZeros,
             n if n.starts_with("to_")
                 && IntW::ALL.iter().any(|w| w.name().to_lowercase() == n[3..]) =>
             {
@@ -1638,6 +1662,7 @@ fn builtin_for(rt: &Ty, name: &str) -> Option<Builtin> {
             "cos" => FloatCos,
             "ln" => FloatLn,
             "is_nan" => FloatIsNan,
+            "to_bits" => FloatToBits,
             "is_inf" => FloatIsInf,
             "is_finite" => FloatIsFinite,
             "abs" => FloatAbs,
@@ -1749,7 +1774,19 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "repeat",
             "lines",
         ],
-        Ty::Int => &["to_float", "abs", "to_str"],
+        Ty::Int => &[
+            "to_float",
+            "abs",
+            "to_str",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "wrapping_shl",
+            "logical_shr",
+            "count_ones",
+            "leading_zeros",
+            "trailing_zeros",
+        ],
         Ty::Float => &[
             "to_int",
             "sqrt",
@@ -1780,6 +1817,7 @@ pub(super) fn builtin_names(rt: &Ty) -> &'static [&'static str] {
             "is_finite",
             "abs",
             "to_str",
+            "to_bits",
         ],
         _ => &["to_str"],
     }

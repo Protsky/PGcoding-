@@ -1,0 +1,6 @@
+// error: E0100
+// help: binds the module as `collections`, and its items are used as `collections.Heap`
+import std.collections.{Heap, BitSet}
+
+fn main(io: Io) {
+}

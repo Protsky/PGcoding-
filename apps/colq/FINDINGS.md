@@ -51,6 +51,8 @@ bit cast. A binary column format (or any hashing of floats) needs it.
 **Workaround:** `colq_f64_bits` / `colq_f64_from_bits` in `native/fileio.c` (a
 `memcpy`), called through `unsafe extern`.
 
+Fixed upstream: `x.to_bits()` and `Float.from_bits(n)`; colq's C helpers are gone.
+
 ## 3. No wrapping or logical shifts (missing API, low)
 
 As documented, `<<` panics when bits are lost and `>>` is arithmetic. That makes
@@ -62,6 +64,9 @@ helpers `lsr` and `shl` in `std/random.pg`.
 63rd bit of a varint is set with `| Int.MIN`; zigzag uses `x.wrapping_add(x) ^ (x >> 63)`,
 and its inverse `((z >> 1) & Int.MAX) ^ (0 - (z & 1))` masks off the sign extension that
 an arithmetic `>>` brings in.
+
+Fixed upstream: `wrapping_shl`, `logical_shr` (and `count_ones`, `leading_zeros`,
+`trailing_zeros`); colq's `u64` decoding and zigzag use them. `tests/run/bit_ops.pg`.
 
 ## 4. bindgen does not bind writable byte buffers (tooling bug, low)
 
@@ -83,6 +88,9 @@ exists.
 **Workaround:** a small binary heap of run indices with an explicit comparator in
 `src/sort.pg` (`Merger.heap_push` / `sift_down`). The Rust baseline uses the same heap,
 so the comparison stays like for like.
+
+Fixed upstream: `collections.heap_by(cmp)` (`HeapBy`, with `replace_top`). colq keeps
+its own merger heap, which the Rust baseline mirrors.
 
 ## 6. Valgrind reports "possibly lost" memory for every PG program (runtime bug, low)
 
@@ -110,6 +118,9 @@ does not say that, nor suggest `collections.Heap` or `import ... as`.
 
 **Workaround:** every cross-module name in colq is qualified (`types.TInt`, `ast.EBin`,
 and so on).
+
+Fixed upstream: the error now says that PG imports modules only and shows
+`collections.Heap`; `tests/errors/selective_import.pg`.
 
 ## 8. `Float.to_str` is slow for 16-17 digit values (performance, medium)
 

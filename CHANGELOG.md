@@ -35,6 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- Bit operations: `Int.wrapping_shl`, `logical_shr`, `count_ones`, `leading_zeros`,
+  `trailing_zeros`; `Float.to_bits` and `Float.from_bits`.
+- `std.collections.HeapBy`: a heap ordered by a comparison function (`heap_by`,
+  `heap_by_of`, `replace_top`), for orders known only at run time.
 - `std.cli` subcommands: `spec.command(cli.app("add", "...").positional(...))`, nestable,
   with the program's options shared by every command, `args.command()`, "did you mean"
   for an unknown command and `spec.help_for(args)`. The program's `about` text is
@@ -139,6 +143,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Changed (performance)
 
+- `import a.b.{X}` and `import a.b.*` explain that PG imports modules only and show
+  the qualified name to use (`b.X`) instead of "expected module name".
 - Diagnostics name a std module's types as imported (`std.cli.Spec`), not by the
   internal prefix (`std_cli.Spec`).
 - `Map.iter()` walks the tree lazily instead of collecting every entry first: a loop

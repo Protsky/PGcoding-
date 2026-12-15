@@ -12,8 +12,6 @@ unsafe extern fn colq_seek(f: CPtr, off: Int) -> Int = "colq_seek"
 unsafe extern fn colq_size(f: CPtr) -> Int = "colq_size"
 unsafe extern fn colq_close(f: CPtr) -> Int = "colq_close"
 unsafe extern fn colq_tmpfile(dir: Str) -> CPtr = "colq_tmpfile"
-unsafe extern fn colq_f64_bits(x: Float) -> Int = "colq_f64_bits"
-unsafe extern fn colq_f64_from_bits(b: Int) -> Float = "colq_f64_from_bits"
 unsafe extern fn colq_peak_rss_kb() -> Int = "colq_peak_rss_kb"
 
 /// An open file. `h` is the C `FILE *`.
@@ -118,14 +116,14 @@ impl File {
     }
 }
 
-/// The IEEE 754 bit pattern of `x` (FINDINGS.md #2: `Float` has no `to_bits`).
+/// The IEEE 754 bit pattern of `x` (`Float.to_bits`, added for FINDINGS.md #2).
 pub fn f64_bits(x: Float) -> Int {
-    colq_f64_bits(x)
+    x.to_bits()
 }
 
 /// The `Float` with bit pattern `b`.
 pub fn f64_from_bits(b: Int) -> Float {
-    colq_f64_from_bits(b)
+    Float.from_bits(b)
 }
 
 /// Peak resident set size of this process in KiB, or -1.

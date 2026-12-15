@@ -448,6 +448,15 @@ pub enum Builtin {
     IntWrapAdd,
     IntWrapSub,
     IntWrapMul,
+    /// `a.wrapping_shl(n)`, `a.logical_shr(n)`: shifts that drop bits / fill with zeros
+    IntWrapShl,
+    IntLogicalShr,
+    IntCountOnes,
+    IntLeadingZeros,
+    IntTrailingZeros,
+    /// `x.to_bits()`, `Float.from_bits(n)`: the 64 bits of an IEEE 754 double
+    FloatToBits,
+    FloatFromBits,
     /// `s.bytes()`: the UTF-8 bytes of a string
     StrBytes,
     FsReadBytes,

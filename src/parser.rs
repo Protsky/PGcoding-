@@ -270,6 +270,27 @@ impl Parser {
                 let span = self.bump().span;
                 let mut path = vec![self.ident("module name")?.0];
                 while self.eat(&Tok::Dot) {
+                    // `import std.collections.{Heap}` / `.*`: PG imports modules only
+                    if self.at(&Tok::LBrace) || self.at(&Tok::Star) {
+                        let d = self.unexpected("module name");
+                        let mut names = Vec::new();
+                        if self.eat(&Tok::LBrace) {
+                            while let Tok::Ident(n) = self.peek().clone() {
+                                self.bump();
+                                names.push(n);
+                                if !self.eat(&Tok::Comma) {
+                                    break;
+                                }
+                            }
+                        }
+                        let m = path.last().unwrap().clone();
+                        let example = names.first().cloned().unwrap_or_else(|| "Name".into());
+                        return Err(d.help(format!(
+                            "PG has no selective or glob imports: `import {}` binds the module as `{m}`, and its items are used as `{m}.{example}` (`import {} as x` picks a shorter name)",
+                            path.join("."),
+                            path.join(".")
+                        )));
+                    }
                     path.push(self.ident("module name")?.0);
                 }
                 let alias = if self.eat(&Tok::As) {

@@ -2267,6 +2267,43 @@ static bool pg_str_next_line(PgStr *s, int64_t *pos, PgStr **out) {
     return true;
 }
 static const PgTypeDesc pg_desc_u8 = {1, NULL, NULL};
+/* bit operations on Int (`count_ones`, `leading_zeros`, `trailing_zeros`) and the bits of
+ * a Float (`to_bits`, `Float.from_bits`) */
+static inline int64_t pg_count_ones(int64_t x) {
+#if defined(__GNUC__) && !defined(__TINYC__)
+    return __builtin_popcountll((unsigned long long)x);
+#else
+    uint64_t v = (uint64_t)x;
+    int64_t n = 0;
+    while (v) { v &= v - 1; n++; }
+    return n;
+#endif
+}
+static inline int64_t pg_leading_zeros(int64_t x) {
+    if (x == 0) return 64;
+#if defined(__GNUC__) && !defined(__TINYC__)
+    return __builtin_clzll((unsigned long long)x);
+#else
+    uint64_t v = (uint64_t)x;
+    int64_t n = 0;
+    while (!(v & ((uint64_t)1 << 63))) { v <<= 1; n++; }
+    return n;
+#endif
+}
+static inline int64_t pg_trailing_zeros(int64_t x) {
+    if (x == 0) return 64;
+#if defined(__GNUC__) && !defined(__TINYC__)
+    return __builtin_ctzll((unsigned long long)x);
+#else
+    uint64_t v = (uint64_t)x;
+    int64_t n = 0;
+    while (!(v & 1)) { v >>= 1; n++; }
+    return n;
+#endif
+}
+static inline int64_t pg_f64_bits(double x) { int64_t n; memcpy(&n, &x, 8); return n; }
+static inline double pg_f64_from_bits(int64_t n) { double x; memcpy(&x, &n, 8); return x; }
+
 static PgArr *pg_str_bytes(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_u8, s->len);
     memcpy(a->data, s->data, (size_t)s->len);

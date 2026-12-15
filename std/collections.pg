@@ -121,6 +121,123 @@ impl Heap[T: Ord] {
     }
 }
 
+/// A binary heap ordered by a comparison function instead of `Ord`: `pop` returns the
+/// element that `cmp` ranks first (`cmp(a, b) < 0` means `a` comes out before `b`). For
+/// orders known only at run time, such as a k-way merge by a user's sort keys:
+/// `var h = collections.heap_by(fn(a: Row, b: Row) -> Int { a.score.cmp(b.score) })`.
+pub struct HeapBy[T] {
+    items: [T],
+    cmp: fn(T, T) -> Int,
+}
+
+/// An empty heap ordered by `cmp`.
+pub fn heap_by[T](cmp: fn(T, T) -> Int) -> HeapBy[T] {
+    HeapBy { items: [], cmp: cmp }
+}
+
+/// A heap ordered by `cmp` holding the elements of `xs`, built in O(n).
+pub fn heap_by_of[T](xs: [T], cmp: fn(T, T) -> Int) -> HeapBy[T] {
+    var h = HeapBy { items: xs, cmp: cmp }
+    var i = xs.len() / 2 - 1
+    while i >= 0 {
+        h.sift_down(i)
+        i -= 1
+    }
+    h
+}
+
+impl HeapBy[T] {
+    /// Adds `x` in O(log n) comparisons.
+    pub fn push(inout self, x: T) {
+        self.items.push(x)
+        let cmp = self.cmp
+        var i = self.items.len() - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if cmp(self.items[i], self.items[parent]) >= 0 {
+                break
+            }
+            self.items.swap(i, parent)
+            i = parent
+        }
+    }
+
+    /// Removes and returns the first element in O(log n), or `None` if the heap is empty.
+    pub fn pop(inout self) -> Option[T] {
+        let n = self.items.len()
+        if n == 0 {
+            return None
+        }
+        self.items.swap(0, n - 1)
+        let top = self.items.pop()
+        if n > 1 {
+            self.sift_down(0)
+        }
+        top
+    }
+
+    /// Replaces the first element with `x` and restores the order: one sift instead of a
+    /// `pop` and a `push` (the step of a k-way merge). Returns the element replaced, or
+    /// `None` (and just adds `x`) if the heap was empty.
+    pub fn replace_top(inout self, x: T) -> Option[T] {
+        if self.items.is_empty() {
+            self.items.push(x)
+            return None
+        }
+        let top = self.items[0]
+        self.items[0] = x
+        self.sift_down(0)
+        Some(top)
+    }
+
+    /// The first element, without removing it.
+    pub fn peek(self) -> Option[T] {
+        self.items.first()
+    }
+
+    /// The number of elements.
+    pub fn len(self) -> Int {
+        self.items.len()
+    }
+
+    /// Whether the heap has no elements.
+    pub fn is_empty(self) -> Bool {
+        self.items.len() == 0
+    }
+
+    /// All the elements in `cmp` order.
+    pub fn into_sorted(self) -> [T] {
+        var h = self
+        var out: [T] = []
+        while true {
+            match h.pop() {
+                Some(x) => out.push(x),
+                None => break,
+            }
+        }
+        out
+    }
+
+    fn sift_down(inout self, start: Int) {
+        let cmp = self.cmp
+        let n = self.items.len()
+        var i = start
+        while true {
+            let l = 2 * i + 1
+            if l >= n {
+                break
+            }
+            let r = l + 1
+            let c = if r < n && cmp(self.items[r], self.items[l]) < 0 { r } else { l }
+            if cmp(self.items[c], self.items[i]) >= 0 {
+                break
+            }
+            self.items.swap(i, c)
+            i = c
+        }
+    }
+}
+
 /// A set of the integers from 0 to `size - 1`, one bit each:
 /// `var b = collections.bitset(100)`, then `b.set(42)` and `b.contains(42)`.
 pub struct BitSet {
@@ -423,4 +540,35 @@ test "counting and grouping" {
     assert(chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]])
     let none: [Int] = []
     assert(chunks(none, 3) == [])
+}
+
+test "heap_by: a run-time order" {
+    // descending by the second field, then ascending by the first
+    let order = fn(a: (Int, Int), b: (Int, Int)) -> Int { if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    var h = heap_by(order)
+    for p in [(1, 5), (2, 9), (3, 5), (4, 1), (5, 9)] {
+        h.push(p)
+    }
+    assert(h.len() == 5 && h.peek() == Some((2, 9)))
+    assert(h.pop() == Some((2, 9)) && h.pop() == Some((5, 9)))
+    assert(h.replace_top((6, 7)) == Some((1, 5)))
+    assert(h.into_sorted() == [(6, 7), (3, 5), (4, 1)])
+    // the same as sorting, on many random inputs
+    var seed = 11
+    for n in [0, 1, 2, 7, 100, 1000] {
+        var xs: [Int] = []
+        for _ in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            xs.push(seed % 50)
+        }
+        let desc = fn(a: Int, b: Int) -> Int { b.cmp(a) }
+        assert(heap_by_of(xs, desc).into_sorted() == xs.sorted().reversed())
+        var k = heap_by(desc)
+        for x in xs {
+            k.push(x)
+        }
+        assert(k.into_sorted() == xs.sorted().reversed())
+    }
+    var e: HeapBy[Int] = heap_by(fn(a: Int, b: Int) -> Int { a.cmp(b) })
+    assert(e.pop() == None && e.replace_top(3) == None && e.peek() == Some(3))
 }
