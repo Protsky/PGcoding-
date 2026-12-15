@@ -5849,10 +5849,22 @@ impl<'a> Gen<'a> {
                     TcpConnect => format!("pg_tcp_connect({}, {}, &{})", v(1), v(2), errv),
                     FsOpen => format!("pg_file_open({}, {}, &{})", v(1), v(2), errv),
                     FileRead => {
-                        format!("pg_file_read(({}).f_fd, {}, {}, &{})", v(0), v(1), v(2), errv)
+                        format!(
+                            "pg_file_read(({}).f_fd, {}, {}, &{})",
+                            v(0),
+                            v(1),
+                            v(2),
+                            errv
+                        )
                     }
                     FileCtl => {
-                        format!("pg_file_ctl(({}).f_fd, {}, {}, &{})", v(0), v(1), v(2), errv)
+                        format!(
+                            "pg_file_ctl(({}).f_fd, {}, {}, &{})",
+                            v(0),
+                            v(1),
+                            v(2),
+                            errv
+                        )
                     }
                     TcpListen => format!("pg_tcp_listen({}, &{})", v(1), errv),
                     _ => format!("pg_tcp_accept(({}).f_fd, &{})", v(0), errv),

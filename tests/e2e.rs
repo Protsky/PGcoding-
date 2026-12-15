@@ -3254,7 +3254,11 @@ fn test_crash_isolated() {
         "fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }\ntest \"first\" { assert(1 + 1 == 2) }\ntest \"overflow\" { assert(deep(100000000) > 0) }\ntest \"panics\" { let xs = [1]; assert(xs[3] == 1) }\ntest \"last\" { assert(true) }\n",
     )
     .unwrap();
-    let o = pg().args(["test", "t.pg"]).current_dir(&d).output().unwrap();
+    let o = pg()
+        .args(["test", "t.pg"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&d);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(!o.status.success());
@@ -3267,7 +3271,11 @@ fn test_crash_isolated() {
 /// process stack and uses plain malloc blocks there), so `--error-exitcode` can gate CI
 #[test]
 fn valgrind_clean() {
-    if std::process::Command::new("valgrind").arg("--version").output().is_err() {
+    if std::process::Command::new("valgrind")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let d = std::env::temp_dir().join(format!("pg-valgrind-{}", std::process::id()));
@@ -3316,15 +3324,31 @@ fn coverage_two_shims() {
     for sub in ["a", "b"] {
         let _ = std::fs::create_dir_all(d.join(sub));
     }
-    std::fs::write(d.join("a/shim.c"), "long long fa(long long x) { return x + 1; }\n").unwrap();
-    std::fs::write(d.join("b/shim.c"), "long long fb(long long x) { return x * 2; }\n").unwrap();
+    std::fs::write(
+        d.join("a/shim.c"),
+        "long long fa(long long x) { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("b/shim.c"),
+        "long long fb(long long x) { return x * 2; }\n",
+    )
+    .unwrap();
     std::fs::write(
         d.join("t.pg"),
         "unsafe extern fn fa(x: Int) -> Int = \"fa\"\nunsafe extern fn fb(x: Int) -> Int = \"fb\"\n\nfn main() {}\n\ntest \"both\" {\n    assert(fa(1) + fb(2) == 6)\n}\n",
     )
     .unwrap();
     let o = pg()
-        .args(["test", "--coverage", "--link", "a/shim.c", "--link", "b/shim.c", "t.pg"])
+        .args([
+            "test",
+            "--coverage",
+            "--link",
+            "a/shim.c",
+            "--link",
+            "b/shim.c",
+            "t.pg",
+        ])
         .env("CC", "gcc")
         .current_dir(&d)
         .output()
@@ -3332,7 +3356,11 @@ fn coverage_two_shims() {
     let _ = std::fs::remove_dir_all(&d);
     let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{}", out);
-    assert!(out.contains("1 passed") && out.contains("t.pg") && !out.contains("error"), "{}", out);
+    assert!(
+        out.contains("1 passed") && out.contains("t.pg") && !out.contains("error"),
+        "{}",
+        out
+    );
 }
 
 /// the generated C (runtime included) compiles where implicit declarations and pointer
@@ -3341,13 +3369,20 @@ fn coverage_two_shims() {
 #[test]
 fn c_strict_gcc14() {
     if !cfg!(target_os = "linux")
-        || !Command::new("gcc").arg("--version").output().is_ok_and(|o| o.status.success())
+        || !Command::new("gcc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
     {
         return;
     }
     let d = std::env::temp_dir().join(format!("pg-strictc-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&d);
-    for f in ["tests/run/stdlib.pg", "tests/run/fs_ops.pg", "tests/run/text_boundaries.pg"] {
+    for f in [
+        "tests/run/stdlib.pg",
+        "tests/run/fs_ops.pg",
+        "tests/run/text_boundaries.pg",
+    ] {
         let o = pg().args(["emit-c", f]).output().unwrap();
         assert!(o.status.success(), "{f}");
         let c = d.join("t.c");
@@ -3384,7 +3419,11 @@ fn test_sanitize_tasks() {
         "fn slow(io: Io, ms: Int, v: Str) -> Str {\n    io.clock().sleep_ms(ms)\n    v\n}\n\nfn main() {}\n\ntest \"tasks\" (io: Io) {\n    let rs = concurrently(io, [fn(io) { slow(io, 5, \"a\") }, fn(io) { slow(io, 1, \"b\") }])\n    assert(rs == [\"a\", \"b\"])\n}\n\ntest \"again\" (io: Io) {\n    assert(race(io, [fn(io) { slow(io, 50, \"a\") }, fn(io) { slow(io, 1, \"b\") }]) == \"b\")\n}\n",
     )
     .unwrap();
-    let o = pg().args(["test", "--sanitize", "t.pg"]).current_dir(&d).output().unwrap();
+    let o = pg()
+        .args(["test", "--sanitize", "t.pg"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&d);
     let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && out.contains("2 passed"), "{}", out);
@@ -3404,9 +3443,76 @@ fn test_sanitize_expect_panic() {
         "fn at(xs: [Str], i: Int) -> Str {\n    xs[i]\n}\n\nfn main() {}\n\ntest \"panics\" {\n    expect_panic(fn() { let _ = at([\"a\", \"b\"].map(fn(s: Str) -> Str { s + \"!\" }), 5) })\n}\n",
     )
     .unwrap();
-    let o = pg().args(["test", "--sanitize", "t.pg"]).current_dir(&d).output().unwrap();
+    let o = pg()
+        .args(["test", "--sanitize", "t.pg"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&d);
     let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && out.contains("1 passed"), "{}", out);
-    assert!(!out.contains("LeakSanitizer") && out.contains("leak check skipped"), "{}", out);
+    assert!(
+        !out.contains("LeakSanitizer") && out.contains("leak check skipped"),
+        "{}",
+        out
+    );
+}
+
+/// `pg fmt` and `pg check` take several files and directories (each `.pg` file inside).
+#[test]
+fn fmt_check_several_files() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("pg_e2e_several_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("a.pg"),
+        "fn main(io: Io) {\n    io.println(\"a\")\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sub/b.pg"),
+        "fn main(io: Io) {\n  io.println(\"b\")\n}\n",
+    )
+    .unwrap();
+    let ok = root.join("tests/run/clock_ns.pg");
+    // two formatted files
+    let st = pg()
+        .args(["fmt", "--check"])
+        .arg(&ok)
+        .arg(dir.join("a.pg"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    // a directory with one unformatted file: reported, exit 1
+    let out = pg().args(["fmt", "--check"]).arg(&dir).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("b.pg is not formatted"));
+    // formatting the directory fixes it
+    assert!(pg().arg("fmt").arg(&dir).status().unwrap().success());
+    assert!(
+        pg().args(["fmt", "--check"])
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // check: every file, failing if one does
+    assert!(
+        pg().arg("check")
+            .arg(&dir)
+            .arg(&ok)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        dir.join("sub/c.pg"),
+        "fn main(io: Io) {\n    let x: Int = \"s\"\n}\n",
+    )
+    .unwrap();
+    let out = pg().arg("check").arg(&ok).arg(&dir).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E0300"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

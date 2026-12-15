@@ -61,3 +61,4 @@ diagnostic with a workaround; **low** = friction.
 | 49 | colq #3 | low | missing API | no wrapping or logical shifts: little-endian and zigzag decoding needed `wrapping_mul(256)` and masks | `wrapping_shl`, `logical_shr`, `count_ones`, `leading_zeros`, `trailing_zeros`; colq uses them |
 | 50 | colq #5 | low | missing API | `Heap` needed `T: Ord`: no heap for an order known at run time | `collections.HeapBy` (`heap_by`, `heap_by_of`, `replace_top`); std test against sorting on random inputs |
 | 51 | colq #7 | low | diagnostics | `import std.collections.{Heap}` said only "expected module name, found {" | the help explains module-only imports and names `collections.Heap`; `tests/errors/selective_import.pg` |
+| 52 | kvd #14 | low | tooling | `pg fmt` / `pg check` took one file: a second one was "unknown option" followed by the whole usage text, a directory failed with "Is a directory" | several files and directories accepted; e2e `fmt_check_several_files` |

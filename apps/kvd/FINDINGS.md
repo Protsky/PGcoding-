@@ -169,6 +169,9 @@ Fixed upstream: `Map.first last floor ceil range iter_from`, and `iter()` is laz
 `pg fmt --check a.pg b.pg` fails with "unknown option `b.pg`" and prints the whole usage
 text; a directory is "Is a directory". run_tests.sh loops over the files.
 
+Fixed upstream: `pg fmt --check src` and `pg check a.pg b.pg` work (e2e
+`fmt_check_several_files`).
+
 ## 15. No partial write (missing API, high)
 
 `write_bytes` sends everything or fails; cancelled by `race`/`with_timeout` it returns

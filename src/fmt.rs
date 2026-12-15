@@ -377,7 +377,8 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         });
         let after_op = prev_line.and_then(|l| l.last()).is_some_and(|t| {
             t.k == K::Punct
-                && ((binary_op(&t.s) && t.s != "|") || (matches!(t.s.as_str(), "|" | "&") && expr_line))
+                && ((binary_op(&t.s) && t.s != "|")
+                    || (matches!(t.s.as_str(), "|" | "&") && expr_line))
         });
         // (inside parentheses or brackets the bracket already indents the line)
         let in_block = kinds.last().is_none_or(|b| *b);

@@ -98,14 +98,15 @@ usage:
                               serve a registry over HTTP (clients use sparse+http://HOST:PORT)
   pg run FILE.pg [ARGS...]    compile and run
   pg build FILE.pg [-o OUT]   compile to a native executable
-  pg check FILE.pg            type-check only
+  pg check FILE.pg|DIR...     type-check only (each .pg file of a directory)
   pg bench FILE.pg [--filter TEXT]...
                               run the `bench` blocks, optimized: median time per iteration
   pg test FILE.pg [--filter TEXT]... [--coverage]
                               run the `test` blocks (only those whose name contains TEXT);
                               --coverage reports the lines run (GCC and gcov) and writes
                               pg-coverage.lcov
-  pg fmt FILE.pg [--check]    format source in place
+  pg fmt FILE.pg|DIR... [--check]
+                              format source in place (or only report)
   pg fix FILE.pg              apply the compiler's machine-applicable fixes in place
   pg doc FILE.pg [--html DIR] print API docs (Markdown) from `///` comments, or write HTML
   pg site DIR [--wasm PG.WASM]
@@ -250,6 +251,8 @@ fn real_main() -> ExitCode {
     }
     let mut rest = Vec::new();
     let mut file: Option<String> = None;
+    // `pg fmt` / `pg check` take several files and directories
+    let mut more_files: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -322,6 +325,9 @@ fn real_main() -> ExitCode {
                     }
                 }
                 _ if file.is_none() && !a.starts_with('-') => file = Some(a.clone()),
+                _ if (cmd == "fmt" || cmd == "check") && !a.starts_with('-') => {
+                    more_files.push(a.clone())
+                }
                 _ => {
                     eprintln!("unknown option `{}`\n\n{}", a, USAGE);
                     return ExitCode::from(2);
@@ -340,6 +346,45 @@ fn real_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {}
+    }
+    // several files, or a directory: each `.pg` file in turn (`check` runs once per file,
+    // so that each finds its own project)
+    if (cmd == "fmt" || cmd == "check")
+        && (!more_files.is_empty() || file.as_ref().is_some_and(|f| Path::new(f).is_dir()))
+    {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for f in file.iter().chain(more_files.iter()) {
+            let p = Path::new(f);
+            if p.is_dir() {
+                list_pg_files(p, &mut files);
+            } else {
+                files.push(p.to_path_buf());
+            }
+        }
+        let flags: Vec<String> = args
+            .iter()
+            .filter(|a| file.as_ref() != Some(*a) && !more_files.contains(a))
+            .cloned()
+            .collect();
+        let mut code = ExitCode::SUCCESS;
+        for f in &files {
+            let f = f.to_string_lossy().to_string();
+            let ok = if cmd == "fmt" {
+                fmt_cmd(&f, &opts) == ExitCode::SUCCESS
+            } else {
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pg"));
+                std::process::Command::new(exe)
+                    .arg("check")
+                    .args(&flags)
+                    .arg(&f)
+                    .status()
+                    .is_ok_and(|st| st.success())
+            };
+            if !ok {
+                code = ExitCode::from(1);
+            }
+        }
+        return code;
     }
     // project: explicit file inside a project, or the manifest's entry
     let start = match &file {

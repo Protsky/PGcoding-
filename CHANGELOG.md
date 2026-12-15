@@ -35,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- `pg fmt` and `pg check` take several files and directories (every `.pg` file inside,
+  recursively); `check` checks each file in its own project.
 - Bit operations: `Int.wrapping_shl`, `logical_shr`, `count_ones`, `leading_zeros`,
   `trailing_zeros`; `Float.to_bits` and `Float.from_bits`.
 - `std.collections.HeapBy`: a heap ordered by a comparison function (`heap_by`,
