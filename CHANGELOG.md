@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Added
 
+- The MCP tool `pg_packages` searches the package index for agents; `pg_doc` with
+  `module: "std"` lists the standard modules. The website has a Packages page.
 - A line starting with `&&` or `||` continues the condition above it; `pg fmt` indents
   continuation lines (after a trailing operator or before `&&`/`||`) one level deeper.
 - `Fs.is_dir`, `Str.trim_start`, `Str.trim_end`; `http.status_text` knows every standard

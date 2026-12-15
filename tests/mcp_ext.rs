@@ -49,3 +49,22 @@ fn card_in_instructions_and_resources() {
     );
     assert!(r[3].contains(r#""code":-32002"#), "{}", r[3]);
 }
+
+#[test]
+fn packages_and_std_list() {
+    let r = session(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pg_packages","arguments":{"term":"sql"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pg_packages","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pg_doc","arguments":{"module":"std"}}}"#,
+    ]);
+    assert_eq!(r.len(), 4, "{:?}", r);
+    assert!(r[1].contains("sqlite:") && r[1].contains("pg add sqlite") && r[1].contains("unsafe, fs"), "{}", r[1]);
+    assert!(!r[1].contains("markdown:"), "{}", r[1]);
+    for p in ["web:", "markdown:", "crypto:", "yaml:"] {
+        assert!(r[2].contains(p), "{} missing: {}", p, r[2]);
+    }
+    for m in ["std.json:", "std.http:", "std.toml:", "std.collections:"] {
+        assert!(r[3].contains(m), "{} missing: {}", m, r[3]);
+    }
+}

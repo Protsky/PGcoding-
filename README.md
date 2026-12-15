@@ -512,7 +512,7 @@ vim.lsp.start({ name = "pg", cmd = { "pg", "lsp" }, root_dir = vim.fs.root(0, { 
 
 `pg mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with the
 tools `pg_check`, `pg_fix`, `pg_query`, `pg_rename`, `pg_facts`, `pg_run`, `pg_test`,
-`pg_fmt`, `pg_verify`, `pg_explain`, `pg_guide`, `pg_doc` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
+`pg_fmt`, `pg_verify`, `pg_explain`, `pg_guide`, `pg_doc`, `pg_packages` and `pg_audit`, which take a file path or inline source (`pg_run` also takes
 `release`, `stdin` and `max_output_bytes`). `pg_guide` (and `pg guide`) returns
 [a one-page reference](docs/QUICKREF.md) whose every example is tested, the first call
 for an agent new to PG; `pg_doc` with `module: "language"` returns the full reference. Diagnostics carry exact text edits for

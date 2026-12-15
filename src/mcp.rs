@@ -170,17 +170,27 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pg_doc",
-        description: "API documentation (Markdown) of a PG file and its modules from `///` comments; `module` set to `prelude` or a standard module name (json, path, time, regex, http) documents the standard library instead, and `language` returns the language reference (syntax, types, contracts, tests, capabilities): read it first if you have not written PG before.",
+        description: "API documentation (Markdown) of a PG file and its modules from `///` comments; `module` set to `prelude` or a standard module name (json, http, toml, collections, ...) documents the standard library instead, `std` lists the standard modules, and `language` returns the language reference (syntax, types, contracts, tests, capabilities): read it first if you have not written PG before.",
         args: &[
             PATH,
             SOURCE,
             (
                 "module",
                 "string",
-                "`language`, `prelude`, `json`, `path`, `time`, `regex`, `http` or `math`",
+                "`language`, `prelude`, `std` (the list), or a standard module such as `json`, `http`, `toml`, `collections`",
                 false,
             ),
         ],
+    },
+    Tool {
+        name: "pg_packages",
+        description: "Search the first-party packages (sqlite, web, crypto, markdown, yaml, ...): for each match, what it does, the grants a dependency on it needs, the system library it binds (if any), and the `pg add` command that adds it to a project. Prefer a package here, or a standard module, to writing the same code again.",
+        args: &[(
+            "term",
+            "string",
+            "words to look for in names and descriptions; empty lists every package",
+            false,
+        )],
     },
     Tool {
         name: "pg_query",
@@ -447,8 +457,48 @@ fn call(name: &str, args: &Json, dir: &std::path::Path) -> (String, bool) {
             ),
         };
     }
+    if name == "pg_packages" {
+        let term = args.get("term").str().unwrap_or("").to_lowercase();
+        let mut out = String::new();
+        for e in crate::pkg::index() {
+            let hay = format!("{} {}", e.name, e.description).to_lowercase();
+            if !term.split_whitespace().all(|w| hay.contains(w)) {
+                continue;
+            }
+            out.push_str(&format!("{}: {}\n", e.name, e.description));
+            out.push_str(&format!(
+                "  grants: {}\n",
+                if e.allow.is_empty() { "none".to_string() } else { e.allow.join(", ") }
+            ));
+            if !e.system.is_empty() {
+                out.push_str(&format!("  system library: {}\n", e.system));
+            }
+            out.push_str(&format!("  add: pg add {}   (then `import {}`)\n", e.name, e.name));
+        }
+        if out.is_empty() {
+            return (format!("no package matches `{}`", term), false);
+        }
+        return (out, false);
+    }
     if name == "pg_doc" {
         if let Some(m) = args.get("module").str() {
+            if m == "std" {
+                return (
+                    crate::std_docs()
+                        .into_iter()
+                        .map(|(n, md)| {
+                            let first = md
+                                .lines()
+                                .map(|l| l.trim())
+                                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                                .unwrap_or("")
+                                .to_string();
+                            format!("std.{}: {}\n", n, first)
+                        })
+                        .collect(),
+                    false,
+                );
+            }
             if m == "prelude" {
                 return (crate::site::prelude_doc().to_string(), false);
             }

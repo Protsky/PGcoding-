@@ -7,6 +7,7 @@ reference in [QUICKREF.md](QUICKREF.md), before writing code.
 
 | Step | Command | MCP tool |
 |---|---|---|
+| 0. Reuse before writing | `pg search TERM`; `pg add NAME` | `pg_packages`; `pg_doc` with `module: "std"` |
 | 1. Snapshot | `pg facts FILE.pg > before.json` | `pg_facts` |
 | 2. Find your way | `pg query symbols/hover/definition/references/members/calls FILE.pg [LINE COL]` | `pg_query` |
 | 3. Rename | `pg query rename FILE.pg LINE COL NEW --write` | `pg_rename` |

@@ -512,6 +512,7 @@ fn file_name(title: &str) -> String {
 }
 
 const README: &str = include_str!("../README.md");
+const PACKAGES: &str = include_str!("../packages/README.md");
 pub const SPEC: &str = include_str!("../docs/SPEC.md");
 const DESIGN: &str = include_str!("../docs/DESIGN.md");
 const ERRORS: &str = include_str!("../docs/ERRORS.md");
@@ -544,6 +545,7 @@ pub fn language_site(
                 ("Playground".into(), "playground/index.html".into()),
                 ("Language reference".into(), "reference.html".into()),
                 ("Prelude".into(), "prelude.html".into()),
+                ("Packages".into(), "packages.html".into()),
                 ("Error index".into(), "errors.html".into()),
                 ("Design and roadmap".into(), "design.html".into()),
             ],
@@ -559,6 +561,7 @@ pub fn language_site(
                 "docs/DESIGN.md" | "DESIGN.md" => "design.html",
                 "docs/ERRORS.md" | "ERRORS.md" => "errors.html",
                 "docs/PRELUDE.md" | "PRELUDE.md" => "prelude.html",
+                "packages/README.md" | "packages/" | "packages" => "packages.html",
                 _ => return None,
             }
             .to_string(),
@@ -578,6 +581,12 @@ pub fn language_site(
         ),
         ("PG error index", "errors.html", markdown(ERRORS, &links)),
         ("PG prelude", "prelude.html", markdown(PRELUDE, &links)),
+        (
+            "PG packages",
+            "packages.html",
+            // the page's links are relative to packages/ in the repository
+            markdown(PACKAGES, &|p: &str| Some(format!("{}packages/{}", REPO, p))),
+        ),
     ];
     let std_pages: Vec<(String, String, String)> = std_docs
         .iter()

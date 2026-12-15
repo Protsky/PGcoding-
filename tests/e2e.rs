@@ -2375,6 +2375,7 @@ fn mcp_server() {
         "pg_query",
         "pg_rename",
         "pg_facts",
+        "pg_packages",
     ] {
         assert!(
             replies[1].contains(&format!("\"name\":\"{}\"", tool)),
