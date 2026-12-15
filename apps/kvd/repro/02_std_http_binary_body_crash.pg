@@ -20,11 +20,11 @@ fn main(io: Io) {
         let n = http.serve(l, fn(req) { http.response(200, "got {req.body.len()} bytes") }, 1)
         "server answered {n}"
     }, fn(io: Io) -> Str {
-            let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
-            let _ = c.write_bytes("PUT /x HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n".bytes().concat([128, 1]))
-            let r = c.read(1000).unwrap_or("")
-            c.close()
-            r.lines()[0]
+        let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+        let _ = c.write_bytes("PUT /x HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n".bytes().concat([128, 1]))
+        let r = c.read(1000).unwrap_or("")
+        c.close()
+        r.lines()[0]
     }])
     io.println("{out}")
 }

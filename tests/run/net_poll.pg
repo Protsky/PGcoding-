@@ -65,10 +65,10 @@ fn main(io: Io) {
         c.close()
         "{w.writes} {n}"
     }, fn(io) {
-            let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
-            let got = c.read(10).unwrap()
-            c.close()
-            got
+        let c = io.net().tcp_connect("127.0.0.1", port).unwrap()
+        let got = c.read(10).unwrap()
+        c.close()
+        got
     }])
     io.println(both.to_str())
     l.close()

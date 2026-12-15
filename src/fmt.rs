@@ -324,6 +324,7 @@ pub fn format(src: &str, file: u32) -> Result<String> {
     let mut blank_pending = false;
     let mut last_was_open = true; // suppress blank lines at the start of a block
     let mut line_indent: Vec<usize> = vec![0; lines.len()];
+    let mut continued: Vec<bool> = vec![false; lines.len()];
     for (li, line) in lines.iter().enumerate() {
         if line.is_empty() {
             blank_pending = true;
@@ -339,6 +340,14 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         let mut distinct: Vec<usize> = tmp.clone();
         distinct.dedup();
         let mut indent = distinct.len();
+        // and no deeper than one level inside the line that opened the innermost bracket,
+        // which may itself have been pulled back (`}, fn(x: Int) -> Int {` in an array of
+        // closures)
+        if let Some(&top) = tmp.last() {
+            if top < li {
+                indent = indent.min(line_indent[top] + 1);
+            }
+        }
         // a line that starts by closing a bracket goes no deeper than the line that opened it
         // (`}, fn(x: Int) -> Int { x * 2 })` after a block argument in the middle of a call)
         if k > 0 {
@@ -349,10 +358,27 @@ pub fn format(src: &str, file: u32) -> Result<String> {
         let first = &line[0];
         // a line that continues an expression: after a line ending in a binary operator,
         // or starting with `&&` / `||`
-        let prev_line = lines[..li].iter().rev().find(|l| !l.is_empty());
-        let after_op = prev_line
-            .and_then(|l| l.last())
-            .is_some_and(|t| t.k == K::Punct && binary_op(&t.s) && t.s != "|");
+        let prev_li = (0..li).rev().find(|&i| !lines[i].is_empty());
+        let prev_line = prev_li.map(|i| &lines[i]);
+        // `|` and `&` end a line inside an expression (`let v = a | b << 8 |`) but also
+        // a pattern alternative (`A |` in a match arm) or, for `&`, nothing PG writes; so
+        // they continue only a line that is an expression: a `let`, `var`, `return` or
+        // assignment, or a line that is itself a continuation
+        let expr_line = prev_li.is_some_and(|i| {
+            let l = &lines[i];
+            continued[i]
+                || l.first().is_some_and(|t| {
+                    t.k == K::Word && matches!(t.s.as_str(), "let" | "var" | "return")
+                })
+                || l.iter().any(|t| {
+                    t.k == K::Punct
+                        && matches!(t.s.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+                })
+        });
+        let after_op = prev_line.and_then(|l| l.last()).is_some_and(|t| {
+            t.k == K::Punct
+                && ((binary_op(&t.s) && t.s != "|") || (matches!(t.s.as_str(), "|" | "&") && expr_line))
+        });
         // (inside parentheses or brackets the bracket already indents the line)
         let in_block = kinds.last().is_none_or(|b| *b);
         if (first.k == K::Word && matches!(first.s.as_str(), "requires" | "ensures" | "decreases"))
@@ -361,6 +387,7 @@ pub fn format(src: &str, file: u32) -> Result<String> {
             || (in_block && after_op && k == 0)
         {
             indent += 1; // contracts, method chains and other continuations
+            continued[li] = true;
         }
         line_indent[li] = indent;
         let starts_with_close = k > 0;

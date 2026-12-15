@@ -449,17 +449,17 @@ test "a checked run against kvd, and a run against nothing" (io: Io) {
         server.run(io, &s)
         s.stats.requests
     }, fn(io: Io) -> Int {
-            let code = run(io, test_opts(port))
-            // a duration-bound run with the default mix, without --check
-            var o = test_opts(port)
-            o.check = false
-            o.json = false
-            o.requests = 0
-            o.duration_ms = 200
-            let code2 = run(io, o)
-            let c = client.connect(io.net(), "127.0.0.1", port).unwrap()
-            let _ = client.exchange(c, "POST", "/admin/shutdown", [], [])
-            code * 10 + code2
+        let code = run(io, test_opts(port))
+        // a duration-bound run with the default mix, without --check
+        var o = test_opts(port)
+        o.check = false
+        o.json = false
+        o.requests = 0
+        o.duration_ms = 200
+        let code2 = run(io, o)
+        let c = client.connect(io.net(), "127.0.0.1", port).unwrap()
+        let _ = client.exchange(c, "POST", "/admin/shutdown", [], [])
+        code * 10 + code2
     }])
     assert(out[1] == 0)
     assert(out[0] > 600)

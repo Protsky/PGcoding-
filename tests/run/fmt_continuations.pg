@@ -1,0 +1,37 @@
+// Formatting: a line ending in a binary operator continues on the next line, one level
+// deeper; `|` and `&` too when the line is an expression (`pg fmt --check` runs on this
+// file), but not a pattern alternative in a match arm.
+fn f(a: Int, b: Int, c: Int) -> Int {
+    let v = a | b << 8 |
+        c << 16
+    let w = a + b +
+        c
+    var x = a & b &
+        c
+    x = x |
+        a &
+        b
+    let y = a == b ||
+        c > 0
+    v + w + x + (if y { 1 } else { 0 })
+}
+
+fn kind(n: Int) -> Str {
+    match n {
+        1 |
+        2 => "small",
+        _ => "other",
+    }
+}
+
+fn main(io: Io) {
+    io.println("{f(1, 2, 3)} {kind(2)} {kind(9)}")
+    // a closure that starts on the line closing the previous one: its body is one level
+    // inside that line
+    let gs = [fn(x: Int) -> Int {
+        x + 1
+    }, fn(x: Int) -> Int {
+        x * 2
+    }]
+    io.println("{gs[0](3)} {gs[1](3)}")
+}

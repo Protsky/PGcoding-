@@ -136,6 +136,10 @@ continuations at the `let`'s own column, as if they were separate statements; th
 layout after `+` keeps the extra indentation. Workaround: snap splits the expression into
 two statements (src/binfmt.pg, `Reader.u32`).
 
+Fixed upstream: a line ending in `|` or `&` continues one level deeper when it is an
+expression (a `let`, `var`, `return`, assignment or continuation line); a pattern
+alternative `A |` in a match arm is left alone. `tests/run/fmt_continuations.pg`.
+
 ## 8. `read_bytes` copies the file twice (medium)
 
 Reading a 65 MiB file: 77 ms and 133 MiB peak RSS in PG (release), 34 ms and 76 MiB with

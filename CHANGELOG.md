@@ -252,6 +252,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- `pg fmt`: a line ending in `|` or `&` inside an expression is continued one level
+  deeper, like other operators (it was pulled back to the statement's column); the body
+  of a closure that starts on the line closing the previous one (`}, fn(x) {`) is no
+  longer indented one level too deep. Six files formatted the old way were reformatted.
 - `Fs.read_range(p, offset, len)` returned up to 4 bytes when `len` was below 4.
 - The runtime called `pthread_getattr_np` without a declaration (glibc declares it only
   under `_GNU_SOURCE`): GCC 14, where that is an error, could not build any program.

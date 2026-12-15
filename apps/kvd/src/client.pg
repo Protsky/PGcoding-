@@ -85,13 +85,13 @@ test "an exchange with a server that closes, answers garbage or stays silent" (i
             s.close()
             ""
         }, fn(io: Io) -> Str {
-                let c = connect(io.net(), "127.0.0.1", port).unwrap()
-                let r = exchange_within(io, c, 100, "GET", "/x", [], [])
-                c.sock.close()
-                match r {
-                    Ok((resp, _)) => "ok {resp.status} {resp.body.utf8().unwrap()}",
-                    Err(e) => "err {e}",
-                }
+            let c = connect(io.net(), "127.0.0.1", port).unwrap()
+            let r = exchange_within(io, c, 100, "GET", "/x", [], [])
+            c.sock.close()
+            match r {
+                Ok((resp, _)) => "ok {resp.status} {resp.body.utf8().unwrap()}",
+                Err(e) => "err {e}",
+            }
         }])
         let got = out[1]
         if reply == "" {

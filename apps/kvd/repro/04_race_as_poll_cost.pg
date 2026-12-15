@@ -60,18 +60,18 @@ fn main(io: Io) {
         }
         served
     }, fn(io: Io) -> Int {
-            var cs: [TcpConn] = []
-            for _ in 0..n {
-                cs.push(io.net().tcp_connect("127.0.0.1", port).unwrap())
-            }
-            let t0 = io.clock().now_ms()
-            for r in 0..rounds {
-                let c = cs[r % n]
-                let _ = c.write("ping")
-                let _ = c.read_bytes(100)
-            }
-            let dt = io.clock().now_ms() - t0
-            io.println("n={n} rounds={rounds} ms={dt} us/round={dt * 1000 / rounds}")
-            0
+        var cs: [TcpConn] = []
+        for _ in 0..n {
+            cs.push(io.net().tcp_connect("127.0.0.1", port).unwrap())
+        }
+        let t0 = io.clock().now_ms()
+        for r in 0..rounds {
+            let c = cs[r % n]
+            let _ = c.write("ping")
+            let _ = c.read_bytes(100)
+        }
+        let dt = io.clock().now_ms() - t0
+        io.println("n={n} rounds={rounds} ms={dt} us/round={dt * 1000 / rounds}")
+        0
     }])
 }
