@@ -1,10 +1,6 @@
-// File-system operations that `Fs` does not offer: creating directories and renaming
-// files (for atomic writes). They are bound straight to libc; see FINDINGS.md (#11) for
-// the missing `Fs` API. The wrappers take `Fs` anyway so that signatures still say which
-// functions touch the file system.
-
-unsafe extern fn c_mkdir(path: Str, mode: UInt32) -> Int32 = "mkdir"
-unsafe extern fn c_rename(from: Str, to: Str) -> Int32 = "rename"
+// Directory creation with snap's error messages, renames and atomic writes. These were
+// bound straight to libc until `Fs` gained `create_dir` and `rename` (FINDINGS.md #11);
+// going through `Fs` also turns names that are not UTF-8 back into their bytes (#9).
 
 /// The directory part of `p` ("" when there is none).
 pub fn parent(p: Str) -> Str {
@@ -31,7 +27,7 @@ pub fn join(a: Str, b: Str) -> Str {
 
 /// Creates directory `p` (its parent must exist); succeeds if it already is one.
 pub fn mkdir(fs: Fs, p: Str) -> Result[(), Str] {
-    if c_mkdir(p, 493.to_uint32()).to_int() == 0 {
+    if fs.create_dir(p).is_ok() {
         return Ok(())
     }
     if fs.is_dir(p) {
@@ -61,7 +57,7 @@ pub fn mkdir_all(fs: Fs, p: Str) -> Result[(), Str] {
 
 /// Renames `from` to `to`, replacing `to`.
 pub fn rename(fs: Fs, from: Str, to: Str) -> Result[(), Str] {
-    if c_rename(from, to).to_int() == 0 {
+    if fs.rename(from, to).is_ok() {
         Ok(())
     } else {
         Err("cannot rename {from} to {to}")

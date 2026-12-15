@@ -21,7 +21,7 @@ The others still reproduce with the rebuilt compiler.
 | 6 | runtime bug | low | Every PG program shows "possibly lost" blocks under `valgrind --leak-check=full` (the entry thread is never joined; per-thread node slabs are not released), so `--error-exitcode` fails on leak-free programs | [repro/06_valgrind_possibly_lost.pg](repro/06_valgrind_possibly_lost.pg) |
 | 7 | tooling bug | low | `pg fmt` re-indents the continuation lines of an expression broken after `\|` to the statement's level (after `+` it keeps them indented) | [repro/07_fmt_dedents_bitor_continuation.pg](repro/07_fmt_dedents_bitor_continuation.pg) |
 | 8 | performance (**fixed**) | medium | `Fs.read_bytes` needs twice the file size in memory and is 2.3x slower than Python's `read()` (8 KiB `fread` loop into a string buffer, then a full copy into the array) | [repro/08_read_bytes_double_copy.pg](repro/08_read_bytes_double_copy.pg) |
-| 9 | runtime bug (**partly fixed**) | medium | `Fs.list_dir` returned names that are not valid UTF-8 as `Str`, breaking the "every `Str` is UTF-8" rule (fixed: now replaced by U+FFFD); such files still cannot be opened, so a backup must skip them | [repro/09_list_dir_invalid_utf8.pg](repro/09_list_dir_invalid_utf8.pg) |
+| 9 | runtime bug (**FIXED**) | medium | `Fs.list_dir` returned names that are not valid UTF-8 as `Str`, breaking the "every `Str` is UTF-8" rule; after a first fix (U+FFFD) such files could not be opened, so a backup had to skip them. Bad bytes are now escaped reversibly | [repro/09_list_dir_invalid_utf8.pg](repro/09_list_dir_invalid_utf8.pg) |
 | 10 | tooling bug | high | `pg test --coverage` fails ("stamp mismatch", no report) for any program that uses two packages whose native file is called `native/shim.c` (e.g. `zlib` and `crypto`): both objects get the same `.gcda` name | [repro/10_coverage_two_native_shims.pg](repro/10_coverage_two_native_shims.pg) |
 | 11 | missing API | high | `Fs` has no `mkdir`, `rename`, `stat`/`lstat`, `readlink`/`symlink`, `chmod`, `fsync`, nor partial reads/writes (`open`, `seek`, `read(n)`, `append_bytes`); `unsafe extern` calls cannot read `errno` | [repro/11_fs_missing_api.pg](repro/11_fs_missing_api.pg) |
 | 12 | diagnostics | low | `xs.sorted_by_key(f)` gets no "did you mean `sort_by_key`" (the prelude pairs `sorted` with `sort_by_key`, both returning copies) | [repro/12_no_did_you_mean_sorted_by_key.pg](repro/12_no_did_you_mean_sorted_by_key.pg) |
@@ -169,6 +169,15 @@ name the file, so `read_bytes`/`exists` on it fail: such a file cannot be read a
 from PG, and two names that differ only in invalid bytes look the same. snap now reports
 it ("vanished or a dangling symbolic link, skipped") and exits with status 3, so the gap
 is visible rather than silent. What is still missing is paths as bytes (`[UInt8]`).
+
+**Fixed upstream:** names from the OS keep each bad byte b as U+10FF00 + b, and every
+`Fs` path turns those characters back into bytes (SPEC, "Strings"), so a listed name opens
+its file and names that differ only in bad bytes stay apart; `pg run` also passes the
+program's arguments on unchanged (it used to panic on one that was not UTF-8). snap's
+`fsx` now creates directories and renames through `Fs` instead of libc (whose `mkdir`
+would receive the escaped bytes). End-to-end check 10 backs up and restores a tree with
+`bad\xffname`, `bad\xfename`, a directory `dir\xc3` and a name holding an escape
+character, compares the trees byte for byte and parses every manifest as UTF-8 JSON.
 
 ## 10. Coverage breaks with two native shims of the same name (high)
 

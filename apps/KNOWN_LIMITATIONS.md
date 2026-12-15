@@ -35,6 +35,8 @@ a heap with a comparator, `pg fmt` continuations, `pg fmt`/`check` on several fi
   `tcp_listen` has no socket options (no `TCP_NODELAY`, buffer sizes). After
   `io.watch_stop()` only `net.poll` is woken by a signal (sleeps, reads and accepts are
   not); on Windows a blocked poll sees Ctrl-C within 100 ms instead of at once.
-- Files: file names that are not UTF-8 are replaced with U+FFFD and cannot be opened.
+- Files: a name that is not UTF-8 shows its bad bytes as private-use characters
+  (U+10FF80..U+10FFFF); a path written in a program with one of those characters names the
+  raw byte. A C extern given such a `Str` receives the escaped bytes.
 - `io.exit` inside a task of `concurrently`/`race`: `--sanitize` reports the values of
   the frames outside the task as leaks (an exit elsewhere reports none).

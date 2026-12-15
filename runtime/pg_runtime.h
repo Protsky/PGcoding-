@@ -2380,6 +2380,71 @@ static PgStr *pg_str_text(const char *data, int64_t len) {
     }
     return pg_buf_finish(&b);
 }
+/* Names from the OS (file names, link targets, arguments, environment values) need not be
+ * UTF-8, but a `Str` must be. Such a name keeps each byte b that is not part of a valid
+ * sequence as the character U+10FF00 + b (U+10FF80..U+10FFFF, the end of a private-use
+ * plane), and a path handed back to the OS turns those characters into bytes again, so a
+ * name read from `list_dir` opens the file it names. A valid name that itself holds one of
+ * those 128 characters has its bytes escaped the same way, so every name round-trips. */
+static void pg_os_escape(PgBuf *b, unsigned char c) {
+    char e[4] = {(char)0xF4, (char)0x8F, (char)(0xBC | (c >> 6)), (char)(0x80 | (c & 0x3F))};
+    pg_buf_bytes(b, e, 4);
+}
+static bool pg_os_is_escape(const unsigned char *p) { return p[0] == 0xF4 && p[1] == 0x8F && (p[2] & 0xFE) == 0xBE; }
+static PgStr *pg_str_os(const char *data, int64_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    int64_t i = 0;
+    while (i < len) {
+        if (p[i] < 0x80) { i++; continue; }
+        int k = pg_utf8_seq(p, len, i);
+        if (!k || (k == 4 && pg_os_is_escape(p + i))) break;
+        i += k;
+    }
+    if (i == len) return pg_str_new(data, len);
+    PgBuf b;
+    pg_buf_init(&b);
+    pg_buf_bytes(&b, data, i);
+    while (i < len) {
+        int k = p[i] < 0x80 ? 1 : pg_utf8_seq(p, len, i);
+        if (k == 4 && pg_os_is_escape(p + i)) {
+            for (int j = 0; j < 4; j++) pg_os_escape(&b, p[i + j]);
+            i += 4;
+        } else if (k) {
+            pg_buf_bytes(&b, data + i, k);
+            i += k;
+        } else {
+            pg_os_escape(&b, p[i++]);
+        }
+    }
+    return pg_buf_finish(&b);
+}
+/* the bytes a path names, NUL-terminated and freed by the caller (pg_os_done); NULL when
+ * the path holds no escaped byte, and its own data is used */
+static char *pg_os_path(PgStr *s) {
+    const unsigned char *p = (const unsigned char *)s->data;
+    int64_t n = s->len, i = 0;
+    while (i + 3 < n && !pg_os_is_escape(p + i)) i++;
+    if (i + 3 >= n) return NULL;
+    char *o = pg_alloc((size_t)n + 1);
+    int64_t m = 0;
+    for (i = 0; i < n;) {
+        if (i + 3 < n && pg_os_is_escape(p + i)) {
+            o[m++] = (char)(0x80 | ((p[i + 2] & 1) << 6) | (p[i + 3] & 0x3F));
+            i += 4;
+        } else {
+            o[m++] = (char)p[i++];
+        }
+    }
+    o[m] = 0;
+    return o;
+}
+#define PG_OS(s, tmp) ((tmp) = pg_os_path(s), (tmp) ? (tmp) : (s)->data)
+static void pg_os_done(char *tmp) {
+    if (!tmp) return;
+    int e = errno;
+    free(tmp);
+    errno = e;
+}
 /* split into UTF-8 code points */
 static PgArr *pg_str_chars(PgStr *s) {
     PgArr *a = pg_arr_new(&pg_desc_Str, s->len);
@@ -2510,7 +2575,9 @@ static PgStr *pg_cstr_err(const char *what, PgStr *path) {
 /* a whole file into `b`; false (with `*err`) if it cannot be opened or read: a directory,
  * or an I/O error part way, is an error, not a short read */
 static bool pg_read_all(PgStr *path, PgBuf *b, PgStr **err) {
-    FILE *f = fopen(path->data, "rb");
+    char *t;
+    FILE *f = fopen(PG_OS(path, t), "rb");
+    pg_os_done(t);
     if (!f) { *err = pg_cstr_err("cannot open", path); return false; }
     pg_buf_init(b);
     char tmp[65536];
@@ -2533,7 +2600,9 @@ static PgStr *pg_io_read_file(PgStr *path, PgStr **err) {
 /* write (or append) all of `data`: every failure, a full disk included, is an error
  * (`fwrite` buffers, so `fclose` can be the call that fails) */
 static PgStr *pg_write_all(PgStr *path, const char *mode, const void *data, int64_t len) {
-    FILE *f = fopen(path->data, mode);
+    char *t;
+    FILE *f = fopen(PG_OS(path, t), mode);
+    pg_os_done(t);
     if (!f) return pg_cstr_err("cannot create", path);
     size_t w = len ? fwrite(data, 1, (size_t)len, f) : 0;
     if (w != (size_t)len || fflush(f) != 0) {
@@ -2565,7 +2634,9 @@ static PgStr *pg_io_write_file(PgStr *path, PgStr *content) {
     return pg_write_all(path, "wb", content->data, content->len);
 }
 static PgArr *pg_io_read_bytes(PgStr *path, PgStr **err) {
-    FILE *f = fopen(path->data, "rb");
+    char *t;
+    FILE *f = fopen(PG_OS(path, t), "rb");
+    pg_os_done(t);
     if (!f) { *err = pg_cstr_err("cannot open", path); return NULL; }
     /* read straight into the array, sized from the file when it says */
     int64_t cap = 65536;
@@ -2593,7 +2664,7 @@ static PgStr *pg_io_write_bytes(PgStr *path, PgArr *bytes) {
 static PgArr *pg_io_args(void) {
     PgArr *a = pg_arr_new(&pg_desc_Str, pg_argc);
     for (int i = 1; i < pg_argc; i++) {
-        PgStr *s = pg_str_text(pg_argv[i], (int64_t)strlen(pg_argv[i]));
+        PgStr *s = pg_str_os(pg_argv[i], (int64_t)strlen(pg_argv[i]));
         pg_arr_push(&a, &s);
     }
     return a;
@@ -2638,14 +2709,23 @@ static PgStr *pg_fs_append(PgStr *path, PgStr *content) {
 }
 static bool pg_fs_exists(PgStr *path) {
     struct stat st;
-    return stat(path->data, &st) == 0;
+    char *t;
+    bool r = stat(PG_OS(path, t), &st) == 0;
+    pg_os_done(t);
+    return r;
 }
 static bool pg_fs_is_dir(PgStr *path) {
     struct stat st;
-    return stat(path->data, &st) == 0 && S_ISDIR(st.st_mode);
+    char *t;
+    bool r = stat(PG_OS(path, t), &st) == 0 && S_ISDIR(st.st_mode);
+    pg_os_done(t);
+    return r;
 }
 static PgStr *pg_fs_remove(PgStr *path) {
-    return remove(path->data) == 0 ? NULL : pg_errno_err("cannot remove", path);
+    char *t;
+    int rc = remove(PG_OS(path, t));
+    pg_os_done(t);
+    return rc == 0 ? NULL : pg_errno_err("cannot remove", path);
 }
 static const PgTypeDesc pg_desc_i64 = {8, NULL, NULL};
 static int64_t pg_stat_mtime_ms(struct stat *st) {
@@ -2667,7 +2747,8 @@ static int pg_mkdir1(const char *p, int64_t mode) {
 }
 /* `mkdir -p`: every missing directory of `path`; one that exists is fine */
 static int pg_mkdir_all(PgStr *path, int64_t mode) {
-    char *p = pg_strdup(path->data);
+    char *p = pg_os_path(path);
+    if (!p) p = pg_strdup(path->data);
     size_t n = strlen(p);
     int rc = 0;
     for (size_t i = 1; i <= n && rc == 0; i++) {
@@ -2693,18 +2774,20 @@ static PgArr *pg_fs_sys(int64_t op, PgStr *a, PgStr *b, int64_t n, PgStr **err) 
     const char *what = "cannot";
     PgStr *subj = a;
     struct stat st;
+    char *ta, *tb = NULL;
+    const char *pa = PG_OS(a, ta), *pb = op == 3 || op == 6 ? PG_OS(b, tb) : b->data;
     switch (op) {
-    case 0: what = "cannot create directory"; rc = pg_mkdir1(a->data, n); break;
+    case 0: what = "cannot create directory"; rc = pg_mkdir1(pa, n); break;
     case 1: what = "cannot create directory"; rc = pg_mkdir_all(a, n); break;
-    case 2: what = "cannot remove directory"; rc = rmdir(a->data); break;
-    case 3: what = "cannot rename"; rc = rename(a->data, b->data); break;
+    case 2: what = "cannot remove directory"; rc = rmdir(pa); break;
+    case 3: what = "cannot rename"; rc = rename(pa, pb); break;
     case 4:
     case 5:
         what = "cannot stat";
 #ifdef PG_WIN
-        rc = stat(a->data, &st);
+        rc = stat(pa, &st);
 #else
-        rc = op == 4 ? stat(a->data, &st) : lstat(a->data, &st);
+        rc = op == 4 ? stat(pa, &st) : lstat(pa, &st);
 #endif
         if (rc == 0) {
             out[0] = (int64_t)st.st_size;
@@ -2725,13 +2808,13 @@ static PgArr *pg_fs_sys(int64_t op, PgStr *a, PgStr *b, int64_t n, PgStr **err) 
         errno = ENOSYS;
         rc = -1;
 #else
-        rc = symlink(a->data, b->data);
+        rc = symlink(pa, pb);
 #endif
         break;
-    case 7: what = "cannot change the mode of"; rc = chmod(a->data, (mode_t)n); break;
+    case 7: what = "cannot change the mode of"; rc = chmod(pa, (mode_t)n); break;
     case 8: {
         what = "cannot sync";
-        int fd = open(a->data, O_RDONLY);
+        int fd = open(pa, O_RDONLY);
         if (fd < 0) { rc = -1; break; }
 #ifdef PG_WIN
         rc = _commit(fd);
@@ -2753,16 +2836,18 @@ static PgArr *pg_fs_sys(int64_t op, PgStr *a, PgStr *b, int64_t n, PgStr **err) 
         if (n < 0) { errno = EINVAL; rc = -1; break; }
 #ifdef PG_WIN
         {
-            int fd = open(a->data, O_WRONLY);
+            int fd = open(pa, O_WRONLY);
             rc = fd < 0 ? -1 : _chsize_s(fd, n);
             if (fd >= 0) close(fd);
         }
 #else
-        rc = truncate(a->data, (off_t)n);
+        rc = truncate(pa, (off_t)n);
 #endif
         break;
     default: errno = EINVAL; rc = -1;
     }
+    pg_os_done(ta);
+    pg_os_done(tb);
     if (rc != 0) {
         *err = pg_cstr_err(what, subj);
         return NULL;
@@ -2781,14 +2866,16 @@ static PgStr *pg_fs_read_link(PgStr *path, PgStr **err) {
     size_t cap = 256;
     for (;;) {
         char *buf = pg_alloc(cap);
-        ssize_t n = readlink(path->data, buf, cap);
+        char *t;
+        ssize_t n = readlink(PG_OS(path, t), buf, cap);
+        pg_os_done(t);
         if (n < 0) {
             free(buf);
             *err = pg_cstr_err("cannot read link", path);
             return NULL;
         }
         if ((size_t)n < cap) {
-            PgStr *s = pg_str_text(buf, (int64_t)n);
+            PgStr *s = pg_str_os(buf, (int64_t)n);
             free(buf);
             return s;
         }
@@ -2804,7 +2891,9 @@ static PgArr *pg_fs_read_range(PgStr *path, int64_t offset, int64_t len, PgStr *
         *err = pg_cstr_err("cannot read", path);
         return NULL;
     }
-    FILE *f = fopen(path->data, "rb");
+    char *t;
+    FILE *f = fopen(PG_OS(path, t), "rb");
+    pg_os_done(t);
     if (!f) { *err = pg_cstr_err("cannot open", path); return NULL; }
     struct stat st;
     if (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -2854,7 +2943,9 @@ static int64_t pg_file_open(PgStr *path, int64_t mode, PgStr **err) {
     case 2: fl = O_WRONLY | O_CREAT | O_APPEND; break;
     default: fl = O_RDWR | O_CREAT; break;
     }
-    int fd = open(path->data, fl | O_BINARY | O_CLOEXEC, 0666);
+    char *t;
+    int fd = open(PG_OS(path, t), fl | O_BINARY | O_CLOEXEC, 0666);
+    pg_os_done(t);
     if (fd < 0) { *err = pg_errno_err("cannot open", path); return -1; }
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -2965,7 +3056,9 @@ static int64_t pg_file_ctl(int64_t fd, int64_t op, int64_t n, PgStr **err) {
 }
 static int pg_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
-    DIR *d = opendir(path->data);
+    char *t;
+    DIR *d = opendir(PG_OS(path, t));
+    pg_os_done(t);
     if (!d) { *err = pg_errno_err("cannot open directory", path); return NULL; }
     char **names = NULL;
     size_t n = 0, cap = 0;
@@ -2979,7 +3072,7 @@ static PgArr *pg_fs_list_dir(PgStr *path, PgStr **err) {
     if (n) qsort(names, n, sizeof *names, pg_cmp_cstr);
     PgArr *a = pg_arr_new(&pg_desc_Str, (int64_t)n);
     for (size_t i = 0; i < n; i++) {
-        PgStr *s = pg_str_text(names[i], (int64_t)strlen(names[i]));
+        PgStr *s = pg_str_os(names[i], (int64_t)strlen(names[i]));
         pg_arr_push(&a, &s);
         free(names[i]);
     }
@@ -3645,7 +3738,7 @@ static uint64_t pg_rng_next(void);
 static double pg_rand_float(void) { return (double)(pg_rng_next() >> 11) * (1.0 / 9007199254740992.0); }
 static PgStr *pg_env_var(PgStr *name) {
     const char *v = getenv(name->data);
-    return v ? pg_str_text(v, (int64_t)strlen(v)) : NULL;
+    return v ? pg_str_os(v, (int64_t)strlen(v)) : NULL;
 }
 #ifdef PG_WASI
 static PgStr *pg_no_net(void) {
@@ -4121,30 +4214,36 @@ static void pg_buf_add(char **b, size_t *n, size_t *cap, const char *src, size_t
     memcpy(*b + *n, src, k);
     *n += k;
 }
+static void pg_proc_free_argv(char **argv, int64_t argc) {
+    for (int64_t i = 0; i <= argc; i++) free(argv[argc + 2 + i]);
+    free(argv);
+}
 static void pg_proc_run(PgStr *cmd, PgArr *args, PgStr *input, int64_t *code, PgStr **out, PgStr **errs, PgStr **err) {
     int pin[2], pout[2], perr[2];
     if (pipe(pin) || pipe(pout) || pipe(perr)) { *err = pg_errno_err("cannot create pipe", NULL); return; }
     int64_t argc = args->len;
-    char **argv = pg_alloc(sizeof(char *) * (size_t)(argc + 2));
-    argv[0] = cmd->data;
-    for (int64_t i = 0; i < argc; i++) argv[i + 1] = ((PgStr **)args->data)[i]->data;
+    /* argv[argc + 2 ..] keeps the converted paths (pg_os_path) to free */
+    char **argv = pg_alloc(sizeof(char *) * (size_t)(2 * argc + 4));
+    char **tmp = argv + argc + 2;
+    argv[0] = PG_OS(cmd, tmp[0]);
+    for (int64_t i = 0; i < argc; i++) argv[i + 1] = PG_OS(((PgStr **)args->data)[i], tmp[i + 1]);
     argv[argc + 1] = NULL;
     int ready[2];
-    if (pipe(ready)) { *err = pg_errno_err("cannot create pipe", NULL); free(argv); return; }
+    if (pipe(ready)) { *err = pg_errno_err("cannot create pipe", NULL); pg_proc_free_argv(argv, argc); return; }
     fcntl(ready[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
-    if (pid < 0) { *err = pg_errno_err("cannot fork", NULL); free(argv); return; }
+    if (pid < 0) { *err = pg_errno_err("cannot fork", NULL); pg_proc_free_argv(argv, argc); return; }
     if (pid == 0) {
         dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
         close(ready[0]);
-        execvp(cmd->data, argv);
+        execvp(argv[0], argv);
         int e = errno;
         ssize_t w = write(ready[1], &e, sizeof e);
         (void)w;
         _exit(127);
     }
-    free(argv);
+    pg_proc_free_argv(argv, argc);
     close(pin[0]); close(pout[1]); close(perr[1]); close(ready[1]);
     int child_errno = 0;
     ssize_t got;

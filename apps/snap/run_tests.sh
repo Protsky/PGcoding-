@@ -129,6 +129,28 @@ expect 0 "restored" "$S" restore "$t/rf" latest "$t/outf"
 same_tree "$t/tree" "$t/outf"
 ok "fixed-size, uncompressed round trip"
 
+# file names that are not UTF-8 (and one holding a character snap's names use to escape
+# bad bytes) back up and restore under their exact bytes; the manifest stays valid JSON
+mkdir -p "$t/nu"
+python3 -c "
+import os, sys
+d = os.fsencode(sys.argv[1])
+open(d + b'/bad\xffname', 'w').write('A')
+open(d + b'/bad\xfename', 'w').write('B')
+open(d + b'/ok\xf4\x8f\xbe\x80x', 'w').write('C')
+os.mkdir(d + b'/dir\xc3')
+open(d + b'/dir\xc3/in', 'w').write('D')
+" "$t/nu"
+expect 0 "created" "$S" init "$t/rnu"
+expect 0 "saved" "$S" backup "$t/rnu" "$t/nu"
+expect 0 "restored" "$S" restore "$t/rnu" latest "$t/outnu"
+same_tree "$t/nu" "$t/outnu"
+for m in "$t"/rnu/snapshots/*.json; do
+    python3 -c "import json, sys; json.load(open(sys.argv[1], encoding='utf-8'))" "$m" \
+        || fail "manifest $m is not UTF-8 JSON"
+done
+ok "names that are not UTF-8 round-trip"
+
 # excludes from the configuration and the command line
 expect 0 "created" "$S" init "$t/rx" --exclude '*.bin' --exclude 'docs/**'
 expect 0 "saved" "$S" backup "$t/rx" "$t/tree" --exclude 'with space'

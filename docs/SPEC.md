@@ -83,9 +83,15 @@ write binary files. They cross `extern` as the matching C types (`uint8_t`, `int
 
 Text that comes from outside keeps that guarantee: `read_file` fails on a file that is
 not valid UTF-8 (the error names the first bad byte; `read_bytes` reads any file);
-`TcpConn.read` never splits a character between two reads; and command-line arguments,
-environment variables, file names, standard input, the output of `Proc.run` and strings
-returned by C replace each byte that does not start a valid UTF-8 sequence with U+FFFD.
+`TcpConn.read` never splits a character between two reads; standard input, the output
+of `Proc.run` and strings returned by C replace each byte that does not start a valid
+UTF-8 sequence with U+FFFD. Names the OS hands over (command-line arguments, environment
+variables, `list_dir` and `read_link`) keep such a byte b as the character U+10FF00 + b
+(U+10FF80..U+10FFFF, private use), and every path given to `Fs` or `Proc.run` turns those
+characters back into bytes: a listed name always opens its file, and two names that differ
+only in bad bytes stay apart. A valid name that contains one of those 128 characters has
+its bytes escaped the same way, so it round-trips too; only a path *written* in a program
+with one of them names the raw byte instead.
 Binary data goes through `[UInt8]`: `read_bytes`/`write_bytes` on `Fs` and `TcpConn`.
 
 ### Structs

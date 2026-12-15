@@ -269,6 +269,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- A file whose name is not UTF-8 can be opened, renamed and told apart: names from the
+  OS (`list_dir`, `read_link`, arguments, environment) keep each bad byte b as U+10FF00 + b,
+  and paths given to `Fs` and `Proc.run` turn those characters back into bytes. They
+  used to become U+FFFD, which named no file.
+- `pg run prog.pg ARG` no longer panics when ARG is not UTF-8.
 - `x.to_u8()`, `x.to_i32()`, `x.to_f64()`, `x.to_usize()` and similar Rust spellings get
   "PG calls this `to_uint8`" (`to_int32`, `to_float`, `to_int`) instead of a bare
   "no method".

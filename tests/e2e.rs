@@ -3786,3 +3786,98 @@ fn main(io: Io) {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// File names, arguments and link targets that are not UTF-8: each bad byte b is the
+/// character U+10FF00 + b in the `Str`, and becomes b again when the name goes back to
+/// the OS, so a listed name opens its file, renames and directories keep their bytes, and
+/// two names that differ only in bad bytes stay apart.
+#[cfg(unix)]
+#[test]
+fn os_names_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let d = std::env::temp_dir().join(format!("pg-osnames-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let files = d.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let name = |b: &[u8]| files.join(OsStr::from_bytes(b));
+    std::fs::write(name(b"bad\xffname"), "A").unwrap();
+    std::fs::write(name(b"bad\xfename"), "B").unwrap();
+    // a valid name holding one of the escape characters still round-trips
+    std::fs::write(name(b"esc\xf4\x8f\xbe\x80"), "C").unwrap();
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"to\xff"), name(b"link")).unwrap();
+    std::fs::write(
+        d.join("t.pg"),
+        r#"fn main(io: Io) {
+    let fs = io.fs()
+    let dir = io.env().args()[0]
+    for n in fs.list_dir(dir).unwrap() {
+        let p = dir + "/" + n
+        if n == "link" {
+            io.println("link -> {fs.read_link(p).unwrap().bytes()}")
+        } else {
+            io.println("{n.bytes()} {fs.read_bytes(p).unwrap()}")
+        }
+    }
+    let _ = fs.rename(dir + "/bad\u{10FFFF}name", dir + "/moved\u{10FF80}").unwrap()
+    let _ = fs.create_dir(dir + "/sub\u{10FFC3}").unwrap()
+    let _ = fs.write_file(dir + "/sub\u{10FFC3}/in\u{10FFFE}", "D").unwrap()
+    io.println("{fs.exists(dir + "/bad\u{10FFFE}name")} {fs.exists(dir + "/bad\u{FFFD}name")}")
+}
+"#,
+    )
+    .unwrap();
+    let out = pg()
+        .arg("run")
+        .arg(d.join("t.pg"))
+        .arg("--")
+        .arg(&files)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[98, 97, 100, 244, 143, 191, 190, 110, 97, 109, 101] [66]\n\
+         [98, 97, 100, 244, 143, 191, 191, 110, 97, 109, 101] [65]\n\
+         [101, 115, 99, 244, 143, 191, 180, 244, 143, 190, 143, 244, 143, 190, 190, 244, 143, 190, 128] [67]\n\
+         link -> [116, 111, 244, 143, 191, 191]\n\
+         true false\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut names: Vec<Vec<u8>> = std::fs::read_dir(&files)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b"bad\xfename".to_vec(),
+            b"esc\xf4\x8f\xbe\x80".to_vec(),
+            b"link".to_vec(),
+            b"moved\x80".to_vec(),
+            b"sub\xc3".to_vec(),
+        ]
+    );
+    assert_eq!(std::fs::read(name(b"sub\xc3/in\xfe")).unwrap(), b"D");
+    // an argument that is not UTF-8 reaches the program and names its file
+    std::fs::write(
+        d.join("a.pg"),
+        "fn main(io: Io) {\n    let a = io.env().args()[0]\n    io.println(\"{a.bytes().len()} {io.fs().read_file(a).unwrap()}\")\n}\n",
+    )
+    .unwrap();
+    let out = pg()
+        .arg("run")
+        .arg(d.join("a.pg"))
+        .arg(name(b"bad\xfename"))
+        .output()
+        .unwrap();
+    let want = format!("{} B\n", files.as_os_str().len() + 1 + 11);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        want,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

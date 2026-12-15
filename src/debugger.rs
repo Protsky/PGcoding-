@@ -57,7 +57,7 @@ def pg_lookup(v):
 gdb.pretty_printers.append(pg_lookup)
 "#;
 
-pub fn launch(exe: &Path, dir: &Path, main_c: &str, args: &[String]) -> ExitCode {
+pub fn launch(exe: &Path, dir: &Path, main_c: &str, args: &[std::ffi::OsString]) -> ExitCode {
     let which = std::env::var("PG_DEBUGGER").ok().unwrap_or_else(|| {
         let has = |d: &str| Command::new(d).arg("--version").output().is_ok();
         if cfg!(target_os = "macos") && has("lldb") || !has("gdb") {

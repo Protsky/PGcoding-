@@ -218,12 +218,19 @@ fn default_sigpipe() {
 fn default_sigpipe() {}
 
 fn real_main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // the program's own arguments (after the file or `--`) are passed on as the OS gave
+    // them: a file name that is not UTF-8 must still name its file
+    let mut os_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<String> = os_args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.is_empty() {
         eprint!("{}", USAGE);
         return ExitCode::from(2);
     }
     let mut cmd = args.remove(0);
+    os_args.remove(0);
     // commands that only print: `pg emit-c f.pg | head` ends quietly when the reader goes
     // away, instead of a "Broken pipe" panic (Rust ignores SIGPIPE by default). Not for
     // the servers and commands that write to child processes.
@@ -288,7 +295,7 @@ fn real_main() -> ExitCode {
         "playground" => return playground::run(&args),
         _ => {}
     }
-    let mut rest = Vec::new();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut file: Option<String> = None;
     // `pg fmt` / `pg check` take several files and directories
     let mut more_files: Vec<String> = Vec::new();
@@ -296,11 +303,11 @@ fn real_main() -> ExitCode {
     while i < args.len() {
         let a = &args[i];
         if a == "--" {
-            rest.extend(args[i + 1..].iter().cloned());
+            rest.extend(os_args[i + 1..].iter().cloned());
             break;
         }
         if file.is_some() && cmd == "run" {
-            rest.push(a.clone());
+            rest.push(os_args[i].clone());
         } else {
             match a.as_str() {
                 "--json" => opts.json = true,
