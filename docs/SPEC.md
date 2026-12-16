@@ -74,6 +74,10 @@ panics because the quotient overflows; `Int.MIN % -1` is `0`, its exact value (t
 holds for the fixed-width types). `%` is defined for integers only. `Float` `/` follows
 IEEE 754: `1.0 / 0.0` is infinity and `0.0 / 0.0` is NaN.
 
+Operands, arguments and the elements of a literal are evaluated left to right, so when
+several of them would panic (`(a + b) - (c * c)` with both overflowing), the leftmost
+one does, in every build.
+
 Fixed-width integers take integer literals when their type is known
 (`let b: UInt8 = 200`); a literal that does not fit is a compile error (E0300). Arithmetic
 is checked against the width (`b + 100` panics), both operands have the same type, and

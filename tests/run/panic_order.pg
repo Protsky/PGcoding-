@@ -1,0 +1,41 @@
+// When two operands can both fail, the left one fails first, in every build: C leaves the
+// order of a call's arguments open, and tcc and GCC used to report different panics.
+
+struct P {
+    x: Int,
+    y: Int,
+}
+
+fn two(a: Int, b: Int) -> Int { a ^ b }
+
+fn panics(io: Io, what: Str, f: fn() -> ()) {
+    match __catch_panic(f) {
+        Some(m) => io.println("{what}: {m.split(" (at ")[0]}"),
+        None => io.println("{what}: no panic"),
+    }
+}
+
+fn main(io: Io) {
+    let big = 4611686018427387904
+    let xs = [1, 2, 3]
+    let n = xs.len()
+    panics(io, "operands", fn() {
+        let _ = (big + big) - (big * big)
+    })
+    panics(io, "operands reversed", fn() {
+        let _ = (big * big) - (big + big)
+    })
+    panics(io, "arguments", fn() {
+        let _ = two(xs[n], big * big)
+    })
+    panics(io, "struct fields", fn() {
+        let _ = P { x: big * 4, y: xs[n + 1] }
+    })
+    panics(io, "array elements", fn() {
+        let _ = [xs[0] / (n - 3), big + big]
+    })
+    panics(io, "index and value", fn() {
+        let _ = xs[n] + (big + big)
+    })
+    io.println("{(big - 1) + (big - 1) - big}")
+}

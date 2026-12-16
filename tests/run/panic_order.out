@@ -1,0 +1,7 @@
+operands: integer overflow in `+`
+operands reversed: integer overflow in `*`
+arguments: index 3 out of bounds for array of length 3
+struct fields: integer overflow in `*`
+array elements: division by zero
+index and value: index 3 out of bounds for array of length 3
+4611686018427387902

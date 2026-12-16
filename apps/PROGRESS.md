@@ -330,3 +330,14 @@ Unix file modes). Those programs now start with `// not on windows: REASON`, whi
 e2e suite reads; the `Proc.spawn` part of `resource_copies.pg` moved to
 `resource_inheritance.pg` so that the rest still runs on Windows. The Windows fixes were
 compiled here with MinGW but can only be run in CI.
+
+**First nightly run.** The nightly robustness workflow ran for the first time on a CI
+machine (Ubuntu 26.04, GCC 15) and failed three steps. (1) `fields.py` found that debug
+and release builds could report different panics when two operands both fail (#121): C
+leaves the order of a call's arguments open. Fixed in the code generator; the rule
+(left to right, in every build) is now in the spec. (2) The `bh` cross-language digest
+differed because the starting positions went through `sin`/`cos`, whose last bit
+depends on the C library (#120); they now use only exactly rounded operations. (3) In
+three release configurations of `difftest`, the panic messages of
+`tests/run/loop_versioning.pg` came out empty. This does not reproduce here with GCC 13,
+14 or 15, z3, ASan, valgrind or the CI paths; it stays open until a CI run shows it again.

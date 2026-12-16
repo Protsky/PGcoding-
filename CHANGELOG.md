@@ -348,6 +348,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- When two operands can both panic (`(a + b) - (c * c)` with both overflowing), every
+  build reports the leftmost one; GCC builds could report the other, as C leaves the
+  order of a call's arguments open.
 - `pg bench` builds with GCC 14, and programs build for WASI again (`Fs.sync` used
   `open` without `<fcntl.h>` there).
 - WASI: a stack deeper than 64 KB (one `read_file` was enough) overwrote the program's

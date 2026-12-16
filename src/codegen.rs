@@ -3813,6 +3813,7 @@ impl<'a> Gen<'a> {
     /// early; owned temporaries are tracked so early exits release them.
     fn gen_seq(&mut self, es: &[&TExpr], pin_all: bool) -> Vec<Val> {
         let effects: Vec<bool> = es.iter().map(|e| may_effect(e)).collect();
+        let panics: Vec<bool> = es.iter().map(|e| may_panic(e)).collect();
         let base = self.live.len();
         let mut vals: Vec<Val> = Vec::new();
         for i in 0..es.len() {
@@ -3842,6 +3843,23 @@ impl<'a> Gen<'a> {
                     self.emit(format!("{};", r));
                     v.owned = true;
                 }
+                v.code = tmp;
+            } else if panics[i]
+                && panics[i + 1..].iter().any(|&b| b)
+                && !simple
+                && !Self::is_unitlike(&t)
+                && !v
+                    .code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                // C leaves the order of a call's arguments open: when a later operand can
+                // panic too, this one is computed first, so the first failing check is the
+                // one reported (tcc and GCC used to differ). Nothing runs in between that
+                // could change the value, so no new reference is taken.
+                let c = self.cty(&t);
+                let tmp = self.fresh();
+                self.emit(format!("{} {} = {};", c, tmp, v.code));
                 v.code = tmp;
             }
             if v.owned && self.managed(&t) {
@@ -7083,6 +7101,36 @@ fn may_effect(e: &TExpr) -> bool {
             .iter()
             .any(|p| matches!(p, TPart::Expr(e) if may_effect(e))),
         _ => false,
+    }
+}
+
+/// Whether evaluating `e` can panic (conservative: anything but literals, locals, field
+/// reads and operators that cannot fail on numbers and booleans).
+fn may_panic(e: &TExpr) -> bool {
+    let prim = |t: &Ty| matches!(t, Ty::Int | Ty::IntN(_) | Ty::Float | Ty::Bool);
+    match &e.kind {
+        TExprKind::Int(_)
+        | TExprKind::Float(_)
+        | TExprKind::Bool(_)
+        | TExprKind::Str(_)
+        | TExprKind::Unit
+        | TExprKind::Local(_)
+        | TExprKind::FnRef { .. } => false,
+        TExprKind::Field(b, _) | TExprKind::TupleField(b, _) => may_panic(b),
+        TExprKind::Unary(UnOp::Not, b) => may_panic(b),
+        TExprKind::Unary(UnOp::Neg, b) => !matches!(b.ty, Ty::Float) || may_panic(b),
+        TExprKind::Binary(op, a, b) => {
+            let safe_op = match op {
+                BinOp::And | BinOp::Or | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    prim(&a.ty)
+                }
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => matches!(a.ty, Ty::Float),
+                _ => false,
+            };
+            !safe_op || may_panic(a) || may_panic(b)
+        }
+        _ => true,
     }
 }
 
