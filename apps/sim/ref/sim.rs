@@ -176,17 +176,23 @@ fn disc(n: usize, seed: u64) -> Bodies {
     let mut r = Rng(seed);
     let mut b = Bodies { x: vec![], y: vec![], vx: vec![], vy: vec![], ax: vec![], ay: vec![], m: vec![] };
     let m = 1.0 / n as f64;
-    let tau = 6.283185307179586;
     for _ in 0..n {
         let rad = r.unit().sqrt();
-        let a = tau * r.unit();
-        let (x, y) = (rad * a.cos(), rad * a.sin());
+        // a direction from a point of the unit disc: + - * / and sqrt only
+        let (ux, uy, s2) = loop {
+            let ux = 2.0 * r.unit() - 1.0;
+            let uy = 2.0 * r.unit() - 1.0;
+            let s2 = ux * ux + uy * uy;
+            if s2 <= 1.0 && s2 >= 1e-6 { break (ux, uy, s2); }
+        };
+        let (c, sn) = (ux / s2.sqrt(), uy / s2.sqrt());
+        let (x, y) = (rad * c, rad * sn);
         let v = (rad + 0.05).sqrt();
         let jx = (r.unit() - 0.5) * 0.1;
         let jy = (r.unit() - 0.5) * 0.1;
         b.x.push(x); b.y.push(y);
-        b.vx.push(-v * a.sin() + jx);
-        b.vy.push(v * a.cos() + jy);
+        b.vx.push(-v * sn + jx);
+        b.vy.push(v * c + jy);
         b.ax.push(0.0); b.ay.push(0.0); b.m.push(m);
     }
     b

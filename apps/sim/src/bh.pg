@@ -289,19 +289,29 @@ pub fn disc(n: Int, seed: Int) -> Bodies {
     var r = rng.seeded(seed)
     var b = Bodies { x: [], y: [], vx: [], vy: [], ax: [], ay: [], m: [] }
     let m = 1.0 / n.to_float()
-    let tau = 6.283185307179586
     for _ in 0..n {
         let rad = r.unit().sqrt()
-        let a = tau * r.unit()
-        let x = rad * a.cos()
-        let y = rad * a.sin()
+        // a direction from a point of the unit disc: + - * / and sqrt only, which IEEE
+        // rounds the same everywhere (libm's sin and cos differ between CPUs)
+        var ux = 0.0
+        var uy = 0.0
+        var s2 = 0.0
+        while s2 > 1.0 || s2 < 0.000001 {
+            ux = 2.0 * r.unit() - 1.0
+            uy = 2.0 * r.unit() - 1.0
+            s2 = ux * ux + uy * uy
+        }
+        let c = ux / s2.sqrt()
+        let sn = uy / s2.sqrt()
+        let x = rad * c
+        let y = rad * sn
         let v = (rad + 0.05).sqrt()
         let jx = (r.unit() - 0.5) * 0.1
         let jy = (r.unit() - 0.5) * 0.1
         b.x.push(x)
         b.y.push(y)
-        b.vx.push(-v * a.sin() + jx)
-        b.vy.push(v * a.cos() + jy)
+        b.vx.push(-v * sn + jx)
+        b.vy.push(v * c + jy)
         b.ax.push(0.0)
         b.ay.push(0.0)
         b.m.push(m)

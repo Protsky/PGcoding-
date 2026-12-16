@@ -183,17 +183,25 @@ static void disc(int count, int64_t seed) {
 #define A(p) p = malloc(sizeof(double) * n)
     A(bx); A(by); A(bvx); A(bvy); A(bax); A(bay); A(bm);
     tnext = malloc(sizeof(int) * n);
-    double m = 1.0 / (double)n, tau = 6.283185307179586;
+    double m = 1.0 / (double)n;
     for (int i = 0; i < n; i++) {
         double rad = sqrt(rng_unit());
-        double a = tau * rng_unit();
-        double x = rad * cos(a), y = rad * sin(a);
+        /* a direction from a point of the unit disc: + - * / and sqrt only, which IEEE
+         * rounds the same everywhere (libm's sin and cos differ between CPUs) */
+        double ux, uy, s2;
+        do {
+            ux = 2.0 * rng_unit() - 1.0;
+            uy = 2.0 * rng_unit() - 1.0;
+            s2 = ux * ux + uy * uy;
+        } while (s2 > 1.0 || s2 < 1e-6);
+        double c = ux / sqrt(s2), sn = uy / sqrt(s2);
+        double x = rad * c, y = rad * sn;
         double v = sqrt(rad + 0.05);
         double jx = (rng_unit() - 0.5) * 0.1;
         double jy = (rng_unit() - 0.5) * 0.1;
         bx[i] = x; by[i] = y;
-        bvx[i] = -v * sin(a) + jx;
-        bvy[i] = v * cos(a) + jy;
+        bvx[i] = -v * sn + jx;
+        bvy[i] = v * c + jy;
         bax[i] = 0.0; bay[i] = 0.0; bm[i] = m;
     }
 }
