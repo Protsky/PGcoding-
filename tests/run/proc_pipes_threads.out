@@ -1,1 +1,1 @@
-slowest cat: under 300 ms: true
+cat runs over 150 ms: fewer than 5: true
