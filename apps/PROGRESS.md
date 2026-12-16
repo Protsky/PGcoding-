@@ -342,5 +342,11 @@ reference, while Rust never fuses (#123). PG now asks gcc and clang for each ope
 to be rounded on its own, which also made ARM64 builds agree with x86-64 (they always
 fused). (3) In
 three release configurations of `difftest`, the panic messages of
-`tests/run/loop_versioning.pg` came out empty. This does not reproduce here with GCC 13,
-14 or 15, z3, ASan, valgrind or the CI paths; it stays open until a CI run shows it again.
+`tests/run/loop_versioning.pg` came out empty. It did not reproduce here with GCC 13,
+14 or 15, so `difftest` got `--keep`, which saves the C file and the program of a failing
+configuration as a CI artifact. The program built in CI failed here too, and Ubuntu
+26.04's own GCC 15 (run here with its glibc) reproduced it from the saved C: GCC 15
+drops the header stores of a string made with `malloc` right where `setjmp` returns
+(#125); the CI paths made the messages long enough to need `malloc`. Running the suite
+also showed a race in the shared build cache (#124), and a Windows test that depended
+on one process start being fast (#122).

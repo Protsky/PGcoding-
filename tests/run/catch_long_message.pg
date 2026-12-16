@@ -1,0 +1,12 @@
+// A caught panic whose message is longer than the small-block sizes (over 103 bytes):
+// GCC 15 at -O3 used to drop the header of the message string, which then read as empty.
+fn main(io: Io) {
+    let long = "x".repeat(150)
+    let r = __catch_panic(fn() { panic("a message of {long.len()} bytes and more: {long}") })
+    match r {
+        Some(m) => io.println("{m.len() > 150} {m.starts_with("a message of 150 bytes")}"),
+        None => io.println("no panic"),
+    }
+    let short = __catch_panic(fn() { panic("short") })
+    io.println("{short.unwrap_or("none").split(" (at ")[0]}")
+}

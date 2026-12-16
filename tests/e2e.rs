@@ -1401,6 +1401,7 @@ fn wasm_suite(target: &str, required_env: &str) {
         "arr_truncate",
         "loop_versioning",
         "panic_order",
+        "catch_long_message",
         // file modes and `/tmp`, which WASI has not (only the current directory is mapped)
         "fs_ops",
     ];

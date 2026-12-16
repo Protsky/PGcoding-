@@ -348,6 +348,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- With GCC 15, the message of a panic caught with `__catch_panic` came back empty when it
+  was over 103 bytes long.
 - Builds running at the same time no longer fail when one prunes the shared build cache
   while another is about to link an object from it.
 - `Float` arithmetic gives the same bits on every machine: GCC no longer fuses

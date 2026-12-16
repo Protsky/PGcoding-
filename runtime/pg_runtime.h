@@ -3260,14 +3260,17 @@ static PgStr *pg_catch(PgFn f) {
     PgFrame *top = pg_top;
     pg_test_mode = 1;
     pg_quiet++;
-    PgStr *volatile msg = NULL;
+    /* only a flag is set where setjmp returns a second time: GCC 15 at -O3 dropped the
+     * header stores of a string allocated there with malloc (a message over 103 bytes),
+     * which then read as empty. The string is made after the branches join. */
+    volatile int caught = 0;
     if (setjmp(pg_test_jmp) == 0) ((pg_unit (*)(PgEnv *))f.fn)(f.env);
-    else msg = pg_str_new(pg_caught, (int64_t)strlen(pg_caught));
+    else caught = 1;
     pg_quiet--;
     pg_test_mode = mode;
     pg_top = top;
     memcpy(&pg_test_jmp, &saved, sizeof saved);
-    return msg;
+    return caught ? pg_str_new(pg_caught, (int64_t)strlen(pg_caught)) : NULL;
 #endif
 }
 /* ------------------------------------------------------------------ coroutines and the event loop
