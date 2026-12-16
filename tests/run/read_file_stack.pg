@@ -3,9 +3,12 @@
 // (wasm has no guard page) and hung or crashed the program at a later allocation.
 fn main(io: Io) {
     let fs = io.fs()
-    let s = fs.read_file("runtime/pg_runtime.h").unwrap()
-    let b = fs.read_bytes("runtime/pg_runtime.h").unwrap()
+    let path = "/tmp/pg_read_file_stack.txt"
+    fs.write_file(path, "/* {"line of text\n".repeat(10000)}").unwrap()
+    let s = fs.read_file(path).unwrap()
+    let b = fs.read_bytes(path).unwrap()
     io.println("{s.len() > 100000} {s.len() == b.len()} {s.starts_with("/*")}")
+    fs.remove_file(path).unwrap()
     var parts: [Str] = []
     for i in 0..2000 {
         parts.push("x{i}")

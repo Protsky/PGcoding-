@@ -1407,6 +1407,9 @@ fn wasm_suite(target: &str, required_env: &str) {
     ];
     // threads for blocking I/O: on wasm32-wasi-threads only
     let needs_threads = ["threads_io", "threads_io_tasks", "proc_pipes_threads"];
+    let work = std::env::temp_dir().join(format!("pg-wasm-{}-{}", target, std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
     let mut failures = Vec::new();
     for f in files("tests/run") {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
@@ -1418,6 +1421,9 @@ fn wasm_suite(target: &str, required_env: &str) {
         let expected = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
         let mut cmd = pg();
         cmd.args(["run", "--target", target]);
+        // each target in its own directory: WASI maps `/tmp` to `./tmp`, and the three
+        // targets' suites run at the same time
+        cmd.current_dir(&work);
         let native = f.with_extension("c");
         if native.exists() {
             cmd.arg("--link").arg(&native);
@@ -1447,6 +1453,7 @@ fn wasm_suite(target: &str, required_env: &str) {
             ));
         }
     }
+    let _ = std::fs::remove_dir_all(&work);
     // test blocks: one process per test, same report as natively
     for f in files("tests/test") {
         // a WASI program cannot catch a panic, so `expect_panic` works natively only (SPEC §10)

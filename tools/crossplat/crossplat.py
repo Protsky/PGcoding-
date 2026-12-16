@@ -46,7 +46,7 @@ def check(pg, target, t, prog, tmp, opt, wine):
         return None
     c.write_text(e.stdout)
     native = prog.with_suffix(".c")
-    cmd = [t["cc"], "-std=gnu11", "-w", opt, "-pthread", str(c)]
+    cmd = [t["cc"], "-std=gnu11", "-w", opt, "-ffp-contract=off", "-pthread", str(c)]
     if native.exists():
         cmd.append(str(native))
     cmd += ["-o", str(exe)] + t["libs"]
