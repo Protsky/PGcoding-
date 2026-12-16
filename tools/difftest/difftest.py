@@ -12,7 +12,7 @@ The CI suite runs tests/run only in the default debug configuration, so this
 catches bugs that appear only with optimisation, a different C compiler, or
 memory errors that do not change the output.
 
-    python3 tools/difftest/difftest.py [--pg target/release/pg] [--only NAME] [-j N]
+    python3 tools/difftest/difftest.py [--pg target/release/pg] [--only NAME] [-j N] [--keep DIR]
 """
 import argparse, concurrent.futures as cf, os, pathlib, shutil, subprocess, sys, tempfile
 
@@ -43,7 +43,19 @@ def run(cmd, env=None, stdin=None, timeout=120, cwd=None):
 def norm(s):
     return s.replace("#panic\n", "")
 
-def check_one(pg, prog, cfgs, sanitize, cc):
+def keep_case(pg, prog, name, keep):
+    """Saves the C and the program of a failing configuration under KEEP/<program>/<name>."""
+    cfg = {n: (f, e) for n, f, e in configs(True)}.get(name)
+    if not keep or cfg is None:
+        return
+    flags, env = cfg
+    d = pathlib.Path(keep) / prog.stem
+    d.mkdir(parents=True, exist_ok=True)
+    _, c, _ = run([pg, "emit-c"] + flags + [str(prog)], env)
+    (d / f"{name}.c").write_text(c)
+    run([pg, "build"] + flags + ["-o", str(d / name), str(prog)], dict(env, PG_NO_CACHE="1"))
+
+def check_one(pg, prog, cfgs, sanitize, cc, keep=None):
     expected_path = prog.with_suffix(".out")
     expected = expected_path.read_bytes().decode() if expected_path.exists() else None
     stdin_path = prog.with_suffix(".in")
@@ -67,6 +79,7 @@ def check_one(pg, prog, cfgs, sanitize, cc):
             ok = False
         if not ok:
             failures.append((name, code, out, err))
+            keep_case(pg, prog, name, keep)
     if sanitize:
         with tempfile.TemporaryDirectory() as d:
             c = pathlib.Path(d) / "p.c"
@@ -98,6 +111,7 @@ def main():
     ap.add_argument("--dir", action="append", default=[], help="test the .pg files of DIR instead")
     ap.add_argument("--no-sanitize", action="store_true")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--keep", help="save the C and the program of each failing configuration here")
     a = ap.parse_args()
     have_clang = shutil.which("clang") is not None
     cc = "gcc" if shutil.which("gcc") else "cc"  # clang here may lack the sanitizer runtimes
@@ -111,7 +125,7 @@ def main():
     cfgs = configs(have_clang)
     bad = 0
     with cf.ThreadPoolExecutor(a.j) as ex:
-        futs = [ex.submit(check_one, a.pg, p, cfgs, not a.no_sanitize, cc) for p in progs]
+        futs = [ex.submit(check_one, a.pg, p, cfgs, not a.no_sanitize, cc, a.keep) for p in progs]
         for f in cf.as_completed(futs):
             prog, fails = f.result()
             for name, code, out, err in fails:

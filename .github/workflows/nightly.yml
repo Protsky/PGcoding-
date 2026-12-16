@@ -19,11 +19,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tcc z3 valgrind libsqlite3-dev zlib1g-dev libssl-dev libpng-dev libexpat1-dev libyaml-dev liblzma-dev libbz2-dev
       - name: Build
         run: cargo build --release
+      - name: Machine
+        run: |
+          uname -r
+          lscpu | grep -E 'Model name|Flags' | cut -c1-400
+          gcc --version | head -1
+          ldd --version | head -1
       - name: Seed of the day
         run: echo "SEED=$(( $(date +%j) * 1000 ))" >> "$GITHUB_ENV"
       - name: Differential testing (8 build configurations)
         if: always()
-        run: python3 tools/difftest/difftest.py -j 4
+        run: python3 tools/difftest/difftest.py -j 4 --keep "$RUNNER_TEMP/difftest"
       - name: Random programs (pgsmith)
         if: always()
         run: python3 tools/pgsmith/run.py --seed "$SEED" -n 300 -j 4 --dir "$RUNNER_TEMP/pgsmith"
@@ -66,6 +72,7 @@ jobs:
         with:
           name: failing-cases
           path: |
+            ${{ runner.temp }}/difftest
             ${{ runner.temp }}/pgsmith
             ${{ runner.temp }}/emi
             ${{ runner.temp }}/soundness
