@@ -65,7 +65,8 @@ expect 0 --help
 
 echo "== references (same bits)"
 if [ -z "$SANITIZE" ] && command -v cc > /dev/null; then
-    cc -O2 -o "$WORK/sim_c" ref/sim.c -lm
+    # each operation rounded on its own, as in PG and Rust (no FMA contraction)
+    cc -O2 -ffp-contract=off -o "$WORK/sim_c" ref/sim.c -lm
     for run in "$bh" "$heat" "$queue"; do
         # the references take positional arguments only; bh without --energy
         "$SIM" $run > "$WORK/a" 2> /dev/null || true

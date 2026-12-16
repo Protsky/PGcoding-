@@ -1,0 +1,17 @@
+// Each Float operation is rounded on its own, as IEEE 754 says: `a * b + c` is not fused
+// into one FMA (which rounds once), on any machine. GCC fuses by default where the target
+// has FMA (ARM64 always, x86-64 with -march=x86-64-v3), which used to change results.
+// The inputs are parsed at run time so that the C compiler cannot fold them.
+fn main(io: Io) {
+    let x = "0.1".parse_float().unwrap()
+    let ten = "10".parse_float().unwrap()
+    let y = "1.0000001".parse_float().unwrap()
+    io.println("{x * ten - 1.0}")
+    io.println("{y * y - y * y}")
+    var s = 0.0
+    for i in 0..100 {
+        let t = x * i.to_float()
+        s = t * t + s
+    }
+    io.println("{s}")
+}

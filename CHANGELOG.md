@@ -348,6 +348,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ### Fixed
 
+- Builds running at the same time no longer fail when one prunes the shared build cache
+  while another is about to link an object from it.
+- `Float` arithmetic gives the same bits on every machine: GCC no longer fuses
+  `a * b + c` into one FMA on ARM64 or on x86-64 systems whose compiler targets
+  x86-64-v3 (C builds get `-ffp-contract=off`).
 - When two operands can both panic (`(a + b) - (c * c)` with both overflowing), every
   build reports the leftmost one; GCC builds could report the other, as C leaves the
   order of a call's arguments open.

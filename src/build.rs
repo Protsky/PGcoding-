@@ -65,6 +65,17 @@ fn prune(dir: &Path, max: usize) {
     let mut es: Vec<(std::time::SystemTime, PathBuf)> = rd
         .flatten()
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|(t, p)| {
+            // another process's file being written (`put`) is not an entry yet; one left
+            // by a process that died goes after an hour
+            if !p.to_string_lossy().contains(".tmp") {
+                return true;
+            }
+            if t.elapsed().is_ok_and(|d| d.as_secs() > 3600) {
+                let _ = std::fs::remove_file(p);
+            }
+            false
+        })
         .collect();
     if es.len() <= max {
         return;
@@ -130,20 +141,20 @@ pub fn compile(job: &Job) -> Result<(), Error> {
                 flags.as_bytes(),
                 u.as_bytes(),
             ]);
-            let obj = if job.cache {
-                cache.join("obj").join(format!("{}.o", key))
-            } else {
-                job.dir.join(format!("{}_{}.o", job.stem, i))
-            };
-            if job.cache && obj.is_file() {
+            let obj = cache.join("obj").join(format!("{}.o", key));
+            // the object linked: a copy (or a hard link) in the build directory, never the
+            // cache entry itself, which another `pg` may prune at any moment
+            let local = job.dir.join(format!("{}_{}.o", job.stem, i));
+            let cached = job.cache && {
                 touch(&obj);
-            } else {
+                std::fs::hard_link(&obj, &local).is_ok() || std::fs::copy(&obj, &local).is_ok()
+            };
+            if !cached {
                 let c = job.dir.join(format!("{}_{}.c", job.stem, i));
                 std::fs::write(&c, u).map_err(Error::Spawn)?;
-                let tmp = job.dir.join(format!("{}_{}.o", job.stem, i));
-                todo.push((c, tmp, obj.clone()));
+                todo.push((c, local.clone(), obj));
             }
-            objs.push(obj);
+            objs.push(local);
         }
         let jobs = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -174,8 +185,9 @@ pub fn compile(job: &Job) -> Result<(), Error> {
             let (c, tmp, obj) = &todo[i];
             if !ok {
                 failed.get_or_insert(c.clone());
-            } else if tmp != obj {
-                put(tmp, obj).map_err(Error::Spawn)?;
+            } else if job.cache {
+                // best effort: a full or read-only cache does not stop the build
+                let _ = put(tmp, obj);
             }
         }
         if let Some(c) = failed {

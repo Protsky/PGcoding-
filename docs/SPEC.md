@@ -72,7 +72,10 @@ Integer `/` truncates toward zero and `%` takes the sign of the dividend, as in 
 (`-7 / 2 == -3`, `-7 % 2 == -1`). Both panic when the divisor is zero. `Int.MIN / -1`
 panics because the quotient overflows; `Int.MIN % -1` is `0`, its exact value (the same
 holds for the fixed-width types). `%` is defined for integers only. `Float` `/` follows
-IEEE 754: `1.0 / 0.0` is infinity and `0.0 / 0.0` is NaN.
+IEEE 754: `1.0 / 0.0` is infinity and `0.0 / 0.0` is NaN. Each `Float` operation is
+rounded on its own (`a * b + c` is never fused into one rounding), so `+ - * /` and
+`sqrt` give the same bits on every machine; `sin`, `exp` and the like come from the C
+library and can differ in the last bit between systems.
 
 Operands, arguments and the elements of a literal are evaluated left to right, so when
 several of them would panic (`(a + b) - (c * c)` with both overflowing), the leftmost

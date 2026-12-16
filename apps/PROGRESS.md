@@ -336,8 +336,11 @@ machine (Ubuntu 26.04, GCC 15) and failed three steps. (1) `fields.py` found tha
 and release builds could report different panics when two operands both fail (#121): C
 leaves the order of a call's arguments open. Fixed in the code generator; the rule
 (left to right, in every build) is now in the spec. (2) The `bh` cross-language digest
-differed because the starting positions went through `sin`/`cos`, whose last bit
-depends on the C library (#120); they now use only exactly rounded operations. (3) In
+differed. Removing `sin`/`cos` from the starting positions (#120) was not enough: CI's
+GCC targets x86-64-v3 and fused `a * b + c` into FMAs, in PG's output and in the C
+reference, while Rust never fuses (#123). PG now asks gcc and clang for each operation
+to be rounded on its own, which also made ARM64 builds agree with x86-64 (they always
+fused). (3) In
 three release configurations of `difftest`, the panic messages of
 `tests/run/loop_versioning.pg` came out empty. This does not reproduce here with GCC 13,
 14 or 15, z3, ASan, valgrind or the CI paths; it stays open until a CI run shows it again.

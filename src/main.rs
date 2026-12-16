@@ -771,6 +771,13 @@ fn real_main() -> ExitCode {
     {
         cflags.push("-fcf-protection=none".into());
     }
+    // `Float` arithmetic rounds each operation as IEEE 754 says: GCC (and clang outside
+    // ISO modes) would otherwise fuse `a * b + c` into one FMA wherever the target has it
+    // (ARM64 always; x86-64 when the system compiler targets x86-64-v3), so a program's
+    // results would depend on the machine that built it
+    if wasm || cc_name == "cc" || cc_name.contains("gcc") || cc_name.contains("clang") {
+        cflags.push("-ffp-contract=off".into());
+    }
     if wasm {
         match wasi_sysroot(triple) {
             Some(r) => {
