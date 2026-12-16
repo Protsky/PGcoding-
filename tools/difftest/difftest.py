@@ -97,7 +97,10 @@ def check_one(pg, prog, cfgs, sanitize, cc, keep=None):
                     failures.append(("asan-build", code, o2, e2[-2000:]))
                 else:
                     stdin = open(stdin_path) if stdin_path.exists() else subprocess.DEVNULL
-                    env = {"ASAN_OPTIONS": "detect_leaks=%d" % (0 if expect_panic else 1)}
+                    # a panic caught with __catch_panic leaves the panicking frames' memory
+                    # (as a panic that ends the program does): not a leak to report
+                    caught = "__catch_panic(" in prog.read_text()
+                    env = {"ASAN_OPTIONS": "detect_leaks=%d" % (0 if expect_panic or caught else 1)}
                     code, o3, e3 = run([str(exe)], env, stdin)
                     want = norm(expected) if expected is not None else ref
                     if o3 != want or "Sanitizer" in e3 or "runtime error" in e3 or (code != 0 and not expect_panic):
