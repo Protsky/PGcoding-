@@ -93,7 +93,8 @@ rex is 1.3-2.3x GNU grep and 1.5-15x faster than Python. Several things got it h
   engine cannot have them.
 - No named groups `(?P<name>...)`, no lookaround, no inline flags, and no possessive or
   atomic groups.
-- `\B` never matches an empty text, as in Python before 3.14.
+- `\B` matches an empty text, as in Python 3.14 (older Pythons do not; the oracle skips
+  those cases when it runs on one).
 - Case-insensitive matching folds ASCII only (`re.ASCII`).
 
 See [FINDINGS.md](FINDINGS.md) for what building it found in PG.

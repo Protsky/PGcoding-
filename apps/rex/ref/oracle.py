@@ -11,6 +11,9 @@ last iteration that moved, and Python's backtracking may report one more empty o
 """
 import json, random, re, sys
 
+# Python 3.14 made \B match an empty text (rex does too); older versions did not
+OLD_EMPTY_B = re.search(r"\B", "") is None
+
 ALPHA = "abAB\n é_1.\t$^("
 
 class Gen:
@@ -110,6 +113,9 @@ def answer(c):
         return "ERR"
     if possessive(c["p"], flags):
         # possessive repeats (Python 3.11) are not in rex's syntax
+        return "SKIP"
+    if OLD_EMPTY_B and c["t"] == "" and "\\B" in c["p"]:
+        # before 3.14, Python's \B never matched an empty text; rex follows 3.14
         return "SKIP"
     out = []
     for m in rx.finditer(c["t"]):

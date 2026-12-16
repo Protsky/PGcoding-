@@ -399,8 +399,8 @@ pub fn holds_between(k: Int, prev: Int, next: Int) -> Bool {
         _ => {
             let before = prev >= 0 && is_word(prev)
             let after = next >= 0 && is_word(next)
-            // like Python before 3.14, \B never holds in an empty text
-            if k == 5 { before != after } else { !(prev < 0 && next < 0) && before == after }
+            // \B holds in an empty text, as in Python 3.14 (and PCRE, Rust's regex)
+            if k == 5 { before != after } else { before == after }
         }
     }
 }
@@ -713,6 +713,9 @@ test "anchors and classes" {
     assert(spans("^a$", "m", "a\nb\na") == [[0, 1], [4, 5]])
     assert(spans("a$", "", "a\n") == [[0, 1]])
     assert(spans(r"\bfoo\b", "", "foo food") == [[0, 3]])
+    assert(spans(r"\B", "", "") == [[0, 0]])
+    assert(spans(r"\b", "", "") == [])
+    assert(spans(r"\B", "", "ab") == [[1, 1]])
     assert(spans("[^a-c]+", "i", "xAbCy") == [[0, 1], [4, 5]])
     assert(spans(r"\d{2,3}", "", "1 12 12345") == [[2, 4], [5, 8], [8, 10]])
 }
